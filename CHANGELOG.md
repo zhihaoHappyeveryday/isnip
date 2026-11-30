@@ -1,5 +1,13 @@
 # Changelog
 
+## macOS v1.0.10
+
+本版本基于 `zzusec/isnip` 二次开发。 [原项目](https://github.com/zzusec/isnip)
+
+- **图片复制**　修复复制一次截图却在 aPaste 中出现多条历史的问题。普通截图、长截图和贴图现在都只写入剪贴板一次，后台压缩不会再覆盖后来复制的内容。
+- **PNG 压缩**　复制时只选用体积更小、像素完整且保留原图尺寸和 DPI 的压缩图；压缩超时或校验失败时使用原 PNG。保存到文件仍沿用原有的两阶段压缩。
+- **下载**　Apple 芯片 Mac 请选择 arm64，Intel Mac 请选择 amd64。两种架构均提供 DMG、ZIP 和 SHA-256 校验文件。
+
 ## macOS v1.0.9
 
 本版本基于 `zzusec/isnip` 二次开发。 [原项目](https://github.com/zzusec/isnip)
