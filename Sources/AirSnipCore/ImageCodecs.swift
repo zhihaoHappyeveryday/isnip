@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import zlib
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
@@ -428,6 +430,193 @@ public enum PngSmartCompressor {
         }
     }
 
+    private static func quantizeArguments(speed: Int, quality: PngCompressionQualityPreset,
+                                          input: URL, output: URL) -> [String] {
+        var args = ["--speed", String(speed)]
+        if let range = quality.qualityArgument { args += ["--quality", range] }
+        return args + ["--force", "--output", output.path, "--", input.path]
+    }
+
+    /// Selects the one PNG to publish. The file encoder retains its separate, untimed pipeline.
+    package static func clipboardPNG(
+        _ raw: Data, quality: PngCompressionQualityPreset, pngquant: URL? = resolveHelperBinary(named: "pngquant")
+    ) -> Data {
+        guard let pngquant else { return raw }
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("isnip-clipboard-" + UUID().uuidString)
+        let input = dir.appendingPathComponent("input.png")
+        let output = dir.appendingPathComponent("quant.png")
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: dir) }
+            try raw.write(to: input)
+            let args = quantizeArguments(speed: 11, quality: quality, input: input, output: output)
+            guard runClipboardTool(pngquant, arguments: args),
+                  let info = try? output.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  info.isRegularFile == true, let size = info.fileSize, size > 0, size < raw.count,
+                  let candidate = try? Data(contentsOf: output), candidate.count == size,
+                  isCompleteClipboardPNG(candidate, matching: raw) else { return raw }
+            return candidate
+        } catch {
+            return raw
+        }
+    }
+
+    private static func isCompleteClipboardPNG(_ data: Data, matching raw: Data) -> Bool {
+        // ImageIO alone tolerates incomplete rasters and bad CRCs (including a second IEND).
+        guard let compressed = pngImageData(data) else { return false }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let original = CGImageSourceCreateWithData(raw as CFData, nil),
+              let before = CGImageSourceCopyPropertiesAtIndex(original, 0, nil) as? [CFString: Any],
+              let after = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return false }
+        for key in [kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight] {
+            guard before[key] as? NSNumber == after[key] as? NSNumber else { return false }
+        }
+        func dpi(_ properties: [CFString: Any], _ dpiKey: CFString, _ ppmKey: CFString) -> Double {
+            // ImageIO can round top-level DPI to integers; prefer the physical density from pHYs.
+            if let png = properties[kCGImagePropertyPNGDictionary] as? [CFString: Any],
+               let pixelsPerMeter = png[ppmKey] as? Double {
+                return pixelsPerMeter * 0.0254
+            }
+            // Without a physical resolution NSImage uses one point per pixel.
+            return properties[dpiKey] as? Double ?? 72
+        }
+        for (dpiKey, ppmKey) in [(kCGImagePropertyDPIWidth, kCGImagePropertyPNGXPixelsPerMeter),
+                                 (kCGImagePropertyDPIHeight, kCGImagePropertyPNGYPixelsPerMeter)] {
+            let beforeDPI = dpi(before, dpiKey, ppmKey)
+            let afterDPI = dpi(after, dpiKey, ppmKey)
+            guard beforeDPI.isFinite, afterDPI.isFinite, abs(beforeDPI - afterDPI) < 0.5 else { return false }
+        }
+        guard let width = before[kCGImagePropertyPixelWidth] as? Int,
+              let height = before[kCGImagePropertyPixelHeight] as? Int,
+              let channels = [0: 1, 2: 3, 3: 1, 4: 2, 6: 4][Int(data[25])],
+              hasCompleteRaster(compressed, width: width, height: height, bitsPerPixel: Int(data[24]) * channels,
+                                interlaced: data[28] == 1) else { return false }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil) != nil && CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
+    }
+
+    /// Return the consecutive IDAT payloads only if all chunks are intact and IEND ends the file.
+    private static func pngImageData(_ data: Data) -> Data? {
+        guard isValidPNG(data), data.count >= 33 else { return nil }
+        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Data? in
+            var result = Data()
+            var offset = pngMagic.count
+            var previous = ""
+            var hasPalette = false
+            var startedImageData = false
+            while bytes.count - offset >= 12 {
+                let length = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+                guard length <= Int(Int32.max), length <= bytes.count - offset - 12 else { return nil }
+                let type = String(decoding: bytes[offset + 4..<offset + 8], as: UTF8.self)
+                let payload = bytes.bindMemory(to: UInt8.self).baseAddress!.advanced(by: offset + 4)
+                let storedCRC = bytes.loadUnaligned(fromByteOffset: offset + 8 + length, as: UInt32.self)
+                guard crc32(0, payload, UInt32(length + 4)) == UInt32(bigEndian: storedCRC) else { return nil }
+                if previous.isEmpty && type != "IHDR" { return nil }
+                offset += length + 12
+                switch type {
+                case "IHDR":
+                    guard previous.isEmpty, length == 13, data[26] == 0, data[27] == 0, data[28] <= 1 else { return nil }
+                    let depths: [Int: [UInt8]] = [0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16]]
+                    guard depths[Int(data[25])]?.contains(data[24]) == true else { return nil }
+                case "PLTE":
+                    guard !hasPalette, !startedImageData, data[25] != 0, data[25] != 4, length > 0,
+                          length <= 768, length.isMultiple(of: 3) else { return nil }
+                    hasPalette = true
+                case "IDAT":
+                    guard !startedImageData || previous == "IDAT", data[25] != 3 || hasPalette else { return nil }
+                    startedImageData = true
+                    result.append(payload + 4, count: length)
+                case "IEND":
+                    return length == 0 && offset == bytes.count && !result.isEmpty ? result : nil
+                default:
+                    // Unknown critical chunks cannot be safely ignored.
+                    guard payload.pointee & 0x20 != 0 else { return nil }
+                }
+                previous = type
+            }
+            return nil
+        }
+    }
+
+    /// Inflate one filtered scanline at a time: checking a tall screenshot doesn't need a second full bitmap.
+    private static func hasCompleteRaster(_ compressed: Data, width: Int, height: Int, bitsPerPixel: Int, interlaced: Bool) -> Bool {
+        guard let count = UInt32(exactly: compressed.count), width > 0, height > 0 else { return false }
+        return compressed.withUnsafeBytes { input in
+            var stream = z_stream()
+            guard inflateInit_(&stream, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return false }
+            defer { inflateEnd(&stream) }
+            stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
+            stream.avail_in = count
+            // Adam7 pads each pass to a byte boundary independently.
+            let passes = interlaced ? [
+                (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+                (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)
+            ] : [(0, 0, 1, 1)]
+            for (x, y, dx, dy) in passes where width > x && height > y {
+                let columns = (width - x + dx - 1) / dx
+                let rowSize = 1 + (columns * bitsPerPixel + 7) / 8
+                guard let capacity = UInt32(exactly: rowSize) else { return false }
+                var row = Data(count: rowSize)
+                let complete = row.withUnsafeMutableBytes { output in
+                    for _ in stride(from: y, to: height, by: dy) {
+                        stream.next_out = output.bindMemory(to: UInt8.self).baseAddress
+                        stream.avail_out = capacity
+                        let rc = inflate(&stream, Z_NO_FLUSH)
+                        guard (rc == Z_OK || rc == Z_STREAM_END), stream.avail_out == 0, output[0] <= 4 else { return false }
+                    }
+                    return true
+                }
+                guard complete else { return false }
+            }
+            var extra: UInt8 = 0
+            return withUnsafeMutablePointer(to: &extra) { byte in
+                stream.next_out = byte
+                stream.avail_out = 1
+                return inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.avail_out == 1 && stream.avail_in == 0
+            }
+        }
+    }
+
+    private static func runClipboardTool(_ executable: URL, arguments: [String]) -> Bool {
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return false }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] {
+            guard posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0) == 0 else { return false }
+        }
+        var attributes: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attributes) == 0 else { return false }
+        defer { posix_spawnattr_destroy(&attributes) }
+        guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0,
+              posix_spawnattr_setpgroup(&attributes, 0) == 0 else { return false }
+        var argv = ([executable.path] + arguments).map { strdup($0) }
+        defer { argv.forEach { free($0) } }
+        argv.append(nil)
+        var pid: pid_t = 0
+        let deadline = DispatchTime.now() + .milliseconds(500)
+        guard posix_spawn(&pid, executable.path, &actions, &attributes, &argv, environ) == 0 else { return false }
+
+        // Own waitpid: even if the child exits during escalation its PID cannot be reused
+        // before we reap it. Neither notification nor timeout needs the main run loop.
+        let exit = DispatchSemaphore(value: 0)
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global(qos: .userInitiated))
+        source.setEventHandler { exit.signal() }
+        source.activate()
+        defer { source.cancel() }
+        let timely = exit.wait(timeout: deadline) == .success && DispatchTime.now() < deadline
+        if !timely {
+            // A wrapper can exit on TERM while its worker ignores it. Kill the private
+            // process group before reaping its leader (and releasing the group ID).
+            kill(-pid, SIGTERM)
+            _ = exit.wait(timeout: .now() + .milliseconds(30))
+            kill(-pid, SIGKILL)
+        }
+        var status: Int32 = 0
+        var reaped: pid_t
+        repeat { reaped = waitpid(pid, &status, 0) } while reaped == -1 && errno == EINTR
+        return timely && reaped == pid && status == 0
+    }
+
     public static func compress(
         _ rawPngData: Data,
         quality: PngCompressionQualityPreset = .visuallyLossless,
@@ -482,11 +671,7 @@ public enum PngSmartCompressor {
         var didOxipng = false
 
         if let pngquantURL = resolveHelperBinary(named: "pngquant") {
-            var args = ["--speed", "1"]
-            if let q = quality.qualityArgument {
-                args += ["--quality", q]
-            }
-            args += ["--force", "--output", quantURL.path, "--", inputURL.path]
+            let args = quantizeArguments(speed: 1, quality: quality, input: inputURL, output: quantURL)
             let rc = runTool(pngquantURL, arguments: args)
             if rc == 0,
                let qData = try? Data(contentsOf: quantURL),

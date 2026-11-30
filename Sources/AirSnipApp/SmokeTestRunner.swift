@@ -154,9 +154,13 @@ public enum SmokeTestRunner {
             return false
         }
         print("[translation] PASS: 中英混排、网址、路径、空文本和手选源语言")
-        let clipboardCount = NSPasteboard.general.changeCount
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let clipboardCount = pasteboard.changeCount
         let previousWindows = Set(app.windows.map(\.windowNumber))
-        let manager = OCRBubbleManager()
+        let manager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
+            OutputService.copyStringToClipboard($0, to: pasteboard)
+        })
         defer { manager.dismiss() }
         var config = AirSnipConfig()
         config.translation.targetLanguage = "en"
@@ -166,7 +170,7 @@ public enum SmokeTestRunner {
             RunLoop.current.run(until: Date().addingTimeInterval(0.02))
         }
         guard manager.translatedText == "Hello world", !manager.isTranslating,
-              NSPasteboard.general.changeCount == clipboardCount else {
+              pasteboard.changeCount == clipboardCount else {
             fputs("FAIL: Same-language translation or clipboard preservation failed\n", stderr)
             return false
         }
@@ -291,7 +295,7 @@ public enum SmokeTestRunner {
               manager.errorMessage == nil, manager.translationError == nil,
               manager.text.contains("Hello world"),
               manager.translatedText == manager.text.trimmingCharacters(in: .whitespacesAndNewlines),
-              NSPasteboard.general.changeCount == clipboardCount else {
+              pasteboard.changeCount == clipboardCount else {
             fputs("FAIL: OCR translation: recognizing=\(manager.isRecognizing), translating=\(manager.isTranslating), text=\(manager.text.debugDescription), result=\(manager.translatedText.debugDescription), error=\(manager.errorMessage ?? manager.translationError ?? "none")\n", stderr)
             return false
         }
@@ -340,7 +344,7 @@ public enum SmokeTestRunner {
                   !manager.translatedText.contains("均已安装并启动"),
                   manager.translatedText.localizedCaseInsensitiveContains("installed"),
                   manager.translatedText.contains("https://github.com/zzusec/isnip/commit/3c9244fc73b5dbf409ad56a315c4ee53c1c57640"),
-                  NSPasteboard.general.changeCount == clipboardCount else {
+                  pasteboard.changeCount == clipboardCount else {
                 fputs("FAIL: Mixed Chinese translation: \(manager.translationError ?? manager.translatedText)\n", stderr)
                 return false
             }
@@ -784,7 +788,7 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func runUsedClipboardCompressionAfterRelaunchCheck(image: CGImage, configURL: URL) -> Bool {
+    private static func runLegacyClipboardRewriteAfterRelaunchCheck(image: CGImage, configURL: URL) -> Bool {
         guard let historyImage = image.cropping(to: CGRect(x: 0, y: 0, width: 96, height: 48)) else { return false }
         let pasteboard = NSPasteboard.withUniqueName()
         var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
@@ -797,7 +801,8 @@ public enum SmokeTestRunner {
         }
         OutputService.copyImageToClipboard(image, config: app.config, to: pasteboard)
         let originalRevision = pasteboard.changeCount
-        guard let originalPNG = pasteboard.data(forType: .png) else { return false }
+        guard let originalPNG = pasteboard.data(forType: .png),
+              let copyID = OutputService.readPinFromClipboard(from: pasteboard, excluding: nil)?.copyID else { return false }
         triggerPinAndWait(app)
         guard let opened = app.pinManager.windows.last, opened.cgImage.width == image.width else { return false }
         opened.closeSelf()
@@ -806,11 +811,15 @@ public enum SmokeTestRunner {
         app.pinManager.windows.last?.closeSelf()
         waitForPinOperation(app.pinManager.finishHistoryWrites)
 
-        guard waitForPinHistoryWork({ pasteboard.changeCount != originalRevision }),
-              let compressedPNG = pasteboard.data(forType: .png), compressedPNG.count < originalPNG.count else {
-            fputs("FAIL: The clipboard compression fixture should rewrite the clipboard with a smaller PNG\n", stderr)
-            return false
-        }
+        // Simulate a previous release updating a copy that F3 has already consumed.
+        let legacy = NSPasteboardItem()
+        let revision = pasteboard.clearContents()
+        let marker: [String: Any] = ["bootSessionID": copyID.bootSessionID.uuidString,
+                                     "pasteboardName": pasteboard.name.rawValue,
+                                     "changeCount": revision, "originalChangeCount": originalRevision]
+        guard legacy.setData(originalPNG, forType: .png),
+              legacy.setPropertyList(marker, forType: .init("io.zzusec.airsnip.clipboard-rewrite")),
+              pasteboard.writeObjects([legacy]) else { return false }
         app.settingsController = nil
         app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
         triggerPinAndWait(app)
@@ -834,7 +843,7 @@ public enum SmokeTestRunner {
             fputs("FAIL: Recopied compressed clipboard data should allow a new pin\n", stderr)
             return false
         }
-        print("[pins] PASS: 重开后后台压缩写回仍属同一次复制，主动复制相同内容可以再贴")
+        print("[pins] PASS: 重开后旧版压缩标记仍属同一次复制，主动复制相同内容可以再贴")
         return true
     }
 
@@ -2695,8 +2704,12 @@ public enum SmokeTestRunner {
                 // Exercise the same asynchronous recognition and result panel used by F2 / clipboard OCR,
                 // not just the synchronous Vision engine. This test uses only the synthetic fixture above.
                 let existingWindows = Set(NSApp.windows.map(\.windowNumber))
-                let clipboardCount = NSPasteboard.general.changeCount
-                let ocrManager = OCRBubbleManager()
+                let pasteboard = NSPasteboard.withUniqueName()
+                defer { pasteboard.releaseGlobally() }
+                let clipboardCount = pasteboard.changeCount
+                let ocrManager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
+                    OutputService.copyStringToClipboard($0, to: pasteboard)
+                })
                 ocrManager.text = "previous result must be replaced"
                 ocrManager.recognizeAndPresent(rawSelectionImage: ocrImg, anchorScreenPoint: nil, config: defaultCfg)
                 let ocrDeadline = Date().addingTimeInterval(60)
@@ -2708,7 +2721,7 @@ public enum SmokeTestRunner {
                 let ocrPanelOK = !ocrManager.isRecognizing && ocrManager.errorMessage == nil
                     && panelTextOK
                     && ocrManager.barcodes.contains("https://github.com/zzusec/isnip")
-                    && NSPasteboard.general.changeCount == clipboardCount
+                    && pasteboard.changeCount == clipboardCount
                 defer { ocrManager.dismiss() }
                 if let previewPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_OCR_PREVIEW_PNG"] {
                     guard let view = NSApp.windows.first(where: { !existingWindows.contains($0.windowNumber) })?.contentView else {
@@ -3036,7 +3049,7 @@ public enum SmokeTestRunner {
                         image: baseCG,
                         configURL: tempDir.appendingPathComponent("used-clipboard-image/config.json")
                     )
-                    && runUsedClipboardCompressionAfterRelaunchCheck(
+                    && runLegacyClipboardRewriteAfterRelaunchCheck(
                         image: baked,
                         configURL: tempDir.appendingPathComponent("used-clipboard-compression/config.json")
                     )

@@ -727,13 +727,15 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
         coordinator.onStartLongshot = { [weak self] screen, vpRect, initBuf, targetWindow, forceAutoScroll in
             guard let self else { return }
-            self.beginLongshotSession(
+            let session = self.makeLongshotSession(
                 screen: screen,
                 viewportTopDown: vpRect,
                 initialCrop: initBuf,
                 targetWindow: targetWindow,
                 forceAutoScroll: forceAutoScroll
             )
+            self.activeLongshotSession = session
+            session.start()
         }
         coordinator.onSessionEnded = { [weak self] in
             self?.activeCaptureSession = nil
@@ -742,8 +744,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     private func copyCapturedImage(_ image: CGImage, scale: Double) {
-        OutputService.copyImageToClipboard(image, backingScale: scale, config: config) { [weak self] _ in
-            guard self?.config.showCompletionToast ?? true else { return }
+        OutputService.copyImageToClipboard(image, backingScale: scale, config: config, to: pinManager.pasteboard) {
+            guard self.config.showCompletionToast else { return }
             ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success)
         }
     }
@@ -771,13 +773,14 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         return true
     }
 
-    private func beginLongshotSession(
+    func makeLongshotSession(
         screen: NSScreen,
         viewportTopDown: ASRect,
         initialCrop: PixelBufferRGBA,
         targetWindow: WindowSnapCandidate?,
-        forceAutoScroll: Bool
-    ) {
+        forceAutoScroll: Bool,
+        chooseSaveDestination: @escaping OutputService.ChooseSaveDestination = OutputService.chooseSaveDestination
+    ) -> LongshotSessionController {
         let ls = LongshotSessionController(
             screen: screen,
             viewportTopDown: viewportTopDown,
@@ -796,8 +799,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         ls.onFinishSave = { [weak self] cgImg, scale, forceDialog in
             guard let self else { return }
             self.activeLongshotSession = nil
-            OutputService.copyImageToClipboard(cgImg, backingScale: scale, config: self.config)
-            _ = self.saveImage(cgImg, scale: scale, forceDialog: forceDialog, config: self.config)
+            OutputService.copyImageToClipboard(cgImg, backingScale: scale, config: self.config, to: self.pinManager.pasteboard)
+            _ = self.saveImage(cgImg, scale: scale, forceDialog: forceDialog, config: self.config,
+                               chooseSaveDestination: chooseSaveDestination)
         }
         ls.onFinishEdit = { [weak self] cgImg, scale, scr in
             self?.activeLongshotSession = nil
@@ -815,8 +819,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         ls.onCancel = { [weak self] in
             self?.activeLongshotSession = nil
         }
-        activeLongshotSession = ls
-        ls.start()
+        return ls
     }
 }
 

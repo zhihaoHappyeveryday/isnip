@@ -690,8 +690,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         let cfg = manager?.getConfig?()
         OutputService.copyImageToClipboard(
             cgImage, backingScale: backingScale, config: cfg, to: manager?.pasteboard ?? .general
-        ) { [weak manager] _ in
-            guard manager?.getConfig?().showCompletionToast ?? true else { return }
+        ) {
+            guard cfg?.showCompletionToast ?? true else { return }
             ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success)
         }
     }

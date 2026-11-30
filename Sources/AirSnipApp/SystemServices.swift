@@ -373,7 +373,7 @@ public enum OutputService {
     typealias ChooseSaveDestination = @MainActor (AirSnipConfig) -> SavePanelSelection?
 
     public struct ClipboardCopyID: Codable, Equatable {
-        fileprivate let bootSessionID: UUID
+        let bootSessionID: UUID
         fileprivate let pasteboardName: String
         fileprivate let originalCopyRevision: Int
 
@@ -383,7 +383,7 @@ public enum OutputService {
         }
     }
 
-    private struct ClipboardRewrite: Codable {
+    private struct ClipboardRewrite: Decodable {
         let bootSessionID: UUID
         let pasteboardName: String
         let writtenPasteboardRevision: Int
@@ -407,92 +407,36 @@ public enum OutputService {
 
     private static let clipboardRewriteType = NSPasteboard.PasteboardType("io.zzusec.airsnip.clipboard-rewrite")
 
-    private static func writePngDataToPasteboard(
-        _ pngData: Data, to pasteboard: NSPasteboard, originalCopyRevision: Int? = nil
-    ) -> Int? {
-        let writtenPasteboardRevision = pasteboard.clearContents()
-        let item = NSPasteboardItem()
-        // Omitting uncompressed TIFF avoids 10-20 MB of extra clipboard data.
-        item.setData(pngData, forType: .png)
-        if let originalCopyRevision {
-            let rewrite = ClipboardRewrite(
-                bootSessionID: clipboardBootSessionID, pasteboardName: pasteboard.name.rawValue,
-                writtenPasteboardRevision: writtenPasteboardRevision, originalCopyRevision: originalCopyRevision
-            )
-            if let data = try? PropertyListEncoder().encode(rewrite) {
-                item.setData(data, forType: clipboardRewriteType)
-            }
-        }
-        guard pasteboard.writeObjects([item]) else { return nil }
-        return writtenPasteboardRevision
+    public static func copyImageToClipboard(
+        _ image: CGImage, backingScale: Double = 2.0, config: AirSnipConfig? = nil,
+        to pasteboard: NSPasteboard = .general, onPublished: (() -> Void)? = nil
+    ) {
+        copyImageToClipboard(image, backingScale: backingScale, config: config, to: pasteboard,
+                             encodePNG: { try ImageEncoder.encode($0, format: .png, scale: $1) },
+                             write: { $0.writeObjects([$1]) }, onPublished: onPublished)
     }
 
-    public static func copyImageToClipboard(
-        _ cgImage: CGImage,
-        backingScale: Double = 2.0,
-        config: AirSnipConfig? = nil,
-        to pasteboard: NSPasteboard = .general,
-        onCompressed: (@MainActor @Sendable (PngCompressionResult) -> Void)? = nil
+    static func copyImageToClipboard(
+        _ image: CGImage, backingScale: Double, config: AirSnipConfig?, to pasteboard: NSPasteboard,
+        encodePNG: (CGImage, Double) throws -> Data,
+        write: (NSPasteboard, NSPasteboardWriting) -> Bool, onPublished: (() -> Void)?
     ) {
-        let effectiveScale = max(1.0, backingScale.isFinite ? backingScale : 2.0)
-        let pointSize = NSSize(
-            width: CGFloat(Double(cgImage.width) / effectiveScale),
-            height: CGFloat(Double(cgImage.height) / effectiveScale)
-        )
-        let nsImage = NSImage(cgImage: cgImage, size: pointSize)
-
-        guard let rawPngData = try? ImageEncoder.encode(cgImage, format: .png, scale: effectiveScale) else {
-            pasteboard.clearContents()
-            pasteboard.writeObjects([nsImage])
-            return
+        let scale = max(1, backingScale.isFinite ? backingScale : 2)
+        let object: NSPasteboardWriting
+        if let raw = try? encodePNG(image, scale) {
+            let compress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
+            let png = compress
+                ? PngSmartCompressor.clipboardPNG(raw, quality: config?.pngCompressionQuality ?? .visuallyLossless)
+                : raw
+            let item = NSPasteboardItem()
+            guard item.setData(png, forType: .png) else { return }
+            object = item
+        } else {
+            let size = NSSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
+            object = NSImage(cgImage: image, size: size)
         }
-
-        guard let originalCopyRevision = writePngDataToPasteboard(rawPngData, to: pasteboard) else { return }
-        let shouldCompress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
-        let qualityPreset = config?.pngCompressionQuality ?? .visuallyLossless
-
-        guard shouldCompress else {
-            let passthrough = PngCompressionResult(
-                data: rawPngData,
-                originalBytes: rawPngData.count,
-                compressedBytes: rawPngData.count,
-                usedPngquant: false,
-                usedOxipng: false
-            )
-            onCompressed?(passthrough)
-            return
-        }
-
-        Task.detached(priority: .userInitiated) {
-            // Stage 1 (~200ms): fast perceptual quantization (`pngquant --speed 1`)
-            let stage1 = PngSmartCompressor.compress(
-                rawPngData,
-                quality: qualityPreset,
-                mode: .fastQuantizeOnly
-            )
-            let stage1Revision: Int? = await MainActor.run {
-                guard pasteboard.changeCount == originalCopyRevision else { return nil }
-                let revision = stage1.compressedBytes < rawPngData.count
-                    ? writePngDataToPasteboard(stage1.data, to: pasteboard, originalCopyRevision: originalCopyRevision)
-                    : originalCopyRevision
-                onCompressed?(stage1)
-                return revision
-            }
-            guard let expectedRevision = stage1Revision else { return }
-
-            // Stage 2: lossless `oxipng -o max` bit-stream squeeze in background
-            let stage2 = PngSmartCompressor.optimizeWithOxipng(
-                stage1.data,
-                originalBytes: rawPngData.count,
-                usedPngquant: stage1.usedPngquant,
-                oxipngMax: true
-            )
-            guard stage2.compressedBytes < stage1.compressedBytes else { return }
-            await MainActor.run {
-                guard pasteboard.changeCount == expectedRevision else { return }
-                _ = writePngDataToPasteboard(stage2.data, to: pasteboard, originalCopyRevision: originalCopyRevision)
-            }
-        }
+        pasteboard.clearContents()
+        if write(pasteboard, object) { onPublished?() }
     }
 
     @discardableResult
