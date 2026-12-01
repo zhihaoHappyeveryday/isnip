@@ -62,7 +62,7 @@ public enum ScreenCaptureService {
         NSApp.terminate(nil)
     }
 
-    public static func showPermissionGuidanceAlert() {
+    public static func showPermissionGuidanceAlert(error _: Error? = nil) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -984,9 +984,9 @@ public final class GlobalHotkeyManager {
                     }
                 } else if hkID.signature == GlobalHotkeyManager.globalSignature,
                           let action = Action(rawValue: hkID.id) {
-                    DispatchQueue.main.async {
-                        GlobalHotkeyManager.sharedInstance?.onTrigger?(action)
-                    }
+                    // Application-target Carbon events arrive on the main event loop. Check
+                    // the current session now, not on a later turn after a modal save exits.
+                    MainActor.assumeIsolated { GlobalHotkeyManager.sharedInstance?.onTrigger?(action) }
                 }
             }
             return noErr
@@ -1081,7 +1081,7 @@ public final class GlobalHotkeyManager {
         if !boundMouseActions.isEmpty {
             mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .otherMouseDown) { [weak self] ev in
                 guard let btn = MouseExtraButton(rawValue: ev.buttonNumber) else { return }
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     if let act = self?.boundMouseActions[btn] {
                         self?.onTrigger?(act)
                     }

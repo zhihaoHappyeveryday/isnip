@@ -275,12 +275,18 @@ public enum AnnotationRenderer {
             guard let raw = rawBuffer else { return false }
             let scaleX = Double(pixelsPerPoint.width)
             let scaleY = Double(pixelsPerPoint.height)
-            let pxX = Int(((box.minX - rawOrigin.x) * scaleX).rounded(.down))
-            let pxY = Int(((box.minY - rawOrigin.y) * scaleY).rounded(.down))
-            let pxW = max(1, Int((box.width * scaleX).rounded(.up)))
-            let pxH = max(1, Int((box.height * scaleY).rounded(.up)))
-            let cropRect = PixelRect(x: pxX, y: pxY, width: pxW, height: pxH)
-            guard !cropRect.clamped(toWidth: raw.width, height: raw.height).isEmpty else { break }
+            guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0 else { return false }
+            // Intersect projected endpoints, not a rounded origin plus a rounded width:
+            // a partly visible edge pixel can otherwise disappear from the required sample.
+            func pixelRange(_ a: Double, _ b: Double, origin: Double, scale: Double, limit: Int) -> Range<Int> {
+                let lo = ((min(a, b) - origin) * scale).rounded(.down)
+                let hi = ((max(a, b) - origin) * scale).rounded(.up)
+                return Int(max(0, min(Double(limit), lo)))..<Int(max(0, min(Double(limit), hi)))
+            }
+            let x = pixelRange(a.x, b.x, origin: rawOrigin.x, scale: scaleX, limit: raw.width)
+            let y = pixelRange(a.y, b.y, origin: rawOrigin.y, scale: scaleY, limit: raw.height)
+            guard !x.isEmpty, !y.isEmpty else { break }
+            let cropRect = PixelRect(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count)
             guard let sub = raw.cropped(to: cropRect) else { return false }
             let scaledRadius = max(2, Int((blurRadius * max(1.0, scaleX * 0.65)).rounded()))
             guard let blurredCG = blurImage(sub, scaledRadius) else { return false }
@@ -290,10 +296,11 @@ public enum AnnotationRenderer {
             let clipPath = CGPath(roundedRect: box.cgRect, cornerWidth: r, cornerHeight: r, transform: nil)
             ctx.addPath(clipPath)
             ctx.clip()
-            // Flip locally to draw upright CGImage in top-down space
-            ctx.translateBy(x: CGFloat(box.minX), y: CGFloat(box.maxY))
+            // Draw the sampled pixels back at their actual positions; do not stretch a clipped sample.
+            ctx.translateBy(x: rawOrigin.x + Double(x.lowerBound) / scaleX,
+                            y: rawOrigin.y + Double(y.upperBound) / scaleY)
             ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(blurredCG, in: CGRect(x: 0, y: 0, width: box.width, height: box.height))
+            ctx.draw(blurredCG, in: CGRect(x: 0, y: 0, width: Double(x.count) / scaleX, height: Double(y.count) / scaleY))
             ctx.restoreGState()
 
         case .highlight(let a, let b, let cornerRadius):

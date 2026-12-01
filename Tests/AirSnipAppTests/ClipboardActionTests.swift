@@ -129,28 +129,29 @@ final class ClipboardActionTests: XCTestCase {
                     let boardBefore = board.changeCount
                     let dest = directory.appendingPathComponent(UUID().uuidString + "/selection.png")
                     var writes = 0, panels = 0, errors = 0
-                    var session: CaptureSessionCoordinator!
+                    weak var savingSession: CaptureSessionCoordinator?
                     let clock = FeedbackTestClock()
-                    @MainActor func modalBoundary() {
-                        clock.advance(to: 1, deliveringCancelled: true)
+                    @MainActor func modalBoundary(deliverTimer: Bool) {
+                        if deliverTimer { clock.advance(to: 1, deliveringCancelled: true) }
                         XCTAssertTrue(clock.pendingDeadlines.isEmpty)
-                        XCTAssertFalse(session.hasVisibleWindows)
-                        session.refocus()
-                        XCTAssertFalse(session.hasVisibleWindows)
+                        XCTAssertEqual(savingSession?.hasVisibleWindows, false)
+                        savingSession?.refocus()
+                        XCTAssertEqual(savingSession?.hasVisibleWindows, false)
                     }
                     app.writeImage = { img, url, format, scale, smart, quality, compressed in
-                        modalBoundary()
+                        modalBoundary(deliverTimer: route == "quick")
                         writes += 1
                         if (route == "fallback" && writes == 1) || outcome == "failed" { throw CocoaError(.fileWriteUnknown) }
                         try OutputService.writeEncodedImage(img, to: url, format: format, scale: scale, smartCompress: smart,
                                                             quality: quality, onFinalCompressed: compressed)
                     }
-                    app.reportSaveFailure = { _, _ in modalBoundary(); errors += 1 }
-                    session = app.makeSessionCoordinator(mode: .normalCapture) { _ in
-                        modalBoundary()
+                    app.reportSaveFailure = { _, _ in modalBoundary(deliverTimer: true); errors += 1 }
+                    let session = app.makeSessionCoordinator(mode: .normalCapture) { _ in
+                        modalBoundary(deliverTimer: outcome != "failed")
                         panels += 1
                         return outcome == "cancelled" ? nil : .init(url: dest, format: .png, smartPngCompression: false, quality: .balanced)
                     }
+                    savingSession = session
                     let buffer = pixels(420, 240)
                     let snapshot = CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: CGRect(x: 0, y: 0, width: 420, height: 240),
                         frameTopDown: .init(x: 0, y: 0, width: 420, height: 240), cgImage: try XCTUnwrap(buffer.makeCGImage()),

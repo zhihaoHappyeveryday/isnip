@@ -571,12 +571,12 @@ public final class LongshotSessionController: ObservableObject {
                     stopAtHeightLimit()
                     return
                 }
-            } else if automatically, let source, !(try await resumeAtVerifiedPosition(source)) {
-                return
+            } else if automatically || requiresExplicitResume {
+                guard try await resumeAtVerifiedPosition(source) else { return }
             }
             try checkCaptureTask()
+            requiresExplicitResume = false
             if automatically, let source {
-                requiresExplicitResume = false
                 try await runAutomaticScroll(source)
             } else {
                 try await followManualScroll(source)
@@ -942,12 +942,12 @@ public final class LongshotSessionController: ObservableObject {
         return canvas.isAtStart(frame.image, context: frame.context, positionMatches: positionMatches)
     }
 
-    private func resumeAtVerifiedPosition(_ source: LongshotFrameSource) async throws -> Bool {
+    private func resumeAtVerifiedPosition(_ source: LongshotFrameSource?) async throws -> Bool {
         let current = try await readInitialFrame(from: source)
         try checkCaptureTask()
-        if reconnect(current) != nil { return isAutoScrolling }
+        if reconnect(current) != nil { return true }
 
-        if let confirmedPosition {
+        if let source, let confirmedPosition {
             let restored = await source.restorePosition(confirmedPosition)
             try checkCaptureTask()
             if restored {
@@ -955,7 +955,7 @@ public final class LongshotSessionController: ObservableObject {
                     try await Task.sleep(nanoseconds: delay * 1_000_000)
                     let frame = try await captureLiveFrame(from: source)
                     try checkCaptureTask()
-                    if let frame, reconnect(frame) != nil { return isAutoScrolling }
+                    if let frame, reconnect(frame) != nil { return true }
                 }
             }
         }

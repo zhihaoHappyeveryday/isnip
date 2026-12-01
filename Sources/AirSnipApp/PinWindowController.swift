@@ -164,7 +164,7 @@ public final class PinManager: ObservableObject {
 
     private func restoreAfterSettings(
         config: AirSnipConfig,
-        canAcceptRestore: @escaping () -> Bool = { true },
+        canAcceptRestore: @escaping () -> Bool,
         handleClipboard: @escaping () -> Bool,
         completion: @escaping () -> Void
     ) {

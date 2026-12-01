@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Combine
+import SwiftUI
 import XCTest
 import AirSnipCore
 @testable import AirSnipApp
@@ -249,19 +250,76 @@ final class LongshotLifecycleTests: XCTestCase {
         }
     }
 
+    func testExplicitResumeAfterFailedExportCanStillFollowManualScrollWithoutAX() async throws {
+        let source = ScriptedSource([page(0)])
+        let session = try automaticSession(source)
+        defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
+        session.start()
+        let first = try XCTUnwrap(session.captureLoopTask)
+        await fulfillment(of: [source.waiting], timeout: 3)
+        session.exportBuffer = { _ in nil }
+        session.finishAndSave()
+        source.deliver(.success(page(16)))
+        await waitForExit(first)
+
+        let resumeStarted = expectation(description: "Manual capture loop running after explicit resume")
+        var enteredManualLoop = false
+        session.hasAccessibilityPermission = { [weak session] in
+            if session?.needsAccessibilityAuth == true, !enteredManualLoop {
+                enteredManualLoop = true
+                resumeStarted.fulfill()
+            }
+            return false
+        }
+        session.requestAccessibility = { false }
+        source.frames = [page(0)]
+        let wheels = source.wheels
+        session.toggleAutoScroll()
+        await fulfillment(of: [resumeStarted], timeout: 3)
+        let append = expectation(description: "Manual wheel appended verified rows")
+        let preview = session.$segmentCount.filter { $0 == 1 }.first().sink { _ in append.fulfill() }
+        source.frames = [page(16)]
+        session.receivedManualScroll()
+        await fulfillment(of: [append], timeout: 3)
+        preview.cancel()
+        XCTAssertEqual(source.wheels, wheels)
+    }
+
+    private func sendKey(_ code: Int, text: String, modifiers: NSEvent.ModifierFlags = []) throws {
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+            timestamp: 0, windowNumber: 0, context: nil, characters: text, charactersIgnoringModifiers: text,
+            isARepeat: false, keyCode: UInt16(code)))
+        NSApp.sendEvent(event)
+    }
+
+    private func clickUndoOnEnglishControlBar(in panels: [NSPanel]) throws {
+        let panel = try XCTUnwrap(panels.first { $0.contentView is NSHostingView<LongshotControlBarView> })
+        let view = try XCTUnwrap(panel.contentView)
+        view.layoutSubtreeIfNeeded()
+        // With the English controls at the fixed 584 pt width, Undo is the icon between Speed and OCR.
+        let location = view.convert(NSPoint(x: view.bounds.midX - 5, y: view.bounds.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1))
+            panel.sendEvent(event)
+        }
+    }
+
     func testPendingWheelPauseAndUndoAreDifferentAndResumeVerifiesBeforeScrolling() async throws {
         for segments in [0, 1] {
             for undo in [false, true] {
                 let source = ScriptedSource(segments == 0 ? [page(0)] : [page(0), page(16)])
                 let session = try automaticSession(source)
                 defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
+                let previousWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
                 session.start()
                 let original = try XCTUnwrap(session.captureLoopTask)
                 await fulfillment(of: [source.waiting], timeout: 3)
                 XCTAssertEqual(session.segmentCount, segments)
                 XCTAssertTrue(session.undoAvailable)
                 let sent = source.wheels.count
-                session.toggleAutoScroll()
+                try sendKey(kVK_Space, text: " ")
                 XCTAssertFalse(session.isAutoScrolling)
                 if !undo {
                     source.deliver(.success(page(16 * (segments + 1))))
@@ -270,7 +328,12 @@ final class LongshotLifecycleTests: XCTestCase {
                     XCTAssertEqual(source.wheels.count, sent)
                     continue
                 }
-                session.undoLastSegment()
+                if segments == 0 {
+                    let panels = visiblePanels(excluding: previousWindows)
+                    try clickUndoOnEnglishControlBar(in: panels)
+                } else {
+                    try sendKey(kVK_ANSI_Z, text: "z", modifiers: .command)
+                }
                 XCTAssertEqual(session.segmentCount, 0)
                 XCTAssertFalse(session.undoAvailable)
                 let preview = session.thumbnailImage
@@ -283,7 +346,7 @@ final class LongshotLifecycleTests: XCTestCase {
                 XCTAssertEqual(session.statusHint, hint)
 
                 source.waiting = expectation(description: "Verify page before posting any new wheel")
-                session.toggleAutoScroll()
+                try sendKey(kVK_Space, text: " ")
                 let resume = try XCTUnwrap(session.captureLoopTask)
                 await fulfillment(of: [source.waiting], timeout: 3)
                 XCTAssertEqual(source.wheels.count, sent)

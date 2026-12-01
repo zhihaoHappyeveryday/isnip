@@ -20,6 +20,9 @@ final class AirSnipCoreTests: XCTestCase {
         let empty = AnnotationObject(style: .init(color: RGBAColor(hex: 0)),
             kind: .text(pos: origin, text: "", fontSize: 12, fontFamily: "", bold: false, italic: false, wrappingWidth: nil))
         XCTAssertNotNil(AnnotationRenderer.bakeOutput(rawSelection: image, objects: [empty], selectionOrigin: origin, pixelsPerPoint: scale))
+        let unit = 1 / scale.width
+        XCTAssertNil(bake(ASPoint(-2.25 * unit, 0), ASPoint(0.75 * unit, 5)))
+        XCTAssertNil(bake(ASPoint(0, -2.25 * unit), ASPoint(5, 0.75 * unit)))
         let edge = (10.0 / 1.3).nextDown
         XCTAssertNil(bake(ASPoint(edge, edge), ASPoint(edge + 3, edge + 3)))
         XCTAssertNotNil(bake(ASPoint(8, 8), ASPoint(11, 11)))

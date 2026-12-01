@@ -206,6 +206,7 @@ public final class CaptureSessionCoordinator: NSObject {
         windowRequest = request
         let capture = captureIsolatedWindow
         windowTask = Task { @MainActor [weak self, weak canvas] in
+            guard !Task.isCancelled else { return }
             let image = await capture(windowID, scale)
             guard let self, let canvas, self.phase == .editing, self.windowRequest == request,
                   self.selectionVersion == version, self.interactionCanvas === canvas,
@@ -3889,6 +3890,7 @@ final class OverlayCanvasView: NSView {
 
         // Adjust selected object or current tool defaults with mouse wheel!
         if let selObj = document.selectedObject {
+            coordinator?.invalidateSelection()
             document.updateObject(id: selObj.id, recordUndo: true) { obj in
                 switch obj.kind {
                 case .blur(let a, let b, let br, let cr):
@@ -4078,6 +4080,7 @@ final class OverlayCanvasView: NSView {
                 attemptCancel()
             }
         case kVK_Delete, kVK_ForwardDelete:
+            if document.selectedID != nil { coordinator?.invalidateSelection() }
             if document.deleteSelected() {
                 needsDisplay = true
             } else if foregroundImage?.window != nil, document.isEmpty {
@@ -4094,6 +4097,7 @@ final class OverlayCanvasView: NSView {
             let dx = kc == kVK_LeftArrow ? -step : (kc == kVK_RightArrow ? step : 0)
             let dy = kc == kVK_UpArrow ? -step : (kc == kVK_DownArrow ? step : 0)
             if let selID = document.selectedID {
+                coordinator?.invalidateSelection()
                 document.updateObject(id: selID, recordUndo: true) { $0.translate(dx: dx, dy: dy) }
                 needsDisplay = true
             } else if var sel = selection, !selectionLocked {
@@ -4276,7 +4280,8 @@ final class OverlayCanvasView: NSView {
     }
 
     @objc private func onSelectFontFamily(_ sender: NSMenuItem) {
-        guard let fam = sender.representedObject as? String else { return }
+        guard ownerController != nil, coordinator?.phase == .editing, let fam = sender.representedObject as? String else { return }
+        coordinator?.invalidateSelection()
         currentFontFamily = fam
         coordinator?.mutateConfig { $0.defaultFontFamily = fam }
         updateSelectedTextTypography { $0.family = fam }
@@ -4491,7 +4496,6 @@ final class OverlayCanvasView: NSView {
                 )
                 return
             }
-
 
             let logicalW = Double(capturedCG.width) / max(1.0, fallbackScale)
             let logicalH = Double(capturedCG.height) / max(1.0, fallbackScale)
