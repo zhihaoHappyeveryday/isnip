@@ -110,7 +110,13 @@ package final class PNGFileDelivery: @unchecked Sendable {
     var beforeFinalCommit: (() -> Void)?
     var deadline: () -> DispatchTime = { .now() + .seconds(15) }
 
-    init(supervisor: HelperSupervisor = .shared) { self.supervisor = supervisor }
+    private let workspace: (URL, String) throws -> ResourceWorkspace
+    init(supervisor: HelperSupervisor = .shared, workspace: @escaping (URL, String) throws -> ResourceWorkspace = {
+        try ResourceWorkspace(root: $0, prefix: $1)
+    }) {
+        self.supervisor = supervisor
+        self.workspace = workspace
+    }
 
     private func gate(for url: URL) -> Gate {
         lock.withLock {
@@ -146,7 +152,7 @@ package final class PNGFileDelivery: @unchecked Sendable {
                 let fm = FileManager.default
                 try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                 guard let directory = DirectoryIdentity(parent) else { throw CocoaError(.fileWriteNoPermission) }
-                let work = try ResourceWorkspace(root: parent, prefix: ".isnip-prepare-")
+                let work = try self.workspace(parent, ".isnip-prepare-")
                 let prepared = work.url.appendingPathComponent("original.png")
                 try source.prepare(at: prepared, clone: self.cloneOriginal) { gate.current(version) && isCurrent() }
                 let identity = try gate.commits.sync {
@@ -184,7 +190,7 @@ package final class PNGFileDelivery: @unchecked Sendable {
             defer { finished?(result) }
             do {
                 guard current(), FileFingerprint(at: target) == identity else { return }
-                let work = try ResourceWorkspace(root: target.deletingLastPathComponent(), prefix: ".isnip-optimize-")
+                let work = try self.workspace(target.deletingLastPathComponent(), ".isnip-optimize-")
                 ticket.workspace = work
                 let input = work.url.appendingPathComponent("original.png")
                 try copyRegularFile(target, to: input, valid: current)

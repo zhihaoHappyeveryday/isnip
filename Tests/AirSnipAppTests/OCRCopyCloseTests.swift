@@ -29,6 +29,34 @@ final class OCRCopyCloseTests: XCTestCase {
     }
 
     @MainActor
+    func testHiddenOCRUsesSourceButManualCopyUsesResultWindowDisplay() async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in .init(rawText: "ok", paragraphText: "ok") },
+                                       writeText: { OutputService.copyStringToClipboard($0, to: board) })
+        let resolve = ToastHUD.resolveDisplay
+        defer { manager.dismiss(); ToastHUD.resolveDisplay = resolve }
+        var ids: [UInt32] = []
+        ToastHUD.resolveDisplay = { id in ids.append(id); return nil }
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        var config = AirSnipConfig()
+        config.showCompletionToast = true
+        config.ocr.closeAfterCopy = true
+        for auto in [true, false] {
+            config.ocr.autoCopy = auto
+            manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config, sourceDisplayID: 777)
+            try await waitForRecognition(manager)
+            if auto { XCTAssertEqual(ids, [777]) }
+            else {
+                let screen = try XCTUnwrap(newPanel(since: existing)?.screen)
+                manager.copyCurrentText()
+                XCTAssertEqual(ids, [777, try XCTUnwrap(screen.captureID)])
+            }
+        }
+    }
+
+    @MainActor
     func testSlowAutomaticCopyShowsProgressUntilRecognitionFinishes() async throws {
         _ = NSApplication.shared
         let clock = FeedbackTestClock()

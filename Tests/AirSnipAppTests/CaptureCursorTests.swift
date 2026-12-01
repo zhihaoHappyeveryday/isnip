@@ -1192,41 +1192,55 @@ final class CaptureCursorTests: XCTestCase {
         }
         for sourceScale in [1.0, 2.0] {
             let displayScale = 3 - sourceScale
-            let image = try fixture.image(width: sourceScale == 1 ? 911 : 340, height: 290)
+            let image = try fixture.image(width: 1320, height: 290)
             let sourceID: UInt32 = 987
-            let snapshot = CapturedScreenSnapshot(screen: fixture.screen, frameInGlobalAppKit: fixture.frame,
-                frameTopDown: .init(x: 0, y: 0, width: fixture.frame.width, height: fixture.frame.height),
-                cgImage: fixture.snapshotImage, backingScale: displayScale, windowsLocalTopDown: [pickerCandidate()], displayID: sourceID)
-            for route in [ToolbarSlot.copy, .save, .pin] {
-                let (session, overlay) = try fixture.start(.directWindowCapture, snapshot: snapshot)
-                session.hasWindowCapturePermission = { true }
-                session.captureIsolatedWindow = { _, scale in
-                    XCTAssertEqual(scale, displayScale)
-                    return .init(image: image, scale: sourceScale)
-                }
-                try overlay.click(at: CGPoint(x: 130, y: 120))
-                await session.windowTask?.value
-                let file = app.configURL.deletingLastPathComponent().appendingPathComponent("window.png")
-                app.selectSaveDestination = { _ in .init(url: file, format: .png, smartPngCompression: false, quality: .balanced) }
-                sources.removeAll()
-                try overlay.click(at: overlay.button(route.key).center)
-                let shadowWidth = image.width + Int(68 * sourceScale)
-                switch route {
-                case .copy:
-                    let output = try XCTUnwrap(OutputService.readImageFromClipboard(from: fixture.board))
-                    XCTAssertEqual(output.cgImage.width, shadowWidth)
-                    XCTAssertEqual(output.pointSize.width, Double(shadowWidth) / sourceScale, accuracy: 0.2)
-                    XCTAssertEqual(sources, [sourceID])
-                case .save:
-                    let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: file)))
-                    XCTAssertEqual(rep.pixelsWide, shadowWidth)
-                    XCTAssertEqual(rep.size.width, Double(shadowWidth) / sourceScale, accuracy: 0.2)
-                    XCTAssertEqual(sources, [sourceID])
-                default:
-                    let pin = try XCTUnwrap(app.pinManager.windows.last)
-                    XCTAssertEqual(pin.cgImage.width, image.width)
-                    XCTAssertEqual(pin.baseSize.width, Double(image.width) / sourceScale)
-                    pin.closeSelf()
+            var referenceOutput: PixelBufferRGBA?
+            for previewWidth in [600.0, 1500.0] {
+                let preview = CGRect(origin: fixture.frame.origin, size: CGSize(width: previewWidth, height: fixture.frame.height))
+                let snapshot = CapturedScreenSnapshot(screen: fixture.screen, frameInGlobalAppKit: preview,
+                    frameTopDown: .init(x: 0, y: 0, width: preview.width, height: preview.height),
+                    cgImage: fixture.snapshotImage, backingScale: displayScale, windowsLocalTopDown: [pickerCandidate()], displayID: sourceID)
+                for route in [ToolbarSlot.copy, .save, .pin] {
+                    let (session, overlay) = try fixture.start(.directWindowCapture, snapshot: snapshot)
+                    session.hasWindowCapturePermission = { true }
+                    session.captureIsolatedWindow = { _, scale in
+                        XCTAssertEqual(scale, displayScale)
+                        return .init(image: image, scale: sourceScale)
+                    }
+                    try overlay.click(at: CGPoint(x: 130, y: 120))
+                    await session.windowTask?.value
+                    let projection = try XCTUnwrap(overlay.canvas.selection)
+                    XCTAssertEqual(projection.width < Double(image.width) / sourceScale, preview.width == 600)
+                    let file = app.configURL.deletingLastPathComponent().appendingPathComponent("window.png")
+                    app.writeImage = isolatedPNGWriter(registry: file.deletingLastPathComponent().appendingPathComponent("registry"))
+                    app.selectSaveDestination = { _ in .init(url: file, format: .png, smartPngCompression: false, quality: .balanced) }
+                    sources.removeAll()
+                    try overlay.click(at: overlay.button(route.key).center)
+                    let shadowWidth = image.width + Int(68 * sourceScale)
+                    switch route {
+                    case .copy:
+                        let output = try XCTUnwrap(OutputService.readImageFromClipboard(from: fixture.board))
+                        let pixels = try XCTUnwrap(PixelBufferRGBA(cgImage: output.cgImage))
+                        if let referenceOutput {
+                            XCTAssertTrue(pixels == referenceOutput, "Fitting the same window must not change its shadow or pixels")
+                        }
+                        referenceOutput = pixels
+                        XCTAssertEqual(output.cgImage.width, shadowWidth)
+                        XCTAssertEqual(output.pointSize.width, Double(shadowWidth) / sourceScale, accuracy: 0.2)
+                        XCTAssertEqual(sources, [sourceID])
+                    case .save:
+                        let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: file)))
+                        let cgImage = try XCTUnwrap(rep.cgImage)
+                        XCTAssertTrue(PixelBufferRGBA(cgImage: cgImage) == referenceOutput)
+                        XCTAssertEqual(rep.pixelsWide, shadowWidth)
+                        XCTAssertEqual(rep.size.width, Double(shadowWidth) / sourceScale, accuracy: 0.2)
+                        XCTAssertEqual(sources, [sourceID])
+                    default:
+                        let pin = try XCTUnwrap(app.pinManager.windows.last)
+                        XCTAssertEqual(pin.cgImage.width, image.width)
+                        XCTAssertEqual(pin.baseSize.width, Double(image.width) / sourceScale)
+                        pin.closeSelf()
+                    }
                 }
             }
         }
@@ -1903,6 +1917,11 @@ final class CaptureCursorTests: XCTestCase {
         let point = CGPoint(x: 120, y: 150)
         right.placePointer(at: point)
         XCTAssertFalse(right.window.canBecomeKey)
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+            right.window.sendEvent(try right.mouseEvent(type, at: point, count: 2))
+        }
+        XCTAssertFalse(right.window.isKeyWindow)
+        XCTAssertTrue(left.window.firstResponder === editor)
         try right.click(at: point, count: 2)
         session.refocus()
         XCTAssertTrue(left.window.firstResponder === editor)
@@ -1940,6 +1959,12 @@ final class CaptureCursorTests: XCTestCase {
         }
         try left.key(kVK_ANSI_C, characters: "c")
         XCTAssertEqual(fixture.board.string(forType: .string), "#FFFFFF")
+        let write = session.writeColorToClipboard
+        session.writeColorToClipboard = { _ in false }
+        try left.key(kVK_ANSI_C, characters: "c")
+        XCTAssertTrue(clock.pendingDeadlines.isEmpty, "A failure clears the old success feedback")
+        session.writeColorToClipboard = write
+        try left.key(kVK_ANSI_C, characters: "c")
         clock.advance(to: 0.5)
         try left.key(kVK_ANSI_C, characters: "C", flags: .shift)
         XCTAssertTrue(session.hasVisibleWindows)
@@ -1953,6 +1978,25 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertTrue(session.hasVisibleWindows, "Redo invalidates the previous discard confirmation")
         try right.rightDown(at: CGPoint(x: 120, y: 150))
         XCTAssertNil(app.activeCaptureSession)
+    }
+
+    func testTypingInNumberFieldInvalidatesForeignDiscardConfirmation() throws {
+        let fixture = try CursorFixture { $0.confirmCancel = true }
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        try left.select(CGRect(x: 20, y: 60, width: 335, height: 280))
+        try left.click(at: left.button("tool.number").center)
+        let point = CGPoint(x: 118, y: 150)
+        try left.click(at: point)
+        try left.click(at: point, count: 2)
+        let field = try XCTUnwrap(left.canvas.subviews.compactMap { $0 as? NSTextField }.first)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        try right.rightDown(at: point)
+        editor.insertText("71", replacementRange: editor.selectedRange())
+        try right.rightDown(at: point)
+        XCTAssertTrue(session.hasVisibleWindows, "The second click must confirm the new value, not discard it")
+        try right.rightDown(at: point)
+        XCTAssertFalse(session.hasVisibleWindows)
     }
 
     func testFirstCapturePrioritizesInitiatorAndRetainsPhysicalSlotsAfterShortWindow() async throws {
@@ -2097,6 +2141,35 @@ final class CaptureCursorTests: XCTestCase {
         }
     }
 
+    func testSystemWindowMetadataReadDoesNotBlockCancellationOrReleasePhysicalSlotEarly() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let app = fixture.controller
+        app.hasRecordingPermission = { true }
+        let entered = expectation(description: "metadata lookup started off the UI thread")
+        let returned = expectation(description: "physical lookup returned")
+        let gate = DispatchSemaphore(value: 0)
+        var notices: [FirstCapture.Notice] = []
+        app.reportCaptureNotice = { notices.append($0) }
+        app.firstCapture.enumerate = { displays in
+            defer { returned.fulfill() }
+            return try await ScreenCaptureService.displayReaders(for: displays, windowList: {
+                XCTAssertFalse(Thread.isMainThread)
+                entered.fulfill()
+                XCTAssertEqual(gate.wait(timeout: .now() + 3), .success)
+                return []
+            }, shareableContent: { throw CancellationError() })
+        }
+        app.triggerCapture()
+        await fulfillment(of: [entered], timeout: 3)
+        app.cancelSnapshotAttempt()
+        app.triggerCapture()
+        await app.snapshotTask?.value
+        XCTAssertEqual(notices, [.busy])
+        gate.signal()
+        await fulfillment(of: [returned], timeout: 3)
+    }
+
     func testCaptureValidatesDisplayIdentityAndGeometryAtSealingNotOnlyOnArrival() async throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
@@ -2108,7 +2181,16 @@ final class CaptureCursorTests: XCTestCase {
         let b = CaptureDisplay(id: 52, screen: fixture.screen, frame: fixture.frame.offsetBy(dx: fixture.frame.width, dy: 0), scale: 1)
         var live = [a, b]
         pipeline.displays = { live }
-        for mismatch in [false, true] {
+        enum Delivery { case valid, wrongID, scaleChangedAfterReceipt, overdueWithFirstDisplayGone }
+        for delivery in [Delivery.valid, .wrongID, .scaleChangedAfterReceipt, .overdueWithFirstDisplayGone] {
+            live = [a, b]
+            var elapsed: TimeInterval = 0
+            pipeline.now = { clock.now + elapsed }
+            let collected = (delivery == .scaleChangedAfterReceipt || delivery == .overdueWithFirstDisplayGone) ? expectation(description: "Valid B opened collection") : nil
+            pipeline.schedule = { delay, callback in
+                if delay == 0.1, elapsed == 0 { collected?.fulfill() }
+                return clock.schedule(delay, callback)
+            }
             let started = expectation(description: "Both displays requested")
             started.expectedFulfillmentCount = 2
             var waiting: [UInt32: CheckedContinuation<CapturedScreenSnapshot?, Never>] = [:]
@@ -2124,14 +2206,44 @@ final class CaptureCursorTests: XCTestCase {
                     frameTopDown: .init(x: 0, y: 0, width: display.frame.width, height: display.frame.height),
                     cgImage: fixture.snapshotImage, backingScale: display.scale, windowsLocalTopDown: [], displayID: id)
             }
-            waiting[b.id]?.resume(returning: frame(b, id: mismatch ? a.id : b.id))
-            if mismatch { live = [a, CaptureDisplay(id: b.id, screen: b.screen, frame: b.frame, scale: 2)] }
+            waiting[b.id]?.resume(returning: frame(b, id: delivery == .wrongID ? a.id : b.id))
+            if let collected {
+                await fulfillment(of: [collected], timeout: 3)
+                live = [a, CaptureDisplay(id: b.id, screen: b.screen, frame: b.frame, scale: 2)]
+                if delivery == .overdueWithFirstDisplayGone {
+                    elapsed = 0.15 // Result dequeued ahead of an overdue collection timer.
+                    live = [a]
+                }
+            }
             waiting[a.id]?.resume(returning: frame(a, id: a.id))
             let (accepted, partial) = try await capture.value
-            XCTAssertEqual(accepted.compactMap(\.displayID), mismatch ? [a.id] : [a.id, b.id])
-            XCTAssertEqual(partial, mismatch)
+            XCTAssertEqual(accepted.compactMap(\.displayID), delivery == .valid ? [a.id, b.id] : [a.id])
+            XCTAssertEqual(partial, delivery != .valid)
             XCTAssertTrue(clock.pendingDeadlines.isEmpty, "No timer wait after the last physical reply")
         }
+    }
+
+    func testChangedVisibleAreaReprojectsFrozenCanvasWithoutMovingSourcePoints() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let session = fixture.makeSession(.normalCapture)
+        let frame = fixture.frame
+        var screen = CaptureDisplay(id: 55, screen: fixture.screen, frame: frame, scale: 1)
+        session.liveDisplays = { [screen] }
+        let snapshot = CapturedScreenSnapshot(screen: screen.screen, frameInGlobalAppKit: frame,
+            frameTopDown: .init(x: 0, y: 0, width: frame.width, height: frame.height), cgImage: fixture.snapshotImage,
+            backingScale: 1, windowsLocalTopDown: [], displayID: screen.id)
+        session.startWithSnapshots([snapshot])
+        let overlay = try fixture.overlay(in: session)
+        try overlay.select(CGRect(x: 45, y: 70, width: 285, height: 265))
+        let stored = overlay.canvas.selection
+        let visible = frame.insetBy(dx: 45, dy: 70)
+        screen = CaptureDisplay(id: screen.id, screen: screen.screen, frame: frame, scale: 1, visibleFrame: visible)
+        session.reconcileDisplays()
+        XCTAssertEqual(overlay.canvas.selection, stored)
+        XCTAssertEqual(overlay.canvas.bounds.size, frame.size)
+        let projected = overlay.window.convertToScreen(overlay.canvas.convert(overlay.canvas.bounds, to: nil))
+        XCTAssertTrue(visible.insetBy(dx: -0.01, dy: -0.01).contains(projected))
     }
 
     func testTopologyChangeDuringSaveRemainsHiddenUntilCancellationOrFailure() throws {
@@ -2508,7 +2620,7 @@ private struct CursorOverlay {
         ))
     }
 
-    private func mouseEvent(
+    func mouseEvent(
         _ type: NSEvent.EventType, at point: NSPoint, count: Int = 1, flags: NSEvent.ModifierFlags = []
     ) throws -> NSEvent {
         placePointer(at: point)

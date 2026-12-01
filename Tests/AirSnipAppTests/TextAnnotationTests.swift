@@ -257,33 +257,50 @@ final class TextAnnotationTests: XCTestCase {
         _ = NSApplication.shared
         let screen = try XCTUnwrap(NSScreen.main)
         var source = PixelBufferRGBA(width: 48, height: 30000, rgba: .init(repeating: 255, count: 48 * 30000 * 4))
-        source.rgba[1] = 0
-        source.rgba[source.rgba.count - 4] = 0
+        for row in 0..<700 {
+            for column in 0..<48 {
+                let first = (row * 48 + column) * 4
+                source.rgba[first] = 0; source.rgba[first + 1] = 0
+                let last = ((29999 - row) * 48 + column) * 4
+                source.rgba[last] = 0; source.rgba[last + 2] = 0
+            }
+        }
         let image = try XCTUnwrap(source.makeCGImage())
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
         for (scale, save) in [(1.0, false), (1, true), (2, false), (2, true)] {
             let session = CaptureSessionCoordinator(config: AirSnipConfig(), mode: .standaloneImageEdit(image, scale, screen))
             defer { session.cancelSession() }
             session.startStandaloneImageEdit(cgImage: image, backingScale: scale, screen: screen,
-                frame: CGRect(x: 80, y: 80, width: 800, height: 600 / 0.82))
+                frame: CGRect(x: 80, y: 80, width: 801, height: 600 / 0.82))
             let window = try AnnotationWindow(session: session)
             let rect = try XCTUnwrap(window.canvas.selection)
             XCTAssertEqual(rect.width, 0.96, accuracy: 1e-8)
             XCTAssertEqual(rect.height, 600, accuracy: 1e-8)
-            _ = try window.preview(in: window.canvas.bounds)
+            let preview = try XCTUnwrap(PixelBufferRGBA(cgImage: window.preview(in: window.canvas.bounds)))
+            let displayScale = Double(preview.width) / window.canvas.bounds.width
+            for (y, blue) in [(rect.minY + 7, true), (rect.maxY - 7, false)] {
+                let x = Int(rect.midX * displayScale)
+                let sample = preview.pixel(x: x, y: Int(y * displayScale))
+                XCTAssertGreaterThan(Int(blue ? sample.b : sample.g) - Int(sample.r), 45, "Chrome must not hide the source")
+            }
             try window.clickToolbar(.tool(.freehand))
+            try window.drag(from: CGPoint(x: rect.minX - 8, y: rect.midY - 6),
+                            to: CGPoint(x: rect.minX - 8, y: rect.midY + 6))
             for y in [rect.minY + 18, rect.maxY - 32] {
-                try window.drag(from: CGPoint(x: rect.midX, y: y), to: CGPoint(x: rect.midX, y: y + 12))
+                try window.drag(from: CGPoint(x: floor(rect.midX), y: y), to: CGPoint(x: floor(rect.midX), y: y + 12))
             }
             let board = NSPasteboard.withUniqueName()
             defer { board.releaseGlobally() }
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
-            defer { try? FileManager.default.removeItem(at: url) }
+            let url = directory.appendingPathComponent("thin.png")
             let output: CGImage
             if save {
                 session.onSaveImage = { image, dpiScale, _, config in
                     XCTAssertEqual(dpiScale, scale)
                     return OutputService.attemptSave(for: image, backingScale: dpiScale, config: config, forceDialog: true,
                         chooseDestination: { _ in .init(url: url, format: .png, smartPngCompression: false, quality: .balanced) },
+                        write: isolatedPNGWriter(registry: directory.appendingPathComponent("registry")),
                         reportFailure: { _, error in XCTFail(String(describing: error)) })
                 }
                 try window.clickToolbar(.save)

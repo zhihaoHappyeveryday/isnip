@@ -7,6 +7,16 @@ import UniformTypeIdentifiers
 @testable import AirSnipApp
 
 @MainActor
+func isolatedPNGWriter(registry: URL) -> OutputService.ImageWriter {
+    let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: registry) })
+    return { image, url, format, scale, optimize, quality, completion in
+        XCTAssertEqual(format, .png)
+        try OutputService.writePNG(.image(image, scale: scale), to: url, smartCompress: optimize, quality: quality,
+                                   delivery: delivery, onFinalCompressed: completion)
+    }
+}
+
+@MainActor
 final class ClipboardActionTests: XCTestCase {
     private func withApp(_ body: (AirSnipAppController, NSPasteboard, URL) throws -> Void) throws {
         _ = NSApplication.shared
@@ -228,17 +238,29 @@ final class ClipboardActionTests: XCTestCase {
     func testLongshotCopySaveAndCancelAndOrdinarySave() throws {
         try withApp { app, board, dir in
             let screen = try XCTUnwrap(NSScreen.main)
+            let registry = dir.appendingPathComponent("registry")
+            let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: registry) })
+            app.longshotSaveIO.delivery = delivery
+            app.longshotSaveIO.workspace = { try ResourceWorkspace(root: dir, prefix: "page-", registry: registry) }
+            app.writeImage = isolatedPNGWriter(registry: registry)
+            var lookedUp: [UInt32] = []
+            let resolve = ToastHUD.resolveDisplay
+            defer { ToastHUD.resolveDisplay = resolve }
+            var visible = screen.visibleFrame.insetBy(dx: 30, dy: 50)
+            ToastHUD.resolveDisplay = { id in lookedUp.append(id); return (screen, visible) }
             let buffer = pixels(120, 960)
             let image = try XCTUnwrap(buffer.makeCGImage())
             for show in [true, false] {
                 app.updateConfig { $0.showCompletionToast = show }
                 for action in ["copy", "save", "cancel", "ordinary save"] {
                     clearToast()
+                    lookedUp.removeAll()
                     let baseline = board.changeCount
                     let shouldCopy = action != "ordinary save"
                     let dest = dir.appendingPathComponent(UUID().uuidString + ".png")
                     let choose: OutputService.ChooseSaveDestination = { _ in
                         XCTAssertEqual(board.changeCount, baseline + (shouldCopy ? 1 : 0))
+                        visible = screen.visibleFrame.insetBy(dx: 45, dy: 72)
                         self.assertToast(nil) // No transient "Copied" before save or cancel.
                         return action == "cancel" ? nil : .init(url: dest, format: .png, smartPngCompression: false,
                                                                quality: .balanced)
@@ -260,8 +282,35 @@ final class ClipboardActionTests: XCTestCase {
                     let saved = action == "save" || action == "ordinary save"
                     XCTAssertEqual(FileManager.default.fileExists(atPath: dest.path), saved)
                     assertToast(show && action != "cancel" ? (saved ? "Saved" : "Copied") : nil)
+                    let hasLongshotToast = show && shouldCopy && action != "cancel"
+                    XCTAssertEqual(lookedUp, hasLongshotToast ? [try XCTUnwrap(screen.captureID)] : [])
+                    if hasLongshotToast {
+                        let toast = try XCTUnwrap(visibleToastWindow)
+                        XCTAssertEqual(toast.frame.maxY, visible.maxY - 22, accuracy: 1)
+                    }
                 }
             }
+        }
+    }
+
+    func testPinCopyAndSaveLookUpThePinDisplayBeforeShowingSuccess() throws {
+        try withApp { app, board, dir in
+            app.updateConfig { $0.showCompletionToast = true; $0.lastSaveFormat = .jpeg; $0.askBeforeSave = false }
+            let image = try XCTUnwrap(pixels(80, 64).makeCGImage())
+            XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config))
+            let pin = try XCTUnwrap(app.pinManager.windows.first)
+            let screen = try XCTUnwrap(pin.window.screen)
+            let source = try XCTUnwrap(screen.captureID)
+            let resolve = ToastHUD.resolveDisplay
+            defer { ToastHUD.resolveDisplay = resolve }
+            var ids: [UInt32] = []
+            ToastHUD.resolveDisplay = { id in ids.append(id); return (screen, screen.visibleFrame) }
+            let previous = board.changeCount
+            pin.copyToClipboard()
+            XCTAssertEqual(board.changeCount, previous + 1)
+            pin.savePin()
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasSuffix(".jpg") })
+            XCTAssertEqual(ids, [source, source])
         }
     }
 

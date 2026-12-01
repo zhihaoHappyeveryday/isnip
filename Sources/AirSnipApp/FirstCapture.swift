@@ -9,7 +9,9 @@ final class FirstCapture {
 
     var displays = CaptureDisplay.connected
     var pointer: () -> CGPoint = { NSEvent.mouseLocation }
-    var enumerate = ScreenCaptureService.displayReaders(for:)
+    var enumerate: ([CaptureDisplay]) async throws -> [CGDirectDisplayID: FrameRead] = {
+        try await ScreenCaptureService.displayReaders(for: $0)
+    }
     var schedule: FeedbackScheduler = scheduleFeedback
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var enumerating = false
@@ -23,6 +25,7 @@ final class FirstCapture {
         var pending: [(CGDirectDisplayID, FrameRead)] = []
         var frames: [CGDirectDisplayID: CapturedScreenSnapshot] = [:]
         var running = 0
+        var enumeration: Task<Void, Never>?
         var timeout: (@MainActor () -> Void)?
         var collect: (@MainActor () -> Void)?
         let reply: CheckedContinuation<([CapturedScreenSnapshot], Bool), Error>
@@ -49,9 +52,10 @@ final class FirstCapture {
                 self.seal(attempt, emptyError: Notice.timeout)
             }
             enumerating = true
-            Task { [self, attempt] in
+            attempt.enumeration = Task { [self, attempt] in
                 let reads = acceptsResults(attempt) ? (try? await enumerate(screens)) ?? [:] : [:]
                 enumerating = false
+                attempt.enumeration = nil
                 guard acceptsResults(attempt) else { return }
                 attempt.pending = attempt.priority.compactMap { id in reads[id].map { (id, $0) } }
                 pump(attempt)
@@ -63,7 +67,7 @@ final class FirstCapture {
         guard current === attempt else { return false }
         // A framework callback can be dequeued before an overdue main-thread timer.
         if now() >= attempt.deadline { seal(attempt, emptyError: Notice.timeout); return false }
-        if let end = attempt.collectUntil, now() >= end { seal(attempt); return false }
+        if let end = attempt.collectUntil, now() >= end { seal(attempt); return current === attempt }
         return true
     }
 
@@ -75,8 +79,11 @@ final class FirstCapture {
             Task { [self, attempt] in
                 let frame = acceptsResults(attempt) ? await read() : nil
                 framesInFlight -= 1
+                // The result in hand still counts as pending while validating the collection
+                // deadline: a disconnected first screen must not seal out this live one.
+                let canDeliver = acceptsResults(attempt)
                 attempt.running -= 1
-                guard acceptsResults(attempt) else {
+                guard canDeliver else {
                     if let current, !current.pending.isEmpty { pump(current) }
                     return
                 }
@@ -109,6 +116,13 @@ final class FirstCapture {
             guard let frame = attempt.frames[display.id], valid(frame, id: display.id, in: attempt) else { return nil }
             return frame
         }
+        if accepted.isEmpty, emptyError == nil, attempt.running > 0 || !attempt.pending.isEmpty {
+            attempt.collect?()
+            attempt.collect = nil
+            attempt.collectUntil = nil
+            attempt.frames.removeAll()
+            return
+        }
         retire(attempt)
         if accepted.isEmpty, let emptyError { attempt.reply.resume(throwing: emptyError) }
         else { attempt.reply.resume(returning: (accepted, accepted.count < attempt.displays.count)) }
@@ -116,6 +130,8 @@ final class FirstCapture {
 
     private func retire(_ attempt: Attempt) {
         current = nil
+        attempt.enumeration?.cancel()
+        attempt.enumeration = nil
         attempt.timeout?()
         attempt.collect?()
         attempt.pending.removeAll()

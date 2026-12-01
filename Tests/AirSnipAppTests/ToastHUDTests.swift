@@ -60,6 +60,17 @@ final class ToastHUDTests: XCTestCase {
         XCTAssertTrue(visibleToast === panel)
         XCTAssertEqual(panel.frame.midX, destination.midX, accuracy: 1)
         XCTAssertEqual(panel.frame.maxY, destination.maxY - 22, accuracy: 1)
+        var lookups: [UInt32] = []
+        ToastHUD.resolveDisplay = { id in lookups.append(id); return nil } // B was unplugged
+        for source: UInt32? in [42, nil] {
+            let fallback = ToastHUD.show("Copied", kind: .success, sourceDisplayID: source)
+            ToastHUD.dismiss(b)
+            let current = try XCTUnwrap(visibleToast)
+            XCTAssertEqual(current.frame.midX, screen.visibleFrame.midX, accuracy: 1)
+            XCTAssertEqual(current.frame.maxY, screen.visibleFrame.maxY - 22, accuracy: 1)
+            ToastHUD.dismiss(fallback)
+        }
+        XCTAssertEqual(lookups, [42])
     }
 
     @MainActor

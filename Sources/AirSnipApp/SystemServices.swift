@@ -22,15 +22,29 @@ extension NSScreen {
     }
 }
 
-struct CaptureDisplay {
+struct CaptureDisplay: Equatable {
     let id: CGDirectDisplayID
     let screen: NSScreen
     let frame: CGRect
     let scale: Double
 
+    let visibleFrame: CGRect
+
+    init(id: CGDirectDisplayID, screen: NSScreen, frame: CGRect, scale: Double, visibleFrame: CGRect? = nil) {
+        self.id = id
+        self.screen = screen
+        self.frame = frame
+        self.scale = scale
+        self.visibleFrame = visibleFrame ?? frame
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.frame == rhs.frame && lhs.scale == rhs.scale && lhs.visibleFrame == rhs.visibleFrame
+    }
+
     @MainActor static func connected() -> [Self] {
         NSScreen.screens.compactMap { screen in
-            screen.captureID.map { Self(id: $0, screen: screen, frame: screen.frame, scale: screen.backingScaleFactor) }
+            screen.captureID.map { Self(id: $0, screen: screen, frame: screen.frame, scale: screen.backingScaleFactor, visibleFrame: screen.visibleFrame) }
         }
     }
 }
@@ -146,7 +160,7 @@ public enum ScreenCaptureService {
     }
 
     /// Queries on-screen application windows via CoreGraphics (top-down global coordinates, front-to-back Z-order).
-    public static func queryOnScreenWindowsGlobalTopDown(excludingWindowNumbers: Set<Int> = []) -> [GlobalWindowDescriptor] {
+    public nonisolated static func queryOnScreenWindowsGlobalTopDown(excludingWindowNumbers: Set<Int> = []) -> [GlobalWindowDescriptor] {
         guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
@@ -212,10 +226,19 @@ public enum ScreenCaptureService {
         }
     }
 
-    static func displayReaders(for displays: [CaptureDisplay]) async throws -> [CGDirectDisplayID: FirstCapture.FrameRead] {
+    static func displayReaders(
+        for displays: [CaptureDisplay],
+        windowList: @escaping @Sendable () -> [GlobalWindowDescriptor] = { queryOnScreenWindowsGlobalTopDown() },
+        shareableContent: () async throws -> SCShareableContent = {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+    ) async throws -> [CGDirectDisplayID: FirstCapture.FrameRead] {
         guard let primaryHeight = displays.first?.frame.height else { return [:] }
-        let globalWindows = queryOnScreenWindowsGlobalTopDown()
-        let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        // CoreGraphics performs a synchronous IPC to WindowServer. Keep the enumeration
+        // slot until it actually returns, without occupying the UI thread during that wait.
+        let globalWindows = await Task.detached(priority: .userInitiated, operation: windowList).value
+        try Task.checkCancellation()
+        let shareable = try await shareableContent()
         var readers: [CGDirectDisplayID: FirstCapture.FrameRead] = [:]
         for display in displays {
             guard let scDisplay = shareable.displays.first(where: { $0.displayID == display.id }) else { continue }
