@@ -421,10 +421,14 @@ final class LongshotLifecycleTests: XCTestCase {
 
     private func clickUndoOnEnglishControlBar(in panels: [NSPanel]) throws {
         let panel = try XCTUnwrap(panels.first { $0.contentView is NSHostingView<LongshotControlBarView> })
-        let view = try XCTUnwrap(panel.contentView)
-        view.layoutSubtreeIfNeeded()
-        // With the English controls at the fixed 584 pt width, Undo is the icon between Speed and OCR.
-        let location = view.convert(NSPoint(x: view.bounds.midX - 5, y: view.bounds.midY), to: nil)
+        let restoreAX = LocalAccessibility.enable()
+        defer { restoreAX() }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let undo = try XCTUnwrap(LocalAccessibility.matches(in: panel) {
+            LocalAccessibility.value("accessibilityLabel", on: $0) as? String == "Undo last segment"
+        }.first)
+        let frame = try XCTUnwrap(LocalAccessibility.value("accessibilityFrame", on: undo) as? NSValue).rectValue
+        let location = panel.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,

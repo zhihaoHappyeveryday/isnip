@@ -3,18 +3,17 @@ import Carbon
 import SwiftUI
 import AirSnipCore
 
-private final class ControlBarPanel: NSPanel {
+private class LongshotOverlayPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+private final class ControlBarPanel: LongshotOverlayPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
 final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
-private final class FullScreenBorderPanel: NSPanel {
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
 @MainActor
@@ -76,7 +75,11 @@ public final class LongshotSessionController: ObservableObject {
     @Published public private(set) var pixelHeight: Int = 0
     @Published public private(set) var segmentCount: Int = 0
     @Published public private(set) var canUndo: Bool = false
-    @Published public private(set) var statusHint: String = ""
+    @Published public private(set) var statusHint: String = "" {
+        didSet {
+            if statusHint != oldValue { updateStatusHint() }
+        }
+    }
     @Published public private(set) var thumbnailImage: CGImage?
     private var pendingThumbnail: Task<Void, Never>?
     @Published public private(set) var isAutoScrolling: Bool = false
@@ -97,6 +100,7 @@ public final class LongshotSessionController: ObservableObject {
     private var borderWindow: NSPanel?
     private var previewWindow: NSPanel?
     private var controlWindow: ControlBarPanel?
+    private var hintWindow: NSPanel?
     private(set) var captureLoopTask: Task<Void, Never>?
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
@@ -238,10 +242,11 @@ public final class LongshotSessionController: ObservableObject {
         pendingThumbnail?.cancel()
         pendingThumbnail = nil
         thumbnailImage = nil
-        let panels = [borderWindow, previewWindow, controlWindow].compactMap { $0 }
+        let panels = sessionPanels
         borderWindow = nil
         previewWindow = nil
         controlWindow = nil
+        hintWindow = nil
         for panel in panels {
             panel.ignoresMouseEvents = true
         }
@@ -354,7 +359,7 @@ public final class LongshotSessionController: ObservableObject {
         )
 
         // 1. Click-through viewport frame window covering `screen`
-        let bWin = FullScreenBorderPanel(
+        let bWin = LongshotOverlayPanel(
             contentRect: sFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -417,10 +422,18 @@ public final class LongshotSessionController: ObservableObject {
 
         // 3. Control bar window below (or above / cleanly inside bottom of) viewport, always respecting Dock & menu bar
         let vis = screen.visibleFrame
-        let isEn = config.language.isEnglish
-        let barW = min(max(isEn ? 536 : 496, vis.width - 24), isEn ? 584 : 544)
-        let barH: CGFloat = 42
-        let barX = max(vis.minX + 12, min(vis.maxX - barW - 12, vpAppKit.midX - barW * 0.5))
+        let controls = FirstMouseHostingView(rootView: LongshotControlBarView(controller: self))
+        // The row reserves its widest labels, so one measurement is enough for the entire session.
+        let measuredSize = controls.fittingSize
+        let idealSize = CGSize(width: ceil(measuredSize.width), height: max(42, ceil(measuredSize.height)))
+        let barW = min(idealSize.width, vis.width)
+        let scale = barW / idealSize.width
+        let barH = ceil(idealSize.height * scale)
+        if scale < 1 {
+            controls.rootView.constrainedLayout = (idealSize, scale)
+        }
+        let inset = min(12, (vis.width - barW) / 2)
+        let barX = min(max(vpAppKit.midX - barW / 2, vis.minX + inset), vis.maxX - barW - inset)
         let barY: CGFloat
         if vpAppKit.minY - barH - 10 >= vis.minY + 6 {
             barY = vpAppKit.minY - barH - 10
@@ -431,7 +444,7 @@ public final class LongshotSessionController: ObservableObject {
         }
 
         let cWin = ControlBarPanel(
-            contentRect: NSRect(x: barX, y: barY, width: barW, height: barH),
+            contentRect: NSRect(x: barX, y: min(barY, vis.maxY - barH), width: barW, height: barH),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -444,12 +457,57 @@ public final class LongshotSessionController: ObservableObject {
         cWin.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         cWin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         applyWindowTheme(to: cWin)
-        cWin.contentView = FirstMouseHostingView(rootView: LongshotControlBarView(controller: self))
+        controls.sizingOptions = []
+        cWin.contentView = controls
         cWin.orderFrontRegardless()
         self.controlWindow = cWin
+
+        // Allocate the click-through companion up front so capture can exclude its window ID
+        // even when the first hint arrives after the capture source has been created.
+        let hWin = LongshotOverlayPanel(
+            contentRect: cWin.frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        hWin.isReleasedWhenClosed = false
+        hWin.hidesOnDeactivate = false
+        hWin.animationBehavior = .none
+        hWin.isOpaque = false
+        hWin.backgroundColor = .clear
+        hWin.hasShadow = true
+        hWin.level = cWin.level
+        hWin.ignoresMouseEvents = true
+        hWin.collectionBehavior = cWin.collectionBehavior
+        applyWindowTheme(to: hWin)
+        self.hintWindow = hWin
+    }
+
+    private func updateStatusHint() {
+        guard let hintWindow, let controlWindow else { return }
+        guard !statusHint.isEmpty else {
+            hintWindow.orderOut(nil)
+            hintWindow.contentView = nil
+            return
+        }
+
+        let visible = screen.visibleFrame
+        let controls = controlWindow.frame
+        let width = min(controls.width, visible.width)
+        let host = NSHostingView(rootView: LongshotHintBarView(message: statusHint, width: width))
+        let height = ceil(host.fittingSize.height)
+        host.sizingOptions = []
+        let x = min(max(controls.midX - width / 2, visible.minX), visible.maxX - width)
+        let above = controls.maxY + 4
+        let below = controls.minY - height - 4
+        let y = above + height <= visible.maxY ? above : max(visible.minY, below)
+        hintWindow.contentView = host
+        hintWindow.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        hintWindow.order(.below, relativeTo: controlWindow.windowNumber)
     }
 
     var appLanguage: AppLanguage { config.language }
+    var maximumPixelHeight: Int { config.longshotMaxHeight }
 
     private func applyWindowTheme(to win: NSWindow) {
         switch config.theme {
@@ -1206,12 +1264,12 @@ public final class LongshotSessionController: ObservableObject {
         if !exportOnly { statusHint = "" }
     }
 
+    private var sessionPanels: [NSPanel] {
+        [borderWindow, previewWindow, controlWindow, hintWindow].compactMap { $0 }
+    }
+
     private func currentOwnWindowIDs() -> Set<Int> {
-        var ids = Set<Int>()
-        if let id = borderWindow?.windowNumber, id > 0 { ids.insert(id) }
-        if let id = previewWindow?.windowNumber, id > 0 { ids.insert(id) }
-        if let id = controlWindow?.windowNumber, id > 0 { ids.insert(id) }
-        return ids
+        Set(sessionPanels.map(\.windowNumber).filter { $0 > 0 })
     }
 
     private func exportCurrentCanvasCGImage() -> CGImage? {
@@ -1371,6 +1429,26 @@ private struct LongshotPreviewCard: View {
     }
 }
 
+private struct LongshotHintBarView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let message: String
+    let width: CGFloat
+
+    var body: some View {
+        MagpieCard(cornerRadius: 10.5) {
+            Text(verbatim: message)
+                .font(.system(size: 11))
+                .foregroundStyle(MagpiePalette(colorScheme: colorScheme).inkSecondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+        }
+        .frame(width: width)
+    }
+}
+
 private struct LongshotBarPillStyle: ButtonStyle {
     var role: Role = .secondary
     @Environment(\.isEnabled) private var isEnabled
@@ -1443,6 +1521,7 @@ private struct LongshotBarPillStyle: ButtonStyle {
 struct LongshotControlBarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: LongshotSessionController
+    var constrainedLayout: (idealSize: CGSize, scale: CGFloat)? = nil
 
     private func statusDotColor(palette p: MagpiePalette) -> Color {
         if controller.needsAccessibilityAuth {
@@ -1462,7 +1541,19 @@ struct LongshotControlBarView: View {
         if controller.segmentCount > 0 && !controller.reachedBottom {
             return L10n.tr("继续", "Resume", in: l)
         }
-        return L10n.tr("自动翻页", "Auto-Scroll", in: l)
+        return startButtonLabel
+    }
+
+    private var startButtonLabel: String {
+        L10n.tr("自动翻页", "Auto-Scroll", in: controller.appLanguage)
+    }
+
+    private func reservedLabel(_ title: String, sizingTo widestTitle: String) -> some View {
+        ZStack {
+            Text(verbatim: widestTitle).hidden().accessibilityHidden(true)
+            Text(verbatim: title)
+        }
+        .lineLimit(1)
     }
 
     var body: some View {
@@ -1474,33 +1565,28 @@ struct LongshotControlBarView: View {
                 Circle()
                     .fill(statusDotColor(palette: p))
                     .frame(width: 6.5, height: 6.5)
-                Text("\(controller.pixelWidth) × \(controller.pixelHeight)")
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(p.inkMono)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                if !controller.statusHint.isEmpty {
-                    Text(controller.statusHint)
-                        .font(.system(size: 11))
-                        .foregroundStyle(p.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                ZStack(alignment: .leading) {
+                    Text("\(controller.pixelWidth) × \(controller.maximumPixelHeight)").hidden().accessibilityHidden(true)
+                    Text("\(controller.pixelWidth) × \(controller.pixelHeight)")
                 }
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundStyle(p.inkMono)
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .layoutPriority(-1)
 
             Spacer(minLength: 2)
 
-            if controller.needsAccessibilityAuth {
-                Button(L10n.tr("授权", "Grant", in: l)) {
-                    controller.openAccessibilityAuthorization()
-                }
-                .buttonStyle(LongshotBarPillStyle(role: .warning))
-                .fixedSize(horizontal: true, vertical: false)
-                .help(L10n.tr("打开辅助功能权限设置", "Open Accessibility Settings", in: l))
+            Button(L10n.tr("授权", "Grant", in: l)) {
+                controller.openAccessibilityAuthorization()
             }
+            .buttonStyle(LongshotBarPillStyle(role: .warning))
+            .fixedSize(horizontal: true, vertical: false)
+            .help(L10n.tr("打开辅助功能权限设置", "Open Accessibility Settings", in: l))
+            .opacity(controller.needsAccessibilityAuth ? 1 : 0)
+            .allowsHitTesting(controller.needsAccessibilityAuth)
+            .accessibilityHidden(!controller.needsAccessibilityAuth)
 
             Button {
                 controller.toggleAutoScroll()
@@ -1508,8 +1594,9 @@ struct LongshotControlBarView: View {
                 HStack(spacing: 4) {
                     Image(systemName: controller.isAutoScrolling ? "pause.fill" : "play.fill")
                         .font(.system(size: 9.5, weight: .bold))
-                    Text(autoScrollButtonLabel)
-                        .lineLimit(1)
+                        .frame(width: 11)
+                    reservedLabel(autoScrollButtonLabel, sizingTo: startButtonLabel)
+                        .font(.system(size: 11.5, weight: .semibold))
                 }
             }
             .buttonStyle(LongshotBarPillStyle(role: controller.isAutoScrolling ? .activeThumb : .secondary))
@@ -1520,8 +1607,7 @@ struct LongshotControlBarView: View {
             Button {
                 controller.cycleScrollSpeed()
             } label: {
-                Text(controller.scrollSpeed.title(in: l))
-                    .lineLimit(1)
+                reservedLabel(controller.scrollSpeed.title(in: l), sizingTo: LongshotScrollSpeed.normal.title(in: l))
                     .frame(minWidth: 24)
             }
             .buttonStyle(LongshotBarPillStyle())
@@ -1544,7 +1630,9 @@ struct LongshotControlBarView: View {
                     .font(.system(size: 11, weight: .medium))
             }
             .buttonStyle(LongshotBarPillStyle())
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(!controller.undoAvailable)
+            .accessibilityLabel(L10n.tr("撤销上一段", "Undo last segment", in: l))
             .help(L10n.tr("撤销上一段 (⌘Z)", "Undo last segment (⌘Z)", in: l))
 
             Button("OCR") {
@@ -1610,5 +1698,9 @@ struct LongshotControlBarView: View {
             RoundedRectangle(cornerRadius: 10.5, style: .continuous)
                 .strokeBorder(p.cardBorder, lineWidth: 1)
         )
+        .frame(width: constrainedLayout?.idealSize.width, height: constrainedLayout?.idealSize.height)
+        .scaleEffect(constrainedLayout?.scale ?? 1)
+        .frame(width: constrainedLayout.map { $0.idealSize.width * $0.scale },
+               height: constrainedLayout.map { $0.idealSize.height * $0.scale })
     }
 }

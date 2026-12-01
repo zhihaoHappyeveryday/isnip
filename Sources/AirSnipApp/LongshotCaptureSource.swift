@@ -55,7 +55,9 @@ final class LongshotCaptureSource: LongshotFrameSource {
         targetWindow: WindowSnapCandidate?, excludingWindowNumbers: Set<Int>
     ) async throws {
         try Task.checkCancellation()
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        // For a display capture, the session's hidden hint panel must already be excluded
+        // from the filter when it is ordered on screen later in the same session.
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: targetWindow != nil)
         try Task.checkCancellation()
         guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
               let display = content.displays.first(where: { $0.displayID == number }) else {

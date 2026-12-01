@@ -411,7 +411,8 @@ public enum SmokeTestRunner {
     @MainActor
     private static func runCroppedPinStorageCheck(on screen: NSScreen) -> Bool {
         let config = AirSnipConfig()
-        let pins = PinManager()
+        let pins = PinManager(pasteboard: .withUniqueName())
+        defer { pins.pasteboard.releaseGlobally() }
         defer { pins.closeAll() }
         weak var screenshot: CGImage?
         var expectedPixels: PixelBufferRGBA?
@@ -472,7 +473,8 @@ public enum SmokeTestRunner {
         guard let sample = image.cropping(to: CGRect(x: 0, y: 0, width: 201, height: 151)) else { return false }
         var config = AirSnipConfig()
         config.pinHistoryLimit = 0
-        let pins = PinManager()
+        let pins = PinManager(pasteboard: .withUniqueName())
+        defer { pins.pasteboard.releaseGlobally() }
         pins.getConfig = { config }
         defer { pins.closeAll() }
 
@@ -1213,7 +1215,8 @@ public enum SmokeTestRunner {
     @MainActor
     private static func runBatchCloseDuringPinAnnotationCheck(image: CGImage) -> Bool {
         let config = AirSnipConfig()
-        let pins = PinManager()
+        let pins = PinManager(pasteboard: .withUniqueName())
+        defer { pins.pasteboard.releaseGlobally() }
         defer { pins.closeAll() }
         guard let edited = image.cropping(to: CGRect(x: 0, y: 0, width: 96, height: 64)),
               pins.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: config),
@@ -2088,7 +2091,9 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func runPinHistoryCaptureSaveCheck(image: CGImage, configURL: URL) -> Bool {
-        let app = AirSnipAppController(configURL: configURL)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
         let directory = configURL.deletingLastPathComponent()
         app.updateConfig {
             $0.lastSaveDirectory = directory.path
@@ -2295,7 +2300,8 @@ public enum SmokeTestRunner {
         config.confirmCancel = true
         let pixels = [UInt8](repeating: 0, count: 24 * 120 * 4)
         guard let image = PixelBufferRGBA(width: 24, height: 120, rgba: pixels).makeCGImage() else { return false }
-        let manager = PinManager()
+        let manager = PinManager(pasteboard: .withUniqueName())
+        defer { manager.pasteboard.releaseGlobally() }
         let visible = screen.visibleFrame
         manager.createPin(
             cgImage: image,
@@ -2917,7 +2923,8 @@ public enum SmokeTestRunner {
                 if let dirPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_PREVIEW_DIR"] {
                     let dirURL = URL(fileURLWithPath: dirPath)
                     try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-                    let dummyApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("preview-config.json"))
+                    let dummyApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("preview-config.json"),
+                                                       pinPasteboard: pasteboard)
                     func renderSettingsWindowSnapshot(
                         rootView: SettingsRootView,
                         appearance: NSAppearance.Name,
@@ -3040,10 +3047,11 @@ public enum SmokeTestRunner {
                             .padding(8)
                     }
                     let lsHost = NSHostingView(rootView: lsPreviewRoot)
-                    lsHost.frame = NSRect(x: 0, y: 0, width: 548, height: 58)
+                    let size = NSSize(width: max(548, ceil(lsHost.fittingSize.width)), height: 58)
+                    lsHost.frame = NSRect(origin: .zero, size: size)
                     lsHost.appearance = NSAppearance(named: .aqua)
                     let offWin = NSWindow(
-                        contentRect: NSRect(x: -4000, y: -4000, width: 548, height: 58),
+                        contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
                         styleMask: [.borderless],
                         backing: .buffered,
                         defer: false
@@ -3238,7 +3246,8 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func verifyReorderedPinToolbar(image: CGImage, config: AirSnipConfig) -> Bool {
-        let pinManager = PinManager()
+        let pinManager = PinManager(pasteboard: .withUniqueName())
+        defer { pinManager.pasteboard.releaseGlobally() }
         guard pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: config),
               let pin = pinManager.windows.first else { return false }
         let session = CaptureSessionCoordinator(config: config, mode: .pinAnnotation(pin))
@@ -3266,6 +3275,8 @@ public enum SmokeTestRunner {
     private static func verifyToolbarPreferencesWriteback(
         image: CGImage, snapshot: CapturedScreenSnapshot, in directory: URL, toolbar: ToolbarConfig
     ) -> Bool {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         var currentToolbar = toolbar
         currentToolbar.setVisible(.save, false)
         currentToolbar.setVisible(.tool(.line), false)
@@ -3278,7 +3289,7 @@ public enum SmokeTestRunner {
         ) -> (app: AirSnipAppController, session: CaptureSessionCoordinator, exportDirectory: URL) {
             let folder = directory.appendingPathComponent(name, isDirectory: true)
             let exportDirectory = folder.appendingPathComponent("images", isDirectory: true)
-            let app = AirSnipAppController(configURL: folder.appendingPathComponent("config.json"))
+            let app = AirSnipAppController(configURL: folder.appendingPathComponent("config.json"), pinPasteboard: pasteboard)
             app.updateConfig {
                 $0.theme = .light
                 $0.lastSaveDirectory = exportDirectory.path
@@ -3383,7 +3394,8 @@ public enum SmokeTestRunner {
     @MainActor
     private static func checkUnfocusedPinAcceptsFirstMouse(image: CGImage) -> Bool {
         _ = NSApplication.shared
-        let pinManager = PinManager()
+        let pinManager = PinManager(pasteboard: .withUniqueName())
+        defer { pinManager.pasteboard.releaseGlobally() }
         let size = NSSize(width: image.width, height: image.height)
         let pin = PinWindowController(
             cgImage: image,
