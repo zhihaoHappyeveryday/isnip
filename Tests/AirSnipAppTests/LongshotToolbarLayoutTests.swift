@@ -13,30 +13,38 @@ final class LongshotToolbarLayoutTests: XCTestCase {
         let screen = try XCTUnwrap(NSScreen.main)
         let visible = screen.visibleFrame
         let viewport = middleViewport(on: screen)
-        let localizedHints: [(AppLanguage, [String])] = [
-            (.zhHans, ["未检测到继续滚动", "拼接中断，可继续或保留结果", "需辅助功能权限", "正在从头重截", "正在读取选区画面"]),
-            (.en, ["The selected area did not scroll", "Stitching stopped. Resume or keep the result.",
-                   "Accessibility required", "Restarting from the original selection", "Reading the selected area",
-                   "Long screenshot incomplete. Captured result kept."]),
+        let longSamples: [(AppLanguage, String)] = [
+            (.zhHans, "页面内容发生变化，长截图已暂停。你可以继续翻页，也可以保存已经截到的内容。"),
+            (.en, "Capture paused while the page changed. Resume scrolling or save the content captured so far."),
         ]
+        let target = WindowSnapCandidate(windowID: 42, rect: viewport, isMaximizedLike: false)
 
-        for (language, hints) in localizedHints {
+        for (language, longSample) in longSamples {
             let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
-            let session = makeSession(screen: screen, viewport: viewport, language: language)
+            let session = makeSession(screen: screen, viewport: viewport, language: language, targetWindow: target)
             defer { session.stopAndCleanup() }
             session.start(globalInput: false)
             let controls = try controlPanel(excluding: existing)
-            for hint in hints {
-                session.pauseAutoScrolling(customHint: hint)
+            func assertVisibleHintFits(_ hint: String) throws {
+                XCTAssertFalse(hint.isEmpty)
                 let (panel, text) = try hintBar(showing: hint, excluding: existing)
                 XCTAssertNotIdentical(panel, controls)
                 XCTAssertGreaterThanOrEqual(panel.frame.minY, controls.frame.maxY, hint)
+                XCTAssertLessThanOrEqual(panel.frame.minY - controls.frame.maxY, 6, hint)
                 XCTAssertTrue(visible.contains(panel.frame), hint)
                 let frame = try accessibilityFrame(of: text)
                 let textWidth = (hint as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
                 XCTAssertGreaterThanOrEqual(frame.width + 1, textWidth, hint)
                 XCTAssertTrue(panel.frame.contains(frame), hint)
             }
+
+            session.finishAndSave() // The selected window's live frame is not ready.
+            try assertVisibleHintFits(session.statusHint)
+            session.beginAutoScrolling(initialDelayMs: 0)
+            XCTAssertTrue(session.needsAccessibilityAuth)
+            try assertVisibleHintFits(session.statusHint)
+            session.pauseAutoScrolling(customHint: longSample)
+            try assertVisibleHintFits(longSample)
         }
     }
 
@@ -44,7 +52,11 @@ final class LongshotToolbarLayoutTests: XCTestCase {
         _ = NSApplication.shared
         let restoreAX = LocalAccessibility.enable()
         defer { restoreAX() }
-        let screen = try XCTUnwrap(NSScreen.main)
+        let display = try XCTUnwrap(NSScreen.main)
+        let screen = ToolbarTestScreen()
+        screen.testFrame = display.frame
+        screen.testVisibleFrame = display.visibleFrame
+        screen.testVisibleFrame.size.height -= 40
         let visible = screen.visibleFrame
         // A tall selection near the bottom forces the controls into the narrow space above it.
         let viewport = ASRect(x: visible.midX - screen.frame.minX - 60,
@@ -54,6 +66,7 @@ final class LongshotToolbarLayoutTests: XCTestCase {
         defer { session.stopAndCleanup() }
         session.start(globalInput: false)
         let controls = try controlPanel(excluding: existing)
+        let controlFrame = controls.frame
         let hint = "Stitching stopped. Resume or keep the result."
         session.pauseAutoScrolling(customHint: hint)
         let (panel, text) = try hintBar(showing: hint, excluding: existing)
@@ -62,6 +75,24 @@ final class LongshotToolbarLayoutTests: XCTestCase {
         XCTAssertLessThanOrEqual(panel.frame.maxY, controls.frame.minY)
         XCTAssertTrue(visible.contains(panel.frame))
         XCTAssertTrue(panel.frame.contains(try accessibilityFrame(of: text)))
+
+        // The hint itself now fits above, with room for only a small gap.
+        screen.testVisibleFrame.size.height = controlFrame.maxY + panel.frame.height + 2 - visible.minY
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        let (above, _) = try hintBar(showing: hint, excluding: existing)
+        XCTAssertGreaterThanOrEqual(above.frame.minY, controlFrame.maxY)
+        XCTAssertTrue(screen.visibleFrame.contains(above.frame))
+        XCTAssertEqual(controls.frame, controlFrame)
+
+        // When neither side fits at full size, keep the hint and buttons legible and separate.
+        screen.testVisibleFrame = NSRect(x: visible.minX, y: controlFrame.minY - 18,
+                                         width: visible.width, height: controlFrame.height + 36)
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        let (compact, compactText) = try hintBar(showing: hint, excluding: existing)
+        XCTAssertTrue(screen.visibleFrame.contains(compact.frame))
+        XCTAssertTrue(compact.frame.maxY <= controlFrame.minY || compact.frame.minY >= controlFrame.maxY)
+        XCTAssertTrue(compact.frame.contains(try accessibilityFrame(of: compactText)))
+        XCTAssertEqual(controls.frame, controlFrame)
     }
 
     func testShowingChangingAndHidingHintLeavesEveryButtonAtTheSameScreenFrame() throws {
@@ -95,6 +126,60 @@ final class LongshotToolbarLayoutTests: XCTestCase {
         XCTAssertEqual(visiblePanels(excluding: existing).count, panelCount)
         XCTAssertEqual(controls.frame, originalFrame)
         XCTAssertEqual(try buttonFrames(in: controls), originalButtons)
+    }
+
+    func testExportWarningTemporarilyMovesHintWithoutMovingControls() throws {
+        _ = NSApplication.shared
+        let restoreAX = LocalAccessibility.enable()
+        defer { restoreAX() }
+        let screen = try XCTUnwrap(NSScreen.main)
+        let visible = screen.visibleFrame
+        let viewport = ASRect(x: visible.midX - screen.frame.minX - 60,
+                              y: screen.frame.maxY - visible.maxY + 116, width: 120, height: visible.height - 128)
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        let session = makeSession(screen: screen, viewport: viewport, language: .en)
+        defer { session.stopAndCleanup() }
+        defer { ToastHUD.dismiss(ToastHUD.show("Reset test feedback", kind: .information)) }
+        session.exportBuffer = { _ in nil }
+        session.start(globalInput: false)
+        let controls = try controlPanel(excluding: existing)
+        let originalFrame = controls.frame
+
+        session.finishAndSave()
+
+        let (hint, _) = try hintBar(showing: "Retry", excluding: existing)
+        let toast = try XCTUnwrap(visibleToastWindow)
+        XCTAssertFalse(toast.frame.intersects(hint.frame))
+        XCTAssertFalse(toast.frame.intersects(controls.frame))
+        XCTAssertTrue(visible.contains(toast.frame))
+        XCTAssertEqual(toast.frame.maxY, round(visible.maxY - 22))
+        XCTAssertEqual(controls.frame, originalFrame)
+        XCTAssertLessThanOrEqual(hint.frame.maxY, controls.frame.minY)
+
+        let warningTitle = try XCTUnwrap(toastTextFields(in: toast.contentView).first?.stringValue)
+        ToastHUD.dismiss(ToastHUD.show(warningTitle, kind: .warning))
+        XCTAssertGreaterThanOrEqual(hint.frame.minY, controls.frame.maxY)
+        XCTAssertEqual(controls.frame, originalFrame)
+    }
+
+    func testOpeningToolbarPresentsAnExistingHint() throws {
+        _ = NSApplication.shared
+        let restoreAX = LocalAccessibility.enable()
+        defer { restoreAX() }
+        let screen = try XCTUnwrap(NSScreen.main)
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        let session = makeSession(screen: screen, viewport: middleViewport(on: screen), language: .en)
+        defer { session.stopAndCleanup() }
+        defer { ToastHUD.dismiss(ToastHUD.show("Reset test feedback", kind: .information)) }
+        session.exportBuffer = { _ in nil }
+        session.finishAndSave()
+        XCTAssertEqual(session.statusHint, "Retry")
+
+        session.start(globalInput: false)
+
+        let controls = try controlPanel(excluding: existing)
+        let (hint, _) = try hintBar(showing: session.statusHint, excluding: existing)
+        XCTAssertGreaterThanOrEqual(hint.frame.minY, controls.frame.maxY)
     }
 
     func testEndingSessionClosesHintPanelAndReleasesItAndItsContent() async throws {
@@ -153,11 +238,15 @@ final class LongshotToolbarLayoutTests: XCTestCase {
             session.beginAutoScrolling(initialDelayMs: 0)
             XCTAssertTrue(session.needsAccessibilityAuth)
             let frames = try buttonFrames(in: controls)
-            let buttonLabels = buttons(in: controls).compactMap {
-                LocalAccessibility.value("accessibilityLabel", on: $0) as? String
+            let controlsAX = buttons(in: controls)
+            for title in [grant, autoScroll] {
+                let button = try XCTUnwrap(controlsAX.first {
+                    (LocalAccessibility.value("accessibilityLabel", on: $0) as? String)?.contains(title) == true
+                })
+                let font = NSFont.systemFont(ofSize: 11.5, weight: title == grant ? .medium : .semibold)
+                let textWidth = (title as NSString).size(withAttributes: [.font: font]).width
+                XCTAssertGreaterThanOrEqual(try accessibilityFrame(of: button).width + 1, textWidth, title)
             }
-            XCTAssertTrue(buttonLabels.contains(grant), "\(buttonLabels)")
-            XCTAssertTrue(buttonLabels.contains { $0.contains(autoScroll) }, "\(buttonLabels)")
             XCTAssertEqual(frames.count, 9)
             XCTAssertEqual(controls.frame, originalFrame)
             XCTAssertEqual(Array(frames.dropFirst()), originalButtons)
@@ -184,9 +273,10 @@ final class LongshotToolbarLayoutTests: XCTestCase {
         let restoreAX = LocalAccessibility.enable()
         defer { restoreAX() }
         let display = try XCTUnwrap(NSScreen.main)
-        let screen = NarrowToolbarScreen()
+        let screen = ToolbarTestScreen()
         screen.testFrame = NSRect(x: display.visibleFrame.midX - 280, y: display.visibleFrame.minY,
                                   width: 560, height: display.visibleFrame.height)
+        screen.testVisibleFrame = screen.testFrame.insetBy(dx: 12, dy: 0)
         let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
         let session = makeSession(screen: screen, viewport: middleViewport(on: screen), language: .en)
         defer { session.stopAndCleanup() }
@@ -202,7 +292,7 @@ final class LongshotToolbarLayoutTests: XCTestCase {
         XCTAssertTrue(screen.visibleFrame.contains(controls.frame))
     }
 
-    func testFirstDisplayCaptureExcludesTheNotYetVisibleHintPanel() async throws {
+    func testFirstSourceRequestIncludesTheNotYetVisibleHintWindowID() async throws {
         _ = NSApplication.shared
         let restoreAX = LocalAccessibility.enable()
         defer { restoreAX() }
@@ -234,12 +324,13 @@ final class LongshotToolbarLayoutTests: XCTestCase {
     }
 
     private func makeSession(screen: NSScreen, viewport: ASRect, language: AppLanguage,
-                             initialCrop: PixelBufferRGBA? = nil) -> LongshotSessionController {
+                             initialCrop: PixelBufferRGBA? = nil,
+                             targetWindow: WindowSnapCandidate? = nil) -> LongshotSessionController {
         var config = AirSnipConfig()
         config.language = language
         let image = initialCrop ?? PixelBufferRGBA(width: 120, height: 96, rgba: [UInt8](repeating: 255, count: 120 * 96 * 4))
         let session = LongshotSessionController(screen: screen, viewportTopDown: viewport, initialCrop: image,
-                                               targetWindow: nil, config: config, autoStartScroll: false,
+                                               targetWindow: targetWindow, config: config, autoStartScroll: false,
                                                frameReader: nil)
         session.hasRecordingPermission = { true }
         session.hasAccessibilityPermission = { false }
@@ -288,9 +379,10 @@ final class LongshotToolbarLayoutTests: XCTestCase {
     }
 }
 
-private final class NarrowToolbarScreen: NSScreen {
+private final class ToolbarTestScreen: NSScreen {
     var testFrame = NSRect.zero
+    var testVisibleFrame = NSRect.zero
     override var frame: NSRect { testFrame }
-    override var visibleFrame: NSRect { testFrame.insetBy(dx: 12, dy: 0) }
+    override var visibleFrame: NSRect { testVisibleFrame }
     override var backingScaleFactor: CGFloat { 2 }
 }

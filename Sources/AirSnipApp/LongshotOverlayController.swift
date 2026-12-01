@@ -101,6 +101,7 @@ public final class LongshotSessionController: ObservableObject {
     private var previewWindow: NSPanel?
     private var controlWindow: ControlBarPanel?
     private var hintWindow: NSPanel?
+    private var hintPlacementObservers: [NSObjectProtocol] = []
     private(set) var captureLoopTask: Task<Void, Never>?
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
@@ -236,6 +237,8 @@ public final class LongshotSessionController: ObservableObject {
         if let l = localKeyMonitor { NSEvent.removeMonitor(l); localKeyMonitor = nil }
         if let s = globalScrollMonitor { NSEvent.removeMonitor(s); globalScrollMonitor = nil }
         removeActivationObserver()
+        for observer in hintPlacementObservers { NotificationCenter.default.removeObserver(observer) }
+        hintPlacementObservers.removeAll()
         canvas = nil
         frameSource = nil
         frameReader = nil
@@ -481,6 +484,16 @@ public final class LongshotSessionController: ObservableObject {
         hWin.collectionBehavior = cWin.collectionBehavior
         applyWindowTheme(to: hWin)
         self.hintWindow = hWin
+        if !statusHint.isEmpty { updateStatusHint() }
+
+        let placementChanges = [NSApplication.didChangeScreenParametersNotification, ToastHUD.presentedFrameDidChange]
+        hintPlacementObservers = placementChanges.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if let self, !self.statusHint.isEmpty { self.updateStatusHint() }
+                }
+            }
+        }
     }
 
     private func updateStatusHint() {
@@ -497,12 +510,35 @@ public final class LongshotSessionController: ObservableObject {
         let host = NSHostingView(rootView: LongshotHintBarView(message: statusHint, width: width))
         let height = ceil(host.fittingSize.height)
         host.sizingOptions = []
+
+        let gap: CGFloat = 4
+        let aboveStart = max(controls.maxY, visible.minY)
+        var aboveEnd = visible.maxY
+        var belowEnd = min(controls.minY, visible.maxY)
         let x = min(max(controls.midX - width / 2, visible.minX), visible.maxX - width)
-        let above = controls.maxY + 4
-        let below = controls.minY - height - 4
-        let y = above + height <= visible.maxY ? above : max(visible.minY, below)
+        if let toast = ToastHUD.presentedFrame, toast.minX < x + width, toast.maxX > x {
+            if toast.maxY > aboveStart { aboveEnd = min(aboveEnd, toast.minY) }
+            let preferredBelow = NSRect(x: x, y: max(visible.minY, belowEnd - gap - height), width: width, height: height)
+            if toast.intersects(preferredBelow) { belowEnd = min(belowEnd, toast.minY) }
+        }
+
+        let aboveRoom = aboveEnd - aboveStart
+        let belowRoom = belowEnd - visible.minY
+        let useAbove = aboveRoom >= height || (belowRoom < height && aboveRoom > belowRoom)
+        let room = useAbove ? aboveRoom : belowRoom
+        guard width > 0, height > 0, room > 0 else {
+            hintWindow.orderOut(nil)
+            return
+        }
+        let scale = min(1, room / height)
+        let fittedSize = CGSize(width: width * scale, height: height * scale)
+        if scale < 1 { host.rootView.constrainedLayout = (CGSize(width: width, height: height), scale) }
+        let fittedX = x + (width - fittedSize.width) / 2
+        let y = useAbove
+            ? min(aboveStart + gap, aboveEnd - fittedSize.height)
+            : max(visible.minY, belowEnd - gap - fittedSize.height)
         hintWindow.contentView = host
-        hintWindow.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        hintWindow.setFrame(NSRect(origin: NSPoint(x: fittedX, y: y), size: fittedSize), display: true)
         hintWindow.order(.below, relativeTo: controlWindow.windowNumber)
     }
 
@@ -1433,6 +1469,7 @@ private struct LongshotHintBarView: View {
     @Environment(\.colorScheme) private var colorScheme
     let message: String
     let width: CGFloat
+    var constrainedLayout: (idealSize: CGSize, scale: CGFloat)? = nil
 
     var body: some View {
         MagpieCard(cornerRadius: 10.5) {
@@ -1446,6 +1483,16 @@ private struct LongshotHintBarView: View {
                 .padding(.vertical, 6)
         }
         .frame(width: width)
+        .scaledToFitPanel(constrainedLayout)
+    }
+}
+
+private extension View {
+    func scaledToFitPanel(_ layout: (idealSize: CGSize, scale: CGFloat)?) -> some View {
+        frame(width: layout?.idealSize.width, height: layout?.idealSize.height)
+            .scaleEffect(layout?.scale ?? 1)
+            .frame(width: layout.map { $0.idealSize.width * $0.scale },
+                   height: layout.map { $0.idealSize.height * $0.scale })
     }
 }
 
@@ -1585,6 +1632,7 @@ struct LongshotControlBarView: View {
             .fixedSize(horizontal: true, vertical: false)
             .help(L10n.tr("打开辅助功能权限设置", "Open Accessibility Settings", in: l))
             .opacity(controller.needsAccessibilityAuth ? 1 : 0)
+            .disabled(!controller.needsAccessibilityAuth)
             .allowsHitTesting(controller.needsAccessibilityAuth)
             .accessibilityHidden(!controller.needsAccessibilityAuth)
 
@@ -1698,9 +1746,6 @@ struct LongshotControlBarView: View {
             RoundedRectangle(cornerRadius: 10.5, style: .continuous)
                 .strokeBorder(p.cardBorder, lineWidth: 1)
         )
-        .frame(width: constrainedLayout?.idealSize.width, height: constrainedLayout?.idealSize.height)
-        .scaleEffect(constrainedLayout?.scale ?? 1)
-        .frame(width: constrainedLayout.map { $0.idealSize.width * $0.scale },
-               height: constrainedLayout.map { $0.idealSize.height * $0.scale })
+        .scaledToFitPanel(constrainedLayout)
     }
 }

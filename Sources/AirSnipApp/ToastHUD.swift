@@ -61,6 +61,8 @@ enum ToastHUD {
     private static let scaleInKey = "toastScaleIn"
 
     static var isShowing: Bool { active != nil }
+    static var presentedFrame: CGRect? { active?.panel.frame }
+    static let presentedFrameDidChange = Notification.Name("iSnip.toast.presentedFrameDidChange")
 
     @discardableResult
     static func show(
@@ -73,6 +75,7 @@ enum ToastHUD {
         above window: NSWindow? = nil,
         sourceDisplayID: CGDirectDisplayID? = nil
     ) -> Presentation {
+        let previousFrame = presentedFrame
         let presentation = Presentation()
         let content = Content(title: title, kind: kind, detail: detail == "" ? nil : detail,
                               countText: countText, symbol: symbol ?? kind.symbol)
@@ -141,6 +144,9 @@ enum ToastHUD {
         if lifetime.isFinite {
             cancelDismissal = scheduleDismissal(lifetime) { beginFadeOut(of: presentation) }
         }
+        if previousFrame != presentedFrame {
+            NotificationCenter.default.post(name: presentedFrameDidChange, object: nil)
+        }
         return presentation
     }
 
@@ -150,6 +156,7 @@ enum ToastHUD {
         cancelDismissal?()
         cancelDismissal = nil
         active.panel.orderOut(nil)
+        NotificationCenter.default.post(name: presentedFrameDidChange, object: nil)
     }
 
     private static func position(_ panel: NSPanel, on screen: NSRect) {

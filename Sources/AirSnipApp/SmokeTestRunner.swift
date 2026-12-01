@@ -2925,11 +2925,18 @@ public enum SmokeTestRunner {
                     try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
                     let dummyApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("preview-config.json"),
                                                        pinPasteboard: pasteboard)
-                    func renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView,
+                    @MainActor func renderSettingsWindowSnapshot(
+                        tab: SettingsTab = .general,
+                        searchQuery: String = "",
                         appearance: NSAppearance.Name,
                         to outURL: URL
                     ) {
+                        let rootView = SettingsRootView(
+                            app: dummyApp, initialTab: tab, initialSearchQuery: searchQuery,
+                            recorder: ShortcutRecorder(install: { _ in nil }, remove: { _ in }),
+                            login: LoginItemSettings(read: { .notRegistered }, register: {}, unregister: {}),
+                            readPermissions: { (false, false) }
+                        )
                         let win = NSWindow(
                             contentRect: NSRect(x: -5000, y: -5000, width: 880, height: 640),
                             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -2972,7 +2979,7 @@ public enum SmokeTestRunner {
                     ]
                     for (tab, fileName) in tabsToDump {
                         renderSettingsWindowSnapshot(
-                            rootView: SettingsRootView(app: dummyApp, initialTab: tab),
+                            tab: tab,
                             appearance: .aqua,
                             to: dirURL.appendingPathComponent(fileName)
                         )
@@ -2980,24 +2987,23 @@ public enum SmokeTestRunner {
 
                     // Dark appearance checks + Search filter + White (#FFFFFF) swatch preview contrast check
                     renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView(app: dummyApp, initialTab: .general),
                         appearance: .darkAqua,
                         to: dirURL.appendingPathComponent("01_general_dark.png")
                     )
                     renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView(app: dummyApp, initialTab: .about),
+                        tab: .about,
                         appearance: .darkAqua,
                         to: dirURL.appendingPathComponent("07_about_dark.png")
                     )
                     renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView(app: dummyApp, initialTab: .general, initialSearchQuery: "压缩"),
+                        searchQuery: "压缩",
                         appearance: .aqua,
                         to: dirURL.appendingPathComponent("09_search.png")
                     )
 
                     dummyApp.updateConfig { $0.activeColorIndex = 0 } // #FFFFFF pure white swatch
                     renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView(app: dummyApp, initialTab: .editor),
+                        tab: .editor,
                         appearance: .aqua,
                         to: dirURL.appendingPathComponent("05_editor_white_swatch.png")
                     )
@@ -3008,28 +3014,27 @@ public enum SmokeTestRunner {
                         $0.language = .en
                     }
                     renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView(app: dummyApp, initialTab: .general),
                         appearance: .aqua,
                         to: dirURL.appendingPathComponent("01_general_en.png")
                     )
                     renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView(app: dummyApp, initialTab: .hotkeys),
+                        tab: .hotkeys,
                         appearance: .aqua,
                         to: dirURL.appendingPathComponent("04_hotkeys_en.png")
                     )
                     renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView(app: dummyApp, initialTab: .about),
+                        tab: .about,
                         appearance: .darkAqua,
                         to: dirURL.appendingPathComponent("07_about_en_dark.png")
                     )
                     renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView(app: dummyApp, initialSearchQuery: "Project Info"),
+                        searchQuery: "Project Info",
                         appearance: .aqua,
                         to: dirURL.appendingPathComponent("13_project_info_search_en.png")
                     )
                     dummyApp.updateConfig { $0.language = .zhHans }
                     renderSettingsWindowSnapshot(
-                        rootView: SettingsRootView(app: dummyApp, initialSearchQuery: "项目说明"),
+                        searchQuery: "项目说明",
                         appearance: .aqua,
                         to: dirURL.appendingPathComponent("13_project_info_search.png")
                     )
