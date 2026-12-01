@@ -6,6 +6,93 @@ import XCTest
 
 final class OCRCopyCloseTests: XCTestCase {
     @MainActor
+    func testManualSelectionAndFileShareAdmissionOrderEvenWhenBothReturnLate() async throws {
+        _ = NSApplication.shared
+        var copies: [String] = []
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in .init(rawText: "file", paragraphText: "file") },
+            writeText: { copies.append($0); return true })
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let board = NSPasteboard.withUniqueName()
+        let app = AirSnipAppController(configURL: root.appendingPathComponent("config.json"), pinPasteboard: board,
+                                       pinHistoryCloseTime: Date.init, ocrManager: manager)
+        defer { manager.dismiss(); board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
+        let clock = FeedbackTestClock()
+        let lane = app.selectionTranslation.reads
+        lane.schedule = clock.schedule
+        lane.now = { clock.now }
+        app.selectionTranslation.frontPID = { 71 }
+        var ax: CheckedContinuation<String, Error>?
+        lane.read = { _, _ in try await withCheckedThrowingContinuation { ax = $0 } }
+        var file: CheckedContinuation<CGImage, Error>?
+        var config = AirSnipConfig()
+        config.ocr.autoCopy = true
+        config.showCompletionToast = false
+        let url = root.appendingPathComponent("fixture")
+        func choose() {
+            manager.recognizeFile(url, config: config) { _ in try await withCheckedThrowingContinuation { file = $0 } }
+        }
+        app.translateSelection(pid: 71)
+        try await waitUntil { ax != nil }
+        choose()
+        try await waitUntil { file != nil }
+        ax?.resume(returning: "old"); ax = nil
+        let pixels = try image()
+        file?.resume(returning: pixels); file = nil
+        try await waitUntil { copies == ["file"] }
+        choose()
+        try await waitUntil { file != nil }
+        app.translateSelection(pid: 71)
+        try await waitUntil { ax != nil }
+        file?.resume(returning: pixels); file = nil
+        ax?.resume(returning: "manual"); ax = nil
+        try await waitUntil { manager.text == "manual" }
+        manager.recognizeFile(nil, config: config)
+        XCTAssertEqual(manager.text, "manual", "Cancelling the chooser is not a replacement")
+        XCTAssertEqual(copies, ["file"])
+        manager.endSelectionResult()
+        XCTAssertEqual(manager.text, "")
+    }
+
+    @MainActor
+    func testTranslationSourceAndPairPreserveScriptAndFullText() async throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Translation availability API needs macOS 15") }
+        let source = "這是一段繁體中文。" + String(repeating: "繁體", count: 4000) + "END"
+        let config = AirSnipConfig()
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in XCTFail(); throw CancellationError() },
+                                       writeText: { _ in XCTFail(); return false })
+        defer { manager.dismiss() }
+        XCTAssertTrue(OCRBubbleManager.sourceLanguages.contains { $0.tag == "zh-Hant" })
+        XCTAssertFalse(TranslationConfig.languageOptions.contains { $0.tag == "zh-Hant" })
+        manager.presentSelectedText(source, anchorScreenPoint: nil, config: config)
+        for language in ["auto", "zh", "zh-Hant", "zh-Hans"] {
+            manager.translationSourceLanguage = language
+            let request = try XCTUnwrap(manager.translationRequest)
+            XCTAssertEqual(request.sourceLanguage, language == "auto" ? "zh-Hant" : language)
+            var queried = false
+            await manager.translate(request, available: { from, to in
+                queried = true
+                XCTAssertEqual(from, request.sourceLanguage)
+                XCTAssertEqual(to, "zh-Hans")
+                return true
+            }, perform: { input in XCTAssertEqual(input, source); return "converted" })
+            XCTAssertEqual(queried, language != "zh-Hans")
+            XCTAssertEqual(manager.translatedText, queried ? "converted" : source)
+        }
+        manager.translationSourceLanguage = "zh-Hant"
+        let request = try XCTUnwrap(manager.translationRequest)
+        await manager.translate(request, available: { _, _ in false }, perform: { _ in XCTFail(); return "" })
+        XCTAssertNotNil(manager.translationError)
+        XCTAssertEqual(manager.text, source)
+        manager.requestTranslation()
+        let failed = try XCTUnwrap(manager.translationRequest)
+        await manager.translate(failed, available: { _, _ in true }, perform: { _ in throw CocoaError(.userCancelled) })
+        XCTAssertNotNil(manager.translationError)
+        XCTAssertTrue(manager.translatedText.isEmpty)
+        XCTAssertEqual(manager.text, source)
+    }
+
+    @MainActor
     func testAutomaticCopyDoesNotShowARecognitionWindowWhenBothSettingsAreOn() async throws {
         _ = NSApplication.shared
         let pasteboard = NSPasteboard.withUniqueName()
@@ -26,6 +113,8 @@ final class OCRCopyCloseTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), "First line\nSecond line")
         XCTAssertNil(newPanel(since: existing))
         XCTAssertNil(manager.sourceImage, "Closed OCR must release the screenshot")
+        XCTAssertEqual(manager.text, "", "An ended background OCR must also release its text")
+        XCTAssertTrue(manager.barcodes.isEmpty)
     }
 
     @MainActor

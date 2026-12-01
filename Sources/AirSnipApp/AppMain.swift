@@ -11,7 +11,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     public let hotkeyManager = GlobalHotkeyManager()
     public let pinManager: PinManager
-    public let ocrBubbleManager = OCRBubbleManager()
+    public let ocrBubbleManager: OCRBubbleManager
     public var settingsController: SettingsWindowController?
 
     private var statusItem: NSStatusItem?
@@ -40,7 +40,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     var reportCaptureFailure: () -> Void = {
         ToastHUD.show(L10n.tr("无法获取屏幕画面，请重试", "Could not capture the screen. Try again."), kind: .warning)
     }
-    private let selectionTranslation = SelectionTranslationController()
+    let selectionTranslation = SelectionTranslationController()
     private var selectionSourceApplication: NSRunningApplication?
     var saves: SaveOperations { pinManager.saves }
     let preferences = PreferenceWrites()
@@ -53,7 +53,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         self.init(configURL: configURL, pinPasteboard: pinPasteboard, pinHistoryCloseTime: Date.init)
     }
 
-    init(configURL: URL, pinPasteboard: NSPasteboard, pinHistoryCloseTime: @escaping () -> Date, beforeHistoryLoad: @escaping () -> Void = {}) {
+    init(configURL: URL, pinPasteboard: NSPasteboard, pinHistoryCloseTime: @escaping () -> Date, ocrManager: OCRBubbleManager? = nil, beforeHistoryLoad: @escaping () -> Void = {}) {
+        self.ocrBubbleManager = ocrManager ?? OCRBubbleManager()
         self.configURL = configURL
         lastPinnedClipboardCopyURL = configURL.deletingPathExtension().appendingPathExtension("pinned-clipboard-copy.json")
         if let data = try? Data(contentsOf: lastPinnedClipboardCopyURL) {
@@ -266,6 +267,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
         if config.translation.showSelectionButton != oldSelectionButton, #available(macOS 15.0, *) {
             if config.translation.showSelectionButton { SelectedTextService.requestAccess() }
+            else { ocrBubbleManager.endSelectionResult() }
             selectionTranslation.setEnabled(config.translation.showSelectionButton)
         }
     }
@@ -553,6 +555,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
         activeLongshotSession?.stopAndCleanup()
         activeLongshotSession = nil
+        selectionTranslation.clearButton()
+        selectionTranslation.reads.cancel()
         ocrBubbleManager.dismiss()
     }
 
@@ -581,26 +585,28 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     public func triggerSelectionTranslation(from application: NSRunningApplication? = nil) {
         guard !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil, translationAvailable() else { return }
-        do {
-            guard let app = application ?? NSWorkspace.shared.frontmostApplication else {
-                throw SelectedTextService.SelectionError.noSelection
+        translateSelection(pid: application?.processIdentifier ?? selectionTranslation.frontPID())
+    }
+
+    func translateSelection(pid: pid_t?) {
+        let request = ocrBubbleManager.beginResult(selection: true)
+        selectionTranslation.clearButton()
+        let anchor = NSEvent.mouseLocation
+        guard let pid else { showSelectionError(SelectedTextService.SelectionError.noSelection); return }
+        selectionTranslation.reads.submit(pid, passive: false) { [weak self] result in
+            guard let self, self.ocrBubbleManager.resultID == request,
+                  self.selectionTranslation.frontPID() == pid, !self.pinManager.isQuitting else { return }
+            switch result {
+            case .success(let text):
+                self.ocrBubbleManager.presentSelectedText(text, anchorScreenPoint: anchor, config: self.config, request: request)
+            case .failure(let error): self.showSelectionError(error)
             }
-            let text = try SelectedTextService.readSelection(processID: app.processIdentifier)
-            ocrBubbleManager.presentSelectedText(text, anchorScreenPoint: NSEvent.mouseLocation, config: config)
-        } catch SelectedTextService.SelectionError.permissionRequired {
-            SelectedTextService.requestAccess()
-            ToastHUD.show(
-                L10n.tr("需要辅助功能权限", "Accessibility access required", in: config.language),
-                kind: .warning,
-                detail: L10n.tr("在系统设置中为 iSnip 开启辅助功能", "Enable Accessibility for iSnip in System Settings", in: config.language)
-            )
-        } catch {
-            ToastHUD.show(
-                L10n.tr("未读取到选中文字", "No selected text found", in: config.language),
-                kind: .warning,
-                detail: L10n.tr("可以改用截图翻译", "Try Capture & Translate", in: config.language)
-            )
         }
+    }
+
+    private func showSelectionError(_ error: Error) {
+        if case SelectedTextService.SelectionError.permissionRequired = error { SelectedTextService.requestAccess() }
+        ToastHUD.show(error.localizedDescription, kind: .warning)
     }
 
     public func triggerOCRTranslation(fromMenu: Bool = false) {
@@ -626,6 +632,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             existing.cancelSession()
         }
 
+        let result: UUID?
+        if case .directOCRCapture = mode { result = ocrBubbleManager.beginResult() } else { result = nil }
         let attempt = UUID()
         snapshotAttempt = attempt
         let screens = firstCapture.displays()
@@ -651,7 +659,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 else { (snapshots, missing) = try await self.firstCapture.capture(screens, pointer: pointer) }
                 guard isCurrent() else { return }
                 if !snapshots.isEmpty {
-                    let coordinator = self.makeSessionCoordinator(mode: mode, translateOCR: translateOCR)
+                    let coordinator = self.makeSessionCoordinator(mode: mode, translateOCR: translateOCR, ocrRequest: result)
                     self.activeCaptureSession = coordinator
                     self.snapshotAttempt = nil
                     self.snapshotTask = nil
@@ -676,7 +684,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     public func triggerOCRFromClipboard() {
+        let request = ocrBubbleManager.beginResult()
         guard let clip = OutputService.readImageFromClipboard() else {
+            guard request == ocrBubbleManager.resultID else { return }
             ToastHUD.show(
                 L10n.tr("剪贴板无图片", "No image in clipboard", in: config.language),
                 kind: .warning,
@@ -687,19 +697,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         ocrBubbleManager.recognizeAndPresent(
             rawSelectionImage: clip.cgImage,
             anchorScreenPoint: nil,
-            config: config
+            config: config, request: request
         )
     }
 
     public func triggerOCRFromFile() {
-        guard let cg = OutputService.readImageFromFileDialog() else {
-            return
-        }
-        ocrBubbleManager.recognizeAndPresent(
-            rawSelectionImage: cg,
-            anchorScreenPoint: nil,
-            config: config
-        )
+        ocrBubbleManager.recognizeFile(OutputService.selectOCRFile(), config: config)
     }
 
     public func triggerPinOrRestore(from pasteboard: NSPasteboard? = nil, completion: @escaping () -> Void = {}) {
@@ -792,6 +795,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     func makeSessionCoordinator(
         mode: CaptureSessionCoordinator.SessionMode,
         translateOCR: Bool = false,
+        ocrRequest: UUID? = nil,
         chooseSaveDestination: OutputService.ChooseSaveDestination? = nil
     ) -> CaptureSessionCoordinator {
         let coordinator = CaptureSessionCoordinator(config: config, mode: mode)
@@ -834,7 +838,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 rawSelectionImage: rawImg,
                 anchorScreenPoint: anchor,
                 config: self.config,
-                translateOnCompletion: translateOCR, sourceDisplayID: coordinator?.outputDisplayID
+                translateOnCompletion: translateOCR, sourceDisplayID: coordinator?.outputDisplayID, request: ocrRequest
             )
         }
         coordinator.onStartLongshot = { [weak self] screen, vpRect, initBuf, targetWindow, forceAutoScroll in

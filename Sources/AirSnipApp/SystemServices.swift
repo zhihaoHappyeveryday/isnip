@@ -685,7 +685,7 @@ public enum OutputService {
         return (cgImage, pointSize, isClipped)
     }
 
-    public static func readImageFromFileDialog() -> CGImage? {
+    static func selectOCRFile() -> URL? {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.title = L10n.tr("选择图片", "Choose Image")
@@ -694,22 +694,7 @@ public enum OutputService {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.image]
 
-        guard panel.runModal() == .OK, let url = panel.url else {
-            return nil
-        }
-        if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-           let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
-           cg.width > 0 && cg.height > 0 {
-            return cg
-        }
-        if let nsImg = NSImage(contentsOf: url) {
-            var rect = NSRect(origin: .zero, size: nsImg.size)
-            if let cg = nsImg.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
-                return cg
-            }
-        }
-        ToastHUD.show(L10n.tr("无法读取图片", "Unable to read image"), kind: .warning)
-        return nil
+        return panel.runModal() == .OK ? panel.url : nil
     }
 
     nonisolated static func customSaveDirectory(for config: AirSnipConfig) -> URL? {

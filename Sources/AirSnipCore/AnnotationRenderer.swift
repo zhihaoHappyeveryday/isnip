@@ -411,9 +411,11 @@ public enum AnnotationRenderer {
         case .arrow(let from, let c1, let c2, let to):
             drawCubicArrow(in: ctx, from: from, c1: c1, c2: c2, to: to, color: color.cgColor, lineWidth: Double(lineW))
 
-        case .freehand(let pts):
+        case .freehand(let stroke):
+            let pts = stroke.points
             guard !pts.isEmpty else { break }
             ctx.saveGState()
+            ctx.translateBy(x: stroke.offset.x, y: stroke.offset.y)
             ctx.setStrokeColor(color.cgColor)
             ctx.setLineWidth(lineW)
             ctx.setLineCap(.round)
@@ -422,17 +424,8 @@ public enum AnnotationRenderer {
                 let p = pts[0]
                 ctx.setFillColor(color.cgColor)
                 ctx.fillEllipse(in: CGRect(x: p.x - Double(lineW) * 0.5, y: p.y - Double(lineW) * 0.5, width: Double(lineW), height: Double(lineW)))
-            } else if pts.count == 2 {
-                ctx.move(to: pts[0].cgPoint)
-                ctx.addLine(to: pts[1].cgPoint)
-                ctx.strokePath()
             } else {
-                // Midpoint quadratic Bezier smoothing (matches AirSnip EDT-15)
-                ctx.move(to: pts[0].cgPoint)
-                for i in 1..<(pts.count - 1) {
-                    let mid = ASPoint.lerp(pts[i], pts[i + 1], t: 0.5)
-                    ctx.addQuadCurve(to: mid.cgPoint, control: pts[i].cgPoint)
-                }
+                ctx.addPath(stroke.path)
                 ctx.addLine(to: pts[pts.count - 1].cgPoint)
                 ctx.strokePath()
             }
@@ -483,9 +476,15 @@ public enum AnnotationRenderer {
 
         case .text(let pos, let text, let fontSize, let fontFamily, let bold, let italic, _, _, let wrap):
             guard !text.isEmpty else { break }
-            let font = resolveNSFont(family: fontFamily, size: CGFloat(fontSize), bold: bold, italic: italic)
-            let layout = AnnotationTextLayout(wrappingWidth: wrap)
-            layout.setText(text, font: font, color: color.nsColor)
+            func makeLayout() -> AnnotationTextLayout {
+                let font = resolveNSFont(family: fontFamily, size: CGFloat(fontSize), bold: bold, italic: italic)
+                let layout = AnnotationTextLayout(wrappingWidth: wrap)
+                layout.setText(text, font: font, color: color.nsColor)
+                return layout
+            }
+            let key = BlurPreview.TextKey(text: text, family: fontFamily, size: fontSize, bold: bold, italic: italic,
+                                          width: wrap, color: color)
+            let layout = preview?.layout(id: object.id, key: key, make: makeLayout) ?? makeLayout()
             layout.draw(in: ctx, at: pos)
         }
         return true

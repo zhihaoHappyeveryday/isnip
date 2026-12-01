@@ -40,10 +40,15 @@ public struct OCRRecognitionResult: Equatable, Sendable {
 
 public enum OCRLinesJoiner {
     public static func joinSegments(_ input: [OCRTextSegment]) -> String {
-        let sorted = input.sorted { $0.centerY < $1.centerY }
+        joinSegments(input, checkpoint: {})
+    }
+
+    static func joinSegments(_ input: [OCRTextSegment], checkpoint: () throws -> Void) rethrows -> String {
+        let sorted = try input.sorted { try checkpoint(); return $0.centerY < $1.centerY }
         var rows: [[OCRTextSegment]] = []
 
         for seg in sorted {
+            try checkpoint()
             if let lastRow = rows.last, let head = lastRow.first,
                abs(seg.centerY - head.centerY) <= max(head.height, seg.height) * 0.5 {
                 rows[rows.count - 1].append(seg)
@@ -56,7 +61,7 @@ public enum OCRLinesJoiner {
         var prevBottom: Double?
 
         for var row in rows {
-            row.sort { $0.left < $1.left }
+            try row.sort { try checkpoint(); return $0.left < $1.left }
             let words = row
                 .flatMap { $0.words }
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -83,16 +88,21 @@ public enum OCRLinesJoiner {
                 output.append(w)
             }
         }
-        return stripCJKSpaces(output)
+        return try stripCJKSpaces(output, checkpoint: checkpoint)
     }
 
     /// Merges single-line soft wraps within paragraphs while keeping blank-line paragraph breaks and bullet lists intact.
     public static func mergeWrappedParagraphs(_ raw: String) -> String {
+        mergeWrappedParagraphs(raw, checkpoint: {})
+    }
+
+    static func mergeWrappedParagraphs(_ raw: String, checkpoint: () throws -> Void) rethrows -> String {
         let lines = raw.components(separatedBy: "\n")
         var paragraphs: [String] = []
         var current = ""
 
         for rawLine in lines {
+            try checkpoint()
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
                 if !current.isEmpty {
@@ -125,7 +135,7 @@ public enum OCRLinesJoiner {
         if !current.isEmpty {
             paragraphs.append(current)
         }
-        return stripCJKSpaces(paragraphs.joined(separator: "\n\n"))
+        return try stripCJKSpaces(paragraphs.joined(separator: "\n\n"), checkpoint: checkpoint)
     }
 
     private static func isListItemStart(_ s: String) -> Bool {
@@ -145,24 +155,33 @@ public enum OCRLinesJoiner {
     }
 
     public static func stripCJKSpaces(_ src: String) -> String {
-        let scalars = Array(src)
+        stripCJKSpaces(src, checkpoint: {})
+    }
+
+    private static func stripCJKSpaces(_ src: String, checkpoint: () throws -> Void) rethrows -> String {
         var out = ""
-        out.reserveCapacity(src.count)
-        for i in 0..<scalars.count {
-            let c = scalars[i]
-            if c == " " {
-                if i > 0 && i + 1 < scalars.count && isCJK(scalars[i - 1]) && isCJK(scalars[i + 1]) {
-                    continue
-                }
-            }
-            out.append(c)
+        var index = src.startIndex
+        var previous: Character?
+        while index < src.endIndex {
+            try checkpoint()
+            let c = src[index]
+            let next = src.index(after: index)
+            if !(c == " " && previous.map(usesUnspacedScript) == true && next < src.endIndex && usesUnspacedScript(src[next])) { out.append(c) }
+            previous = c
+            index = next
         }
         return out
     }
 
     public static func needSpace(between prev: String, and next: String) -> Bool {
         guard let a = prev.last, let b = next.first else { return false }
-        return !(isCJK(a) || isCJK(b))
+        return !(usesUnspacedScript(a) || usesUnspacedScript(b))
+    }
+
+    // Hangul belongs to CJK but, unlike Han and kana, uses explicit lexical spaces.
+    fileprivate static func usesUnspacedScript(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first?.value else { return false }
+        return isCJK(ch) && !(0xAC00...0xD7AF).contains(scalar)
     }
 
     public static func isCJK(_ ch: Character) -> Bool {
@@ -172,7 +191,7 @@ public enum OCRLinesJoiner {
              0x3040...0x30FF, // Hiragana & Katakana
              0x3400...0x4DBF, // CJK Extension A
              0x4E00...0x9FFF, // CJK Unified Ideographs
-             0xAC00...0xD7AF, // Hangul Syllables
+             0xAC00...0xD7AF, // Hangul syllables
              0xF900...0xFAFF, // CJK Compatibility Ideographs
              0xFF00...0xFFEF: // Fullwidth forms
             return true
@@ -254,47 +273,160 @@ public enum LocalVisionOCR {
         let bounds: CGRect
         let confidence: Float
         let tileIndex: Int
+        var fragments: [(range: Range<String.Index>, box: CGRect)] = []
+
+        var segment: OCRTextSegment {
+            OCRTextSegment(left: bounds.minX, top: bounds.minY, bottom: bounds.maxY, words: [text])
+        }
     }
 
-    /// Horizontal seams can cut a line in half. Match words (or individual CJK characters) by their
-    /// actual boxes instead of treating overlapping partial lines as duplicates and losing their tails.
-    private static func textRanges(in text: String) -> [Range<String.Index>] {
-        var ranges: [Range<String.Index>] = []
-        var wordStart: String.Index?
-        for index in text.indices {
-            let character = text[index]
-            if character.isWhitespace || OCRLinesJoiner.isCJK(character) {
-                if let start = wordStart { ranges.append(start..<index) }
-                wordStart = nil
-                if !character.isWhitespace { ranges.append(index..<text.index(after: index)) }
-            } else if wordStart == nil {
-                wordStart = index
-            }
-        }
-        if let start = wordStart { ranges.append(start..<text.endIndex) }
-        return ranges
+    static func imageBox(_ box: CGRect, in tile: CGRect) -> CGRect {
+        CGRect(x: tile.minX + box.minX * tile.width, y: tile.minY + (1 - box.maxY) * tile.height,
+               width: box.width * tile.width, height: box.height * tile.height)
     }
 
-    /// Bounding boxes can shift slightly between tiles. Hard ownership cutoffs can drop a line from BOTH
-    /// tiles at a seam. Merge spatial duplicates instead, keeping repeated text at different positions.
-    static func mergeTileLines(_ lines: [RecognizedLine]) -> [OCRTextSegment] {
-        var unique: [RecognizedLine] = []
-        for line in lines.sorted(by: {
-            if $0.confidence != $1.confidence { return $0.confidence > $1.confidence }
-            return $0.text.count > $1.text.count
-        }) {
-            let isDuplicate = unique.contains { other in
-                guard other.tileIndex != line.tileIndex else { return false }
-                let overlap = line.bounds.intersection(other.bounds)
-                guard !overlap.isNull else { return false }
-                let smallerArea = min(line.bounds.width * line.bounds.height, other.bounds.width * other.bounds.height)
-                return overlap.width * overlap.height > smallerArea * 0.5
+    static func barcode(_ raw: String?, normalizedBox: CGRect, in tile: CGRect) -> (payload: String, bounds: CGRect)? {
+        guard let payload = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !payload.isEmpty else { return nil }
+        return (payload, imageBox(normalizedBox, in: tile))
+    }
+
+    static func line(_ text: String, bounds: CGRect, confidence: Float, tile: Int,
+                     box: (Range<String.Index>) throws -> CGRect?) rethrows -> RecognizedLine {
+        let whole = RecognizedLine(text: text, bounds: bounds, confidence: confidence, tileIndex: tile)
+        var result = whole
+        var claimed = Set<CGRect>()
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            let start = cursor
+            cursor = text.index(after: cursor)
+            if text[start].isWhitespace { continue }
+            if !OCRLinesJoiner.usesUnspacedScript(text[start]) {
+                while cursor < text.endIndex, !text[cursor].isWhitespace, !OCRLinesJoiner.usesUnspacedScript(text[cursor]) {
+                    cursor = text.index(after: cursor)
+                }
             }
-            if !isDuplicate { unique.append(line) }
+            let range = start..<cursor
+            // Accurate Vision localizes words, not individual glyphs. If even one word is
+            // missing or two lexical units claim the same box, keep the complete candidate.
+            guard let rect = try box(range), rect.width.isFinite, rect.height.isFinite,
+                  rect.minX.isFinite, rect.minY.isFinite, !rect.isEmpty,
+                  claimed.insert(rect).inserted else { return whole }
+            result.fragments.append((range, rect))
         }
-        return unique.map { line in
-            OCRTextSegment(left: Double(line.bounds.minX), top: Double(line.bounds.minY),
-                           bottom: Double(line.bounds.maxY), words: [line.text])
+        return result
+    }
+
+    private static func aligned(_ a: RecognizedLine, _ b: RecognizedLine, checkpoint: () throws -> Void) rethrows -> RecognizedLine? {
+        let (left, right) = a.bounds.minX <= b.bounds.minX ? (a,b) : (b,a)
+        let overlap = left.bounds.intersection(right.bounds)
+        guard overlap.height >= min(left.bounds.height, right.bounds.height) * 0.5, overlap.width > 0 else { return nil }
+        let samePlace = overlap.width >= max(left.bounds.width, right.bounds.width) * 0.75
+        let best = a.confidence == b.confidence ? (a.text.count >= b.text.count ? a : b) : (a.confidence > b.confidence ? a : b)
+        if left.text == right.text, samePlace { return best }
+
+        func union(_ text: String) -> RecognizedLine {
+            RecognizedLine(text: text, bounds: left.bounds.union(right.bounds), confidence: max(a.confidence,b.confidence), tileIndex: left.tileIndex)
+        }
+        // When the entire shorter reading is contained, its location must agree as well.
+        for (outer, inner) in [(left,right),(right,left)] where outer.text.count > inner.text.count {
+            if outer.text.contains(inner.text), outer.bounds.insetBy(dx: -3, dy: -3).contains(inner.bounds) { return outer }
+        }
+        if !samePlace || left.bounds.maxX < right.bounds.maxX - 3 {
+            // Prefer word-box anchors. This also handles truncated words at opposite tile edges.
+            for x in left.fragments.reversed() {
+                try checkpoint()
+                for y in right.fragments {
+                    try checkpoint()
+                    guard x.box.intersects(y.box) else { continue }
+                    if left.text[x.range] == right.text[y.range],
+                       abs(x.box.midX - y.box.midX) <= max(3, min(x.box.width,y.box.width) * 0.3) {
+                        return union(String(left.text[..<x.range.lowerBound]) + String(right.text[y.range.lowerBound...]))
+                    }
+                }
+            }
+            // Missing boxes: accept a suffix/prefix only if its projected widths agree
+            // with the measured intersection; otherwise neither original is disposable.
+            for length in stride(from: min(left.text.count,right.text.count), through: 1, by: -1) {
+                try checkpoint()
+                let suffix = left.text.suffix(length)
+                guard right.text.hasPrefix(suffix), suffix.first?.isWhitespace == false else { continue }
+                let predicted = min(left.bounds.width * CGFloat(length) / CGFloat(left.text.count),
+                                    right.bounds.width * CGFloat(length) / CGFloat(right.text.count))
+                if abs(predicted - overlap.width) <= max(4, predicted * 0.5) {
+                    return union(left.text + right.text.dropFirst(length))
+                }
+            }
+        }
+        // A single OCR insertion/deletion within an otherwise identical word (Hello/Helo).
+        if samePlace, min(a.text.count, b.text.count) >= 3 {
+            let prefix = zip(a.text,b.text).prefix(while: ==).count
+            let suffix = zip(a.text.dropFirst(prefix).reversed(), b.text.dropFirst(prefix).reversed()).prefix(while: ==).count
+            if prefix > 0, suffix > 0, max(a.text.count,b.text.count) - prefix - suffix <= 1 { return best }
+        }
+        return nil
+    }
+
+    static func mergeTileLines(_ lines: [RecognizedLine], tiles: [CGRect],
+                               compared: () -> Void = {}, checkpoint: () throws -> Void = Task.checkCancellation) throws -> [OCRTextSegment] {
+        var groups = lines.map(Optional.some)
+        var parent = Array(lines.indices)
+        func root(_ i: Int) -> Int {
+            var r = i
+            while r != parent[r] { parent[r] = parent[parent[r]]; r = parent[r] }
+            return r
+        }
+        // Each tile only visits buckets occupied by earlier neighbouring tiles. The
+        // per-seam y buckets exclude interior text before enumerating candidate pairs.
+        var byTile = [[Int]](repeating: [], count: tiles.count)
+        for i in lines.indices { try checkpoint(); byTile[lines[i].tileIndex].append(i) }
+        var grid: [GridCell: [Int]] = [:]
+        for (t, tile) in tiles.enumerated() {
+            try checkpoint()
+            let cells = GridCell.covering(tile, size: 2048)
+            let neighbours = Set(cells.flatMap { grid[$0] ?? [] })
+            for earlier in neighbours.sorted() {
+                let intersection = tiles[earlier].intersection(tile)
+                guard !intersection.isEmpty else { continue }
+                let seam = intersection.insetBy(dx: -3, dy: -3)
+                var bands: [Int: [Int]] = [:]
+                for i in byTile[earlier] {
+                    try checkpoint()
+                    let box = lines[i].bounds
+                    guard box.intersects(seam) else { continue }
+                    for y in Int(floor(box.minY / 32))...Int(floor(box.maxY / 32)) { bands[y, default: []].append(i) }
+                }
+                for j in byTile[t] {
+                    try checkpoint()
+                    let box = lines[j].bounds
+                    guard box.intersects(seam) else { continue }
+                    var seen = Set<Int>()
+                    for y in Int(floor(box.minY / 32))...Int(floor(box.maxY / 32)) {
+                        for i in bands[y] ?? [] {
+                            try checkpoint()
+                            guard seen.insert(i).inserted, lines[i].bounds.intersects(box) else { continue }
+                            let x = root(i), z = root(j)
+                            guard x != z, let a = groups[x], let b = groups[z] else { continue }
+                            compared()
+                            if let joined = try aligned(a,b, checkpoint: checkpoint) {
+                                parent[z] = x
+                                groups[x] = joined
+                                groups[z] = nil
+                            }
+                        }
+                    }
+                }
+            }
+            for cell in cells { grid[cell,default: []].append(t) }
+        }
+        return try groups.compactMap { try checkpoint(); return $0?.segment }
+    }
+
+    private struct GridCell: Hashable {
+        let x, y: Int
+        static func covering(_ box: CGRect, size: CGFloat) -> [Self] {
+            (Int(floor(box.minY/size))...Int(floor(box.maxY/size))).flatMap { y in
+                (Int(floor(box.minX/size))...Int(floor(box.maxX/size))).map { Self(x: $0, y: y) }
+            }
         }
     }
 
@@ -499,32 +631,15 @@ public enum LocalVisionOCR {
                     guard let candidate = observation.topCandidates(1).first else { continue }
                     let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { continue }
-                    func append(_ text: String, box: CGRect) {
-                        // Convert Vision's bottom-left normalized boxes back to source-image pixels.
-                        lines.append(RecognizedLine(
-                            text: text,
-                            bounds: CGRect(
-                                x: tile.minX + box.minX * CGFloat(image.width),
-                                y: tile.minY + (1 - box.maxY) * CGFloat(image.height),
-                                width: box.width * CGFloat(image.width),
-                                height: box.height * CGFloat(image.height)
-                            ),
-                            confidence: candidate.confidence,
-                            tileIndex: tileIndex
-                        ))
-                    }
+                    try Task.checkCancellation()
+                    let bounds = imageBox(observation.boundingBox, in: tile)
                     if hasHorizontalSeams {
-                        let fragments = textRanges(in: candidate.string).compactMap { range -> (String, CGRect)? in
-                            guard let box = try? candidate.boundingBox(for: range) else { return nil }
-                            return (String(candidate.string[range]), box.boundingBox)
-                        }
-                        if !fragments.isEmpty {
-                            for (fragment, box) in fragments { append(fragment, box: box) }
-                        } else {
-                            append(text, box: observation.boundingBox)
-                        }
+                        lines.append(try line(candidate.string, bounds: bounds, confidence: candidate.confidence, tile: tileIndex) { range in
+                            try Task.checkCancellation()
+                            return (try? candidate.boundingBox(for: range)).map { imageBox($0.boundingBox, in: tile) }
+                        })
                     } else {
-                        append(text, box: observation.boundingBox)
+                        lines.append(RecognizedLine(text: text, bounds: bounds, confidence: candidate.confidence, tileIndex: tileIndex))
                     }
                 }
 
@@ -549,9 +664,10 @@ public enum LocalVisionOCR {
                         barcodes = cpuBarcodeRequest.results ?? []
                     }
                     for item in barcodes {
-                        if let payload = item.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !payload.isEmpty, !detectedPayloads.contains(payload) {
-                            detectedPayloads.append(payload)
+                        try Task.checkCancellation()
+                        if let hit = barcode(item.payloadStringValue, normalizedBox: item.boundingBox, in: tile),
+                           !detectedPayloads.contains(hit.payload) {
+                            detectedPayloads.append(hit.payload)
                         }
                     }
                 }
@@ -559,8 +675,9 @@ public enum LocalVisionOCR {
         }
 
         try Task.checkCancellation()
-        let rawText = OCRLinesJoiner.joinSegments(mergeTileLines(lines))
-        let paragraphText = OCRLinesJoiner.mergeWrappedParagraphs(rawText)
+        let segments = try tiles.count == 1 ? lines.map { try Task.checkCancellation(); return $0.segment } : mergeTileLines(lines, tiles: tiles)
+        let rawText = try OCRLinesJoiner.joinSegments(segments, checkpoint: Task.checkCancellation)
+        let paragraphText = try OCRLinesJoiner.mergeWrappedParagraphs(rawText, checkpoint: Task.checkCancellation)
         return OCRRecognitionResult(
             rawText: rawText,
             paragraphText: paragraphText,

@@ -376,6 +376,25 @@ final class AirSnipCoreTests: XCTestCase {
         }
     }
 
+    func testReconnectMatchesActualRowsInTheMiddleNotJustTheirSignatures() throws {
+        let fixture = SmallSelectionLongshotFixture()
+        let (initial, context) = try fixture.frame(at: 0)
+        let canvas = LongshotCanvas(width: initial.width, frameHeight: initial.height)
+        canvas.seed(initial, context: context)
+        for position in [12,24,36,48] {
+            let (frame, ctx) = try fixture.frame(at: position)
+            XCTAssertEqual(canvas.push(frame, context: ctx), .appended(offset: 12, rows: 12))
+        }
+        let (middle, ctx) = try fixture.frame(at: 19)
+        let frozen = canvas.matchSnapshot()
+        XCTAssertEqual(frozen.reconnect(middle, context: ctx), .revisited(offset: -29))
+        var impostor = middle
+        // Alpha is not part of the perceptual signature, but is part of each exact pixel.
+        for i in stride(from: 3, to: impostor.rgba.count, by: 4) { impostor.rgba[i] = 254 }
+        XCTAssertEqual(canvas.reconnect(impostor, context: ctx), .failed)
+        XCTAssertEqual(canvas.viewportOffset, 48)
+    }
+
     func testLongshotUsesSurroundingContentToStitchSmallSelection() throws {
         let fixture = SmallSelectionLongshotFixture()
         let frame = fixture.frame(at:)

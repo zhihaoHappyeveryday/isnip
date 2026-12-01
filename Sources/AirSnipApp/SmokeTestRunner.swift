@@ -161,7 +161,7 @@ public enum SmokeTestRunner {
         let previousWindows = Set(app.windows.map(\.windowNumber))
         let manager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
             OutputService.copyStringToClipboard($0, to: pasteboard)
-        })
+        }, usesSystemTranslation: true)
         defer { manager.dismiss() }
         var config = AirSnipConfig()
         config.translation.targetLanguage = "en"

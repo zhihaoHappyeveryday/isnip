@@ -11,11 +11,13 @@ struct TextTranslationRequest: Equatable {
     let sourceLanguage: String
     let targetLanguage: String
 
+    var isIdentity: Bool { sourceLanguage == targetLanguage && sourceLanguage != "auto" && sourceLanguage != "zh" }
+
     init(text: String, sourceLanguage: String, targetLanguage: String) {
         self.text = text
         self.targetLanguage = targetLanguage
         if sourceLanguage == "auto" {
-            let prose = text.replacingOccurrences(
+            let prose = String(text.unicodeScalars.prefix(2048)).replacingOccurrences(
                 of: #"https?://[^\s<>()\[\]，。；！？、]+|(?:[A-Za-z0-9_.~:+-]*[/\\])+[A-Za-z0-9_.~:@%+?=&#!-]*"#,
                 with: " ", options: .regularExpression
             ).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -38,6 +40,8 @@ private final class KeyableBubblePanel: NSPanel {
     }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func close() { onEscape?(); super.close() }
 
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
@@ -110,6 +114,8 @@ public final class OCRBubbleManager: ObservableObject {
     private var suppressCallback: Bool = false
     private var translateAfterRecognition = false
     private let recognizeImage: @MainActor (CGImage, String, Bool) async throws -> OCRRecognitionResult
+    let usesSystemTranslation: Bool
+    static let sourceLanguages = TranslationConfig.languageOptions + [(tag: "zh-Hant", label: "繁體中文")]
     private let writeText: (String) -> Bool
 
     private var recognitionDisplayID: CGDirectDisplayID?
@@ -131,13 +137,14 @@ public final class OCRBubbleManager: ObservableObject {
     public convenience init() {
         self.init(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
             OutputService.copyStringToClipboard($0)
-        })
+        }, usesSystemTranslation: true)
     }
 
     init(
         recognizeImage: @escaping @MainActor (CGImage, String, Bool) async throws -> OCRRecognitionResult,
-        writeText: @escaping (String) -> Bool
+        writeText: @escaping (String) -> Bool, usesSystemTranslation: Bool = false
     ) {
+        self.usesSystemTranslation = usesSystemTranslation
         self.recognizeImage = recognizeImage
         self.writeText = writeText
     }
@@ -152,8 +159,11 @@ public final class OCRBubbleManager: ObservableObject {
         anchorScreenPoint: NSPoint?,
         config: AirSnipConfig,
         translateOnCompletion: Bool = false,
-        sourceDisplayID: CGDirectDisplayID? = nil
+        sourceDisplayID: CGDirectDisplayID? = nil,
+        request: UUID? = nil
     ) {
+        if let request { guard resultID == request else { return } }
+        else { beginResult() }
         recognitionDisplayID = sourceDisplayID ?? anchorScreenPoint.flatMap { point in
             NSScreen.screens.first { $0.frame.contains(point) }?.captureID
         }
@@ -188,7 +198,9 @@ public final class OCRBubbleManager: ObservableObject {
         }
     }
 
-    public func presentSelectedText(_ selectedText: String, anchorScreenPoint: NSPoint?, config: AirSnipConfig) {
+    public func presentSelectedText(_ selectedText: String, anchorScreenPoint: NSPoint?, config: AirSnipConfig, request: UUID? = nil) {
+        if let request { guard request == resultID else { return } }
+        else { beginResult(selection: true) }
         recognitionDisplayID = nil
         cancelRecognition()
         suppressCallback = true
@@ -229,11 +241,12 @@ public final class OCRBubbleManager: ObservableObject {
         let lang = selectedLanguage
         let wantBarcodes = detectBarcodesEnabled
         let recognizeImage = recognizeImage
+        let request = resultID
 
         if showFallbackPanel != nil {
             recognitionProgressTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.resultID == request else { return }
                 self.recognitionProgressToast = ToastHUD.show(
                     L10n.tr("正在识别", "Recognizing Text", in: self.appLanguage),
                     kind: .information, duration: .infinity
@@ -245,7 +258,7 @@ public final class OCRBubbleManager: ObservableObject {
             defer { Self.timing.endInterval("OCR request to result", interval) }
             do {
                 let result = try await recognizeImage(image, lang, wantBarcodes)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.resultID == request else { return }
                 self.stopRecognitionProgress()
                 self.isRecognizing = false
                 self.barcodes = result.barcodes
@@ -273,7 +286,7 @@ public final class OCRBubbleManager: ObservableObject {
                 showFallbackPanel?()
                 if self.translateAfterRecognition { self.requestTranslation() }
             } catch {
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.resultID == request else { return }
                 self.stopRecognitionProgress()
                 self.isRecognizing = false
                 self.errorMessage = L10n.tr("识别失败：\(error.localizedDescription)", "OCR failed: \(error.localizedDescription)", in: self.appLanguage)
@@ -387,26 +400,47 @@ public final class OCRBubbleManager: ObservableObject {
         let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty, !isRecognizing else { return }
         isTranslating = true
-        translationRequest = TextTranslationRequest(
+        let request = TextTranslationRequest(
             text: input,
             sourceLanguage: translationSourceLanguage,
             targetLanguage: translationTargetLanguage
         )
+        translationRequest = request
+        if request.isIdentity {
+            translatedText = request.text
+            isTranslating = false
+        }
     }
 
     @available(macOS 15.0, *)
     func translate(_ request: TextTranslationRequest, using session: TranslationSession) async {
+        await translate(request, available: { from, to in
+            let availability = LanguageAvailability()
+            return await availability.status(from: Locale.Language(identifier: from),
+                                             to: Locale.Language(identifier: to)) != .unsupported
+        }, perform: { try await session.translate($0).targetText })
+    }
+
+    @available(macOS 15.0, *)
+    func translate(_ request: TextTranslationRequest,
+                   available: (String, String) async -> Bool,
+                   perform: (String) async throws -> String) async {
         guard !Task.isCancelled, translationRequest?.id == request.id else { return }
         do {
-            if request.sourceLanguage != "auto",
-               Locale.Language(identifier: request.sourceLanguage).languageCode == Locale.Language(identifier: request.targetLanguage).languageCode {
+            let source = request.sourceLanguage
+            let target = request.targetLanguage
+            if request.isIdentity {
                 translatedText = request.text
                 isTranslating = false
                 return
             }
-            let response = try await session.translate(request.text)
+            if source != "auto", !(await available(source, target)) {
+                throw TranslationError.unsupportedLanguagePairing
+            }
             guard !Task.isCancelled, translationRequest?.id == request.id else { return }
-            translatedText = response.targetText
+            let response = try await perform(request.text)
+            guard !Task.isCancelled, translationRequest?.id == request.id else { return }
+            translatedText = response
             isTranslating = false
         } catch {
             guard !Task.isCancelled, translationRequest?.id == request.id else { return }
@@ -452,7 +486,49 @@ public final class OCRBubbleManager: ObservableObject {
         }
     }
 
+    private(set) var resultID = UUID()
+    private var selectionResult = false
+    private var fileTask: Task<Void, Never>?
+
+    @discardableResult
+    func beginResult(selection: Bool = false) -> UUID {
+        dismiss()
+        selectionResult = selection
+        return resultID
+    }
+
+    func recognizeFile(_ url: URL?, config: AirSnipConfig,
+                       decode: @escaping (URL) async throws -> CGImage = { try await OCRFileImage.load($0) }) {
+        guard let url else { return }
+        let request = beginResult()
+        fileTask = Task { [weak self] in
+            do {
+                let image = try await decode(url)
+                self?.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config, request: request)
+            } catch {
+                guard self?.resultID == request else { return }
+                ToastHUD.show(L10n.tr("无法读取图片", "Unable to read image", in: config.language), kind: .warning)
+            }
+        }
+    }
+
+    func endSelectionResult() {
+        if selectionResult { dismiss() }
+    }
+
     public func dismiss() {
+        resultID = UUID()
+        selectionResult = false
+        fileTask?.cancel()
+        fileTask = nil
+        recognitionDisplayID = nil
+        rawRecognizedText = ""
+        paragraphRecognizedText = ""
+        text = ""
+        barcodes = []
+        errorMessage = nil
+        translateAfterRecognition = false
+        isTranslationVisible = false
         cancelRecognition()
         isRecognizing = false
         copyFeedbackTask?.cancel()
@@ -465,8 +541,8 @@ public final class OCRBubbleManager: ObservableObject {
 
     var preferredPanelHeight: CGFloat {
         guard isTranslationVisible else { return 350 }
-        let measured = (text as NSString).boundingRect(
-            with: NSSize(width: 392, height: CGFloat.greatestFiniteMagnitude),
+        let measured = (String(text.unicodeScalars.prefix(2048)) as NSString).boundingRect(
+            with: NSSize(width: 392, height: 139),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: NSFont.systemFont(ofSize: 15)]
         ).height
@@ -842,7 +918,8 @@ private struct OCRBubbleCardView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                let needsScroller = manager.text.count > 100 || manager.text.filter({ $0 == "\n" }).count >= 3
+                let prefix = manager.text.prefix(101)
+                let needsScroller = prefix.count > 100 || prefix.lazy.filter({ $0 == "\n" }).prefix(3).count == 3
                 TextEditor(text: $manager.text)
                     .font(.system(size: 14))
                     .foregroundStyle(p.inkPrimary)
@@ -864,7 +941,7 @@ private struct OCRBubbleCardView: View {
         HStack(spacing: 8) {
             MagpieMenuPicker(
                 L10n.tr("原文语言", "Source Language", in: lang),
-                options: [("auto", L10n.tr("自动检测", "Auto Detect", in: lang))] + TranslationConfig.languageOptions.map { ($0.tag, $0.label) },
+                options: [("auto", L10n.tr("自动检测", "Auto Detect", in: lang))] + OCRBubbleManager.sourceLanguages.map { ($0.tag, $0.label) },
                 selection: $manager.translationSourceLanguage,
                 minWidth: 112,
                 compact: true
@@ -941,7 +1018,7 @@ private struct OCRBubbleCardView: View {
                 }
                 .scrollIndicators(.automatic)
 
-                if #available(macOS 15.0, *), let request = manager.translationRequest {
+                if #available(macOS 15.0, *), manager.usesSystemTranslation, let request = manager.translationRequest, !request.isIdentity {
                     AppleTranslationTaskView(manager: manager, request: request).id(request.id)
                 }
             }

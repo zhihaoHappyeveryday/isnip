@@ -38,8 +38,9 @@ final class LongshotCaptureSource: LongshotFrameSource {
     private let configuration: SCStreamConfiguration
     private let target: SCWindow?
     private let excludedWindows: Set<Int>
-    private let selection: PixelRect
-    private let region: PixelRect
+    private let crop: LongshotCrop
+    private var selection: PixelRect { crop.selection }
+    private var region: PixelRect { crop.region }
     private let captureTopOnScreen: CGFloat
     private let scrollArea: ScrollArea?
     private let scrollPoints: [CGPoint]
@@ -98,33 +99,11 @@ final class LongshotCaptureSource: LongshotFrameSource {
         }
         let contextOnScreen = sampleOnScreen.intersection(contextBounds)
 
-        func pixels(_ rect: CGRect) -> PixelRect {
-            let x = Int((rect.minX * scale).rounded())
-            let y = Int((rect.minY * scale).rounded())
-            return PixelRect(x: x, y: y,
-                             width: Int((rect.maxX * scale).rounded()) - x,
-                             height: Int((rect.maxY * scale).rounded()) - y)
-        }
-        let output = PixelRect(x: Int((viewport.minX * scale).rounded()),
-                               y: Int((viewport.minY * scale).rounded()),
-                               width: Int(size.width), height: Int(size.height))
-        let context = contextOnScreen.isNull || contextOnScreen.isEmpty ? output : pixels(contextOnScreen)
-        let x = min(context.x, output.x)
-        let y = min(context.y, output.y)
-        let width = max(context.maxX, output.maxX) - x
-        let height = max(context.maxY, output.maxY) - y
-
-        // ScreenCaptureKit can resample fractional-point rectangles, even at the requested native size.
-        // Capture on whole points, then keep the original pixel boundaries for matching and export.
-        let captureRect = CGRect(x: CGFloat(x) / scale, y: CGFloat(y) / scale,
-                                 width: CGFloat(width) / scale, height: CGFloat(height) / scale).integral
-        let capture = pixels(captureRect)
-        let sample = area == nil ? PixelRect(x: x, y: y, width: width, height: height) : context
-        self.selection = PixelRect(x: output.x - capture.x, y: output.y - capture.y,
-                                   width: output.width, height: output.height)
-        self.region = PixelRect(x: sample.x - capture.x, y: sample.y - capture.y,
-                                width: sample.width, height: sample.height)
-        self.captureTopOnScreen = origin.y + captureRect.minY
+        let crop = LongshotCrop(viewportOnScreen: selectionOnScreen, origin: origin, scale: scale,
+                                contextOnDisplay: contextOnScreen, hasScrollArea: area != nil)
+        guard crop.selection.width == Int(size.width), crop.selection.height == Int(size.height) else { throw Failure.targetChanged }
+        self.crop = crop
+        self.captureTopOnScreen = origin.y + crop.sourceRect.minY
         self.target = target
         self.excludedWindows = excludingWindowNumbers
         self.scrollArea = area
@@ -141,9 +120,9 @@ final class LongshotCaptureSource: LongshotFrameSource {
         }
 
         let configuration = SCStreamConfiguration()
-        configuration.sourceRect = captureRect
-        configuration.width = capture.width
-        configuration.height = capture.height
+        configuration.sourceRect = crop.sourceRect
+        configuration.width = crop.width
+        configuration.height = crop.height
         configuration.captureResolution = .best
         configuration.ignoreShadowsDisplay = true
         configuration.scalesToFit = false
@@ -221,9 +200,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
         try Task.checkCancellation()
         guard targetIsInPlace else { throw Failure.targetChanged }
         guard before.position == after.position, screenshot.width == configuration.width, screenshot.height == configuration.height,
-              let pixels = PixelBufferRGBA(cgImage: screenshot),
-              let image = pixels.cropped(to: selection),
-              image.width == selection.width, image.height == selection.height else {
+              let pixels = PixelBufferRGBA(cgImage: screenshot) else {
             throw Failure.frameUnavailable
         }
         let movement = before.movement == after.movement ? after.movement : nil
@@ -231,8 +208,8 @@ final class LongshotCaptureSource: LongshotFrameSource {
             usesNestedViewport = true
         }
         let measurement = movement.flatMap(pixelMeasurement)
-        return Frame(image: image, context: LongshotContext(image: pixels, selection: selection, scrollRegion: region),
-                     position: after.position, measurement: measurement)
+        guard let frame = crop.frame(pixels, position: after.position, measurement: measurement) else { throw Failure.frameUnavailable }
+        return frame
     }
 
     private var captureScale: CGFloat {

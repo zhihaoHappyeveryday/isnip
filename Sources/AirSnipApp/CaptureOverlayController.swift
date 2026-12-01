@@ -1084,7 +1084,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         case creatingSelection(origin: ASPoint, moved: Bool)
         case movingSelection(startMouse: ASPoint, initialRect: ASRect)
         case resizingSelection(handle: ResizeHandle, initialRect: ASRect)
-        case drawingNewAnnotation(origin: ASPoint, draftObjectID: UUID?, freehandPts: [ASPoint], hitCandidateID: UUID?)
+        case drawingNewAnnotation(origin: ASPoint, draftObjectID: UUID?, hitCandidateID: UUID?)
         case movingObject(id: UUID, lastPoint: ASPoint, undoRecorded: Bool)
         case resizingObject(id: UUID, handle: ResizeHandle, initialBox: ASRect, initialObject: AnnotationObject, undoRecorded: Bool)
         case adjustingCornerRadius(id: UUID, box: ASRect, undoRecorded: Bool)
@@ -3921,12 +3921,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                     kind: .number(center: pt, tip: pt, number: n, fontSize: currentNumberFontSize)
                 )
                 document.add(obj, select: true)
-                dragOp = .drawingNewAnnotation(origin: pt, draftObjectID: obj.id, freehandPts: [pt], hitCandidateID: nil)
+                dragOp = .drawingNewAnnotation(origin: pt, draftObjectID: obj.id, hitCandidateID: nil)
                 needsDisplay = true
                 return
             }
 
-            dragOp = .drawingNewAnnotation(origin: pt, draftObjectID: nil, freehandPts: [pt], hitCandidateID: hitCandidate?.id)
+            dragOp = .drawingNewAnnotation(origin: pt, draftObjectID: nil, hitCandidateID: hitCandidate?.id)
             return
         }
 
@@ -4053,7 +4053,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             dragOp = .adjustingCurveControl(id: id, controlIndex: idx, undoRecorded: undoRecorded)
             needsDisplay = true
 
-        case .drawingNewAnnotation(let origin, let draftObjectID, var pts, let hitCandidateID):
+        case .drawingNewAnnotation(let origin, let draftObjectID, let hitCandidateID):
             guard let sel = selection, let tool = activeTool else { break }
             let constrainedPt = ASPoint(
                 max(sel.minX, min(sel.maxX, clampedPt.x)),
@@ -4079,23 +4079,25 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 return
             }
 
-            if pts.last.map({ $0.distance(to: constrainedPt) >= 2.0 }) ?? true {
-                pts.append(constrainedPt)
+            if tool == .freehand, let draftObjectID {
+                document.updateObject(id: draftObjectID, recordUndo: false) { $0.appendFreehandSample(constrainedPt) }
+                needsDisplay = true
+                return
             }
 
-            let kind = buildDraftKind(tool: tool, origin: origin, current: constrainedPt, freehandPts: pts, shift: shift)
+            let kind = buildDraftKind(tool: tool, origin: origin, current: constrainedPt, shift: shift)
             if let draftID = draftObjectID {
                 document.updateObject(id: draftID, recordUndo: false) { obj in
                     obj.kind = kind
                 }
-                dragOp = .drawingNewAnnotation(origin: origin, draftObjectID: draftID, freehandPts: pts, hitCandidateID: hitCandidateID)
+                dragOp = .drawingNewAnnotation(origin: origin, draftObjectID: draftID, hitCandidateID: hitCandidateID)
             } else {
                 let newObj = AnnotationObject(
                     style: AnnotationStyle(color: currentSwatchColor, lineWidth: currentLineWidth),
                     kind: kind
                 )
                 document.add(newObj, select: true)
-                dragOp = .drawingNewAnnotation(origin: origin, draftObjectID: newObj.id, freehandPts: pts, hitCandidateID: nil)
+                dragOp = .drawingNewAnnotation(origin: origin, draftObjectID: newObj.id, hitCandidateID: nil)
             }
             needsDisplay = true
         }
@@ -4159,7 +4161,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 return
             }
             if coordinator?.isDirectLongshotCapture == true, let sel = selection {
-                if sel.width >= 24 && sel.height >= 24 {
+                if LongshotCrop.accepts(sel) {
                     triggerLongshot(forceAutoScroll: true, clickedWindow: moved ? nil : candidate)
                     return
                 } else {
@@ -4177,7 +4179,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         case .resizingSelection:
             needsDisplay = true
 
-        case .drawingNewAnnotation(_, let draftObjectID, _, let hitCandidateID):
+        case .drawingNewAnnotation(_, let draftObjectID, let hitCandidateID):
             if activeTool != .number && draftObjectID == nil {
                 // Click without drag inside selection -> select hit object (or deselect if blank)! (EDT-11)
                 document.selectedID = hitCandidateID
@@ -4416,9 +4418,9 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             let step = shift ? 5.0 : 1.0
             let dx = kc == kVK_LeftArrow ? -step : (kc == kVK_RightArrow ? step : 0)
             let dy = kc == kVK_UpArrow ? -step : (kc == kVK_DownArrow ? step : 0)
-            if let selID = document.selectedID {
+            if document.selectedID != nil {
                 coordinator?.invalidateSelection()
-                document.updateObject(id: selID, recordUndo: true) { $0.translate(dx: dx, dy: dy) }
+                document.nudgeSelected(dx: dx, dy: dy, at: event.timestamp)
                 needsDisplay = true
             } else if var sel = selection, !selectionLocked {
                 if flags.contains(.option) {
@@ -4918,6 +4920,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func bakeCurrentSelectionOutput(forPin: Bool = false) -> CGImage? {
+        document.endNudge()
         guard let coordinator, coordinator.phase == .editing else { return nil }
         commitInlineEditorsIfNeeded()
         guard let sel = drawableSelection else { return nil }
@@ -4967,6 +4970,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func triggerOCR() {
+        document.endNudge()
         // OCR-4: Strictly pass RAW selection (without annotations) so arrows/blurs never pollute OCR!
         guard let sel = selection, let raw = cropRawSelectionImage(), let output = annotationImage == nil ? independentPinCrop(raw) : raw else { return }
         let centerScreen = window?.convertPoint(toScreen: convert(CGPoint(x: sel.midX, y: sel.midY), to: nil))
@@ -4975,7 +4979,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     private func triggerLongshot(forceAutoScroll: Bool = false, clickedWindow: WindowSnapCandidate? = nil) {
         guard let snapshot = screenSnapshot else { return }
-        guard let sel = selection, sel.width >= 24 && sel.height >= 24 else {
+        guard let sel = selection, LongshotCrop.accepts(sel) else {
             ToastHUD.show(
                 L10n.tr("选区过小", "Selection too small"),
                 kind: .warning,
@@ -4984,12 +4988,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             )
             return
         }
-        let pxRect = PixelRect(
-            x: Int((sel.minX * snapshot.backingScale).rounded()),
-            y: Int((sel.minY * snapshot.backingScale).rounded()),
-            width: max(1, Int((sel.width * snapshot.backingScale).rounded())),
-            height: max(1, Int((sel.height * snapshot.backingScale).rounded()))
-        )
+        let pxRect = LongshotCrop.pixels(sel.cgRect, scale: snapshot.backingScale)
         guard let initialCrop = coordinator?.readPixels(snapshot.pixels, pxRect) else { warnPixelPreparation(); return }
         let center = ASPoint(sel.midX, sel.midY)
         let window = clickedWindow ?? snapshot.windowsLocalTopDown.first { $0.rect.contains(center) }
@@ -5022,7 +5021,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         tool: AnnotationTool,
         origin: ASPoint,
         current: ASPoint,
-        freehandPts: [ASPoint],
         shift: Bool
     ) -> AnnotationKind {
         switch tool {
@@ -5048,8 +5046,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             let end = shift ? GeometrySnap.snapDirection(from: origin, to: current) : current
             return .line(from: origin, to: end)
         case .freehand:
-            let cleanPts = freehandPts.count > 1 ? Array(freehandPts.prefix(freehandPts.count)) : [origin, current]
-            return .freehand(points: cleanPts)
+            return .freehand(points: [origin, current])
         case .number:
             let end = shift ? GeometrySnap.snapDirection(from: origin, to: current) : current
             return .number(center: origin, tip: end, number: 1, fontSize: currentNumberFontSize)

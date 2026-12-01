@@ -211,6 +211,39 @@ final class LongshotLifecycleTests: XCTestCase {
         }
     }
 
+    func testNewWheelAcrossManualMatchDeadlineIsConsumedOnceWithoutCatchUp() async throws {
+        let first = page(0), second = page(16), third = page(32)
+        var frames = [first, second, third], reads = 0
+        let session = LongshotSessionController(screen: try screen(), viewportTopDown: viewport, initialCrop: first.image,
+                targetWindow: nil, config: AirSnipConfig(), autoStartScroll: false, frameReader: { _ in
+                    reads += 1
+                    guard !frames.isEmpty else { throw CancellationError() }
+                    return frames.removeFirst()
+                })
+        let entered = expectation(description: "Frame has arrived and its match is suspended")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal(); session.stopAndCleanup() }
+        session.hasRecordingPermission = { true }
+        var now = 10.0, delays = 0
+        session.uptime = { now }
+        session.manualDelay = { delays += 1; now += delays == 3 ? 1 : 0.1 }
+        session.start(globalInput: false)
+        await session.captureLoopTask?.value
+        session.matches.beforeCompute = { entered.fulfill(); release.wait() }
+        session.receivedManualScroll()
+        await fulfillment(of: [entered], timeout: 3)
+        now = 11.2
+        session.receivedManualScroll()
+        session.receivedManualScroll()
+        session.matches.beforeCompute = {}
+        XCTAssertEqual(reads, 2)
+        release.signal()
+        await session.captureLoopTask?.value
+        XCTAssertEqual(reads, 3)
+        XCTAssertEqual(session.segmentCount, 2)
+        XCTAssertNil(session.captureLoopTask)
+    }
+
     func testManualSamplingSleepsUntilAnEventAndStopsAtTheVirtualDeadline() async throws {
         var now = 10.0, reads: [Double] = [], waits = 0
         let seed = page(0)
@@ -397,6 +430,30 @@ final class LongshotLifecycleTests: XCTestCase {
                 eventNumber: 0, clickCount: 1, pressure: 1))
             panel.sendEvent(event)
         }
+    }
+
+    func testUndoWhileBackgroundMatchIsBlockedDoesNotApplyItsLatePixels() async throws {
+        let source = ScriptedSource([page(0), page(16)])
+        let session = try automaticSession(source)
+        let entered = expectation(description: "matching off the UI thread")
+        let release = DispatchSemaphore(value: 0)
+        session.matches.beforeCompute = {
+            XCTAssertFalse(Thread.isMainThread)
+            entered.fulfill()
+            release.wait()
+        }
+        defer { release.signal(); session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
+        session.start(globalInput: false)
+        let run = try XCTUnwrap(session.captureLoopTask)
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertTrue(session.undoAvailable)
+        session.undoLastSegment()
+        let height = session.pixelHeight
+        release.signal()
+        await waitForExit(run)
+        XCTAssertEqual(session.pixelHeight, height)
+        XCTAssertEqual(session.segmentCount, 0)
+        XCTAssertFalse(session.undoAvailable)
     }
 
     func testPendingWheelPauseAndUndoAreDifferentAndResumeVerifiesBeforeScrolling() async throws {

@@ -115,6 +115,7 @@ public final class LongshotSessionController: ObservableObject {
     var makeExportImage: (LongshotOutput) -> CGImage? = { $0.makeCGImage() }
 
     private var frameSource: LongshotFrameSource?
+    let matches = LongshotMatchLane()
     private var generation = UUID()
     private var needsSourceRebuild = true
     private var requiresExplicitResume = false
@@ -685,13 +686,13 @@ public final class LongshotSessionController: ObservableObject {
 
         private func readInitialFrame(
             from source: LongshotFrameSource?, delays: [UInt64] = [0, 90, 180, 320],
-            matching: (LongshotCaptureSource.Frame) -> Bool = { _ in true }
+            matching: (LongshotCaptureSource.Frame) async throws -> Bool = { _ in true }
         ) async throws -> LongshotCaptureSource.Frame {
             for delay in delays {
                 try await Task.sleep(nanoseconds: delay * 1_000_000)
                 let frame = try await captureLiveFrame(from: source)
                 _ = try owner()
-                if let frame, matching(frame) { return frame }
+                if let frame, try await matching(frame) { return frame }
             }
             throw LongshotCaptureSource.Failure.frameUnavailable
         }
@@ -699,6 +700,7 @@ public final class LongshotSessionController: ObservableObject {
         private func captureLiveFrame(
             from source: LongshotFrameSource?, measuringOffset: Bool = false
         ) async throws -> LongshotCaptureSource.Frame? {
+            try await owner().matches.waitUntilIdle()
             _ = try owner()
             do {
                 let frame: LongshotCaptureSource.Frame?
@@ -868,8 +870,8 @@ public final class LongshotSessionController: ObservableObject {
                     continue
                 }
                 let previousPosition = try owner().confirmedPosition
-                var result = try owner().processFrame(frame, automatic: true, verifyStationary: finalAttempt)
-                if result == .failed, reconnectEarlier, finalAttempt, let step = try owner().reconnect(frame) {
+                var result = try await processFrame(frame, automatic: true, verifyStationary: finalAttempt)
+                if result == .failed, reconnectEarlier, finalAttempt, let step = try await reconnect(frame) {
                     result = step
                 }
                 let movement = try owner().canvas?.unstitchedOffset ?? frame.measurement?.offset
@@ -936,9 +938,9 @@ public final class LongshotSessionController: ObservableObject {
             var correction: Int?
             if firstFrame == nil, let nearbyFrame = try await captureLiveFrame(from: source) {
                 _ = try owner()
-                if try owner().matchesStart(nearbyFrame, in: source) {
+                if try await matchesStart(nearbyFrame, in: source) {
                     firstFrame = nearbyFrame
-                } else if let remainingOffset = try owner().canvas?.offsetFromStart(in: nearbyFrame.context), remainingOffset != 0 {
+                } else if let remainingOffset = try await match(commit: false) { $0.offsetFromStart(in: nearbyFrame.context) }, remainingOffset != 0 {
                     correction = remainingOffset
                 }
             }
@@ -966,7 +968,7 @@ public final class LongshotSessionController: ObservableObject {
         private func readRestartFrame(from source: LongshotFrameSource) async throws -> LongshotCaptureSource.Frame? {
             do {
                 return try await readInitialFrame(from: source, delays: [try owner().scrollSpeed.settleMilliseconds, 90, 180, 320]) { frame in
-                    self.session?.matchesStart(frame, in: source) == true
+                    try await self.matchesStart(frame, in: source)
                 }
             } catch LongshotCaptureSource.Failure.frameUnavailable {
                 return nil
@@ -977,7 +979,7 @@ public final class LongshotSessionController: ObservableObject {
             do {
                 let current = try await readInitialFrame(from: source)
                 _ = try owner()
-                if try owner().reconnect(current) != nil { return true }
+                if try await reconnect(current) != nil { return true }
             }
 
             if let source, let position = try owner().confirmedPosition {
@@ -988,12 +990,55 @@ public final class LongshotSessionController: ObservableObject {
                         try await Task.sleep(nanoseconds: delay * 1_000_000)
                         let frame = try await captureLiveFrame(from: source)
                         _ = try owner()
-                        if let frame, try owner().reconnect(frame) != nil { return true }
+                        if let frame, try await reconnect(frame) != nil { return true }
                     }
                 }
             }
             try owner().pauseAutoScrolling(customHint: L10n.tr("无法确认当前位置，请重新框选", "Could not confirm this position. Select again.", in: owner().config.language))
             return false
+        }
+
+        private func match<Value>(commit: Bool = true, _ compute: @escaping (LongshotCanvas) -> Value) async throws -> Value {
+            let lane = try owner().matches
+            try await lane.waitUntilIdle()
+            guard let snapshot = try owner().canvas?.matchSnapshot() else { throw CancellationError() }
+            let result = await lane.run { compute(snapshot) }
+            let current = try owner()
+            if commit { current.canvas = snapshot }
+            return result
+        }
+
+        private func matchesStart(_ frame: LongshotCaptureSource.Frame, in source: LongshotFrameSource) async throws -> Bool {
+            let position = try owner().originalPosition
+            let agrees = source.positionTracksViewport && position != nil && position == frame.position
+            return try await match(commit: false) { $0.isAtStart(frame.image, context: frame.context, positionMatches: agrees) }
+        }
+
+        private func reconnect(_ frame: LongshotCaptureSource.Frame) async throws -> LongshotStepResult? {
+            let unchanged = try owner().isConfirmedPosition(frame.position)
+            let step = try await match { $0.reconnect(frame.image, context: frame.context, positionIsUnchanged: unchanged) }
+            let current = try owner()
+            guard step != .failed, step != .still || !current.hasChangedPosition(frame.position) else { return nil }
+            current.accept(step, position: frame.position)
+            if step == .limitReached { current.stopAtHeightLimit() }
+            current.pendingScroll = nil
+            return step
+        }
+
+        private func processFrame(_ frame: LongshotCaptureSource.Frame, automatic: Bool,
+                                  verifyStationary: Bool = false) async throws -> LongshotStepResult {
+            let measurement = try frame.measurement.flatMap {
+                $0.offset != 0 || (verifyStationary && frame.position == nil) ? $0 : nil
+            } ?? (owner().isConfirmedPosition(frame.position) ? LongshotScrollMeasurement(offset: 0) : nil)
+            let preservingEnd = try automatic && owner().frameSource?.isAtEnd(owner().confirmedPosition) == true
+                && owner().frameSource?.isAtEnd(frame.position) == true
+            let refresh = try !owner().hasChangedPosition(frame.position)
+            let step = try await match {
+                $0.push(frame.image, context: frame.context, downwardOnly: automatic, refreshStationaryFrame: refresh,
+                        measurement: measurement, preserveVerifiedEnd: preservingEnd)
+            }
+            try owner().accept(step, position: frame.position)
+            return step
         }
 
         private func followManualScroll(_ source: LongshotFrameSource?) async throws {
@@ -1005,7 +1050,7 @@ public final class LongshotSessionController: ObservableObject {
                 let captured = try await captureLiveFrame(from: source)
                 _ = try owner()
                 guard let frame = captured else { continue }
-                switch try owner().processFrame(frame, automatic: false) {
+                switch try await processFrame(frame, automatic: false) {
                 case .appended, .revisited:
                     try owner().pendingScroll = nil
                     try owner().statusHint = ""
@@ -1070,39 +1115,6 @@ public final class LongshotSessionController: ObservableObject {
         Int((Double(pixelOffset) / (backingScale * scrollGain)).rounded(.awayFromZero))
     }
 
-    private func matchesStart(
-        _ frame: LongshotCaptureSource.Frame, in source: LongshotFrameSource
-    ) -> Bool {
-        let positionMatches = source.positionTracksViewport && originalPosition != nil && originalPosition == frame.position
-        return canvas?.isAtStart(frame.image, context: frame.context, positionMatches: positionMatches) == true
-    }
-
-    private func reconnect(_ frame: LongshotCaptureSource.Frame) -> LongshotStepResult? {
-        guard let canvas else { return nil }
-        let step = canvas.reconnect(frame.image, context: frame.context, positionIsUnchanged: isConfirmedPosition(frame.position))
-        guard step != .failed, step != .still || !hasChangedPosition(frame.position) else { return nil }
-        accept(step, position: frame.position)
-        if step == .limitReached { stopAtHeightLimit() }
-        pendingScroll = nil
-        return step
-    }
-
-    private func processFrame(
-        _ frame: LongshotCaptureSource.Frame, automatic: Bool, verifyStationary: Bool = false
-    ) -> LongshotStepResult {
-        guard let canvas else { return .still }
-        let measurement = frame.measurement.flatMap {
-            $0.offset != 0 || (verifyStationary && frame.position == nil) ? $0 : nil
-        } ?? (isConfirmedPosition(frame.position) ? LongshotScrollMeasurement(offset: 0) : nil)
-        let preservingEnd = automatic && frameSource?.isAtEnd(confirmedPosition) == true
-            && frameSource?.isAtEnd(frame.position) == true
-        let step = canvas.push(frame.image, context: frame.context, downwardOnly: automatic,
-                               refreshStationaryFrame: !hasChangedPosition(frame.position),
-                               measurement: measurement, preserveVerifiedEnd: preservingEnd)
-        accept(step, position: frame.position)
-        return step
-    }
-
     private func accept(_ step: LongshotStepResult, position: Double?) {
         switch step {
         case .appended, .limitReached:
@@ -1162,7 +1174,7 @@ public final class LongshotSessionController: ObservableObject {
         if pendingScroll != nil {
             requiresExplicitResume = true
             pauseAutoScrolling()
-        } else if isAutoScrolling { pauseAutoScrolling() }
+        } else if isAutoScrolling || captureLoopTask != nil { pauseAutoScrolling() }
         guard let canvas, canvas.undoLast() else { return }
         reachedBottom = false
         refreshPreview()

@@ -886,13 +886,60 @@ public enum LongshotStitcher {
         ).match
     }
 
+    final class ComparisonCounts {
+        var indexed = 0
+        var full = 0
+    }
+
+    /// IDs come from equality of the full packed row, not from hash values. A cached
+    /// perceptual result therefore uses exactly the bins and bytes of the original test.
+    private final class RowComparisons {
+        struct Pair: Hashable { let a, b: Int }
+        let prev, next: RowSignatures
+        let bins: [Int]
+        let beforeIDs, afterIDs: [Int]
+        let beforeFeatures, afterFeatures: [Bool]
+        let counts: ComparisonCounts?
+        private var cache: [Pair: (Bool, Double)] = [:]
+
+        init(_ prev: RowSignatures, _ next: RowSignatures, bins: [Int], reuse: Bool, counts: ComparisonCounts?) {
+            self.prev = prev; self.next = next; self.bins = bins; self.counts = counts
+            beforeFeatures = (0..<prev.height).map { prev.isVerticalFeature(row: $0, bins: bins) }
+            afterFeatures = (0..<next.height).map { next.isVerticalFeature(row: $0, bins: bins) }
+            func ids(_ signatures: RowSignatures) -> [Int] {
+                guard reuse else { return [] }
+                var known: [ArraySlice<UInt16>: Int] = [:]
+                let values = (0..<signatures.height).map { y in
+                    let signature = signatures.samples(in: y..<(y+1))
+                    if let id = known[signature] { return id }
+                    known[signature] = y
+                    return y
+                }
+                counts?.indexed += signatures.height
+                return known.count < values.count ? values : []
+            }
+            beforeIDs = ids(prev); afterIDs = ids(next)
+        }
+
+        func compare(_ a: Int, _ b: Int) -> (matches: Bool, difference: Double) {
+            let pair = Pair(a: beforeIDs.isEmpty ? a : beforeIDs[a], b: afterIDs.isEmpty ? b : afterIDs[b])
+            let repeated = !beforeIDs.isEmpty || !afterIDs.isEmpty
+            if repeated, let value = cache[pair] { return value }
+            counts?.full += 1
+            let value = (prev.rowsMatch(rowA: a, other: next, rowB: b, bins: bins),
+                         prev.rowDiff(rowA: a, other: next, rowB: b, bins: bins))
+            if repeated, cache.count < 4096 { cache[pair] = value }
+            return value
+        }
+    }
+
     static func locateWithSignaturesScored(
         prev: RowSignatures,
         next: RowSignatures,
         fixedTop: Int,
         fixedBottom: Int,
         activeBins: [Int],
-        params: LongshotParams
+        params: LongshotParams, reuseComparisons: Bool = true, counts: ComparisonCounts? = nil
     ) -> (match: LongshotMatch, score: Double) {
         let height = prev.height
         let ct = fixedTop
@@ -928,6 +975,7 @@ public enum LongshotStitcher {
         let minOverlap = max(8, min(40, contentH / 12))
         let maxShift = max(1, min((contentH * 92) / 100, contentH - minOverlap))
 
+        let index = RowComparisons(prev, next, bins: bins, reuse: reuseComparisons, counts: counts)
         let down = bestConsistentShift(
             prev: prev,
             next: next,
@@ -936,7 +984,7 @@ public enum LongshotStitcher {
             maxShift: maxShift,
             minRatio: params.minRatio,
             bins: bins,
-            frameHasFeatures: featureCount > 0,
+            frameHasFeatures: featureCount > 0, comparisons: index,
             up: false
         )
         let up = bestConsistentShift(
@@ -947,7 +995,7 @@ public enum LongshotStitcher {
             maxShift: maxShift,
             minRatio: params.minRatio,
             bins: bins,
-            frameHasFeatures: featureCount > 0,
+            frameHasFeatures: featureCount > 0, comparisons: index,
             up: true
         )
 
@@ -1107,6 +1155,7 @@ public enum LongshotStitcher {
         minRatio: Double,
         bins: [Int],
         frameHasFeatures: Bool,
+        comparisons: RowComparisons,
         up: Bool
     ) -> (shift: Int, score: Double)? {
         let minFeatureRatio = max(0.70, minRatio - 0.14)
@@ -1139,10 +1188,10 @@ public enum LongshotStitcher {
             for i in 0..<overlap {
                 let pIdx = up ? (ct + i) : (ct + i + s)
                 let nIdx = up ? (ct + i + s) : (ct + i)
-                let equal = prev.rowsMatch(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
+                let (equal, difference) = comparisons.compare(pIdx, nIdx)
                 if equal { matches += 1 }
-                diffSum += prev.rowDiff(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
-                if i > 0 && (prev.isVerticalFeature(row: pIdx, bins: bins) || next.isVerticalFeature(row: nIdx, bins: bins)) {
+                diffSum += difference
+                if i > 0 && (comparisons.beforeFeatures[pIdx] || comparisons.afterFeatures[nIdx]) {
                     featTotal += 1
                     if equal { featMatches += 1 }
                 }
@@ -1213,13 +1262,15 @@ public struct LongshotScrollMeasurement: Equatable, Sendable {
 }
 
 /// Signed logical rows allow either end to grow without relocating existing pixels.
-private final class StitchedRows {
+struct StitchedRows {
     private final class Page {
         var bytes: [UInt8]
         init(byteCount: Int) { bytes = Array(repeating: 0, count: byteCount) }
+        init(copying page: Page) { bytes = page.bytes }
     }
     private let stride: Int
     private(set) var bytesWritten = 0
+    private(set) var pagesCopied = 0
     private let pageRows = 16
     private var pages: [Int: Page] = [:]
     private(set) var first = 0
@@ -1236,21 +1287,31 @@ private final class StitchedRows {
         return pages[page]!.bytes[offset..<(offset + stride)]
     }
 
-    func write(_ bytes: [UInt8], startingAt start: Int) {
+    mutating func write(_ bytes: [UInt8], startingAt start: Int) {
         bytesWritten += bytes.count
         let count = bytes.count / stride
-        for row in 0..<count {
+        var row = 0
+        while row < count {
             let (id, offset) = address(start + row)
-            let page: Page
-            if let found = pages[id] { page = found }
-            else { page = Page(byteCount: pageRows * stride); pages[id] = page }
-            page.bytes.replaceSubrange(offset..<(offset + stride), with: bytes[(row * stride)..<((row + 1) * stride)])
+            let length = min(count - row, pageRows - offset / stride)
+            // Dictionary's modifying subscript first detaches the table. Only now can
+            // reference uniqueness distinguish an active page from a frozen reader's.
+            func overwrite(_ page: inout Page) {
+                if !isKnownUniquelyReferenced(&page) {
+                    page = Page(copying: page)
+                    pagesCopied += 1
+                }
+                let n = length * stride
+                page.bytes.replaceSubrange(offset..<(offset + n), with: bytes[(row * stride)..<(row * stride + n)])
+            }
+            overwrite(&pages[id, default: Page(byteCount: pageRows * stride)])
+            row += length
         }
         first = min(first, start)
         end = max(end, start + count)
     }
 
-    func trim(first newFirst: Int, end newEnd: Int) {
+    mutating func trim(first newFirst: Int, end newEnd: Int) {
         if newFirst == newEnd { pages.removeAll() }
         else {
             for id in address(first).page..<address(newFirst).page { pages[id] = nil }
@@ -1328,7 +1389,7 @@ public final class LongshotCanvas {
     public private(set) var footerHeight: Int = 0
 
     /// Body rows keep their signed address across appends, prepends and overlap refreshes.
-    private let bodyRows: StitchedRows
+    private var bodyRows: StitchedRows
     private var topRowCount: Int = 0
     private var bottomRowCount: Int = 0
     private var visibleTailRows: Int = 0
@@ -1341,6 +1402,36 @@ public final class LongshotCanvas {
         bodyRows = StitchedRows(width: width)
         self.params = params
         self.maxHeight = maxHeight
+    }
+
+    /// Independent match state. Arrays and the page dictionary are value snapshots;
+    /// taking the snapshot does not copy a single pixel. The worker owns all its writes.
+    package func matchSnapshot() -> LongshotCanvas {
+        let copy = LongshotCanvas(width: width, frameHeight: frameHeight, params: params, maxHeight: maxHeight)
+        copy.firstFrame = firstFrame
+        copy.firstSignatures = firstSignatures
+        copy.prevFrame = prevFrame
+        copy.prevSignatures = prevSignatures
+        copy.previousContext = previousContext
+        copy.contextBody = contextBody
+        copy.checkpoints = checkpoints
+        copy.currentOffset = currentOffset
+        copy.earliestOffset = earliestOffset
+        copy.furthestOffset = furthestOffset
+        copy.lockedActiveBins = lockedActiveBins
+        copy.leftSidebarFill = leftSidebarFill
+        copy.contextSidebarFills = contextSidebarFills
+        copy.headerBytes = headerBytes
+        copy.headerHeight = headerHeight
+        copy.footerRows = footerRows
+        copy.footerHeight = footerHeight
+        copy.bodyRows = bodyRows
+        copy.topRowCount = topRowCount
+        copy.bottomRowCount = bottomRowCount
+        copy.visibleTailRows = visibleTailRows
+        copy.segments = segments
+        copy.unstitchedOffset = unstitchedOffset
+        return copy
     }
 
     var rowStorageWrites: Int { bodyRows.bytesWritten }
@@ -1536,9 +1627,7 @@ public final class LongshotCanvas {
         guard left < right else { return nil }
         let stride = width * 4
         let columnBytes = (left * 4)..<(right * 4)
-        var likely: Int?
         var exact: Int?
-        var ambiguous = false
         for start in 0...lastStart {
             let shift = start - body.lowerBound
             let probeHits = probes.filter { captured.rowsMatch(rowA: $0 + shift, other: live, rowB: $0, bins: bins) }
@@ -1556,10 +1645,8 @@ public final class LongshotCanvas {
                 guard exact == nil else { return nil }
                 exact = offset
             }
-            ambiguous = likely != nil
-            likely = offset
         }
-        return exact ?? (ambiguous ? nil : likely)
+        return exact
     }
 
     private func sameViewport(_ before: LongshotContext, _ after: LongshotContext) -> Bool {

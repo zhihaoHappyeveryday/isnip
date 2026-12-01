@@ -6,6 +6,33 @@ import Vision
 @testable import AirSnipCore
 
 final class LocalVisionOCRTests: XCTestCase {
+    func testFourTileCornerAndCancellationWithinSeamComparisons() throws {
+        let tiles = [CGPoint.zero, CGPoint(x: 80, y: 0), CGPoint(x: 0, y: 80), CGPoint(x: 80, y: 80)]
+            .map { CGRect(origin: $0, size: CGSize(width: 100, height: 100)) }
+        let lines = tiles.indices.map { index in
+            LocalVisionOCR.RecognizedLine(text: "Corner", bounds: CGRect(x: 82, y: 84, width: 14, height: 6),
+                                         confidence: 0.8, tileIndex: index)
+        }
+        let merged = try LocalVisionOCR.mergeTileLines(lines, tiles: tiles)
+        XCTAssertEqual(merged.flatMap(\.words), ["Corner"])
+        var comparisons = 0
+        XCTAssertThrowsError(try LocalVisionOCR.mergeTileLines(lines, tiles: tiles, compared: { comparisons += 1 },
+            checkpoint: { if comparisons == 1 { throw CancellationError() } })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(comparisons, 1)
+    }
+
+    func testNormalizedWordAndBarcodeUseUprightTilePixels() throws {
+        let tile = CGRect(x: 81, y: 117, width: 400, height: 128)
+        let normalized = CGRect(x: 0.25, y: 0.5, width: 0.5, height: 0.25)
+        let expected = CGRect(x: 181, y: 149, width: 200, height: 32)
+        let word = LocalVisionOCR.imageBox(normalized, in: tile)
+        let barcode = try XCTUnwrap(LocalVisionOCR.barcode(" payload ", normalizedBox: normalized, in: tile))
+        XCTAssertEqual(word, expected)
+        XCTAssertEqual(barcode.bounds, expected)
+        XCTAssertEqual(barcode.payload, "payload")
+        XCTAssertTrue(OCRLinesJoiner.isCJK("한"), "Spacing is a word-boundary rule, not a change of script family.")
+    }
+
     func testAccurateFailureRetriesCPUWithChineseSupport() throws {
         let context = try makeContext(width: 800, height: 200)
         draw("截图识字 Hello 123", at: CGPoint(x: 20, y: 70), in: context)
@@ -132,14 +159,41 @@ final class LocalVisionOCRTests: XCTestCase {
         }
     }
 
-    func testMergeTileLinesDeduplicatesPositionsNotRepeatedText() {
+    func testKoreanSeamsKeepWordBoundariesAndBothUniqueEnds() throws {
+        typealias Line = LocalVisionOCR.RecognizedLine
+        let tiles = [CGRect(x: 0, y: 0, width: 100, height: 200), CGRect(x: 60, y: 0, width: 100, height: 200)]
+        let left = Line(text: "한국 사람", bounds: CGRect(x: 20, y: 15, width: 70, height: 12), confidence: 0.5, tileIndex: 0)
+        let right = Line(text: "사람 hello", bounds: CGRect(x: 64, y: 15, width: 74, height: 12), confidence: 1, tileIndex: 1)
+        var comparisons = 0
+        let interior = (0..<100).map { i in Line(text: "한글", bounds: CGRect(x: 0,y: i,width: 20,height: 2), confidence: 1, tileIndex: 0) }
+        let merged = try LocalVisionOCR.mergeTileLines([left, right] + interior, tiles: tiles, compared: { comparisons += 1 })
+        XCTAssertEqual(comparisons, 1)
+        XCTAssertTrue(merged.contains { $0.words == ["한국 사람 hello"] })
+        XCTAssertEqual(OCRLinesJoiner.mergeWrappedParagraphs("한국 사람"), "한국 사람")
+        var singles = 0
+        _ = try LocalVisionOCR.mergeTileLines([left] + interior, tiles: [tiles[0]], compared: { singles += 1 })
+        XCTAssertEqual(singles, 0)
+        let bounds = CGRect(x: 50, y: 0, width: 40, height: 10)
+        let whole = LocalVisionOCR.line("한국 사람", bounds: bounds, confidence: 1, tile: 0) { _ in bounds }
+        XCTAssertEqual(whole.text, "한국 사람")
+        XCTAssertTrue(whole.fragments.isEmpty, "Identical boxes of different words cannot establish word boundaries")
+        var count = 0
+        let partial = LocalVisionOCR.line("one two three", bounds: bounds, confidence: 1, tile: 0) { _ in
+            count += 1
+            return count == 2 ? nil : bounds.offsetBy(dx: CGFloat(count * 8), dy: 0)
+        }
+        XCTAssertEqual(partial.text, "one two three")
+        XCTAssertTrue(partial.fragments.isEmpty)
+    }
+
+    func testMergeTileLinesDeduplicatesPositionsNotRepeatedText() throws {
         let lines = [
             LocalVisionOCR.RecognizedLine(text: "Hello", bounds: CGRect(x: 10, y: 1790, width: 90, height: 30), confidence: 0.9, tileIndex: 0),
             LocalVisionOCR.RecognizedLine(text: "Helo", bounds: CGRect(x: 11, y: 1792, width: 88, height: 29), confidence: 0.7, tileIndex: 1),
             LocalVisionOCR.RecognizedLine(text: "Hello", bounds: CGRect(x: 10, y: 1850, width: 90, height: 30), confidence: 0.9, tileIndex: 1),
             LocalVisionOCR.RecognizedLine(text: "World", bounds: CGRect(x: 150, y: 1790, width: 90, height: 30), confidence: 0.9, tileIndex: 1)
         ]
-        let merged = LocalVisionOCR.mergeTileLines(lines)
+        let merged = try LocalVisionOCR.mergeTileLines(lines, tiles: LocalVisionOCR.recognitionTiles(width: 1000, height: 5000))
         XCTAssertEqual(merged.count, 3)
         XCTAssertEqual(merged.filter { $0.words == ["Hello"] }.count, 2)
         XCTAssertFalse(merged.contains { $0.words == ["Helo"] })

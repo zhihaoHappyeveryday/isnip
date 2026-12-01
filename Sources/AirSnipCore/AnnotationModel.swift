@@ -329,7 +329,9 @@ public enum AnnotationKind: Equatable, Codable, Sendable {
     case number(center: ASPoint, tip: ASPoint, number: Int, fontSize: Double)
     case line(from: ASPoint, to: ASPoint)
     case ellipse(a: ASPoint, b: ASPoint, filled: Bool)
-    case freehand(points: [ASPoint])
+    case freehand(points: FreehandStroke)
+
+    public static func freehand(points: [ASPoint]) -> Self { .freehand(points: FreehandStroke(points)) }
 
     public static func text(
         pos: ASPoint, text: String, fontSize: Double, fontFamily: String, bold: Bool, italic: Bool,
@@ -400,14 +402,17 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
             let x1 = max(center.x + r, tip.x)
             let y1 = max(center.y + r, tip.y)
             return ASRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
-        case .freehand(let points):
-            let xs = points.map(\.x)
-            let ys = points.map(\.y)
-            guard let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() else {
-                return ASRect(x: 0, y: 0, width: 1, height: 1)
-            }
-            return ASRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+        case .freehand(let stroke): return stroke.bounds
         }
+    }
+
+    public mutating func appendFreehandSample(_ point: ASPoint) {
+        guard case .freehand(var stroke) = kind else { return }
+        // Move the value out before writing: the enum must not keep an artificial
+        // second owner. A real undo snapshot still triggers copy-on-write.
+        kind = .line(from: point, to: point)
+        stroke.append(point)
+        kind = .freehand(points: stroke)
     }
 
     public var supportsCornerRadius: Bool {
@@ -517,8 +522,9 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
             kind = .line(from: from.offset(dx: dx, dy: dy), to: to.offset(dx: dx, dy: dy))
         case .ellipse(let a, let b, let filled):
             kind = .ellipse(a: a.offset(dx: dx, dy: dy), b: b.offset(dx: dx, dy: dy), filled: filled)
-        case .freehand(let pts):
-            kind = .freehand(points: pts.map { $0.offset(dx: dx, dy: dy) })
+        case .freehand(var stroke):
+            stroke.move(dx: dx, dy: dy)
+            kind = .freehand(points: stroke)
         }
     }
 
@@ -553,7 +559,7 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         case .ellipse(let a, let b, let filled):
             kind = .ellipse(a: mapPt(a), b: mapPt(b), filled: filled)
         case .freehand(let pts):
-            kind = .freehand(points: pts.map(mapPt))
+            kind = .freehand(points: pts.points.map { mapPt($0.offset(dx: pts.offset.x, dy: pts.offset.y)) })
         }
     }
 
@@ -597,7 +603,7 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
             }
             return false
         case .freehand(let pts):
-            return CubicCurve.distanceToPolyline(p: point, pts: pts) <= max(pad, 7.0)
+            return CubicCurve.distanceToPolyline(p: point.offset(dx: -pts.offset.x, dy: -pts.offset.y), pts: pts.points) <= max(pad, 7.0)
         }
     }
 
@@ -617,7 +623,17 @@ public final class AnnotationDocument {
 
     public private(set) var objects: [AnnotationObject] = [] { didSet { revision &+= 1 } }
     public private(set) var revision: UInt64 = 0
-    public var selectedID: UUID?
+    public var selectedID: UUID? { didSet { if selectedID != oldValue { endNudge() } } }
+    private var nudgeDeadline: TimeInterval?
+
+    public func endNudge() { nudgeDeadline = nil }
+
+    public func nudgeSelected(dx: Double, dy: Double, at time: TimeInterval) {
+        guard let id = selectedID, dx != 0 || dy != 0 else { return }
+        let continues = nudgeDeadline.map { time < $0 } ?? false
+        updateObject(id: id, recordUndo: !continues) { $0.translate(dx: dx, dy: dy) }
+        nudgeDeadline = time + 0.35
+    }
     private var undoStack: [[AnnotationObject]] = []
     private var redoStack: [[AnnotationObject]] = []
 
@@ -633,6 +649,7 @@ public final class AnnotationDocument {
     }
 
     public func recordSnapshotForMutation() {
+        endNudge()
         pushUndoSnapshot(objects)
         redoStack.removeAll()
     }
@@ -654,6 +671,7 @@ public final class AnnotationDocument {
     }
 
     public func updateObject(id: UUID, recordUndo: Bool, mutate: (inout AnnotationObject) -> Void) {
+        endNudge()
         guard let idx = objects.firstIndex(where: { $0.id == id }) else { return }
         if recordUndo {
             recordSnapshotForMutation()
@@ -674,6 +692,7 @@ public final class AnnotationDocument {
 
     @discardableResult
     public func undo() -> Bool {
+        endNudge()
         guard let prev = undoStack.popLast() else { return false }
         redoStack.append(objects)
         objects = prev
@@ -685,6 +704,7 @@ public final class AnnotationDocument {
 
     @discardableResult
     public func redo() -> Bool {
+        endNudge()
         guard let next = redoStack.popLast() else { return false }
         undoStack.append(objects)
         objects = next
@@ -695,6 +715,7 @@ public final class AnnotationDocument {
     }
 
     public func clearAll() {
+        endNudge()
         objects.removeAll()
         selectedID = nil
         undoStack.removeAll()
