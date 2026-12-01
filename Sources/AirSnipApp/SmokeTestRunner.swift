@@ -1314,11 +1314,13 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func smokeSave(for image: CGImage, backingScale: Double? = nil, config: AirSnipConfig) -> OutputService.SaveOutcome? {
+        guard let directory = OutputService.customSaveDirectory(for: config) else { return nil }
+        let delivery = PNGFileDelivery(registry: directory.appendingPathComponent("owners"))
         let saves = SaveOperations()
         var outcome: OutputService.SaveOutcome?
         waitForPinOperation { done in
             saves.save(image: image, scale: backingScale ?? 1, config: config, forceDialog: false,
-                       choose: { _ in nil }, write: OutputService.writeEncodedImage, report: { _, _ in }) { result in
+                       choose: { _ in nil }, write: OutputService.writeEncodedImage(using: delivery), report: { _, _ in }) { result in
                 if case .saved(let saved) = result { outcome = saved }
                 done()
             }

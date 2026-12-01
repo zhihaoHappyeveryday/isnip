@@ -580,7 +580,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     public func triggerSelectionTranslation(from application: NSRunningApplication? = nil) {
-        guard !saves.blocksNewEditor, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil, translationAvailable() else { return }
+        guard !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil, translationAvailable() else { return }
         do {
             guard let app = application ?? NSWorkspace.shared.frontmostApplication else {
                 throw SelectedTextService.SelectionError.noSelection

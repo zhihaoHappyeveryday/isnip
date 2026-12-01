@@ -12,6 +12,29 @@ extension ExportImageFormat {
     }
 }
 
+/// The adapter configures the same controls and delegate for native and isolated panels.
+@MainActor protocol SavePanelSurface: AnyObject {
+    var panelTitle: String { get set }
+    var canCreateDirectories: Bool { get set }
+    var isExtensionHidden: Bool { get set }
+    var allowsOtherFileTypes: Bool { get set }
+    var nameFieldStringValue: String { get set }
+    var directoryURL: URL? { get set }
+    var allowedContentTypes: [UTType] { get set }
+    var delegate: (any NSOpenSavePanelDelegate)? { get set }
+    var accessoryView: NSView? { get set }
+    var url: URL? { get }
+    func runModal() -> NSApplication.ModalResponse
+    func cancel(_ sender: Any?)
+}
+
+extension NSSavePanel: SavePanelSurface {
+    var panelTitle: String {
+        get { title ?? "" }
+        set { title = newValue }
+    }
+}
+
 @MainActor
 final class PanelEvidence: NSObject, NSOpenSavePanelDelegate {
     typealias Read = (URL, @escaping @MainActor (SaveTarget?) -> Void) -> Void
@@ -52,15 +75,18 @@ final class PanelEvidence: NSObject, NSOpenSavePanelDelegate {
     }
     func candidate(directory: URL?, filename: String, format: ExportImageFormat) -> URL? {
         guard !filename.isEmpty, let directory else { return nil }
-        let url = directory.appendingPathComponent(filename)
+        let url = directory.appendingPathComponent(filename, isDirectory: false)
         return url.pathExtension.isEmpty ? url.appendingPathExtension(format.fileExtension) : url
     }
     func panel(_ sender: Any, userEnteredFilename filename: String, confirmed ok: Bool) -> String? {
-        if ok, let panel = sender as? NSSavePanel { confirm(candidate(directory: panel.directoryURL, filename: filename, format: format), format: format) }
+        if let panel = sender as? any SavePanelSurface {
+            let next = candidate(directory: panel.directoryURL, filename: filename, format: format)
+            if ok { confirm(next, format: format) } else { observe(next, format: format) }
+        }
         return filename
     }
     func panel(_ sender: Any, didChangeToDirectoryURL directory: URL?) {
-        guard let panel = sender as? NSSavePanel else { return }
+        guard let panel = sender as? any SavePanelSurface else { return }
         observe(candidate(directory: directory, filename: panel.nameFieldStringValue, format: format), format: format)
     }
 }

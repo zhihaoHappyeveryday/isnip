@@ -214,6 +214,34 @@ final class PinHistoryPerformanceTests: XCTestCase {
     }
 
     @MainActor
+    func testQuitDoesNotWaitForRetiredAssetCleanupAfterManifestCommit() async throws {
+        try await withHistory([32]) { app, _ in
+            await withCheckedContinuation { done in app.updateConfig({ $0.pinHistoryLimit = 1 }) { done.resume() } }
+            try self.openPin(width: 64, in: app)
+            let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+            let clock = FeedbackTestClock()
+            delegate.quitClock = clock.schedule
+            let cleanup = expectation(description: "Removing retired file registration")
+            let release = DispatchSemaphore(value: 0)
+            var commits = 0
+            app.pinManager.history.canCommitManifest = {
+                commits += 1
+                if commits == 2 { cleanup.fulfill(); _ = release.wait(timeout: .now() + 4) }
+                return true
+            }
+            var replies: [Bool] = []
+            let replied = expectation(description: "Finished")
+            delegate.quitReply = { _, ok in replies.append(ok); replied.fulfill() }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await fulfillment(of: [cleanup], timeout: 3)
+            clock.advance(to: 15)
+            await fulfillment(of: [replied], timeout: 3)
+            release.signal()
+            XCTAssertEqual(replies, [true], "Only preservation, not deferred cleanup, can veto quit")
+        }
+    }
+
+    @MainActor
     func testFirstCloseWaitsForManifestAndUnreadableManifestIsNotReplaced() async throws {
         try await withHistory([]) { app, board in
             let configURL = app.configURL
@@ -238,6 +266,12 @@ final class PinHistoryPerformanceTests: XCTestCase {
                 self.hidePins(in: cold)
                 await withCheckedContinuation { done in cold.pinManager.finishHistoryWrites { done.resume() } }
             }
+            let oversized = try JSONSerialization.data(withJSONObject: ["effectiveLimit": 500, "records": [], "filesToRemove": []])
+            try oversized.write(to: manifest)
+            let bounded = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+            let actual = await withCheckedContinuation { done in bounded.pinManager.history.readEffectiveLimit { done.resume(returning: $0) } }
+            XCTAssertEqual(actual, AirSnipConfig.pinHistoryLimitRange.upperBound)
+            await withCheckedContinuation { done in bounded.flushPreferences { done.resume() } }
             let corrupt = Data([0x7b, 0, 1])
             try corrupt.write(to: manifest)
             let cold = AirSnipAppController(configURL: configURL, pinPasteboard: board)
@@ -273,6 +307,116 @@ final class PinHistoryPerformanceTests: XCTestCase {
             await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
             XCTAssertEqual(grants, 1)
             XCTAssertEqual(replies, 1)
+        }
+    }
+
+    @MainActor
+    func testMountNotificationCleansReleasedWorkspaceAtNewMountButNotImpostor() async throws {
+        try await withHistory([]) { app, _ in
+            let parent = app.configURL.deletingLastPathComponent(), files = FileManager.default
+            let old = parent.appendingPathComponent("mount"), new = parent.appendingPathComponent("remounted")
+            let registry = parent.appendingPathComponent("owners")
+            try files.createDirectory(at: old, withIntermediateDirectories: false)
+            var work: ResourceWorkspace? = try ResourceWorkspace(root: old, prefix: ".isnip-file-", registry: registry)
+            let name = try XCTUnwrap(work?.url.lastPathComponent)
+            let recordURL = try XCTUnwrap(files.contentsOfDirectory(at: registry, includingPropertiesForKeys: nil).first)
+            var record = try JSONDecoder().decode(ResourceWorkspace.Registration.self, from: Data(contentsOf: recordURL))
+            record.volumeUUID = "test-volume"
+            record.relativeDirectory = name
+            try JSONEncoder().encode(record).write(to: recordURL)
+            try files.moveItem(at: old, to: new)
+            work = nil // the source path is offline at operation end: retain its registration
+            let impostor = old.appendingPathComponent(name)
+            try files.createDirectory(at: impostor, withIntermediateDirectories: true)
+            let cleaned = expectation(description: "Mount triggered background reconciliation")
+            app.pinManager.cleanMountedWorkspaces = {
+                DispatchQueue.global(qos: .utility).async {
+                    ResourceWorkspace.cleanOrphans(in: registry, volume: { path in
+                        path.path.hasPrefix(new.path) ? ("test-volume", new) : ("other-volume", old)
+                    }, mounts: { [old, new] })
+                    cleaned.fulfill()
+                }
+            }
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didMountNotification, object: NSWorkspace.shared)
+            await fulfillment(of: [cleaned], timeout: 3)
+            XCTAssertTrue(files.fileExists(atPath: impostor.path))
+            XCTAssertFalse(files.fileExists(atPath: new.appendingPathComponent(name).path))
+            XCTAssertFalse(files.fileExists(atPath: recordURL.path))
+        }
+    }
+
+    @MainActor
+    func testFirstPinClosedWhileManifestIsUnreadableSurvivesUntilAuthorityReturns() async throws {
+        try await withHistory([]) { app, board in
+            var config = app.config
+            config.pinHistoryLimit = 0
+            try config.save(to: app.configURL)
+            let manifest = ClosedPinHistory.manifestURL(for: app.configURL)
+            let broken = Data("incomplete".utf8)
+            try broken.write(to: manifest)
+            let reopened = AirSnipAppController(configURL: app.configURL, pinPasteboard: board)
+            try self.openPin(width: 39, in: reopened)
+            reopened.pinManager.closeAll()
+            await withCheckedContinuation { done in reopened.pinManager.finishHistoryWrites { done.resume() } }
+            XCTAssertEqual(try Data(contentsOf: manifest), broken)
+            let repaired = try JSONSerialization.data(withJSONObject: ["effectiveLimit": 20, "records": [], "filesToRemove": []])
+            try repaired.write(to: manifest, options: .atomic)
+            await withCheckedContinuation { done in reopened.triggerPinOrRestore { done.resume() } }
+            XCTAssertEqual(reopened.pinManager.windows.first?.cgImage.width, 39)
+            XCTAssertEqual(reopened.config.pinHistoryLimit, 20)
+            self.hidePins(in: reopened)
+            await withCheckedContinuation { done in reopened.pinManager.finishHistoryWrites { done.resume() } }
+        }
+    }
+
+    @MainActor
+    func testPreparedQuitCannotRestorePinsTrimmedByANewerHistoryLimit() async throws {
+        try await withHistory([32]) { app, _ in
+            try self.openPin(width: 64, in: app)
+            let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+            let ready = expectation(description: "Publication pending")
+            let replied = expectation(description: "Obsolete proposal vetoed")
+            var publish: (() -> Void)?
+            app.pinManager.history.beforeQuitCommit = { publish = $0; ready.fulfill() }
+            delegate.quitReply = { _, success in XCTAssertFalse(success); replied.fulfill() }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await fulfillment(of: [ready], timeout: 3)
+            await withCheckedContinuation { done in app.updateConfig({ $0.pinHistoryLimit = 0 }) { done.resume() } }
+            publish?()
+            await fulfillment(of: [replied], timeout: 3)
+            let file = ClosedPinHistory.manifestURL(for: app.configURL)
+            let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            XCTAssertEqual((manifest["records"] as? [Any])?.count, 0)
+            XCTAssertEqual(app.pinManager.count, 1)
+        }
+    }
+
+    @MainActor
+    func testQuitCancelledDuringManifestPreparationDoesNotPublishPreparedState() async throws {
+        try await withHistory([32]) { app, _ in
+            try self.openPin(width: 64, in: app)
+            let url = ClosedPinHistory.manifestURL(for: app.configURL)
+            let before = try Data(contentsOf: url)
+            let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+            let clock = FeedbackTestClock()
+            delegate.quitClock = clock.schedule
+            let blocked = expectation(description: "Preparing manifest for publication")
+            let resume = DispatchSemaphore(value: 0)
+            app.pinManager.history.canCommitManifest = {
+                blocked.fulfill()
+                _ = resume.wait(timeout: .now() + 4)
+                return true
+            }
+            var answers: [Bool] = []
+            delegate.quitReply = { _, result in answers.append(result) }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await fulfillment(of: [blocked], timeout: 3)
+            clock.advance(to: 11)
+            resume.signal()
+            await withCheckedContinuation { done in app.pinManager.finishHistoryWrites { done.resume() } }
+            XCTAssertEqual(answers, [false])
+            XCTAssertEqual(app.pinManager.count, 1)
+            XCTAssertEqual(try Data(contentsOf: url), before)
         }
     }
 

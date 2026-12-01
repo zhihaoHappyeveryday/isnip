@@ -1221,7 +1221,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         self.translation = try c.decodeIfPresent(TranslationConfig.self, forKey: .translation) ?? d.translation
     }
 
-    private static func clampedPinHistoryLimit(_ limit: Int) -> Int {
+    package static func clampedPinHistoryLimit(_ limit: Int) -> Int {
         max(pinHistoryLimitRange.lowerBound, min(pinHistoryLimitRange.upperBound, limit))
     }
 

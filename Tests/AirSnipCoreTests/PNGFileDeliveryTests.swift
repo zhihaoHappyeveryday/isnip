@@ -11,6 +11,11 @@ final class PNGFileDeliveryTests: XCTestCase {
     }
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
 
+    private func makeDelivery() -> PNGFileDelivery {
+        let registry = root.appendingPathComponent("owners")
+        return PNGFileDelivery(registry: registry, supervisor: HelperSupervisor())
+    }
+
     private func png(noise: Bool) throws -> Data {
         var bytes = [UInt8](repeating: 255, count: 64 * 64 * 4)
         if noise {
@@ -39,7 +44,7 @@ final class PNGFileDeliveryTests: XCTestCase {
             let final = root.appendingPathComponent("small.png")
             try compact.write(to: final)
             let log = root.appendingPathComponent("input")
-            let delivery = PNGFileDelivery(supervisor: HelperSupervisor())
+            let delivery = makeDelivery()
             let quant = try script("quant", """
             for arg in "$@"; do
                 if [ "$prev" = "--output" ]; then out="$arg"; fi
@@ -99,7 +104,7 @@ final class PNGFileDeliveryTests: XCTestCase {
             try original.write(to: input)
             try compact.write(to: small)
             let target = folder.appendingPathComponent("result.png")
-            let delivery = PNGFileDelivery(supervisor: HelperSupervisor())
+            let delivery = makeDelivery()
             let oxi = try script("oxi", "/bin/cp '\(small.path)' \"$6\"")
             delivery.helper = { $0 == "oxipng" ? oxi : nil }
             if mode == "rename fallback" {
@@ -155,9 +160,7 @@ final class PNGFileDeliveryTests: XCTestCase {
             try png(noise: false).write(to: small)
             let target = root.appendingPathComponent(name)
             let alternate = root.appendingPathComponent(alternative)
-            let delivery = PNGFileDelivery(supervisor: HelperSupervisor(), workspace: {
-                try ResourceWorkspace(root: $0, prefix: $1, registry: self.root.appendingPathComponent("owners"))
-            })
+            let delivery = makeDelivery()
             let helper = try script("oxi", "/bin/cp '\(small.path)' \"$6\"")
             delivery.helper = { $0 == "oxipng" ? helper : nil }
             let gate = DispatchSemaphore(value: 0)
@@ -191,7 +194,7 @@ final class PNGFileDeliveryTests: XCTestCase {
         let source = root.appendingPathComponent("source.png")
         let bytes = try png(noise: false)
         try bytes.write(to: source)
-        let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: self.root.appendingPathComponent("owners")) })
+        let delivery = makeDelivery()
         let png = PNGSource.encoded(source, width: 64, height: 64, stride: 256, scale: 2)
         let rejected = expectation(description: "No overwrite after selection")
         delivery.save(png, target: selection, optimize: false, quality: .balanced) { result in
@@ -216,7 +219,7 @@ final class PNGFileDeliveryTests: XCTestCase {
         try FileManager.default.createSymbolicLink(atPath: dest.path, withDestinationPath: "missing")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("same-2.png"), withIntermediateDirectories: false)
         XCTAssertNil(SaveTarget.inspect(dest))
-        let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: self.root.appendingPathComponent("owners")) })
+        let delivery = makeDelivery()
         let done = expectation(description: "Three originals"), lock = NSLock()
         done.expectedFulfillmentCount = 3
         var urls: [URL] = []
@@ -241,7 +244,7 @@ final class PNGFileDeliveryTests: XCTestCase {
             try previous.write(to: target)
             XCTAssertEqual(chmod(target.path, 0o640), 0)
             let policy = try XCTUnwrap(SaveTarget.inspect(target))
-            let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: self.root.appendingPathComponent("owners")) })
+            let delivery = makeDelivery()
             var calls = 0
             delivery.renameEntry = { a, n, b, m, flags in
                 calls += 1
@@ -390,7 +393,7 @@ extension PNGFileDeliveryTests {
         let stamp = try XCTUnwrap(FileFingerprint(at: src))
         let original = PNGSource.encoded(src, width: 64, height: 64, stride: 256, scale: 2, original: stamp)
         let newer = PNGSource.encoded(ordinary, width: 64, height: 64, stride: 256, scale: 2)
-        let delivery = PNGFileDelivery(supervisor: HelperSupervisor())
+        let delivery = makeDelivery()
         let copying = expectation(description: "Uncloneable (cross-volume) input"), resume = DispatchSemaphore(value: 0)
         delivery.cloneOriginal = { source, _ in
             if source == src {

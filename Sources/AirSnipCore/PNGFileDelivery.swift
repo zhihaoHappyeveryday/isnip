@@ -163,6 +163,10 @@ package final class PNGFileDelivery: @unchecked Sendable {
         self.workspace = workspace
     }
 
+    package convenience init(registry: URL, supervisor: HelperSupervisor = .shared) {
+        self.init(supervisor: supervisor, workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: registry) })
+    }
+
     private func gate(for url: FileIdentity) -> Gate {
         lock.withLock {
             if let existing = gates[url]?.gate { return existing }

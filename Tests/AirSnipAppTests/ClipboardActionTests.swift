@@ -8,12 +8,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 func isolatedPNGWriter(registry: URL) -> OutputService.ImageWriter {
-    let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: registry) })
-    return { image, target, format, scale, optimize, quality, permit, compressed, complete in
-        let source: PNGSource = format == .png ? .image(image, scale: scale) : .formatted(image, format, scale: scale)
-        OutputService.writePNG(source, target: target, smartCompress: optimize && format == .png, quality: quality, permit: permit,
-                               delivery: delivery, onFinalCompressed: compressed, original: complete)
-    }
+    OutputService.writeEncodedImage(using: PNGFileDelivery(registry: registry))
 }
 
 @MainActor
@@ -73,8 +68,9 @@ final class ClipboardActionTests: XCTestCase {
         let app = AirSnipAppController(configURL: url, pinPasteboard: board)
         let owners = dir.appendingPathComponent("owners")
         app.saves.writeOriginal = isolatedPNGWriter(registry: owners)
-        app.longshotSaveIO.delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: owners) })
+        app.longshotSaveIO.delivery = PNGFileDelivery(registry: owners)
         app.longshotSaveIO.workspace = { try ResourceWorkspace(root: dir, prefix: "page-", registry: owners, ownership: .processLifetime) }
+        app.longshotSaveIO.clipboardWorkspace = { try ResourceWorkspace(root: dir, prefix: "clipboard-", registry: owners) }
         app.saves.reportFailure = { _, error in XCTFail("Unexpected save error: \(error)") }
         defer {
             app.pinManager.closeAll()
@@ -181,6 +177,7 @@ final class ClipboardActionTests: XCTestCase {
         try withApp { app, board, directory in
             let screen = try XCTUnwrap(NSScreen.main)
             let image = try XCTUnwrap(pixels(100, 72).makeCGImage())
+            let writer = app.saves.writeOriginal
             for route in ["quick", "fallback", "explicit", "preference"] {
                 for outcome in (route == "quick" ? ["saved"] : ["saved", "cancelled", "failed"]) {
                     clearToast()
@@ -207,8 +204,7 @@ final class ClipboardActionTests: XCTestCase {
                         modalBoundary(deliverTimer: route == "quick")
                         writes += 1
                         if (route == "fallback" && writes == 1) || outcome == "failed" { complete(.failure(CocoaError(.fileWriteUnknown))); return }
-                        OutputService.writeEncodedImage(img, target: target, format: format, scale: scale, smartCompress: smart,
-                                                            quality: quality, permit: permit, onFinalCompressed: compressed, original: complete)
+                        writer(img, target, format, scale, smart, quality, permit, compressed, complete)
                     }
                     app.saves.reportFailure = { _, _ in modalBoundary(deliverTimer: true); errors += 1 }
                     let session = app.makeSessionCoordinator(mode: .normalCapture) { _ in
@@ -287,7 +283,7 @@ final class ClipboardActionTests: XCTestCase {
         try withApp { app, board, dir in
             let screen = try XCTUnwrap(NSScreen.main)
             let registry = dir.appendingPathComponent("registry")
-            let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: registry) })
+            let delivery = PNGFileDelivery(registry: registry)
             app.longshotSaveIO.delivery = delivery
             app.longshotSaveIO.workspace = { try ResourceWorkspace(root: dir, prefix: "page-", registry: registry) }
             app.saves.writeOriginal = isolatedPNGWriter(registry: registry)
@@ -373,6 +369,51 @@ final class ClipboardActionTests: XCTestCase {
         }
     }
 
+    func testRealOriginalCommitKeepsDelayedF3AndRepeatedQuitOnTheSameFile() throws {
+        try withApp { app, board, directory in
+            let delivery = PNGFileDelivery(supervisor: HelperSupervisor(), workspace: {
+                try ResourceWorkspace(root: $0, prefix: $1, registry: directory.appendingPathComponent("owners"))
+            })
+            let committed = expectation(description: "Kernel has published, callback still blocked")
+            let release = DispatchSemaphore(value: 0)
+            var commits = 0
+            delivery.renameEntry = { from, file, to, destination, flags in
+                let status = renameatx_np(from, file, to, destination, flags)
+                if status == 0 { commits += 1; committed.fulfill(); _ = release.wait(timeout: .now() + 5) }
+                return status
+            }
+            app.saves.writeOriginal = { image, target, _, scale, _, quality, permit, _, reply in
+                OutputService.writePNG(.image(image, scale: scale), target: target, smartCompress: false, quality: quality,
+                                       permit: permit, delivery: delivery, onFinalCompressed: nil, original: reply)
+            }
+            app.updateConfig { $0.askBeforeSave = false; $0.lastSaveFormat = .png }
+            OutputService.copyStringToClipboard("kept for F3", to: board)
+            let revision = board.changeCount, rejected = expectation(description: "Earlier F3 rejected at acceptance")
+            app.triggerPinOrRestore { rejected.fulfill() }
+            let editor = app.makeSessionCoordinator(mode: .normalCapture)
+            editor.finishWithSave(image: try XCTUnwrap(pixels(24, 24).makeCGImage()), scale: 1)
+            wait(for: [committed, rejected], timeout: 3)
+            XCTAssertEqual(app.pinManager.count, 0)
+            let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+            let clock = FeedbackTestClock()
+            delegate.quitClock = clock.schedule
+            var answers: [Bool] = []
+            let accepted = expectation(description: "Second quit accepted")
+            delegate.quitReply = { _, ok in answers.append(ok); if ok { accepted.fulfill() } }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            clock.advance(to: 11)
+            XCTAssertEqual(answers, [false])
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            XCTAssertEqual(answers, [false])
+            release.signal()
+            wait(for: [accepted], timeout: 4)
+            XCTAssertEqual(answers, [false, true])
+            XCTAssertEqual(commits, 1)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".png") }.count, 1)
+            XCTAssertEqual(board.changeCount, revision)
+        }
+    }
+
     func testPageFormatFailureCanRetrySamePNGAfterSourceWindowIsGone() throws {
         try withApp { app, board, dir in
             let image = try XCTUnwrap(pixels(64, 48).makeCGImage())
@@ -433,6 +474,54 @@ final class ClipboardActionTests: XCTestCase {
         }
     }
 
+    func testNativePanelWiringConsumesOnlyConfirmationTimeEvidenceAndFinalURL() throws {
+        final class Panel: NSObject, SavePanelSurface {
+            var panelTitle = ""
+            var canCreateDirectories = false, isExtensionHidden = true, allowsOtherFileTypes = true
+            var nameFieldStringValue = "", allowedContentTypes: [UTType] = []
+            var directoryURL: URL?, url: URL?, accessoryView: NSView?
+            weak var delegate: (any NSOpenSavePanelDelegate)?
+            var present: () -> NSApplication.ModalResponse = { .cancel }
+            func runModal() -> NSApplication.ModalResponse { present() }
+            func cancel(_ sender: Any?) { }
+        }
+        try withApp { app, _, dir in
+            let filename = "edited.jpeg", actual = dir.appendingPathComponent(filename)
+            try Data([1]).write(to: actual)
+            for outcome in ["replace", "cancel", "late", "changed"] {
+                let panel = Panel()
+                var pending: [(URL, @MainActor (SaveTarget?) -> Void)] = []
+                let probe = PanelEvidence { pending.append(($0, $1)) }
+                panel.present = {
+                    let popup = panel.accessoryView?.subviews.compactMap { $0 as? NSPopUpButton }.first
+                    let before = panel.nameFieldStringValue
+                    popup?.selectItem(at: ExportImageFormat.allCases.firstIndex(of: .jpeg)!)
+                    if let popup { _ = popup.sendAction(popup.action, to: popup.target) }
+                    XCTAssertEqual(before, panel.nameFieldStringValue, "Only the native panel edits a visible filename")
+                    XCTAssertEqual(panel.allowedContentTypes, [.jpeg])
+                    XCTAssertFalse(panel.isExtensionHidden); XCTAssertFalse(panel.allowsOtherFileTypes)
+                    panel.nameFieldStringValue = filename
+                    panel.delegate?.panel?(panel, didChangeToDirectoryURL: dir)
+                    if let (url, reply) = pending.last {
+                        XCTAssertEqual(url, actual)
+                        if outcome != "late" { reply(SaveTarget.inspect(url)) }
+                        _ = panel.delegate?.panel?(panel, userEnteredFilename: filename, confirmed: true)
+                        if outcome == "late" { reply(SaveTarget.inspect(url)) }
+                    } else { XCTFail("Candidate was not probed") }
+                    panel.url = outcome == "changed" ? actual.deletingPathExtension().appendingPathExtension("jpg") : actual
+                    return outcome == "cancel" ? .cancel : .OK
+                }
+                let picked = OutputService.chooseSaveDestination(config: app.config, directory: dir, previous: nil,
+                                                                  makePanel: { panel }, evidence: probe)
+                if outcome == "cancel" { XCTAssertNil(picked) }
+                else if outcome == "replace" {
+                    guard case .replaceVerified? = picked?.evidence?.policy else { return XCTFail("Missing replacement authority") }
+                    XCTAssertEqual(picked?.url, actual)
+                } else { XCTAssertNil(picked?.evidence) }
+            }
+        }
+    }
+
     func testPanelConfirmationRejectsStaleEvidenceAndDoesNotRenameJPEG() throws {
         try withApp { _, _, directory in
             var reads: [(@MainActor (SaveTarget?) -> Void)] = []
@@ -449,6 +538,27 @@ final class ClipboardActionTests: XCTestCase {
             XCTAssertEqual(evidence.authorized(b, format: .jpeg)?.url, b)
             XCTAssertNil(evidence.authorized(a, format: .jpeg))
             XCTAssertNil(evidence.authorized(b, format: .png))
+        }
+    }
+
+    func testUnchangedDefaultPanelFolderCannotOverwriteNewerDirectoryPreference() throws {
+        try withApp { app, _, directory in
+            let savedURL = directory.appendingPathComponent("confirmed.jpeg")
+            let elsewhere = directory.appendingPathComponent("other").path
+            app.updateConfig { $0.lastSaveDirectory = nil }
+            app.saves.resolveDefaultFolder = { _ in
+                XCTAssertFalse(Thread.isMainThread)
+                return directory
+            }
+            let editor = app.makeSessionCoordinator(mode: .normalCapture) { _ in
+                app.updateConfig { $0.lastSaveDirectory = elsewhere }
+                return .init(url: savedURL, format: .jpeg, smartPngCompression: false, quality: .balanced)
+            }
+            editor.finishWithSave(image: try XCTUnwrap(pixels(16, 16).makeCGImage()), scale: 1, forceDialog: true)
+            waitForSave(app)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: savedURL.path))
+            XCTAssertEqual(app.config.lastSaveDirectory, elsewhere)
+            XCTAssertEqual(app.config.lastSaveFormat, .jpeg)
         }
     }
 
@@ -474,6 +584,31 @@ final class ClipboardActionTests: XCTestCase {
             clock.advance(to: 0.3)
             wait(for: [writes, done], timeout: 3)
             XCTAssertFalse(AirSnipConfig.load(from: dir.appendingPathComponent("config.json")).showCompletionToast)
+        }
+    }
+
+    func testDesktopPinRejectsDuplicateSaveDuringOriginalAndRetriesItsOwnFailedJob() throws {
+        try withApp { app, _, _ in
+            let image = try XCTUnwrap(pixels(32, 32).makeCGImage())
+            XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config))
+            let pin = try XCTUnwrap(app.pinManager.windows.first)
+            var writes = 0, panels = 0
+            var original: OutputService.OriginalReply?
+            app.saves.chooseDestination = { _ in
+                panels += 1
+                return .init(url: app.configURL.deletingPathExtension().appendingPathExtension("png"),
+                             format: .png, smartPngCompression: false, quality: .balanced)
+            }
+            app.saves.writeOriginal = { _, _, _, _, _, _, _, _, reply in writes += 1; original = reply }
+            app.saves.reportFailure = { _, _ in }
+            pin.savePin(forceDialog: true)
+            pin.savePin(forceDialog: true)
+            XCTAssertEqual(writes, 1); XCTAssertEqual(panels, 1)
+            original?(.failure(CocoaError(.fileWriteUnknown)))
+            pin.savePin(forceDialog: true)
+            XCTAssertEqual(writes, 2)
+            original?(.success(app.configURL.deletingPathExtension().appendingPathExtension("png")))
+            XCTAssertTrue(app.saves.failedIDs.isEmpty)
         }
     }
 
@@ -612,7 +747,7 @@ extension ClipboardActionTests {
                     app.longshotSaveIO.workspace = {
                         locations += 1
                         if fault == "create" && locations == 1 { throw CocoaError(.fileWriteUnknown) }
-                        return try ResourceWorkspace(root: dir, prefix: "isnip-longshot-png-")
+                        return try ResourceWorkspace(root: dir, prefix: "isnip-longshot-png-", registry: dir.appendingPathComponent("owners"), ownership: .processLifetime)
                     }
                     app.longshotSaveIO.encode = { image, scale, url in
                         staging = url
@@ -706,7 +841,7 @@ extension ClipboardActionTests {
                     }
                     let fileSmart = panel ? !smart : smart
                     let settled = fileSmart ? expectation(description: "File optimizer reached its independent lossless stage") : nil
-                    let delivery = PNGFileDelivery(supervisor: HelperSupervisor())
+                    let delivery = PNGFileDelivery(registry: dir.appendingPathComponent("owners"), supervisor: HelperSupervisor())
                     delivery.helper = { name in
                         XCTAssertTrue(fileSmart)
                         if name == "pngquant" { return fileTool }
@@ -892,6 +1027,7 @@ extension ClipboardActionTests {
                         XCTAssertGreaterThan(FileFingerprint(at: expected)?.size ?? 0, 20 * 1024 * 1024)
                         // A second page save must not replace A's private original.
                         var secondIO = LongshotSavePNG.IO()
+                        secondIO.clipboardWorkspace = app.longshotSaveIO.clipboardWorkspace
                         secondIO.workspace = app.longshotSaveIO.workspace
                         secondIO.delivery = app.longshotSaveIO.delivery
                         app.longshotSaveIO = secondIO

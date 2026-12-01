@@ -414,6 +414,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     fileprivate static let defaultVisibleFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
     private static let minimumZoom: CGFloat = 0.2
 
+    private var fileSave: SaveCommitPermit?
     public let window: NSPanel
     public private(set) var cgImage: CGImage
     public private(set) var baseSize: NSSize
@@ -803,7 +804,10 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     public func savePin(forceDialog: Bool = false) {
         guard let manager, let config = manager.getConfig?() else { return }
         let source = window.screen?.captureID
-        manager.saves.save(image: cgImage, scale: backingScale, config: config, forceDialog: forceDialog) { [weak manager] result in
+        guard !manager.saves.resumeIfPending(fileSave) else { return }
+        let permit = SaveCommitPermit()
+        fileSave = permit
+        manager.saves.save(image: cgImage, scale: backingScale, config: config, forceDialog: forceDialog, permit: permit) { [weak manager] result in
             if case .saved(let outcome) = result { manager?.didSave(outcome, source: source) }
         }
     }

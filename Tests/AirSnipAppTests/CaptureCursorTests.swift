@@ -1521,6 +1521,7 @@ final class CaptureCursorTests: XCTestCase {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
         let app = fixture.controller
+        let writer = app.saves.writeOriginal
         for boundary in ["choose and accept", "choose and cancel", "failed write alert", "already written"] {
             let image = try fixture.image(width: 210, height: 160)
             XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config))
@@ -1562,8 +1563,7 @@ final class CaptureCursorTests: XCTestCase {
             app.saves.writeOriginal = { image, target, format, scale, smart, quality, permit, compressed, complete in
                 writes += 1
                 if boundary == "failed write alert" { complete(.failure(CocoaError(.fileWriteUnknown))); return }
-                OutputService.writeEncodedImage(image, target: target, format: format, scale: scale, smartCompress: smart,
-                                                    quality: quality, permit: permit, onFinalCompressed: compressed) { result in
+                writer(image, target, format, scale, smart, quality, permit, compressed) { result in
                     closeAndReplace()
                     complete(result)
                 }
@@ -1583,7 +1583,7 @@ final class CaptureCursorTests: XCTestCase {
             replacement?.cancelSession()
         }
         app.saves.chooseDestination = nil
-        app.saves.writeOriginal = OutputService.writeEncodedImage
+        app.saves.writeOriginal = writer
         app.saves.reportFailure = OutputService.showSaveFailure
     }
 
@@ -2437,6 +2437,7 @@ private final class CursorFixture {
         probe = cursorProbe
         board = NSPasteboard.withUniqueName()
         controller = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+        controller.saves.writeOriginal = isolatedPNGWriter(registry: controller.configURL.deletingLastPathComponent().appendingPathComponent("owners"))
         controller.saves.reportFailure = { _, error in XCTFail("Unexpected save error: \(error)") }
         XCTAssertTrue(app.setActivationPolicy(.accessory))
         keepDirectory = true

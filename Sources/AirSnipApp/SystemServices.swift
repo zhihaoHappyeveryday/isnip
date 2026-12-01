@@ -506,6 +506,7 @@ public enum OutputService {
         _ image: CGImage, backingScale: Double, config: AirSnipConfig?, to pasteboard: NSPasteboard,
         encodePNG: (CGImage, Double) throws -> Data,
         resolveQuantizer: () -> URL? = { PngSmartCompressor.resolveHelperBinary(named: "pngquant") },
+        clipboardWorkspace: () throws -> ResourceWorkspace = PngSmartCompressor.makeClipboardWorkspace,
         readCandidate: (URL) throws -> Data = { try Data(contentsOf: $0) },
         validateCandidate: (Data, Data) -> Bool = PngSmartCompressor.isCompleteClipboardPNG,
         prepareItem: (NSPasteboardItem, Data) -> Bool = { $0.setData($1, forType: .png) },
@@ -517,7 +518,7 @@ public enum OutputService {
             let compress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
             let png = compress && allowsClipboardQuantization(width: image.width, height: image.height)
                 ? PngSmartCompressor.clipboardPNG(raw, quality: config?.pngCompressionQuality ?? .visuallyLossless,
-                                                  pngquant: resolveQuantizer(), readCandidate: readCandidate,
+                                                  pngquant: resolveQuantizer(), workspace: clipboardWorkspace, readCandidate: readCandidate,
                                                   validateCandidate: validateCandidate)
                 : raw
             let item = NSPasteboardItem()
@@ -711,12 +712,14 @@ public enum OutputService {
         return nil
     }
 
+    nonisolated static func customSaveDirectory(for config: AirSnipConfig) -> URL? {
+        guard let path = config.lastSaveDirectory, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
     nonisolated public static func defaultSaveDirectoryURL(for config: AirSnipConfig) -> URL {
+        if let custom = customSaveDirectory(for: config) { return custom }
         let fm = FileManager.default
-        if let custom = config.lastSaveDirectory, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let expanded = (custom as NSString).expandingTildeInPath
-            return URL(fileURLWithPath: expanded, isDirectory: true)
-        }
         if let sysLoc = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location"),
            !sysLoc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let expanded = (sysLoc as NSString).expandingTildeInPath
@@ -768,12 +771,12 @@ public enum OutputService {
         return candidate
     }
 
-    static func writeEncodedImage(_ image: CGImage, target: SaveTarget, format: ExportImageFormat, scale: Double,
-                                  smartCompress: Bool, quality: PngCompressionQualityPreset, permit: SaveCommitPermit,
-                                  onFinalCompressed: OptimizationReply?, original: @escaping OriginalReply) {
-        let source: PNGSource = format == .png ? .image(image, scale: scale) : .formatted(image, format, scale: scale)
-        writePNG(source, target: target, smartCompress: format == .png && smartCompress, quality: quality,
-                 permit: permit, onFinalCompressed: onFinalCompressed, original: original)
+    static func writeEncodedImage(using delivery: PNGFileDelivery) -> ImageWriter {
+        { image, target, format, scale, compress, quality, permit, optimized, original in
+            let source: PNGSource = format == .png ? .image(image, scale: scale) : .formatted(image, format, scale: scale)
+            writePNG(source, target: target, smartCompress: format == .png && compress, quality: quality, permit: permit,
+                     delivery: delivery, onFinalCompressed: optimized, original: original)
+        }
     }
 
     nonisolated static func writePNG(_ source: PNGSource, target: SaveTarget, smartCompress: Bool, quality: PngCompressionQualityPreset,
@@ -798,22 +801,18 @@ public enum OutputService {
         alert.runModal()
     }
 
-    private(set) static weak var visibleSavePanel: NSSavePanel?
-
-    nonisolated static func configuredDirectory(for config: AirSnipConfig) -> URL {
-        if let folder = config.lastSaveDirectory, !folder.isEmpty {
-            return URL(fileURLWithPath: (folder as NSString).expandingTildeInPath, isDirectory: true)
-        }
-        if let system = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location"), !system.isEmpty {
-            return URL(fileURLWithPath: (system as NSString).expandingTildeInPath, isDirectory: true)
-        }
-        return FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+    private static var openSavePanels: [any SavePanelSurface] = []
+    static func cancelUnconfirmedPanels() {
+        for panel in openSavePanels.reversed() { panel.cancel(nil) }
     }
 
-    static func chooseSaveDestination(config: AirSnipConfig, previous: SavePanelSelection?) -> SavePanelSelection? {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSSavePanel()
-        panel.title = L10n.tr("保存截图", "Save Screenshot")
+    static func chooseSaveDestination(config: AirSnipConfig, directory: URL, previous: SavePanelSelection?,
+                                      makePanel: @MainActor () -> any SavePanelSurface = {
+                                          NSApp.activate(ignoringOtherApps: true)
+                                          return NSSavePanel()
+                                      }, evidence injectedEvidence: PanelEvidence? = nil) -> SavePanelSelection? {
+        let panel = makePanel()
+        panel.panelTitle = L10n.tr("保存截图", "Save Screenshot")
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
 
@@ -824,11 +823,11 @@ public enum OutputService {
         let baseName = config.nameStyle.formatBaseName()
         panel.nameFieldStringValue = previous?.url.lastPathComponent ?? "\(baseName).\(chosenFormat.fileExtension)"
 
-        let evidence = PanelEvidence()
+        let evidence = injectedEvidence ?? PanelEvidence()
         panel.delegate = evidence
         panel.allowsOtherFileTypes = false
         panel.allowedContentTypes = [chosenFormat.contentType]
-        panel.directoryURL = previous?.url.deletingLastPathComponent() ?? configuredDirectory(for: config)
+        panel.directoryURL = previous?.url.deletingLastPathComponent() ?? directory
         func observeCandidate() {
             evidence.observe(evidence.candidate(directory: panel.directoryURL, filename: panel.nameFieldStringValue, format: chosenFormat), format: chosenFormat)
         }
@@ -877,7 +876,7 @@ public enum OutputService {
 
         @MainActor
         final class SaveAccessoryTarget: NSObject {
-            let panel: NSSavePanel
+            let panel: any SavePanelSurface
             let compSwitch: NSSwitch
             let qualityPopup: NSPopUpButton
             var onFormatChange: (ExportImageFormat) -> Void
@@ -885,7 +884,7 @@ public enum OutputService {
             var onQualityChange: (PngCompressionQualityPreset) -> Void
 
             init(
-                panel: NSSavePanel,
+                panel: any SavePanelSurface,
                 compSwitch: NSSwitch,
                 qualityPopup: NSPopUpButton,
                 onFormatChange: @escaping (ExportImageFormat) -> Void,
@@ -952,8 +951,8 @@ public enum OutputService {
         // fields in common modes; filesystem probes never run in the delegate.
         let timer = Timer(timeInterval: 0.075, repeats: true) { _ in MainActor.assumeIsolated { observeCandidate() } }
         RunLoop.main.add(timer, forMode: .common)
-        visibleSavePanel = panel
-        defer { timer.invalidate(); if visibleSavePanel === panel { visibleSavePanel = nil } }
+        openSavePanels.append(panel)
+        defer { timer.invalidate(); openSavePanels.removeAll { $0 === panel } }
         let response = panel.runModal()
         _ = helper // keep alive during modal loop
         guard response == .OK, let url = panel.url else {

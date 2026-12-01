@@ -428,16 +428,21 @@ public enum PngSmartCompressor {
         return args + ["--force", "--output", output.path, "--", input.path]
     }
 
+    package static func makeClipboardWorkspace() throws -> ResourceWorkspace {
+        try ResourceWorkspace(root: FileManager.default.temporaryDirectory, prefix: "isnip-clipboard-")
+    }
+
     /// Selects the one PNG to publish. The file encoder retains its separate, untimed pipeline.
     package static func clipboardPNG(
         _ raw: Data, quality: PngCompressionQualityPreset, pngquant: URL? = resolveHelperBinary(named: "pngquant"),
+        workspace makeWorkspace: () throws -> ResourceWorkspace = makeClipboardWorkspace,
         readCandidate: (URL) throws -> Data = { try Data(contentsOf: $0) },
         validateCandidate: (Data, Data) -> Bool = isCompleteClipboardPNG
     ) -> Data {
         guard let pngquant else { return raw }
         guard let ticket = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture) else { return raw }
         do {
-            let workspace = try ResourceWorkspace(root: FileManager.default.temporaryDirectory, prefix: "isnip-clipboard-")
+            let workspace = try makeWorkspace()
             ticket.workspace = workspace
             let input = workspace.url.appendingPathComponent("input.png")
             let output = workspace.url.appendingPathComponent("quant.png")

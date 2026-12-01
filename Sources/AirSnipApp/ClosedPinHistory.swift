@@ -250,7 +250,12 @@ final class ClosedPinHistory: @unchecked Sendable {
     private let readImage: (URL) -> CGImage?
     private let manifestURL: URL?
     private var unreadableManifest = false
+    private var unadjudicatedCloses: [Entry] = []
+    private var pendingLimitReads: [@MainActor (Int) -> Void] = []
     private var limit: Int
+    // Only the history queue compares/invalidates this proposal. A committed
+    // limit change must never be overwritten by an older prepared window list.
+    private weak var pendingQuitProposal: QuitAttempt?
     private let offerLock = NSLock()
     private var eligibleIDs: Set<UUID> = []
     private var entries: [Entry] = [] {
@@ -288,27 +293,42 @@ final class ClosedPinHistory: @unchecked Sendable {
             .appendingPathExtension("pin-assets")
         self.readImage = readImage
         manifestURL = configURL.map(Self.manifestURL(for:))
-        self.limit = limit
+        self.limit = AirSnipConfig.clampedPinHistoryLimit(limit)
         queue.async {
             beforeLoad()
-            self.load(configURL: configURL)
+            // Legacy migration only unlinks its registry, never the directories in it.
+            if let legacy = configURL?.deletingPathExtension().appendingPathExtension("pin-history-sessions.json") {
+                _ = unlink(legacy.path)
+            }
+            self.loadManifest()
         }
     }
 
-    private func load(configURL: URL?) {
-        let legacyRegistryURL = configURL?.deletingPathExtension().appendingPathExtension("pin-history-sessions.json")
-        // unlink removes only this directory entry: never follow links or recurse into a directory.
-        if let legacyRegistryURL { _ = unlink(legacyRegistryURL.path) }
+    private func retryUnreadableManifest() {
+        if unreadableManifest { loadManifest() }
+    }
+
+    private func loadManifest() {
         guard let manifestURL else { return }
         let manifest: Manifest
         do { manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL)) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
-        catch { unreadableManifest = true; report(.saveLimit); return }
-        if let authoritative = manifest.effectiveLimit { limit = max(0, authoritative) }
+        catch {
+            if !unreadableManifest { report(.saveLimit) }
+            unreadableManifest = true
+            return
+        }
+        unreadableManifest = false
+        if let authoritative = manifest.effectiveLimit { limit = AirSnipConfig.clampedPinHistoryLimit(authoritative) }
         entries = manifest.records.filter { $0.files.dayDirectory.isFileURL }.map { record in
             let files = record.files.isHistoryRootAvailable ? record.files.capturingIDs(legacy: true) : record.files
             return .stored(Record(files: files, displayState: record.displayState, target: record.target))
         }
+        entries += unadjudicatedCloses
+        unadjudicatedCloses.removeAll()
+        let reads = pendingLimitReads, effective = limit
+        pendingLimitReads.removeAll()
+        Self.onMain { reads.forEach { $0(effective) } }
         cleanupCandidates = manifest.cleanupCandidates.filter { $0.dayDirectory.isFileURL }
         cleanUnusedFiles()
         _ = enforceLimit()
@@ -325,9 +345,16 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     func remember(_ transfer: Transfer, root: @escaping () -> URL, closedAt: Date) {
         queue.async {
+            let entry = Entry.pending(PendingClose(transfer, root: root, date: closedAt))
+            if self.unreadableManifest {
+                // The config copy is not authority to discard this transfer. Its pixels
+                // remain owned and charged to the existing ledger until the manifest returns.
+                self.unadjudicatedCloses.append(entry)
+                self.retryUnreadableManifest()
+                return
+            }
             guard self.limit > 0 else { return }
             if self.ledger.bytes >= PixelCost.budget { self.failedIDs.removeAll() }
-            let entry = Entry.pending(PendingClose(transfer, root: root, date: closedAt))
             self.entries.append(entry)
             self.failureReported = !self.failedIDs.isEmpty && self.failureReported
             let excess = self.entries.count - self.limit
@@ -341,19 +368,25 @@ final class ClosedPinHistory: @unchecked Sendable {
     }
 
     func readEffectiveLimit(_ receive: @escaping @MainActor (Int) -> Void) {
-        queue.async { let effective = self.limit; Self.onMain { receive(effective) } }
+        queue.async {
+            if self.unreadableManifest { self.pendingLimitReads.append(receive); return }
+            let effective = self.limit
+            Self.onMain { receive(effective) }
+        }
     }
 
     func updateLimit(to requested: Int, completion: @escaping @MainActor (Int) -> Void) {
         queue.async {
+            self.retryUnreadableManifest()
             self.saveLimitChange(requested)
             let applied = self.limit
             Self.onMain { completion(applied) }
         }
     }
 
-    private func saveLimitChange(_ requested: Int) {
-        let keep = Array(entries.suffix(max(0, requested)))
+    private func saveLimitChange(_ value: Int) {
+        let requested = AirSnipConfig.clampedPinHistoryLimit(value)
+        let keep = Array(entries.suffix(requested))
         let retired = entries.dropLast(keep.count).compactMap { $0.storedRecord?.files }
         guard saveAndApply(keep, cleanupCandidates: cleanupCandidates.union(retired), newLimit: requested) else {
             report(.saveLimit)
@@ -380,6 +413,7 @@ final class ClosedPinHistory: @unchecked Sendable {
         completion: @escaping @MainActor (_ restored: Bool, _ skippedUnreadable: Bool) -> Void
     ) {
         queue.async {
+            self.retryUnreadableManifest()
             self.failedIDs.removeAll()
             self.writeNext()
             _ = self.enforceLimit()
@@ -492,9 +526,13 @@ final class ClosedPinHistory: @unchecked Sendable {
                      snapshot: @escaping @MainActor (Int) -> PinSnapshot?,
                      completion: @escaping @MainActor (Bool) -> Void) {
         queue.async {
+            self.retryUnreadableManifest()
+            guard !self.unreadableManifest else { Self.onMain { completion(false) }; return }
             self.failedIDs.removeAll()
             self.writeCompletions.append {
                 self.queue.async {
+                    guard attempt.active else { Self.onMain { completion(false) }; return }
+                    self.pendingQuitProposal = attempt
                     let keep = min(count, self.limit)
                     let previous = Array(self.entries.suffix(max(0, self.limit - keep)))
                     guard previous.allSatisfy({ $0.storedRecord != nil }) else {
@@ -515,7 +553,7 @@ final class ClosedPinHistory: @unchecked Sendable {
             for record in prepared { _ = Self.removeFiles(record.files) }
             Self.onMain { completion(false) }
         }
-        guard attempt.active else { abort(); return }
+        guard attempt.active, pendingQuitProposal === attempt else { abort(); return }
         if index == count {
             let proposed = previous + prepared.map { Entry.stored($0) }
             let keep = Set(previous.map { $0.id })
@@ -524,12 +562,14 @@ final class ClosedPinHistory: @unchecked Sendable {
                 guard attempt.active, ready() else { self.queue.async { abort() }; return }
                 self.beforeQuitCommit {
                     self.queue.async {
-                        guard attempt.admit(), self.saveAndApply(proposed, cleanupCandidates: self.cleanupCandidates.union(retired).union(self.retiredFiles)) else {
+                        guard self.pendingQuitProposal === attempt,
+                              self.saveAndApply(proposed, cleanupCandidates: self.cleanupCandidates.union(retired).union(self.retiredFiles),
+                                              quitAttempt: attempt) else {
                             abort(); return
                         }
                         self.retiredFiles.removeAll()
-                        self.cleanUnusedFiles()
                         Self.onMain { completion(true) }
+                        self.cleanUnusedFiles()
                     }
                 }
             }
@@ -554,7 +594,7 @@ final class ClosedPinHistory: @unchecked Sendable {
     }
 
     func retryCleanup() {
-        queue.async { self.failedIDs.removeAll(); self.failureReported = false; _ = self.persist(); self.writeNext() }
+        queue.async { self.retryUnreadableManifest(); self.failedIDs.removeAll(); self.failureReported = false; _ = self.persist(); self.writeNext() }
     }
 
     private func report(_ failure: Failure) {
@@ -719,19 +759,38 @@ final class ClosedPinHistory: @unchecked Sendable {
         }
     }
 
-    private func saveAndApply(_ next: [Entry], cleanupCandidates nextCleanupCandidates: Set<PinFiles>, newLimit: Int? = nil) -> Bool {
+    private func saveAndApply(_ next: [Entry], cleanupCandidates nextCleanupCandidates: Set<PinFiles>, newLimit: Int? = nil,
+                              quitAttempt: QuitAttempt? = nil) -> Bool {
         guard !unreadableManifest else { return false }
         if let manifestURL {
             guard canCommitManifest() else { return false }
             let manifest = Manifest(records: next.compactMap(\.storedRecord), effectiveLimit: newLimit ?? limit, cleanupCandidates: nextCleanupCandidates)
             do {
                 try FileManager.default.createDirectory(at: manifestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
+                let data = try JSONEncoder().encode(manifest)
+                if let quitAttempt {
+                    // Write the potentially slow body before admission; the only operation
+                    // after winning against cancellation is the atomic publication itself.
+                    var template = Array((manifestURL.path + ".XXXXXX").utf8CString)
+                    let fd = mkstemp(&template)
+                    guard fd >= 0 else { return false }
+                    let staged = String(cString: template)
+                    defer { _ = unlink(staged) }
+                    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                    try file.write(contentsOf: data)
+                    try file.close()
+                    guard quitAttempt.admit(), rename(staged, manifestURL.path) == 0 else { return false }
+                } else {
+                    try data.write(to: manifestURL, options: .atomic)
+                }
             } catch {
                 return false
             }
+        } else if let quitAttempt, !quitAttempt.admit() { return false }
+        if let newLimit, limit != newLimit {
+            pendingQuitProposal = nil
+            limit = newLimit
         }
-        if let newLimit { limit = newLimit }
         entries = next
         cleanupCandidates = nextCleanupCandidates
         return true

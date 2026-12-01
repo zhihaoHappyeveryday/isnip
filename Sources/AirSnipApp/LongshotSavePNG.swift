@@ -4,6 +4,7 @@ import AppKit
 /// An original belongs to one page-save operation, including a quick-save retry in Save As.
 final class LongshotSavePNG: @unchecked Sendable {
     struct IO {
+        var clipboardWorkspace = PngSmartCompressor.makeClipboardWorkspace
         var resolveQuantizer = { PngSmartCompressor.resolveHelperBinary(named: "pngquant") }
         var writeClipboard: (NSPasteboard, NSPasteboardWriting) -> Bool = { $0.writeObjects([$1]) }
         var delivery = PNGFileDelivery.shared
@@ -53,7 +54,7 @@ final class LongshotSavePNG: @unchecked Sendable {
                 let data = try self.files.read(url)
                 guard data.count == stamp.size else { throw CocoaError(.fileReadCorruptFile) }
                 return data
-            }, resolveQuantizer: files.resolveQuantizer, readCandidate: files.read, write: files.writeClipboard, onPublished: nil)
+            }, resolveQuantizer: files.resolveQuantizer, clipboardWorkspace: files.clipboardWorkspace, readCandidate: files.read, write: files.writeClipboard, onPublished: nil)
         }
     }
 
