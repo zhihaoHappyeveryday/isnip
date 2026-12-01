@@ -113,6 +113,108 @@ final class ClipboardActionTests: XCTestCase {
         }
     }
 
+    func testSaveOutcomesAndPreferencesAcrossQuickFallbackAndDialogRoutes() throws {
+        try withApp { app, board, directory in
+            let screen = try XCTUnwrap(NSScreen.main)
+            let image = try XCTUnwrap(pixels(100, 72).makeCGImage())
+            for route in ["quick", "fallback", "explicit", "preference"] {
+                for outcome in (route == "quick" ? ["saved"] : ["saved", "cancelled", "failed"]) {
+                    clearToast()
+                    app.updateConfig {
+                        $0.askBeforeSave = route == "preference"
+                        $0.lastSaveDirectory = directory.path
+                        $0.showCompletionToast = true
+                    }
+                    let configBefore = app.config.lastSaveDirectory
+                    let boardBefore = board.changeCount
+                    let dest = directory.appendingPathComponent(UUID().uuidString + "/selection.png")
+                    var writes = 0, panels = 0, errors = 0
+                    var session: CaptureSessionCoordinator!
+                    let clock = FeedbackTestClock()
+                    @MainActor func modalBoundary() {
+                        clock.advance(to: 1, deliveringCancelled: true)
+                        XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+                        XCTAssertFalse(session.hasVisibleWindows)
+                        session.refocus()
+                        XCTAssertFalse(session.hasVisibleWindows)
+                    }
+                    app.writeImage = { img, url, format, scale, smart, quality, compressed in
+                        modalBoundary()
+                        writes += 1
+                        if (route == "fallback" && writes == 1) || outcome == "failed" { throw CocoaError(.fileWriteUnknown) }
+                        try OutputService.writeEncodedImage(img, to: url, format: format, scale: scale, smartCompress: smart,
+                                                            quality: quality, onFinalCompressed: compressed)
+                    }
+                    app.reportSaveFailure = { _, _ in modalBoundary(); errors += 1 }
+                    session = app.makeSessionCoordinator(mode: .normalCapture) { _ in
+                        modalBoundary()
+                        panels += 1
+                        return outcome == "cancelled" ? nil : .init(url: dest, format: .png, smartPngCompression: false, quality: .balanced)
+                    }
+                    let buffer = pixels(420, 240)
+                    let snapshot = CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: CGRect(x: 0, y: 0, width: 420, height: 240),
+                        frameTopDown: .init(x: 0, y: 0, width: 420, height: 240), cgImage: try XCTUnwrap(buffer.makeCGImage()),
+                        rawBuffer: buffer, backingScale: 1, windowsLocalTopDown: [])
+                    session.startWithSnapshots([snapshot])
+                    session.scheduleColorCopyConfirmation = clock.schedule
+                    let overlay = try XCTUnwrap(session.screenControllers.first)
+                    overlay.canvasView.keyDown(with: try key(kVK_ANSI_C, text: "c", window: overlay.panel))
+                    XCTAssertEqual(clock.pendingDeadlines, [0.5])
+                    let afterColor = board.changeCount
+                    XCTAssertEqual(afterColor, boardBefore + 1)
+                    var exits = 0
+                    session.onSessionEnded = { exits += 1 }
+                    session.finishWithSave(image: image, scale: 1, forceDialog: route == "explicit")
+                    let saved = outcome == "saved"
+                    XCTAssertEqual(board.changeCount, afterColor)
+                    XCTAssertEqual(exits, saved ? 1 : 0)
+                    XCTAssertEqual(session.hasVisibleWindows, !saved)
+                    XCTAssertEqual(panels, route == "quick" ? 0 : 1)
+                    XCTAssertEqual(errors, outcome == "failed" ? 1 : 0)
+                    XCTAssertEqual(writes, (route == "fallback" ? 1 : 0) + (outcome == "cancelled" ? 0 : 1))
+                    XCTAssertEqual(app.config.lastSaveDirectory, saved && route != "quick" ? dest.deletingLastPathComponent().path : configBefore)
+                    assertToast(saved ? "Saved" : nil)
+                    session.cancelSession()
+                }
+            }
+        }
+    }
+
+    func testReplacedLongshotCallbacksCannotPublishClearNewOwnerOrUpdatePreferences() throws {
+        try withApp { app, board, _ in
+            let screen = try XCTUnwrap(NSScreen.main)
+            let buffer = pixels(120, 96)
+            @MainActor func make() -> LongshotSessionController {
+                app.makeLongshotSession(screen: screen, viewportTopDown: .init(x: 0, y: 0, width: 120, height: 96),
+                    initialCrop: buffer, targetWindow: nil, forceAutoScroll: false, chooseSaveDestination: { _ in XCTFail(); return nil })
+            }
+            let old = make()
+            app.registerLongshotSession(old)
+            let save = try XCTUnwrap(old.onFinishSave)
+            let copy = try XCTUnwrap(old.onFinishCopy)
+            let edit = try XCTUnwrap(old.onFinishEdit)
+            let ocr = try XCTUnwrap(old.onFinishOCR)
+            let speed = try XCTUnwrap(old.onSpeedChanged)
+            let cancel = try XCTUnwrap(old.onCancel)
+            let new = make()
+            app.registerLongshotSession(new)
+            let before = board.changeCount
+            let beforeSpeed = app.config.longshotScrollSpeed
+            let image = try XCTUnwrap(buffer.makeCGImage())
+            save(image, 1, true)
+            copy(image, 1)
+            edit(image, 1, screen)
+            ocr(image)
+            cancel()
+            speed(beforeSpeed.next)
+            XCTAssertEqual(app.config.longshotScrollSpeed, beforeSpeed)
+            XCTAssertEqual(board.changeCount, before)
+            XCTAssertNil(app.activeCaptureSession)
+            new.finishAndCopy()
+            XCTAssertEqual(board.changeCount, before + 1)
+        }
+    }
+
     func testLongshotCopySaveAndCancelAndOrdinarySave() throws {
         try withApp { app, board, dir in
             let screen = try XCTUnwrap(NSScreen.main)
@@ -134,6 +236,7 @@ final class ClipboardActionTests: XCTestCase {
                     if shouldCopy {
                         let session = app.makeLongshotSession(screen: screen, viewportTopDown: .init(x: 0, y: 0, width: 60, height: 90),
                             initialCrop: buffer, targetWindow: nil, forceAutoScroll: false, chooseSaveDestination: choose)
+                        app.registerLongshotSession(session)
                         if action == "copy" { session.finishAndCopy() } else { session.finishAndSave(forceDialog: true) }
                         let png = try XCTUnwrap(board.data(forType: .png))
                         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))

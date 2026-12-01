@@ -3,9 +3,25 @@ import ApplicationServices
 import ScreenCaptureKit
 import AirSnipCore
 
+@MainActor
+protocol LongshotFrameSource {
+    var selectedBodyHeight: Int { get }
+    var hasInnerViewportAnchor: Bool { get }
+    var positionTracksViewport: Bool { get }
+    func capture(measuringOffset: Bool) async throws -> LongshotCaptureSource.Frame
+    func positionCursor()
+    func rememberScrollAnchor(includeViewport: Bool) async throws
+    func postScroll(_ points: Int) -> Bool
+    func restorePosition(_ position: Double) async -> Bool
+    func isAtEnd(_ position: Double?) -> Bool
+    func tryAnotherScrollPoint() -> Bool
+    func confirmViewport(from frame: LongshotCaptureSource.Frame, previousPosition: Double?)
+    func resetScrollAnchor()
+}
+
 /// Keeps the target and pixel coordinates fixed while a longshot is in progress.
 @MainActor
-final class LongshotCaptureSource {
+final class LongshotCaptureSource: LongshotFrameSource {
     struct Frame {
         let image: PixelBufferRGBA
         let context: LongshotContext

@@ -116,6 +116,7 @@ final class ClosedPinHistory: @unchecked Sendable {
     // a time on the write queue lets a pending pin still be restored directly from memory.
     private let queue = DispatchQueue(label: "io.zzusec.airsnip.closed-pin-history", qos: .userInitiated)
     private let writeQueue = DispatchQueue(label: "io.zzusec.airsnip.closed-pin-write", qos: .utility)
+    private let readImage: (URL) -> CGImage?
     private let manifestURL: URL?
     private var legacySessions: LegacyPinHistorySessions?
     private var limit: Int
@@ -129,7 +130,9 @@ final class ClosedPinHistory: @unchecked Sendable {
         configURL.deletingPathExtension().appendingPathExtension("pin-history.json")
     }
 
-    init(configURL: URL?, limit: Int = AirSnipConfig.defaultPinHistoryLimit) {
+    init(configURL: URL?, limit: Int = AirSnipConfig.defaultPinHistoryLimit,
+         readImage: @escaping (URL) -> CGImage? = ClosedPinHistory.readImageFile) {
+        self.readImage = readImage
         manifestURL = configURL.map(Self.manifestURL(for:))
         self.limit = limit
         queue.async {
@@ -270,7 +273,7 @@ final class ClosedPinHistory: @unchecked Sendable {
 
         var skippedUnreadable = false
         for index in entries.indices.reversed() {
-            let read = Self.readSnapshot(entries[index])
+            let read = readSnapshot(entries[index])
             let snapshot: PinSnapshot?
             switch read {
             case .loaded(let restored):
@@ -432,7 +435,7 @@ final class ClosedPinHistory: @unchecked Sendable {
         }
     }
 
-    private static func readSnapshot(_ entry: Entry) -> SnapshotReadResult {
+    private func readSnapshot(_ entry: Entry) -> SnapshotReadResult {
         let record = entry.record
         switch entry.content {
         case .pending(let image, let originalText, _):
@@ -445,10 +448,14 @@ final class ClosedPinHistory: @unchecked Sendable {
         }
     }
 
-    private static func readStoredSnapshot(_ record: Record) -> PinSnapshot? {
+    static func readImageFile(_ url: URL) -> CGImage? {
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(record.files.imageURL as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, options) else { return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, options)
+    }
+
+    private func readStoredSnapshot(_ record: Record) -> PinSnapshot? {
+        guard let image = readImage(record.files.imageURL) else { return nil }
         var originalText: String?
         if let textURL = record.files.textURL {
             guard let text = try? String(contentsOf: textURL, encoding: .utf8) else { return nil }

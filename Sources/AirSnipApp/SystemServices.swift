@@ -62,8 +62,7 @@ public enum ScreenCaptureService {
         NSApp.terminate(nil)
     }
 
-    public static func showPermissionGuidanceAlert(error: Error? = nil) {
-        let _ = error
+    public static func showPermissionGuidanceAlert() {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -363,6 +362,13 @@ public enum OutputService {
         let updatePreferences: ((inout AirSnipConfig) -> Void)?
     }
 
+    enum SaveResult {
+        case saved(SaveOutcome), cancelled, failed
+    }
+
+    typealias ImageWriter = @MainActor (CGImage, URL, ExportImageFormat, Double, Bool, PngCompressionQualityPreset,
+                                        (@MainActor @Sendable (URL, PngCompressionResult) -> Void)?) throws -> Void
+
     struct SavePanelSelection {
         let url: URL
         let format: ExportImageFormat
@@ -658,7 +664,7 @@ public enum OutputService {
         return candidate
     }
 
-    private static func writeEncodedImage(
+    static func writeEncodedImage(
         _ cgImage: CGImage,
         to url: URL,
         format: ExportImageFormat,
@@ -712,6 +718,20 @@ public enum OutputService {
         chooseDestination: ChooseSaveDestination = chooseSaveDestination,
         onFinalCompressed: (@MainActor @Sendable (URL, PngCompressionResult) -> Void)? = nil
     ) -> SaveOutcome? {
+        if case .saved(let outcome) = attemptSave(for: cgImage, backingScale: backingScale, config: config,
+            forceDialog: forceDialog, chooseDestination: chooseDestination, onFinalCompressed: onFinalCompressed) {
+            return outcome
+        }
+        return nil
+    }
+
+    static func attemptSave(
+        for cgImage: CGImage, backingScale: Double?, config: AirSnipConfig, forceDialog: Bool,
+        chooseDestination: ChooseSaveDestination, isCurrent: () -> Bool = { true },
+        write: ImageWriter = writeEncodedImage, reportFailure: @MainActor (AirSnipConfig, Error) -> Void = showSaveFailure,
+        onFinalCompressed: (@MainActor @Sendable (URL, PngCompressionResult) -> Void)? = nil
+    ) -> SaveResult {
+        guard isCurrent() else { return .cancelled }
         let resolvedScale = max(1.0, backingScale ?? Double(NSScreen.main?.backingScaleFactor ?? 2.0))
         if !forceDialog && !config.askBeforeSave {
             let dir = defaultSaveDirectoryURL(for: config)
@@ -721,51 +741,42 @@ public enum OutputService {
                 : config.lastSaveFormat
             let dest = uniqueSaveDestinationURL(directory: dir, baseName: baseName, ext: fmt.fileExtension)
             do {
-                try writeEncodedImage(
-                    cgImage,
-                    to: dest,
-                    format: fmt,
-                    scale: resolvedScale,
-                    smartCompress: config.smartPngCompression,
-                    quality: config.pngCompressionQuality,
-                    onFinalCompressed: onFinalCompressed
-                )
-                return SaveOutcome(url: dest, updatePreferences: nil)
+                try write(cgImage, dest, fmt, resolvedScale, config.smartPngCompression, config.pngCompressionQuality, onFinalCompressed)
+                guard isCurrent() else { return .cancelled }
+                return .saved(SaveOutcome(url: dest, updatePreferences: nil))
             } catch {
                 // Directory unavailable or read-only -> fall back to Save As panel so screenshot is never lost
             }
         }
-        guard let selection = chooseDestination(config) else { return nil }
+        guard isCurrent(), let selection = chooseDestination(config), isCurrent() else { return .cancelled }
         var url = selection.url
         if url.pathExtension.lowercased() != selection.format.fileExtension {
             url = url.deletingPathExtension().appendingPathExtension(selection.format.fileExtension)
         }
 
         do {
-            try writeEncodedImage(
-                cgImage,
-                to: url,
-                format: selection.format,
-                scale: resolvedScale,
-                smartCompress: selection.smartPngCompression,
-                quality: selection.quality,
-                onFinalCompressed: onFinalCompressed
-            )
+            try write(cgImage, url, selection.format, resolvedScale, selection.smartPngCompression, selection.quality, onFinalCompressed)
+            guard isCurrent() else { return .cancelled }
             let directory = url.deletingLastPathComponent().path
-            return SaveOutcome(url: url, updatePreferences: {
+            return .saved(SaveOutcome(url: url, updatePreferences: {
                 $0.lastSaveFormat = selection.format
                 $0.smartPngCompression = selection.smartPngCompression
                 $0.pngCompressionQuality = selection.quality
                 $0.lastSaveDirectory = directory
-            })
+            }))
         } catch {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = L10n.tr("保存失败", "Failed to Save", in: config.language)
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
-            return nil
+            guard isCurrent() else { return .cancelled }
+            reportFailure(config, error)
+            return isCurrent() ? .failed : .cancelled
         }
+    }
+
+    static func showSaveFailure(_ config: AirSnipConfig, error: Error) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.tr("保存失败", "Failed to Save", in: config.language)
+        alert.informativeText = error.localizedDescription
+        alert.runModal()
     }
 
     static func chooseSaveDestination(config: AirSnipConfig) -> SavePanelSelection? {

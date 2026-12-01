@@ -166,9 +166,57 @@ public final class CaptureSessionCoordinator: NSObject {
         let cancel: @MainActor () -> Void
     }
 
-    private var screenControllers: [OverlayScreenController] = []
+    private(set) var screenControllers: [OverlayScreenController] = []
     private var trackingMenus: Set<ObjectIdentifier> = []
-    private var isPresentingSaveDialog = false
+    enum Phase: Equatable {
+        case editing, saving(UUID), terminated
+    }
+    private(set) var phase: Phase = .editing
+    private weak var interactionCanvas: OverlayCanvasView?
+    private var selectionVersion: UInt64 = 0
+    private var windowRequest: UUID?
+    private(set) var windowTask: Task<Void, Never>?
+
+    fileprivate func interact(with canvas: OverlayCanvasView) {
+        guard phase == .editing, interactionCanvas !== canvas,
+              screenControllers.contains(where: { $0.canvasView === canvas }) else { return }
+        invalidateSelection()
+        interactionCanvas = canvas
+    }
+
+    fileprivate func invalidateSelection() {
+        selectionVersion += 1
+        windowRequest = nil
+        windowTask?.cancel()
+        windowTask = nil
+        clearColorCopyConfirmation()
+    }
+
+    fileprivate func isCapturing(on canvas: OverlayCanvasView) -> Bool {
+        windowRequest != nil && interactionCanvas === canvas
+    }
+
+    fileprivate func requestWindow(on canvas: OverlayCanvasView, windowID: UInt32, scale: Double,
+                                   accept: @escaping (CGImage?) -> Void) {
+        guard phase == .editing, windowRequest == nil, interactionCanvas === canvas,
+              screenControllers.contains(where: { $0.canvasView === canvas }) else { return }
+        guard hasWindowCapturePermission() else { cancelSession(); return }
+        let request = UUID()
+        let version = selectionVersion
+        windowRequest = request
+        let capture = captureIsolatedWindow
+        windowTask = Task { @MainActor [weak self, weak canvas] in
+            let image = await capture(windowID, scale)
+            guard let self, let canvas, self.phase == .editing, self.windowRequest == request,
+                  self.selectionVersion == version, self.interactionCanvas === canvas,
+                  canvas.ownerController?.coordinator === self else { return }
+            self.windowRequest = nil
+            self.windowTask = nil
+            self.clearColorCopyConfirmation()
+            guard self.hasWindowCapturePermission() else { self.cancelSession(); return }
+            accept(image)
+        }
+    }
     private var colorCopyConfirmation: ColorCopyConfirmation?
     fileprivate var spacePressed = false
     private(set) var config: AirSnipConfig
@@ -176,13 +224,17 @@ public final class CaptureSessionCoordinator: NSObject {
     public let mode: SessionMode
 
     public var onCompleteCopy: ((CGImage, Double) -> Void)?
-    var onSaveImage: ((CGImage, Double, Bool, AirSnipConfig) -> Bool)?
+    var onSaveImage: ((CGImage, Double, Bool, AirSnipConfig) -> OutputService.SaveResult)?
     public var onCompletePin: ((CGImage, Double, CGPoint?) -> Void)?
     public var onStartOCR: ((CGImage, NSPoint?) -> Void)?
     public var onStartLongshot: ((NSScreen, ASRect, PixelBufferRGBA, WindowSnapCandidate?, Bool) -> Void)?
     var getShowCompletionToast: (() -> Bool)?
     var onUpdatePreferences: ((@escaping (inout AirSnipConfig) -> Void) -> Void)?
     public var onSessionEnded: (() -> Void)?
+    var didSave: ((OutputService.SaveOutcome) -> Void)?
+    var makePixelBuffer = PixelBufferRGBA.init(cgImage:)
+    var bakeAnnotations = AnnotationRenderer.bakeOutput(rawSelection:objects:selectionOrigin:pixelsPerPoint:)
+    var addWindowShadow = AnnotationRenderer.applyWindowDropShadow(to:scale:)
     var hasWindowCapturePermission = ScreenCaptureService.hasScreenCapturePermission
     var captureIsolatedWindow = ScreenCaptureService.captureSingleWindow(windowID:fallbackScale:)
     var writeColorToClipboard: (String) -> Bool = { OutputService.copyStringToClipboard($0) }
@@ -245,6 +297,7 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     public func refocus() {
+        guard phase == .editing else { return }
         let target = overlay(at: NSEvent.mouseLocation)?.controller ?? screenControllers.first { $0.panel.isVisible }
         target?.focusWindow()
         refreshCursor()
@@ -297,7 +350,7 @@ public final class CaptureSessionCoordinator: NSObject {
         at screenPoint: NSPoint? = nil,
         flags: NSEvent.ModifierFlags? = nil
     ) {
-        guard NSApp.isActive, !isPresentingSaveDialog, NSApp.modalWindow == nil, trackingMenus.isEmpty,
+        guard NSApp.isActive, phase == .editing, NSApp.modalWindow == nil, trackingMenus.isEmpty,
               RunLoop.current.currentMode != .eventTracking else { return }
         if let source, !screenControllers.contains(where: { $0.canvasView === source && $0.panel.isVisible }) { return }
         guard let (target, pointer) = overlay(at: NSEvent.mouseLocation),
@@ -327,7 +380,8 @@ public final class CaptureSessionCoordinator: NSObject {
         let id = UUID()
         canvas.showsColorCopyConfirmation = true
         let cancel = scheduleColorCopyConfirmation(0.5) { [weak self] in
-            guard let self, let current = self.colorCopyConfirmation, current.id == id else { return }
+            guard let self, let current = self.colorCopyConfirmation, current.id == id, self.phase == .editing,
+                  self.interactionCanvas === current.canvas, current.canvas.ownerController?.coordinator === self else { return }
             self.clearColorCopyConfirmation()
             guard self.screenControllers.contains(where: { $0.canvasView === current.canvas && $0.panel.isVisible }) else { return }
             self.cancelSession()
@@ -342,9 +396,15 @@ public final class CaptureSessionCoordinator: NSObject {
         current.canvas.showsColorCopyConfirmation = false
     }
 
+    private func failOpeningEditor() {
+        ToastHUD.show(L10n.tr("无法准备编辑图像", "Could not prepare the image for editing"), kind: .warning)
+        cancelSession()
+    }
+
     public func startWithSnapshots(_ snapshots: [CapturedScreenSnapshot]) {
+        guard phase == .editing else { return }
         guard !snapshots.isEmpty else {
-            onSessionEnded?()
+            failOpeningEditor()
             return
         }
 
@@ -352,10 +412,11 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     public func startPinAnnotation() {
+        guard phase == .editing else { return }
         guard let pin = pinBeingAnnotated,
               let screen = pin.window.screen ?? NSScreen.main ?? NSScreen.screens.first,
-              let rawBuf = PixelBufferRGBA(cgImage: pin.cgImage) else {
-            onSessionEnded?()
+              let rawBuf = makePixelBuffer(pin.cgImage) else {
+            failOpeningEditor()
             return
         }
         let pinFrame = pin.window.frame
@@ -411,6 +472,7 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     public func startStandaloneImageEdit(cgImage: CGImage, backingScale: Double, screen: NSScreen) {
+        guard phase == .editing else { return }
         let sFrame = screen.frame
         let scale = max(1.0, backingScale)
         let fullW = max(1, Int((sFrame.width * CGFloat(scale)).rounded()))
@@ -436,7 +498,7 @@ public final class CaptureSessionCoordinator: NSObject {
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            onSessionEnded?()
+            failOpeningEditor()
             return
         }
 
@@ -449,8 +511,8 @@ public final class CaptureSessionCoordinator: NSObject {
         ctx.draw(cgImage, in: CGRect(x: drawX, y: drawY, width: dispPxW, height: dispPxH))
 
         guard let fullCG = ctx.makeImage(),
-              let fullBuf = PixelBufferRGBA(cgImage: fullCG) else {
-            onSessionEnded?()
+              let fullBuf = makePixelBuffer(fullCG) else {
+            failOpeningEditor()
             return
         }
 
@@ -472,13 +534,12 @@ public final class CaptureSessionCoordinator: NSObject {
         )
 
         let ctrl = OverlayScreenController(snapshot: snap, coordinator: self, lockedInitialSelection: selTopDown)
-        if let srcBuf = PixelBufferRGBA(cgImage: cgImage) {
-            ctrl.canvasView.attachStandaloneSourceImage(
-                cgImage: cgImage,
-                rawBuffer: srcBuf,
-                pixelScale: effectivePixelScale
-            )
-        }
+        guard let srcBuf = makePixelBuffer(cgImage) else { failOpeningEditor(); return }
+        ctrl.canvasView.attachStandaloneSourceImage(
+            cgImage: cgImage,
+            rawBuffer: srcBuf,
+            pixelScale: effectivePixelScale
+        )
         presentOverlays([ctrl])
     }
 
@@ -500,6 +561,7 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     func finishPrimaryAction(image: CGImage, scale: Double) {
+        guard phase == .editing else { return }
         closeAllWindows()
         if let pin = pinBeingAnnotated {
             applyAnnotation(image, to: pin)
@@ -510,36 +572,30 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     func finishWithSave(image: CGImage, scale: Double, forceDialog: Bool = false) {
-        if !forceDialog && !config.askBeforeSave {
-            closeAllWindows()
-            _ = onSaveImage?(image, scale, false, config)
-            if let pin = pinBeingAnnotated { applyAnnotation(image, to: pin) }
-            onSessionEnded?()
-            return
-        }
-
-        // Hide overlay level temporarily so NSSavePanel appears cleanly above
-        clearColorCopyConfirmation()
-        isPresentingSaveDialog = true
+        guard phase == .editing else { return }
+        let attempt = UUID()
+        phase = .saving(attempt)
+        invalidateSelection()
         spacePressed = false
         endDrags()
-        for c in screenControllers {
-            c.panel.orderOut(nil)
-        }
-        let saved = onSaveImage?(image, scale, true, config) ?? false
-        isPresentingSaveDialog = false
-        if saved {
-            if let pin = pinBeingAnnotated { applyAnnotation(image, to: pin) }
+        let visible = screenControllers.filter { $0.panel.isVisible }
+        for controller in visible { controller.panel.orderOut(nil) }
+        let result = onSaveImage?(image, scale, forceDialog || config.askBeforeSave, config)
+        guard phase == .saving(attempt) else { return }
+        if case .saved(let outcome) = result {
             closeAllWindows()
+            if let pin = pinBeingAnnotated { applyAnnotation(image, to: pin) }
+            didSave?(outcome)
             onSessionEnded?()
         } else {
-            // User cancelled save dialog -> restore overlay so work is not lost!
-            for c in screenControllers { c.show() }
+            phase = .editing
+            for controller in visible { controller.show() }
             refocus()
         }
     }
 
     func finishWithPin(image: CGImage, scale: Double, appKitOrigin: CGPoint?) {
+        guard phase == .editing else { return }
         closeAllWindows()
         if let pin = pinBeingAnnotated {
             applyAnnotation(image, to: pin)
@@ -554,8 +610,9 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     func finishWithOCR(rawImage: CGImage, anchorScreenPoint: NSPoint?) {
-        pinBeingAnnotated?.finishAnnotation()
+        guard phase == .editing else { return }
         closeAllWindows()
+        pinBeingAnnotated?.finishAnnotation()
         onStartOCR?(rawImage, anchorScreenPoint)
         onSessionEnded?()
     }
@@ -567,25 +624,28 @@ public final class CaptureSessionCoordinator: NSObject {
         targetWindow: WindowSnapCandidate?,
         forceAutoScroll: Bool = false
     ) {
+        guard phase == .editing else { return }
         closeAllWindows()
         onStartLongshot?(screen, viewportTopDown, initialCrop, targetWindow, forceAutoScroll)
         onSessionEnded?()
     }
 
     public func cancelSession() {
+        guard phase != .terminated else { return }
         closeAllWindows()
         pinBeingAnnotated?.finishAnnotation()
         onSessionEnded?()
     }
 
     func closeWithAllPins() {
-        guard isPinAnnotation else { return }
+        guard phase != .terminated, isPinAnnotation else { return }
         closeAllWindows()
         onSessionEnded?()
     }
 
     private func closeAllWindows() {
-        clearColorCopyConfirmation()
+        phase = .terminated
+        invalidateSelection()
         let closing = screenControllers
         screenControllers.removeAll()
         NotificationCenter.default.removeObserver(self)
@@ -661,6 +721,7 @@ final class OverlayScreenController {
         p.contentView = view
         p.onBecomeKey = { [weak coordinator, weak view] in
             guard let view else { return }
+            coordinator?.interact(with: view)
             coordinator?.refreshCursor(from: view)
         }
         self.panel = p
@@ -724,15 +785,14 @@ final class OverlayCanvasView: NSView {
     private var windowCandidates: [WindowSnapCandidate] { screenSnapshot?.windowsLocalTopDown ?? [] }
     private var selection: ASRect? {
         didSet {
-            // A window snap can finish after C was pressed but before its confirmation expires.
-            if oldValue == nil, selection != nil { coordinator?.clearColorCopyConfirmation() }
+            if oldValue != selection { coordinator?.invalidateSelection() }
         }
     }
     private var selectionLocked: Bool
     private var windowPickerMode: Bool
     private var windowDepthIndex: Int = 0
     private var hoveredWindowCandidate: WindowSnapCandidate?
-    private(set) var isCapturingIsolatedWindow: Bool = false
+    var isCapturingIsolatedWindow: Bool { coordinator?.isCapturing(on: self) == true }
     private var cursorPoint: ASPoint = ASPoint(200, 200)
     fileprivate var showsColorCopyConfirmation = false {
         didSet { if showsColorCopyConfirmation != oldValue { needsDisplay = true } }
@@ -970,6 +1030,7 @@ final class OverlayCanvasView: NSView {
     }
 
     func resetSelectionState() {
+        coordinator?.invalidateSelection()
         guard !selectionLocked else { return }
         commitInlineEditorsIfNeeded()
         foregroundImage = nil
@@ -3193,7 +3254,7 @@ final class OverlayCanvasView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard ownerController != nil else { return }
+        guard ownerController != nil, coordinator?.phase == .editing else { return }
         let pt = ASPoint(convert(event.locationInWindow, from: nil))
         trackPointer(at: pt)
         defer { coordinator?.refreshCursor(from: self, flags: event.modifierFlags) }
@@ -3342,7 +3403,9 @@ final class OverlayCanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard ownerController != nil else { return }
+        guard ownerController != nil, coordinator?.phase == .editing else { return }
+        coordinator?.interact(with: self)
+        coordinator?.invalidateSelection()
         tooltipTask?.cancel()
         activeTooltip = nil
         coordinator?.endDrags()
@@ -3407,7 +3470,6 @@ final class OverlayCanvasView: NSView {
 
         // 3. Unselected mode: create selection (or double-click for full screen CAP-7)
         guard let sel = selection else {
-            coordinator?.clearColorCopyConfirmation()
             if let owner = ownerController {
                 coordinator?.clearSelectionOnOtherScreens(except: owner)
             }
@@ -3563,6 +3625,7 @@ final class OverlayCanvasView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard ownerController != nil, coordinator?.phase == .editing else { return }
         let rawPt = ASPoint(convert(event.locationInWindow, from: nil))
         let clampedPt = ASPoint(
             max(0, min(Double(bounds.width), rawPt.x)),
@@ -3715,7 +3778,7 @@ final class OverlayCanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard ownerController != nil else { return }
+        guard ownerController != nil, coordinator?.phase == .editing else { return }
         let pt = ASPoint(convert(event.locationInWindow, from: nil))
         let finishedDrag = dragOp
         dragOp = .none
@@ -3798,7 +3861,8 @@ final class OverlayCanvasView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        guard ownerController != nil else { return }
+        guard ownerController != nil, coordinator?.phase == .editing else { return }
+        coordinator?.interact(with: self)
         if textEdit != nil || activeNumberField != nil {
             // Right-click during text input = finish & keep text (OUT-3)
             commitInlineEditorsIfNeeded()
@@ -3816,6 +3880,8 @@ final class OverlayCanvasView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard coordinator?.phase == .editing else { return }
+        coordinator?.interact(with: self)
         guard selection != nil, textEdit == nil else { return }
         let delta = abs(event.scrollingDeltaY) > 0.01 ? event.scrollingDeltaY : event.deltaY
         guard abs(delta) > 0.01 else { return }
@@ -3881,7 +3947,8 @@ final class OverlayCanvasView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard ownerController != nil else { return }
+        guard ownerController != nil, coordinator?.phase == .editing else { return }
+        coordinator?.interact(with: self)
         if textEdit != nil || activeNumberField != nil {
             if Int(event.keyCode) == kVK_Escape, textEdit?.editor.textView.hasMarkedText() != true {
                 cancelInlineEditors()
@@ -3902,7 +3969,7 @@ final class OverlayCanvasView: NSView {
         if kc == kVK_Space {
             if selection == nil {
                 if !event.isARepeat, coordinator?.canToggleWindowPickerWithSpace == true {
-                    coordinator?.clearColorCopyConfirmation()
+                    coordinator?.invalidateSelection()
                     windowPickerMode.toggle()
                     windowDepthIndex = 0
                     hoveredWindowCandidate = resolveHoveredWindowCandidate(at: cursorPoint)
@@ -3921,6 +3988,7 @@ final class OverlayCanvasView: NSView {
                 allowMaximizedSnap: true
             )
             if hits.count > 1 {
+                coordinator?.invalidateSelection()
                 windowDepthIndex += shift ? -1 : 1
                 hoveredWindowCandidate = resolveHoveredWindowCandidate(at: cursorPoint)
                 needsDisplay = true
@@ -4055,6 +4123,7 @@ final class OverlayCanvasView: NSView {
     // MARK: - Tool, Color, Inline Text/Number & Output Actions
 
     private func selectTool(_ tool: AnnotationTool) {
+        coordinator?.invalidateSelection()
         commitInlineEditorsIfNeeded()
         activeTool = (activeTool == tool) ? nil : tool
         document.selectedID = nil
@@ -4167,11 +4236,13 @@ final class OverlayCanvasView: NSView {
 
     private func performUndo() {
         commitInlineEditorsIfNeeded()
+        if document.canUndo { coordinator?.invalidateSelection() }
         if document.undo() { needsDisplay = true }
     }
 
     private func performRedo() {
         commitInlineEditorsIfNeeded()
+        if document.canRedo { coordinator?.invalidateSelection() }
         if document.redo() { needsDisplay = true }
     }
 
@@ -4250,6 +4321,7 @@ final class OverlayCanvasView: NSView {
     }
 
     private func beginInlineTextEdit(existingObject: AnnotationObject?, at point: ASPoint) {
+        coordinator?.invalidateSelection()
         guard let selection else { return }
         var object = existingObject ?? AnnotationObject(
             style: AnnotationStyle(color: currentSwatchColor, lineWidth: currentLineWidth),
@@ -4288,6 +4360,7 @@ final class OverlayCanvasView: NSView {
     }
 
     private func beginInlineNumberEdit(for object: AnnotationObject) {
+        coordinator?.invalidateSelection()
         commitInlineEditorsIfNeeded()
         guard case .number(let center, _, let n, _) = object.kind else { return }
         editingNumberObjectID = object.id
@@ -4372,12 +4445,13 @@ final class OverlayCanvasView: NSView {
     // MARK: - Recapture Self UI (Shift+F1, CAP-8 / ADR 0031)
 
     private func triggerRecaptureSelfUI() {
-        coordinator?.clearColorCopyConfirmation()
+        coordinator?.invalidateSelection()
         commitInlineEditorsIfNeeded()
-        guard let bitmapRep = bitmapImageRepForCachingDisplay(in: bounds) else { return }
+        guard let bitmapRep = bitmapImageRepForCachingDisplay(in: bounds) else { warnPixelPreparation(); return }
         cacheDisplay(in: bounds, to: bitmapRep)
         guard let cg = bitmapRep.cgImage,
-              let newBuf = PixelBufferRGBA(cgImage: cg) else {
+              let newBuf = coordinator?.makePixelBuffer(cg) else {
+            warnPixelPreparation()
             return
         }
         let frame = frameInGlobalAppKit
@@ -4402,28 +4476,13 @@ final class OverlayCanvasView: NSView {
     }
 
     private func captureAndPresentIsolatedWindow(candidate: WindowSnapCandidate, includeShadow: Bool) {
-        guard !isCapturingIsolatedWindow, let snapshot = screenSnapshot, let coordinator else { return }
-        guard coordinator.hasWindowCapturePermission() else {
-            coordinator.cancelSession()
-            return
-        }
-        isCapturingIsolatedWindow = true
-        let capture = coordinator.captureIsolatedWindow
+        guard let snapshot = screenSnapshot, let coordinator else { return }
         let fallbackScale = snapshot.backingScale
         let screenW = Double(bounds.width)
         let screenH = Double(bounds.height)
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.isCapturingIsolatedWindow = false }
-
-            let captured = await capture(candidate.windowID, fallbackScale)
-            guard self.ownerController != nil else { return }
-            guard let capturedCG = captured else {
-                guard self.coordinator?.hasWindowCapturePermission() == true else {
-                    self.coordinator?.cancelSession()
-                    return
-                }
+        coordinator.requestWindow(on: self, windowID: candidate.windowID, scale: fallbackScale) { [weak self, weak coordinator] captured in
+            guard let self, let coordinator else { return }
+            guard let capturedCG = captured, let rawBuf = coordinator.makePixelBuffer(capturedCG) else {
                 ToastHUD.show(
                     L10n.tr("窗口捕获失败", "Window capture failed"),
                     kind: .warning,
@@ -4432,7 +4491,7 @@ final class OverlayCanvasView: NSView {
                 )
                 return
             }
-            guard let rawBuf = PixelBufferRGBA(cgImage: capturedCG) else { return }
+
 
             let logicalW = Double(capturedCG.width) / max(1.0, fallbackScale)
             let logicalH = Double(capturedCG.height) / max(1.0, fallbackScale)
@@ -4510,39 +4569,37 @@ final class OverlayCanvasView: NSView {
         return context.makeImage()
     }
 
-    private func bakeCurrentSelectionOutput(forPin: Bool = false) -> CGImage? {
-        commitInlineEditorsIfNeeded()
-        guard let sel = selection else { return nil }
-        if let image = annotationImage {
-            let baseCG = image.cgImage
-            let baked: CGImage
-            if document.isEmpty {
-                baked = baseCG
-            } else {
-                let projected = image.projectedRect ?? sel
-                baked = AnnotationRenderer.bakeOutput(
-                    rawSelection: baseCG,
-                    objects: document.objects,
-                    selectionOrigin: ASPoint(projected.minX, projected.minY),
-                    pixelsPerPoint: image.pixelsPerPoint
-                ) ?? baseCG
-            }
-            if !forPin, image.window?.includeShadow == true {
-                return AnnotationRenderer.applyWindowDropShadow(to: baked, scale: image.outputScale) ?? baked
-            }
-            return baked
-        }
+    private func warnPixelPreparation() {
+        ToastHUD.show(L10n.tr("无法生成选区图像，可重试", "Could not prepare selection. Try again."), kind: .warning, above: window)
+    }
 
-        guard let snapshot = screenSnapshot, let rawCG = cropRawSelectionImage() else { return nil }
+    private func bakeCurrentSelectionOutput(forPin: Bool = false) -> CGImage? {
+        guard let coordinator, coordinator.phase == .editing else { return nil }
+        commitInlineEditorsIfNeeded()
+        guard let sel = selection, sel.width >= 1, sel.height >= 1 else { return nil }
+        let raw = cropRawSelectionImage()
+        let image = annotationImage
+        let output: CGImage
         if document.isEmpty {
-            return forPin ? independentPinCrop(rawCG) : rawCG
+            guard let raw, let prepared = forPin && image == nil ? independentPinCrop(raw) : raw else {
+                warnPixelPreparation()
+                return nil
+            }
+            output = prepared
+        } else {
+            let rect = image?.projectedRect ?? sel
+            let scale = image?.pixelsPerPoint ?? CGSize(width: canvasBackingScale, height: canvasBackingScale)
+            guard let raw, let baked = coordinator.bakeAnnotations(raw, document.objects, ASPoint(rect.minX, rect.minY), scale) else {
+                ToastHUD.show(L10n.tr("标注未完整生成，未输出，可重试", "Annotations incomplete. Nothing exported. Try again."),
+                              kind: .warning, above: window)
+                return nil
+            }
+            output = baked
         }
-        return AnnotationRenderer.bakeOutput(
-            rawSelection: rawCG,
-            objects: document.objects,
-            selectionOrigin: ASPoint(sel.minX, sel.minY),
-            pixelScale: snapshot.backingScale
-        )
+        if !forPin, let image, image.window?.includeShadow == true {
+            return coordinator.addWindowShadow(output, image.outputScale) ?? output
+        }
+        return output
     }
 
     private var outputBackingScale: Double {
@@ -4597,7 +4654,7 @@ final class OverlayCanvasView: NSView {
             width: max(1, Int((sel.width * snapshot.backingScale).rounded())),
             height: max(1, Int((sel.height * snapshot.backingScale).rounded()))
         )
-        guard let initialCrop = snapshot.rawBuffer.cropped(to: pxRect) else { return }
+        guard let initialCrop = snapshot.rawBuffer.cropped(to: pxRect) else { warnPixelPreparation(); return }
         let center = ASPoint(sel.midX, sel.midY)
         let window = snapshot.windowsLocalTopDown.first { $0.rect.contains(center) }
         coordinator?.finishIntoLongshot(

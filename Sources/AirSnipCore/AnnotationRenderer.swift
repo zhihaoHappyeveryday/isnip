@@ -58,6 +58,18 @@ public enum AnnotationRenderer {
         selectionOrigin: ASPoint,
         pixelsPerPoint: CGSize
     ) -> CGImage? {
+        bakeOutput(rawSelection: rawSelection, objects: objects, selectionOrigin: selectionOrigin,
+                   pixelsPerPoint: pixelsPerPoint, blurImage: makeBlurImage)
+    }
+
+    private static func makeBlurImage(_ pixels: PixelBufferRGBA, radius: Int) -> CGImage? {
+        BoxBlurEngine.blur(pixels, radius: radius).makeCGImage()
+    }
+
+    package static func bakeOutput(
+        rawSelection: CGImage, objects: [AnnotationObject], selectionOrigin: ASPoint, pixelsPerPoint: CGSize,
+        blurImage: (PixelBufferRGBA, Int) -> CGImage?
+    ) -> CGImage? {
         let outW = rawSelection.width
         let outH = rawSelection.height
         guard outW > 0, outH > 0 else { return nil }
@@ -92,17 +104,17 @@ public enum AnnotationRenderer {
             height: Double(outH) / Double(pixelsPerPoint.height)
         )
 
-        drawAnnotations(
+        let complete = renderAnnotations(
             in: ctx,
             objects: objects,
             rawBuffer: rawBuffer,
             rawOrigin: selectionOrigin,
             pixelsPerPoint: pixelsPerPoint,
-            clipBounds: logicalRect
+            clipBounds: logicalRect, blurImage: blurImage
         )
 
         ctx.restoreGState()
-        return ctx.makeImage()
+        return complete ? ctx.makeImage() : nil
     }
 
     /// Wraps a 1:1 Retina window image (with transparent rounded corners) in a native macOS-style
@@ -174,6 +186,14 @@ public enum AnnotationRenderer {
         pixelsPerPoint: CGSize,
         clipBounds: ASRect
     ) {
+        _ = renderAnnotations(in: ctx, objects: objects, rawBuffer: rawBuffer, rawOrigin: rawOrigin,
+                              pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage)
+    }
+
+    private static func renderAnnotations(
+        in ctx: CGContext, objects: [AnnotationObject], rawBuffer: PixelBufferRGBA?, rawOrigin: ASPoint,
+        pixelsPerPoint: CGSize, clipBounds: ASRect, blurImage: (PixelBufferRGBA, Int) -> CGImage?
+    ) -> Bool {
         ctx.saveGState()
         ctx.clip(to: clipBounds.cgRect)
 
@@ -203,17 +223,19 @@ public enum AnnotationRenderer {
         }
 
         // 2. Render objects in Z-order
+        var complete = true
         for obj in objects {
-            drawSingleObject(
+            if !drawSingleObject(
                 in: ctx,
                 object: obj,
                 rawBuffer: rawBuffer,
                 rawOrigin: rawOrigin,
-                pixelsPerPoint: pixelsPerPoint
-            )
+                pixelsPerPoint: pixelsPerPoint, blurImage: blurImage
+            ) { complete = false }
         }
 
         ctx.restoreGState()
+        return complete
     }
 
     public static func drawSingleObject(
@@ -223,12 +245,12 @@ public enum AnnotationRenderer {
         rawOrigin: ASPoint,
         pixelScale: Double
     ) {
-        drawSingleObject(
+        _ = drawSingleObject(
             in: ctx,
             object: object,
             rawBuffer: rawBuffer,
             rawOrigin: rawOrigin,
-            pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale)
+            pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale), blurImage: makeBlurImage
         )
     }
 
@@ -237,8 +259,8 @@ public enum AnnotationRenderer {
         object: AnnotationObject,
         rawBuffer: PixelBufferRGBA?,
         rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize
-    ) {
+        pixelsPerPoint: CGSize, blurImage: (PixelBufferRGBA, Int) -> CGImage?
+    ) -> Bool {
         let color = object.style.color
         let lineW = CGFloat(object.style.lineWidth)
 
@@ -249,7 +271,8 @@ public enum AnnotationRenderer {
 
         case .blur(let a, let b, let blurRadius, let cornerRadius):
             let box = ASRect.between(a, b)
-            guard box.width >= 2 && box.height >= 2, let raw = rawBuffer else { break }
+            guard box.width >= 2 && box.height >= 2 else { break }
+            guard let raw = rawBuffer else { return false }
             let scaleX = Double(pixelsPerPoint.width)
             let scaleY = Double(pixelsPerPoint.height)
             let pxX = Int(((box.minX - rawOrigin.x) * scaleX).rounded(.down))
@@ -257,10 +280,10 @@ public enum AnnotationRenderer {
             let pxW = max(1, Int((box.width * scaleX).rounded(.up)))
             let pxH = max(1, Int((box.height * scaleY).rounded(.up)))
             let cropRect = PixelRect(x: pxX, y: pxY, width: pxW, height: pxH)
-            guard let sub = raw.cropped(to: cropRect) else { break }
+            guard !cropRect.clamped(toWidth: raw.width, height: raw.height).isEmpty else { break }
+            guard let sub = raw.cropped(to: cropRect) else { return false }
             let scaledRadius = max(2, Int((blurRadius * max(1.0, scaleX * 0.65)).rounded()))
-            let blurred = BoxBlurEngine.blur(sub, radius: scaledRadius)
-            guard let blurredCG = blurred.makeCGImage() else { break }
+            guard let blurredCG = blurImage(sub, scaledRadius) else { return false }
 
             ctx.saveGState()
             let r = CGFloat(min(cornerRadius, min(box.width, box.height) * 0.5))
@@ -422,6 +445,7 @@ public enum AnnotationRenderer {
             layout.setText(text, font: font, color: color.nsColor)
             layout.draw(in: ctx, at: pos)
         }
+        return true
     }
 
     private static func drawCubicArrow(

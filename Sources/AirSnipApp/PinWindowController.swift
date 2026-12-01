@@ -32,12 +32,13 @@ public final class PinManager: ObservableObject {
         historyConfigURL: URL?,
         historyCloseTime: @escaping () -> Date = Date.init,
         historyLimit: Int = AirSnipConfig.defaultPinHistoryLimit,
+        readHistoryImage: @escaping (URL) -> CGImage? = ClosedPinHistory.readImageFile,
         historyRootURL: @escaping (AirSnipConfig) -> URL
     ) {
         self.pasteboard = pasteboard
         self.historyCloseTime = historyCloseTime
         self.historyRootURL = historyRootURL
-        history = ClosedPinHistory(configURL: historyConfigURL, limit: historyLimit)
+        history = ClosedPinHistory(configURL: historyConfigURL, limit: historyLimit, readImage: readHistoryImage)
         history.onFailure = { [weak self] failure in
             guard let self else { return }
             if self.isQuitting {
@@ -148,6 +149,7 @@ public final class PinManager: ObservableObject {
 
     public func restoreLastClosedPin(
         config: AirSnipConfig,
+        canAcceptRestore: @escaping () -> Bool = { true },
         handleClipboard: @escaping () -> Bool = { false },
         completion: @escaping () -> Void = {}
     ) {
@@ -156,21 +158,22 @@ public final class PinManager: ObservableObject {
                 completion()
                 return
             }
-            self.restoreAfterSettings(config: config, handleClipboard: handleClipboard, completion: completion)
+            self.restoreAfterSettings(config: config, canAcceptRestore: canAcceptRestore, handleClipboard: handleClipboard, completion: completion)
         }
     }
 
     private func restoreAfterSettings(
         config: AirSnipConfig,
+        canAcceptRestore: @escaping () -> Bool = { true },
         handleClipboard: @escaping () -> Bool,
         completion: @escaping () -> Void
     ) {
         var openedPin: PinWindowController?
         history.restoreLast(if: { [weak self] hasHistory in
-            guard let self, !self.isQuitting, !handleClipboard() else { return false }
+            guard let self, canAcceptRestore(), !self.isQuitting, !handleClipboard() else { return false }
             return !hasHistory || self.canOpenPin(config: self.getConfig?() ?? config)
         }, accept: { [weak self] snapshot in
-            guard let self, !self.isQuitting else { return false }
+            guard let self, canAcceptRestore(), !self.isQuitting else { return false }
             guard let snapshot else { return true }
             guard self.canOpenPin(config: self.getConfig?() ?? config) else { return false }
             let pin = PinWindowController(restoring: snapshot, manager: self)

@@ -1,5 +1,6 @@
 import AppKit
 import XCTest
+import AirSnipCore
 @testable import AirSnipApp
 
 final class ClosedPinHistoryTests: XCTestCase {
@@ -49,6 +50,73 @@ final class ClosedPinHistoryTests: XCTestCase {
         }
         XCTAssertEqual(try fileManager.contentsOfDirectory(atPath: day.path), [existingText.lastPathComponent])
         XCTAssertEqual(try String(contentsOf: existingText, encoding: .utf8), "keep this file")
+    }
+
+    @MainActor
+    func testQueuedF3ChecksEligibilityBeforeClipboardAndAgainBeforeDroppingUnreadableHistory() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let day = root.appendingPathComponent("2026-11-21")
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("config.json")
+        let snapshot = try makeSnapshot(width: 42, text: "Recover me")
+        let name = try saveLegacyPin(snapshot, in: day, configURL: configURL)
+        let png = day.appendingPathComponent(name + ".png")
+        let original = try Data(contentsOf: png)
+        let reading = expectation(description: "The first F3 gate passed and history is reading the image")
+        let resumeRead = DispatchSemaphore(value: 0)
+        let manager = PinManager(pasteboard: board, historyConfigURL: configURL, readHistoryImage: { url in
+            if let image = ClosedPinHistory.readImageFile(url) { return image }
+            reading.fulfill()
+            XCTAssertEqual(resumeRead.wait(timeout: .now() + 5), .success)
+            return nil
+        }) { _ in root }
+        let config = AirSnipConfig()
+        let editor = CaptureSessionCoordinator(config: config)
+        let filesBefore = try Data(contentsOf: ClosedPinHistory.manifestURL(for: configURL))
+        // Stage 1 rejection: no clipboard acceptance, even if a copy is ready.
+        await withCheckedContinuation { done in
+            manager.restoreLastClosedPin(config: config, canAcceptRestore: { false }, handleClipboard: {
+                XCTFail("Rejected F3 consumed clipboard"); return true
+            }, completion: { done.resume() })
+        }
+        try Data([0]).write(to: png)
+        var requestFinished = false
+        var checks = 0
+        ToastHUD.dismiss(ToastHUD.show("Reset", kind: .information))
+        editor.onSaveImage = { _, _, _, _ in
+            let panel = NSPanel(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            let timeout = Timer(timeInterval: 3, repeats: false) { _ in MainActor.assumeIsolated { NSApp.abortModal() } }
+            RunLoop.main.add(timeout, forMode: .modalPanel)
+            resumeRead.signal()
+            NSApp.runModal(for: panel)
+            timeout.invalidate()
+            panel.close()
+            XCTAssertTrue(requestFinished, "History acceptance must run inside the modal panel loop")
+            return .cancelled
+        }
+        manager.restoreLastClosedPin(config: config, canAcceptRestore: {
+            checks += 1
+            return editor.phase == .editing
+        }, completion: {
+            requestFinished = true
+            if NSApp.modalWindow != nil { NSApp.stopModal() }
+        })
+        await fulfillment(of: [reading], timeout: 3)
+        editor.finishWithSave(image: snapshot.image, scale: 1, forceDialog: true)
+        XCTAssertEqual(checks, 2)
+        XCTAssertFalse(ToastHUD.isShowing)
+        XCTAssertEqual(try Data(contentsOf: ClosedPinHistory.manifestURL(for: configURL)), filesBefore)
+        try original.write(to: png)
+        await withCheckedContinuation { done in
+            manager.restoreLastClosedPin(config: config, completion: { done.resume() })
+        }
+        XCTAssertEqual(manager.windows.first?.cgImage.width, 42)
+        manager.closeAll()
+        await withCheckedContinuation { done in manager.finishHistoryWrites { done.resume() } }
     }
 
     private func saveLegacyPin(_ snapshot: PinSnapshot, in day: URL, configURL: URL) throws -> String {

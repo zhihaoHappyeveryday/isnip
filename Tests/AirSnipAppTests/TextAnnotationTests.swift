@@ -238,7 +238,7 @@ final class TextAnnotationTests: XCTestCase {
         XCTAssertEqual(window.caretRect(in: text).midY, center.y, accuracy: 1 / window.window.backingScaleFactor)
         text.insertText("长图", replacementRange: text.selectedRange())
         var saved: CGImage?
-        session.onSaveImage = { image, _, _, _ in saved = image; return true }
+        session.onSaveImage = { image, _, _, _ in saved = image; return .saved(.init(url: URL(fileURLWithPath: "/unused"), updatePreferences: nil)) }
         try window.clickToolbar(.save)
 
         let output = try XCTUnwrap(saved)

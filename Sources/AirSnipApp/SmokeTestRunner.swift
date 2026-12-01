@@ -48,9 +48,10 @@ public enum SmokeTestRunner {
                 cgImage: backgroundImage, rawBuffer: background, backingScale: 1,
                 windowsLocalTopDown: [WindowSnapCandidate(windowID: windowID, rect: candidateRect, isMaximizedLike: false)]
             )
-            let overlay = OverlayScreenController(snapshot: snapshot, coordinator: coordinator)
+            coordinator.startWithSnapshots([snapshot])
+            defer { coordinator.cancelSession() }
+            guard let overlay = coordinator.screenControllers.first else { return (nil, false) }
             let canvas = overlay.canvasView
-            defer { overlay.panel.close() }
             let startPoint = NSPoint(x: candidateRect.midX, y: candidateRect.midY)
             func mouseEvent(_ type: NSEvent.EventType, point: NSPoint) -> NSEvent {
                 NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil), modifierFlags: option ? [.option] : [], timestamp: 0,

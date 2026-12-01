@@ -61,9 +61,11 @@ final class LongshotLifecycleTests: XCTestCase {
     ) throws -> LongshotSessionController {
         var config = AirSnipConfig()
         config.language = .en
-        return LongshotSessionController(screen: try screen(), viewportTopDown: viewport, initialCrop: initial,
+        let session = LongshotSessionController(screen: try screen(), viewportTopDown: viewport, initialCrop: initial,
                                          targetWindow: target, config: config, autoStartScroll: false,
                                          frameReader: reader.read(measuringOffset:))
+        session.hasRecordingPermission = { true }
+        return session
     }
 
     private func visiblePanels(excluding existingWindows: Set<ObjectIdentifier>) -> [NSPanel] {
@@ -89,6 +91,292 @@ final class LongshotLifecycleTests: XCTestCase {
         }
         defer { waiter.cancel() }
         await fulfillment(of: [exited], timeout: 5)
+    }
+
+    @MainActor
+    private final class ScriptedSource: LongshotFrameSource {
+        var frames: [LongshotCaptureSource.Frame]
+        var waiting = XCTestExpectation(description: "Source waiting for a controlled reply")
+        var reply: CheckedContinuation<LongshotCaptureSource.Frame, Error>?
+        var wheels: [Int] = []
+        var reads: [Bool] = []
+        var restores = 0
+        let selectedBodyHeight = 96
+        let hasInnerViewportAnchor = false
+        let positionTracksViewport = true
+
+        init(_ frames: [LongshotCaptureSource.Frame]) { self.frames = frames }
+
+        func capture(measuringOffset: Bool) async throws -> LongshotCaptureSource.Frame {
+            reads.append(measuringOffset)
+            if !frames.isEmpty { return frames.removeFirst() }
+            return try await withCheckedThrowingContinuation {
+                reply = $0
+                waiting.fulfill()
+            }
+        }
+        func deliver(_ result: Result<LongshotCaptureSource.Frame, Error>) {
+            reply?.resume(with: result)
+            reply = nil
+        }
+        func postScroll(_ points: Int) -> Bool { wheels.append(points); return true }
+        func restorePosition(_ position: Double) async -> Bool { restores += 1; return false }
+        func positionCursor() {}
+        func rememberScrollAnchor(includeViewport: Bool) async throws {}
+        func isAtEnd(_ position: Double?) -> Bool { false }
+        func tryAnotherScrollPoint() -> Bool { false }
+        func confirmViewport(from frame: LongshotCaptureSource.Frame, previousPosition: Double?) {}
+        func resetScrollAnchor() {}
+    }
+
+    private func page(_ offset: Int) -> LongshotCaptureSource.Frame {
+        var rgba = [UInt8](repeating: 255, count: 120 * 96 * 4)
+        for y in 0..<96 {
+            for x in 0..<120 {
+                let i = (y * 120 + x) * 4
+                rgba[i] = UInt8(truncatingIfNeeded: (offset + y) * 13 + x)
+                rgba[i + 1] = UInt8(truncatingIfNeeded: (offset + y) + x * 3)
+                rgba[i + 2] = UInt8(truncatingIfNeeded: (offset + y) * 7)
+            }
+        }
+        let base = frame(PixelBufferRGBA(width: 120, height: 96, rgba: rgba))
+        return .init(image: base.image, context: base.context, position: Double(offset) / 1000,
+                     measurement: offset == 0 ? nil : .init(offset: 16))
+    }
+
+    private func automaticSession(_ source: ScriptedSource) throws -> LongshotSessionController {
+        var config = AirSnipConfig()
+        config.language = .en
+        let session = LongshotSessionController(screen: try screen(), viewportTopDown: viewport, initialCrop: pixels(41),
+                                              config: config, autoStartScroll: true)
+        session.makeSource = { _, _, _, _, _ in source }
+        session.hasRecordingPermission = { true }
+        session.hasAccessibilityPermission = { true }
+        session.requestAccessibility = { XCTFail("Unexpected system authorization request"); return false }
+        session.openAccessibilitySettings = { XCTFail("Unexpected authorization action") }
+        session.pointerLocation = { NSPoint(x: -100000, y: -100000) }
+        return session
+    }
+
+    func testLossDuringAXRebuildKeepsConfirmedSingleFrame() async throws {
+        let first = ScriptedSource([page(0)])
+        let replacement = ScriptedSource([])
+        let session = try automaticSession(first)
+        defer { session.stopAndCleanup(); replacement.deliver(.failure(CancellationError())) }
+        var sources = [first, replacement]
+        session.makeSource = { _, _, _, _, _ in sources.removeFirst() }
+        var ax = false
+        session.hasAccessibilityPermission = { ax }
+        session.requestAccessibility = { false }
+        let accepted = expectation(description: "Confirmed single frame while awaiting AX")
+        let preview = session.$thumbnailImage.dropFirst().sink { _ in accepted.fulfill() }
+        session.start()
+        await fulfillment(of: [accepted], timeout: 3)
+        preview.cancel()
+        XCTAssertTrue(session.needsAccessibilityAuth)
+        ax = true
+        await fulfillment(of: [replacement.waiting], timeout: 3)
+        let loop = try XCTUnwrap(session.captureLoopTask)
+        session.hasRecordingPermission = { false }
+        replacement.deliver(.failure(LongshotCaptureSource.Failure.targetChanged))
+        await waitForExit(loop)
+        XCTAssertTrue(session.exportOnly)
+        XCTAssertFalse(session.needsAccessibilityAuth)
+        var output: PixelBufferRGBA?
+        session.onFinishCopy = { image, _ in output = PixelBufferRGBA(cgImage: image) }
+        session.finishAndCopy()
+        XCTAssertTrue(output == page(0).image)
+    }
+
+    func testConfirmedExportFailuresKeepPreviewAndPanelsForRetryEvenAfterPermissionLoss() async throws {
+        for loss in [false, true] {
+            let source = ScriptedSource([page(0), page(16), page(32)])
+            let session = try automaticSession(source)
+            let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+            defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
+            session.start()
+            let loop = try XCTUnwrap(session.captureLoopTask)
+            await fulfillment(of: [source.waiting], timeout: 4)
+            let panels = visiblePanels(excluding: existing)
+            let height = session.pixelHeight
+            XCTAssertEqual(height, 128)
+            XCTAssertEqual(session.segmentCount, 2)
+            let thumbnail = session.thumbnailImage
+            let wheelCount = source.wheels.count
+            if loss {
+                session.hasRecordingPermission = { false }
+                source.deliver(.failure(LongshotCaptureSource.Failure.frameUnavailable))
+                await waitForExit(loop)
+                XCTAssertTrue(session.exportOnly)
+                session.hasRecordingPermission = { true }
+                session.toggleAutoScroll()
+                session.beginAutoScrolling()
+                session.openAccessibilityAuthorization()
+                session.receivedManualScroll()
+                XCTAssertNil(session.captureLoopTask)
+                XCTAssertEqual(source.wheels.count, wheelCount)
+            }
+            let export = session.exportBuffer
+            let image = session.makeExportImage
+            var saved: [CGImage] = []
+            session.onFinishSave = { output, _, _ in
+                self.assertClosed(panels)
+                saved.append(output)
+            }
+            session.onCancel = { XCTFail("Export failure cancelled the session") }
+            for failBuffer in [true, false] {
+                session.exportBuffer = failBuffer ? { _ in nil } : export
+                session.makeExportImage = failBuffer ? image : { _ in nil }
+                session.finishAndSave()
+                XCTAssertTrue(saved.isEmpty)
+                XCTAssertTrue(panels.allSatisfy(\.isVisible))
+                XCTAssertTrue(session.thumbnailImage === thumbnail)
+                XCTAssertEqual(session.statusHint, loss ? "Export only" : "Retry")
+                session.receivedManualScroll()
+                XCTAssertNil(session.captureLoopTask)
+            }
+            if !loss {
+                source.deliver(.success(page(48)))
+                await waitForExit(loop)
+                XCTAssertEqual(session.pixelHeight, height)
+            }
+            session.exportBuffer = export
+            session.makeExportImage = image
+            session.finishAndSave()
+            session.finishAndSave()
+            XCTAssertEqual(saved.count, 1)
+            XCTAssertEqual(saved.first?.height, 128)
+        }
+    }
+
+    func testPendingWheelPauseAndUndoAreDifferentAndResumeVerifiesBeforeScrolling() async throws {
+        for segments in [0, 1] {
+            for undo in [false, true] {
+                let source = ScriptedSource(segments == 0 ? [page(0)] : [page(0), page(16)])
+                let session = try automaticSession(source)
+                defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
+                session.start()
+                let original = try XCTUnwrap(session.captureLoopTask)
+                await fulfillment(of: [source.waiting], timeout: 3)
+                XCTAssertEqual(session.segmentCount, segments)
+                XCTAssertTrue(session.undoAvailable)
+                let sent = source.wheels.count
+                session.toggleAutoScroll()
+                XCTAssertFalse(session.isAutoScrolling)
+                if !undo {
+                    source.deliver(.success(page(16 * (segments + 1))))
+                    await waitForExit(original)
+                    XCTAssertEqual(session.segmentCount, segments + 1)
+                    XCTAssertEqual(source.wheels.count, sent)
+                    continue
+                }
+                session.undoLastSegment()
+                XCTAssertEqual(session.segmentCount, 0)
+                XCTAssertFalse(session.undoAvailable)
+                let preview = session.thumbnailImage
+                let hint = session.statusHint
+                session.receivedManualScroll()
+                XCTAssertNil(session.captureLoopTask)
+                source.deliver(segments == 0 ? .success(page(16)) : .failure(LongshotCaptureSource.Failure.targetChanged))
+                await waitForExit(original)
+                XCTAssertTrue(session.thumbnailImage === preview)
+                XCTAssertEqual(session.statusHint, hint)
+
+                source.waiting = expectation(description: "Verify page before posting any new wheel")
+                session.toggleAutoScroll()
+                let resume = try XCTUnwrap(session.captureLoopTask)
+                await fulfillment(of: [source.waiting], timeout: 3)
+                XCTAssertEqual(source.wheels.count, sent)
+                XCTAssertEqual(source.reads.last, false)
+                if segments == 0 {
+                    source.waiting = expectation(description: "Verified resume posts one new step")
+                    source.deliver(.success(page(0)))
+                    await fulfillment(of: [source.waiting], timeout: 3)
+                    XCTAssertEqual(source.wheels.count, sent + 1)
+                    session.stopAndCleanup()
+                    source.deliver(.failure(CancellationError()))
+                } else {
+                    source.deliver(.success(frame(pixels(3))))
+                }
+                await waitForExit(resume)
+                if segments != 0 {
+                    XCTAssertEqual(source.restores, 1)
+                    XCTAssertEqual(source.wheels.count, sent)
+                    XCTAssertTrue(session.statusHint.contains("confirm"))
+                }
+            }
+        }
+    }
+
+    func testFrameFailuresUseCurrentPermissionRatherThanTheErrorName() async throws {
+        for denied in [false, true] {
+            for error in [LongshotCaptureSource.Failure.frameUnavailable, .targetChanged] {
+                let started = expectation(description: "First live read")
+                var firstReply: CheckedContinuation<Void, Never>?
+                var reads = 0
+                var config = AirSnipConfig()
+                config.language = .en
+                let session = LongshotSessionController(screen: try screen(), viewportTopDown: viewport, initialCrop: pixels(30),
+                    targetWindow: nil, config: config, autoStartScroll: false, frameReader: { _ in
+                        reads += 1
+                        if reads == 1 {
+                            await withCheckedContinuation { firstReply = $0; started.fulfill() }
+                        }
+                        throw error
+                    })
+                var cancelled = 0
+                session.onCancel = { cancelled += 1 }
+                session.hasRecordingPermission = { true }
+                session.start()
+                let loop = try XCTUnwrap(session.captureLoopTask)
+                await fulfillment(of: [started], timeout: 3)
+                session.hasRecordingPermission = { !denied }
+                firstReply?.resume()
+                await waitForExit(loop)
+                XCTAssertEqual(cancelled, denied ? 1 : 0)
+                if !denied {
+                    let expected = error == .targetChanged ? "Window changed" : "Could not read"
+                    XCTAssertTrue(session.statusHint.contains(expected))
+                }
+                session.stopAndCleanup()
+            }
+        }
+    }
+
+    func testRestartPreflightLosesPermissionAfterOneConfirmedFrame() async throws {
+        let read = SuspendedFrameReader()
+        let session = try makeSession(initial: pixels(31), reader: read)
+        defer { session.stopAndCleanup() }
+        let accepted = expectation(description: "Live pixels accepted")
+        let subscription = session.$thumbnailImage.dropFirst().sink { _ in accepted.fulfill() }
+        session.start()
+        let loop = try XCTUnwrap(session.captureLoopTask)
+        await fulfillment(of: [read.requested], timeout: 3)
+        read.resolve(.success(page(0)))
+        await fulfillment(of: [accepted], timeout: 3)
+        subscription.cancel()
+        session.hasRecordingPermission = { false }
+        session.hasAccessibilityPermission = { XCTFail("Do not authorize AX after recording loss"); return false }
+        session.toggleAutoScroll()
+        await waitForExit(loop)
+        XCTAssertTrue(session.exportOnly)
+        XCTAssertEqual(session.segmentCount, 0)
+        XCTAssertEqual(session.statusHint, "Export only")
+        session.onFinishOCR = { image in XCTAssertTrue(PixelBufferRGBA(cgImage: image) == self.page(0).image) }
+        session.finishAndOCR()
+    }
+
+    func testPermissionLossBeforeFirstFrameNeverDeliversPlaceholder() async throws {
+        let reader = SuspendedFrameReader()
+        let session = try makeSession(initial: pixels(30), reader: reader)
+        var cancelled = 0
+        session.onCancel = { cancelled += 1 }
+        session.hasRecordingPermission = { false }
+        session.start()
+        await session.captureLoopTask?.value
+        XCTAssertEqual(cancelled, 1)
+        XCTAssertEqual(reader.requestCount, 0)
+        session.finishAndCopy()
     }
 
     func testDirectCleanupIsTerminalAndDoesNotNotify() throws {

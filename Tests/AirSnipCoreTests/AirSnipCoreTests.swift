@@ -7,6 +7,25 @@ import ImageIO
 
 final class AirSnipCoreTests: XCTestCase {
 
+    func testBlurFailureOnlyAbortsWhenTheSampleCoversOutputPixels() throws {
+        let image = try XCTUnwrap(PixelBufferRGBA(width: 10, height: 10, rgba: Array(repeating: 255, count: 400)).makeCGImage())
+        let scale = CGSize(width: 1.3, height: 1.3)
+        let origin = ASPoint(0, 0)
+        func bake(_ a: ASPoint, _ b: ASPoint) -> CGImage? {
+            let blur = AnnotationObject(style: .init(color: RGBAColor(hex: 0)),
+                                        kind: .blur(a: a, b: b, blurRadius: 4, cornerRadius: 0))
+            return AnnotationRenderer.bakeOutput(rawSelection: image, objects: [blur], selectionOrigin: origin,
+                pixelsPerPoint: scale, blurImage: { _, _ in nil })
+        }
+        let empty = AnnotationObject(style: .init(color: RGBAColor(hex: 0)),
+            kind: .text(pos: origin, text: "", fontSize: 12, fontFamily: "", bold: false, italic: false, wrappingWidth: nil))
+        XCTAssertNotNil(AnnotationRenderer.bakeOutput(rawSelection: image, objects: [empty], selectionOrigin: origin, pixelsPerPoint: scale))
+        let edge = (10.0 / 1.3).nextDown
+        XCTAssertNil(bake(ASPoint(edge, edge), ASPoint(edge + 3, edge + 3)))
+        XCTAssertNotNil(bake(ASPoint(8, 8), ASPoint(11, 11)))
+        XCTAssertNotNil(bake(ASPoint(2, 2), ASPoint(3, 3)))
+    }
+
     func testHSVColorRoundtripAndPrimaries() {
         XCTAssertEqual(ColorPalette.hsvToRGB(h: 0, s: 1, v: 1), RGBAColor(r: 255, g: 0, b: 0))
         XCTAssertEqual(ColorPalette.hsvToRGB(h: 120, s: 1, v: 1), RGBAColor(r: 0, g: 255, b: 0))

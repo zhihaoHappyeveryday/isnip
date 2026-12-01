@@ -750,6 +750,264 @@ final class CaptureCursorTests: XCTestCase {
         }
     }
 
+    func testAnnotatedOutputFailsClosedAcrossAllEditorPresentationsAndActions() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig {
+            $0.windowCaptureShadow = true
+            $0.showCompletionToast = false
+        }
+        for mode in ["selection", "window", "standalone", "windowed pin", "fullscreen pin"] {
+            let image = try fixture.image(width: 360, height: 260)
+            let session: CaptureSessionCoordinator
+            let overlay: CursorOverlay
+            let center: CGPoint
+            var editedPin: PinWindowController?
+            switch mode {
+            case "selection":
+                (session, overlay) = try fixture.start()
+                let rect = CGRect(x: 95, y: 110, width: 360, height: 260)
+                try overlay.select(rect)
+                center = rect.center
+            case "window":
+                (session, overlay) = try fixture.start(.directWindowCapture, candidates: [pickerCandidate()])
+                session.captureIsolatedWindow = { _, _ in image }
+                session.hasWindowCapturePermission = { true }
+                try overlay.click(at: CGPoint(x: 130, y: 120))
+                await session.windowTask?.value
+                center = CGPoint(x: 235, y: 195)
+            case "standalone":
+                let screen = fixture.screen
+                session = fixture.makeSession(.standaloneImageEdit(image, 1, screen))
+                session.startStandaloneImageEdit(cgImage: image, backingScale: 1, screen: screen)
+                overlay = try fixture.overlay(in: session)
+                center = overlay.canvas.bounds.center
+            default:
+                fixture.controller.updateConfig { $0.pinAnnotationCoversDesktop = mode == "fullscreen pin" }
+                let pins = fixture.controller.pinManager
+                XCTAssertTrue(pins.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil,
+                                             config: fixture.controller.config))
+                let pin = try XCTUnwrap(pins.windows.last)
+                editedPin = pin
+                session = fixture.makeSession(.pinAnnotation(pin))
+                session.startPinAnnotation()
+                overlay = try fixture.overlay(in: session)
+                center = overlay.localPoint(pin.projectedImageFrame.center)
+            }
+            try overlay.click(at: overlay.button("tool.blur").center)
+            try overlay.stroke(from: CGPoint(x: center.x - 65, y: center.y - 45), to: center)
+            try overlay.click(at: overlay.button("tool.text").center)
+            try overlay.down(at: CGPoint(x: center.x - 25, y: center.y + 28))
+            let editor = try XCTUnwrap(overlay.window.firstResponder as? NSTextView, mode)
+            editor.insertText("Private", replacementRange: editor.selectedRange())
+            let originalBake = session.bakeAnnotations
+            var outputs = 0
+            var exits = 0
+            session.onCompleteCopy = { _, _ in outputs += 1 }
+            session.onCompletePin = { _, _, _ in outputs += 1 }
+            session.onSaveImage = { _, _, _, _ in outputs += 1; return .cancelled }
+            session.onSessionEnded = { exits += 1 }
+            let originalSchedule = ToastHUD.scheduleDismissal
+            var warnings = 0
+            ToastHUD.scheduleDismissal = { delay, action in
+                warnings += 1
+                return originalSchedule(delay, action)
+            }
+            defer { ToastHUD.scheduleDismissal = originalSchedule }
+            for failBlur in [false, true] {
+                session.bakeAnnotations = { raw, objects, origin, scale in
+                    XCTAssertEqual(objects.count, 2, mode)
+                    XCTAssertTrue(objects.contains { if case .text(_, "Private", _, _, _, _, _, _, _) = $0.kind { return true }; return false })
+                    guard failBlur else { return nil }
+                    return AnnotationRenderer.bakeOutput(rawSelection: raw, objects: objects, selectionOrigin: origin,
+                        pixelsPerPoint: scale, blurImage: { _, _ in nil })
+                }
+                let actions = ["done", "copy", "save", "save as"] + (editedPin == nil ? ["pin"] : [])
+                for action in actions {
+                    let before = warnings
+                    switch action {
+                    case "done": try overlay.click(at: overlay.button(ToolbarSlot.copy.key).center)
+                    case "copy": try overlay.key(kVK_Return)
+                    case "save": try overlay.click(at: overlay.button(ToolbarSlot.save.key).center)
+                    case "save as": try overlay.key(kVK_ANSI_S, flags: [.command, .shift])
+                    default: try overlay.click(at: overlay.button(ToolbarSlot.pin.key).center)
+                    }
+                    XCTAssertEqual(warnings, before + 1, "\(mode): \(action)")
+                    XCTAssertEqual(outputs, 0)
+                    XCTAssertEqual(exits, 0)
+                    XCTAssertTrue(session.hasVisibleWindows)
+                    if let editedPin { XCTAssertTrue(editedPin.cgImage === image) }
+                }
+            }
+            try overlay.key(kVK_ANSI_Z, flags: [.command])
+            session.bakeAnnotations = { _, objects, _, _ in
+                XCTAssertEqual(objects.count, 1, "One undo must remove the committed text, not a failed output")
+                if case .blur = objects.first?.kind {} else { XCTFail("Blur was lost") }
+                return nil
+            }
+            try overlay.key(kVK_Return)
+            try overlay.key(kVK_ANSI_Z, flags: [.command, .shift])
+            session.bakeAnnotations = originalBake
+            var shadowAttempts = 0
+            session.addWindowShadow = { _, _ in shadowAttempts += 1; return nil }
+            try overlay.key(kVK_Return)
+            XCTAssertEqual(shadowAttempts, mode == "window" ? 1 : 0)
+            XCTAssertEqual(exits, 1)
+            XCTAssertEqual(outputs, editedPin == nil ? 1 : 0)
+            XCTAssertFalse(session.hasVisibleWindows)
+        }
+    }
+
+    func testOCRAndLongshotIgnoreAnnotationsAndUseOriginalPixels() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        for action in [ToolbarSlot.longshot, .ocr] {
+            let (session, overlay) = try fixture.start()
+            try overlay.select(CGRect(x: 80, y: 75, width: 400, height: 260))
+            try overlay.click(at: overlay.button("tool.rect").center)
+            try overlay.stroke(from: CGPoint(x: 140, y: 125), to: CGPoint(x: 215, y: 190))
+            session.bakeAnnotations = { _, _, _, _ in XCTFail("Raw handoff invoked compositor"); return nil }
+            var raw: PixelBufferRGBA?
+            session.onStartOCR = { image, _ in raw = PixelBufferRGBA(cgImage: image) }
+            session.onStartLongshot = { _, _, crop, _, _ in raw = crop }
+            try overlay.click(at: overlay.button(action.key).center)
+            let delivered = try XCTUnwrap(raw)
+            XCTAssertEqual(delivered.width, 400)
+            XCTAssertTrue(delivered.rgba.allSatisfy { $0 == 255 })
+        }
+    }
+
+    private final class WindowReply {
+        let requested = XCTestExpectation(description: "Window read started")
+        var continuation: CheckedContinuation<CGImage?, Never>?
+
+        func read(_ windowID: UInt32, _ scale: Double) async -> CGImage? {
+            await withCheckedContinuation {
+                continuation = $0
+                requested.fulfill()
+            }
+        }
+
+        func deliver(_ image: CGImage?) {
+            continuation?.resume(returning: image)
+            continuation = nil
+        }
+    }
+
+    func testInvalidatedWindowRepliesAreSilentAfterNewInteraction() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let point = NSPoint(x: 135, y: 100)
+        for change in ["down", "other canvas", "text", "save", "exit"] {
+            for reply in ["image", "empty", "permission lost"] {
+                let (session, left, right) = try makeTwoOverlays(fixture)
+                let read = WindowReply()
+                var preflights = 0
+                session.hasWindowCapturePermission = { preflights += 1; return true }
+                session.captureIsolatedWindow = read.read
+                try right.click(at: point)
+                let task = try XCTUnwrap(session.windowTask)
+                await fulfillment(of: [read.requested], timeout: 3)
+                try left.move(to: point)
+                XCTAssertTrue(right.canvas.isCapturingIsolatedWindow, "Hover is not interaction")
+                switch change {
+                case "down": try right.down(at: point)
+                case "other canvas": try left.key(kVK_Space)
+                case "text":
+                    try right.select(NSRect(x: 25, y: 70, width: 280, height: 190))
+                    try right.click(at: right.button("tool.text").center)
+                    try right.click(at: point)
+                    XCTAssertTrue(right.window.firstResponder is NSTextView)
+                case "save":
+                    session.onSaveImage = { _, _, _, _ in .cancelled }
+                    session.finishWithSave(image: fixture.snapshotImage, scale: 1, forceDialog: true)
+                default: session.cancelSession()
+                }
+                XCTAssertFalse(right.canvas.isCapturingIsolatedWindow)
+                session.hasWindowCapturePermission = { preflights += 1; return reply != "permission lost" }
+                read.deliver(reply == "image" ? fixture.snapshotImage : nil)
+                await task.value
+                XCTAssertEqual(preflights, 1)
+                XCTAssertEqual(session.hasVisibleWindows, change != "exit")
+                session.cancelSession()
+            }
+        }
+    }
+
+    func testInvalidatedWindowCannotReleaseNewRequestOrEraseColorOnAnotherCanvas() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.windowSnap = true }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        let clock = FeedbackTestClock()
+        session.scheduleColorCopyConfirmation = clock.schedule
+        let point = NSPoint(x: 135, y: 100)
+        try left.key(kVK_Space) // Leave the left canvas ready for bare C.
+        let a = WindowReply()
+        session.hasWindowCapturePermission = { true }
+        session.captureIsolatedWindow = a.read
+        try right.click(at: point)
+        let first = try XCTUnwrap(session.windowTask)
+        await fulfillment(of: [a.requested], timeout: 3)
+        try left.key(kVK_ANSI_C)
+        XCTAssertEqual(clock.pendingDeadlines, [0.5])
+        a.deliver(nil)
+        await first.value
+        XCTAssertEqual(clock.pendingDeadlines, [0.5])
+
+        let b = WindowReply()
+        session.captureIsolatedWindow = b.read
+        try right.click(at: point)
+        let second = try XCTUnwrap(session.windowTask)
+        await fulfillment(of: [b.requested], timeout: 3)
+        let c = WindowReply()
+        session.captureIsolatedWindow = c.read
+        try right.click(at: point)
+        let third = try XCTUnwrap(session.windowTask)
+        await fulfillment(of: [c.requested], timeout: 3)
+        b.deliver(fixture.snapshotImage)
+        await second.value
+        XCTAssertTrue(right.canvas.isCapturingIsolatedWindow)
+        c.deliver(try fixture.image(width: 220, height: 130))
+        await third.value
+        XCTAssertFalse(right.canvas.isCapturingIsolatedWindow)
+        XCTAssertFalse(try right.button(ToolbarSlot.copy.key).isEmpty)
+    }
+
+    func testWindowFailureClearsOnlyItsOwnColorConfirmation() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.windowSnap = true }
+        let point = NSPoint(x: 135, y: 100)
+        for result in ["empty", "conversion", "denied", "shift", "write failure", "picker"] {
+            let mode: CaptureSessionCoordinator.SessionMode = result == "picker" ? .directWindowCapture : .normalCapture
+            let (session, overlay) = try fixture.start(mode, at: point, candidates: [pickerCandidate()])
+            let clock = FeedbackTestClock()
+            session.scheduleColorCopyConfirmation = clock.schedule
+            let read = WindowReply()
+            session.captureIsolatedWindow = read.read
+            session.hasWindowCapturePermission = { true }
+            try overlay.click(at: point)
+            let task = try XCTUnwrap(session.windowTask)
+            await fulfillment(of: [read.requested], timeout: 3)
+            if result == "write failure" { session.writeColorToClipboard = { _ in false } }
+            try overlay.key(kVK_ANSI_C, flags: result == "shift" ? [.shift] : [])
+            let pending = ["empty", "conversion", "denied"].contains(result)
+            XCTAssertEqual(overlay.canvas.isCapturingIsolatedWindow, pending)
+            XCTAssertEqual(clock.pendingDeadlines.isEmpty, !pending)
+            session.makePixelBuffer = { _ in nil }
+            ToastHUD.dismiss(ToastHUD.show("Reset", kind: .information))
+            session.hasWindowCapturePermission = { result != "denied" }
+            read.deliver(result == "conversion" ? fixture.snapshotImage : nil)
+            await task.value
+            clock.advance(to: 1, deliveringCancelled: true)
+            let warned = result == "empty" || result == "conversion"
+            XCTAssertEqual(session.hasVisibleWindows, warned)
+            XCTAssertEqual(ToastHUD.isShowing, warned)
+            session.cancelSession()
+        }
+    }
+
     func testWindowSnapCompletingDuringColorConfirmationKeepsTheSelectionOpen() async throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
@@ -817,6 +1075,143 @@ final class CaptureCursorTests: XCTestCase {
         }
     }
 
+    func testCaptureStartupClassifiesEmptyErrorsAndRejectsCompetingActions() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let app = fixture.controller
+        XCTAssertTrue(app.pinManager.createPin(cgImage: fixture.snapshotImage, backingScale: 1,
+            preferredScreenOriginAppKit: nil, config: app.config))
+        let pin = try XCTUnwrap(app.pinManager.windows.first)
+        for scenario in ["initial denial", "empty denied", "throw denied", "empty granted", "throw granted", "cancelled", "late"] {
+            var checks = 0, guidance = 0, failures = 0, reads = 0
+            func compete() {
+                app.triggerCapture()
+                app.startScreenCaptureOverlay(mode: .normalCapture, fromMenu: true)
+                var completed = false
+                app.triggerPinOrRestore { completed = true }
+                XCTAssertTrue(completed)
+                app.startPinAnnotation(pin: pin)
+                app.startStandaloneAnnotateSession(image: fixture.snapshotImage, scale: 1, screen: fixture.screen)
+                app.triggerSelectionTranslation()
+                XCTAssertNil(app.activeCaptureSession)
+                XCTAssertTrue(pin.window.isVisible)
+            }
+            app.hasRecordingPermission = {
+                checks += 1
+                return scenario != "initial denial" && (checks == 1 || !scenario.hasSuffix("denied"))
+            }
+            app.showRecordingGuidance = { guidance += 1; compete() }
+            app.reportCaptureFailure = { failures += 1; compete() }
+            app.captureDisplays = {
+                reads += 1
+                compete()
+                if scenario == "cancelled" { throw CancellationError() }
+                if scenario == "late" {
+                    app.snapshotTask?.cancel()
+                    return [try fixture.snapshot()]
+                }
+                if scenario.hasPrefix("throw") { throw CocoaError(.fileReadUnknown) }
+                return []
+            }
+            app.triggerCapture()
+            let task = try XCTUnwrap(app.snapshotTask)
+            await task.value
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            XCTAssertFalse(app.isCapturingSnapshots)
+            XCTAssertEqual(reads, scenario == "initial denial" ? 0 : 1)
+            XCTAssertEqual(guidance, scenario.contains("deni") ? 1 : 0)
+            XCTAssertEqual(failures, scenario.contains("granted") ? 1 : 0)
+            XCTAssertNil(app.activeCaptureSession)
+        }
+    }
+
+    func testSaveReentryCannotReplaceHiddenEditorOrCommitAStaleDestination() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let app = fixture.controller
+        for boundary in ["choose and accept", "choose and cancel", "failed write alert", "already written"] {
+            let image = try fixture.image(width: 210, height: 160)
+            XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config))
+            let pin = try XCTUnwrap(app.pinManager.windows.first)
+            app.startPinAnnotation(pin: pin)
+            let old = try XCTUnwrap(app.activeCaptureSession)
+            let oldEnd = try XCTUnwrap(old.onSessionEnded)
+            var replacement: CaptureSessionCoordinator?
+            let configBefore = try Data(contentsOf: app.configURL)
+            let dest = app.configURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + "/saved.png")
+            var writes = 0, alerts = 0, didSave = 0
+            old.didSave = { _ in didSave += 1 }
+            func compete() {
+                app.triggerCapture()
+                app.startScreenCaptureOverlay(mode: .directWindowCapture, fromMenu: true)
+                app.startPinAnnotation(pin: pin)
+                app.startStandaloneAnnotateSession(image: image, scale: 1, screen: fixture.screen)
+                old.refocus()
+                old.finishWithSave(image: image, scale: 1)
+                var completed = false
+                app.triggerPinOrRestore { completed = true }
+                XCTAssertTrue(completed)
+                XCTAssertTrue(app.activeCaptureSession === old)
+                XCTAssertFalse(old.hasVisibleWindows)
+                XCTAssertFalse(app.isCapturingSnapshots)
+            }
+            func closeAndReplace() {
+                app.pinManager.closeAll()
+                XCTAssertNil(app.activeCaptureSession)
+                app.startStandaloneAnnotateSession(image: image, scale: 1, screen: fixture.screen)
+                replacement = app.activeCaptureSession
+            }
+            app.selectSaveDestination = { _ in
+                compete()
+                if boundary.hasPrefix("choose") { closeAndReplace() }
+                return boundary == "choose and cancel" ? nil : .init(url: dest, format: .png, smartPngCompression: false, quality: .balanced)
+            }
+            app.writeImage = { image, url, format, scale, smart, quality, compressed in
+                writes += 1
+                if boundary == "failed write alert" { throw CocoaError(.fileWriteUnknown) }
+                try OutputService.writeEncodedImage(image, to: url, format: format, scale: scale, smartCompress: smart,
+                                                    quality: quality, onFinalCompressed: compressed)
+                closeAndReplace()
+            }
+            app.reportSaveFailure = { _, _ in alerts += 1; compete(); closeAndReplace() }
+            old.finishWithSave(image: image, scale: 1, forceDialog: true)
+            oldEnd()
+            XCTAssertNotNil(replacement)
+            XCTAssertTrue(app.activeCaptureSession === replacement)
+            XCTAssertTrue(replacement?.hasVisibleWindows == true)
+            XCTAssertEqual(writes, boundary.hasPrefix("choose") ? 0 : 1)
+            XCTAssertEqual(alerts, boundary == "failed write alert" ? 1 : 0)
+            XCTAssertEqual(didSave, 0)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: dest.path), boundary == "already written")
+            XCTAssertEqual(try Data(contentsOf: app.configURL), configBefore)
+            replacement?.cancelSession()
+        }
+        app.selectSaveDestination = OutputService.chooseSaveDestination
+        app.writeImage = OutputService.writeEncodedImage
+        app.reportSaveFailure = OutputService.showSaveFailure
+    }
+
+    func testQuickSaveCancellationKeepsSessionAndDoesNotReviveColorTimer() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.askBeforeSave = false }
+        let (session, overlay) = try fixture.start(snapshot: fixture.colorSnapshot())
+        let clock = FeedbackTestClock()
+        session.scheduleColorCopyConfirmation = clock.schedule
+        try overlay.key(kVK_ANSI_C, characters: "c")
+        var exits = 0
+        session.onSessionEnded = { exits += 1 }
+        session.onSaveImage = { _, _, dialog, _ in
+            XCTAssertFalse(dialog)
+            XCTAssertFalse(overlay.window.isVisible)
+            clock.advance(to: 1, deliveringCancelled: true)
+            return .cancelled
+        }
+        session.finishWithSave(image: fixture.snapshotImage, scale: 1)
+        XCTAssertTrue(overlay.window.isVisible)
+        XCTAssertEqual(exits, 0)
+    }
+
     func testCancelledSaveRestoresTheCanvasWithoutThePendingColorCopy() throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
@@ -836,7 +1231,7 @@ final class CaptureCursorTests: XCTestCase {
             XCTAssertFalse(overlay.window.isVisible)
             XCTAssertTrue(clock.pendingDeadlines.isEmpty)
             clock.advance(to: 1, deliveringCancelled: true)
-            return false
+            return .cancelled
         }
         session.finishWithSave(image: fixture.snapshotImage, scale: 1, forceDialog: true)
 
@@ -866,7 +1261,7 @@ final class CaptureCursorTests: XCTestCase {
             NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
             session?.refocus()
             XCTAssertEqual(fixture.probe.writes.count, checkpoint)
-            return false
+            return .cancelled
         }
         try fixture.probe.withoutAutomaticPointerCallbacks {
             try overlay.click(at: saveButton)
@@ -960,6 +1355,7 @@ final class CaptureCursorTests: XCTestCase {
         await fulfillment(of: [requested], timeout: 3)
         defer { response?.resume(returning: nil) }
 
+        let readTask = try XCTUnwrap(old.windowTask)
         old.cancelSession()
         let (current, _) = try fixture.start(at: point)
         XCTAssertEqual(NSCursor.current, .crosshair)
@@ -974,10 +1370,7 @@ final class CaptureCursorTests: XCTestCase {
         let pending = try XCTUnwrap(response)
         response = nil
         pending.resume(returning: fixture.snapshotImage)
-        let deadline = ProcessInfo.processInfo.systemUptime + 3
-        while oldOverlay.canvas.isCapturingIsolatedWindow && ProcessInfo.processInfo.systemUptime < deadline {
-            await Task.yield()
-        }
+        await readTask.value
         XCTAssertFalse(oldOverlay.canvas.isCapturingIsolatedWindow)
         XCTAssertFalse(old.hasVisibleWindows)
         XCTAssertTrue(current.hasVisibleWindows)
@@ -999,6 +1392,16 @@ final class CaptureCursorTests: XCTestCase {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
             .appendingPathComponent("config.json")
         let controller = AirSnipAppController(configURL: config, pinPasteboard: pasteboard)
+        let screen = try XCTUnwrap(NSScreen.main)
+        let frame = CGRect(x: 50, y: 50, width: 200, height: 100)
+        let pixels = PixelBufferRGBA(width: 200, height: 100, rgba: Array(repeating: 255, count: 80000))
+        let image = try XCTUnwrap(pixels.makeCGImage())
+        controller.hasRecordingPermission = { true }
+        controller.captureDisplays = {
+            [CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: frame,
+                frameTopDown: ASRect(x: 0, y: 0, width: 200, height: 100), cgImage: image,
+                rawBuffer: pixels, backingScale: 1, windowsLocalTopDown: [])]
+        }
         defer {
             controller.settingsController = nil
             pasteboard.releaseGlobally()
@@ -1044,8 +1447,7 @@ final class CaptureCursorTests: XCTestCase {
         let probe = try XCTUnwrap(selectedMenu, "AppKit did not select the capture item")
         defer { probe.cleanup() }
 
-        // Let the actual menu action's MainActor task run. Any in-process
-        // permission guidance is dismissed without granting or changing access.
+        // Let the actual menu action install the controlled snapshot.
         await fulfillment(of: [captureReached], timeout: 4)
         XCTAssertEqual(probe.stages, ["didBeginTracking", "didEndTracking", "willSendAction", "didSendAction"])
         let actionTime = try XCTUnwrap(probe.actionTime)
