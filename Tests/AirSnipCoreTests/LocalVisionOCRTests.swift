@@ -6,6 +6,19 @@ import Vision
 @testable import AirSnipCore
 
 final class LocalVisionOCRTests: XCTestCase {
+    func testUncertainInteriorWordMustNotDiscardEitherLinesUniqueSuffix() throws {
+        let tiles = [CGRect(x: 0, y: 0, width: 100, height: 90), CGRect(x: 40, y: 0, width: 100, height: 90)]
+        let left = "lead shared UNIQUE", right = "other shared tail"
+        func line(_ text: String, tile: Int) -> LocalVisionOCR.RecognizedLine {
+            LocalVisionOCR.line(text, bounds: CGRect(x: 10 + tile * 24, y: 14, width: 90, height: 12), confidence: 1, tile: tile) { range in
+                let x = text[range] == "shared" ? 59 : (range.lowerBound == text.startIndex ? 10 + tile * 24 : 81 + tile * 20)
+                return CGRect(x: x, y: 14, width: 18, height: 12)
+            }
+        }
+        let lines = try LocalVisionOCR.mergeTileLines([line(left, tile: 0), line(right, tile: 1)], tiles: tiles)
+        XCTAssertEqual(lines.flatMap(\.words), [left, right])
+    }
+
     func testFourTileCornerAndCancellationWithinSeamComparisons() throws {
         let tiles = [CGPoint.zero, CGPoint(x: 80, y: 0), CGPoint(x: 0, y: 80), CGPoint(x: 80, y: 80)]
             .map { CGRect(origin: $0, size: CGSize(width: 100, height: 100)) }

@@ -1,31 +1,35 @@
 import Foundation
 
-/// Physical matching stays serial even if the logical capture run was invalidated.
+/// Capture and matching share a physical slot, even across invalidated logical runs.
 @MainActor
 final class LongshotMatchLane {
     var beforeCompute: @Sendable () -> Void = {}
     private var running = false
-    private var waiting: CheckedContinuation<Void, Never>?
+    private var waiting: CheckedContinuation<Void, Error>?
 
-    func waitUntilIdle() async throws {
+    var hasWaiter: Bool { waiting != nil }
+
+    func acquire() async throws {
         while running {
             try Task.checkCancellation()
-            await withCheckedContinuation {
-                waiting?.resume()
+            try await withCheckedThrowingContinuation {
+                waiting?.resume(throwing: CancellationError())
                 waiting = $0
             }
         }
         try Task.checkCancellation()
+        running = true
     }
 
-    func run<Value>(_ compute: @escaping () -> Value) async -> Value {
-        precondition(!running)
-        running = true
-        defer {
-            running = false
-            waiting?.resume()
-            waiting = nil
-        }
+    func release() {
+        running = false
+        waiting?.resume()
+        waiting = nil
+    }
+
+    func run<Value>(_ compute: @escaping () -> Value) async throws -> Value {
+        try await acquire()
+        defer { release() }
         return await Task.detached(priority: .userInitiated) { [beforeCompute] in
             beforeCompute()
             return compute()

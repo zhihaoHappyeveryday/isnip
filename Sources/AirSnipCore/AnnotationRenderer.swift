@@ -482,9 +482,9 @@ public enum AnnotationRenderer {
                 layout.setText(text, font: font, color: color.nsColor)
                 return layout
             }
-            let key = BlurPreview.TextKey(text: text, family: fontFamily, size: fontSize, bold: bold, italic: italic,
+            let key = AnnotationTextLayoutCache.Key(text: text, family: fontFamily, size: fontSize, bold: bold, italic: italic,
                                           width: wrap, color: color)
-            let layout = preview?.layout(id: object.id, key: key, make: makeLayout) ?? makeLayout()
+            let layout = preview?.textLayouts.layout(id: object.id, key: key, make: makeLayout) ?? makeLayout()
             layout.draw(in: ctx, at: pos)
         }
         return true

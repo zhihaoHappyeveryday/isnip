@@ -1595,7 +1595,8 @@ public final class LongshotCanvas {
             (earliestOffset...furthestOffset).contains(checkpoint.offset)
                 && checkpoint.signatures.samples(in: body) == samples
         }
-        guard matching.count == 1, let checkpoint = matching.first else { return .failed }
+        guard matching.count == 1, let checkpoint = matching.first,
+              capturedBytesMatch(frame, at: checkpoint.offset) else { return .failed }
         return revisit(frame, context: context, at: checkpoint.offset)
     }
 
@@ -1622,11 +1623,6 @@ public final class LongshotCanvas {
         let probes = [features[0], features[features.count / 3],
                       features[features.count * 2 / 3], features[features.count - 1]]
         let captured = RowSignatures(width: width, height: capturedHeight) { bodyRows.row(bodyRows.first + $0) }
-        let left = contextSidebarFills.first { $0.columns.lowerBound == 0 }?.columns.upperBound ?? live.startX
-        let right = contextSidebarFills.first { $0.columns.upperBound == width }?.columns.lowerBound ?? live.endX
-        guard left < right else { return nil }
-        let stride = width * 4
-        let columnBytes = (left * 4)..<(right * 4)
         var exact: Int?
         for start in 0...lastStart {
             let shift = start - body.lowerBound
@@ -1635,18 +1631,31 @@ public final class LongshotCanvas {
             let matches = body.filter { captured.rowsMatch(rowA: $0 + shift, other: live, rowB: $0, bins: bins) }
             guard matches.count * 100 >= body.count * 98 else { continue }
             let offset = earliestOffset + start
-            if body.allSatisfy({ row in
-                let bytes = bodyRows.row(bodyRows.first + row + shift)
-                let previous = bytes.startIndex
-                let visible = row * stride
-                return bytes[(previous + columnBytes.lowerBound)..<(previous + columnBytes.upperBound)]
-                    == frame.rgba[(visible + columnBytes.lowerBound)..<(visible + columnBytes.upperBound)]
-            }) {
+            if capturedBytesMatch(frame, at: offset) {
                 guard exact == nil else { return nil }
                 exact = offset
             }
         }
         return exact
+    }
+
+    // A checkpoint can narrow the search using the wider scroll context, but only
+    // bytes already stored for the selected viewport can confirm that candidate.
+    private func capturedBytesMatch(_ frame: PixelBufferRGBA, at offset: Int) -> Bool {
+        let body = headerHeight..<(frameHeight - footerHeight)
+        let start = bodyRows.first + offset - earliestOffset
+        guard !body.isEmpty, start >= bodyRows.first, start + body.count <= bodyRows.end else { return false }
+        let left = contextSidebarFills.first { $0.columns.lowerBound == 0 }?.columns.upperBound ?? 0
+        let right = contextSidebarFills.first { $0.columns.upperBound == width }?.columns.lowerBound ?? width
+        guard left < right else { return false }
+        for (index, y) in body.enumerated() {
+            let stored = bodyRows.row(start + index)
+            let old = stored.startIndex + left * 4
+            let live = (y * width + left) * 4
+            let count = (right - left) * 4
+            if !stored[old..<(old + count)].elementsEqual(frame.rgba[live..<(live + count)]) { return false }
+        }
+        return true
     }
 
     private func sameViewport(_ before: LongshotContext, _ after: LongshotContext) -> Bool {

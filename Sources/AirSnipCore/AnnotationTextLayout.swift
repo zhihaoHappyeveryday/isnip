@@ -49,3 +49,31 @@ public final class AnnotationTextLayout {
         NSGraphicsContext.restoreGraphicsState()
     }
 }
+
+
+/// One TextKit layout per visible object, accessed only by its overlay's drawing thread.
+final class AnnotationTextLayoutCache {
+    struct Key: Equatable {
+        let text, family: String
+        let size: Double
+        let bold, italic: Bool
+        let width: Double?
+        let color: RGBAColor
+    }
+    private var entries: [UUID: (Key, AnnotationTextLayout)] = [:]
+    private(set) var builds = 0
+
+    func layout(id: UUID, key: Key, make: () -> AnnotationTextLayout) -> AnnotationTextLayout {
+        if let (old, layout) = entries[id], old == key { return layout }
+        let layout = make()
+        entries[id] = (key, layout)
+        builds += 1
+        return layout
+    }
+
+    func retain(_ visible: Set<UUID>) {
+        for id in entries.keys where !visible.contains(id) { entries[id] = nil }
+    }
+
+    func removeAll() { entries.removeAll() }
+}

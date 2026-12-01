@@ -29,13 +29,13 @@ final class AnnotationPerformanceTests: XCTestCase {
                 return try XCTUnwrap(ctx.makeImage().flatMap(PixelBufferRGBA.init(cgImage:)))
             }
             XCTAssertEqual(try render(preview), try render(nil))
-            let count = preview.layoutBuilds
+            let count = preview.textLayouts.builds
             text.translate(dx: 2, dy: 1)
             XCTAssertEqual(try render(preview), try render(nil))
-            XCTAssertEqual(preview.layoutBuilds, count)
+            XCTAssertEqual(preview.textLayouts.builds, count)
             text.style.color = .init(r: UInt8(scale),g: 90,b: 45)
             XCTAssertEqual(try render(preview), try render(nil))
-            XCTAssertEqual(preview.layoutBuilds, count + 1)
+            XCTAssertEqual(preview.textLayouts.builds, count + 1)
         }
     }
 

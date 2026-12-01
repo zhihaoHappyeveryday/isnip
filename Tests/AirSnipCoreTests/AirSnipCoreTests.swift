@@ -392,6 +392,10 @@ final class AirSnipCoreTests: XCTestCase {
         // Alpha is not part of the perceptual signature, but is part of each exact pixel.
         for i in stride(from: 3, to: impostor.rgba.count, by: 4) { impostor.rgba[i] = 254 }
         XCTAssertEqual(canvas.reconnect(impostor, context: ctx), .failed)
+        let (checkpoint, checkpointContext) = try fixture.frame(at: 0) // The initial viewport is always a registered checkpoint.
+        var wrongCheckpoint = checkpoint
+        for i in stride(from: 3, to: wrongCheckpoint.rgba.count, by: 4) { wrongCheckpoint.rgba[i] = 254 }
+        XCTAssertEqual(canvas.reconnect(wrongCheckpoint, context: checkpointContext), .failed)
         XCTAssertEqual(canvas.viewportOffset, 48)
     }
 

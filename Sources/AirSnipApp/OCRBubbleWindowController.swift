@@ -532,10 +532,17 @@ public final class OCRBubbleManager: ObservableObject {
         cancelRecognition()
         isRecognizing = false
         copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
         copiedFeedback = false
         copiedTranslationFeedback = false
         clearTranslation()
+        // Hidden TextEditor / translation views can still own a document and a session.
+        // Retire their actions too: a late close from this panel cannot close its successor.
+        panel?.onEscape = nil
+        panel?.copyVisibleTranslation = nil
         panel?.orderOut(nil)
+        panel?.contentView = nil
+        panel = nil
         sourceImage = nil
     }
 
@@ -591,6 +598,7 @@ public final class OCRBubbleManager: ObservableObject {
             backing: .buffered,
             defer: false
         )
+        newPanel.isReleasedWhenClosed = false
         newPanel.hidesOnDeactivate = false
         newPanel.isFloatingPanel = isPinnedOnTop
         newPanel.titleVisibility = .hidden

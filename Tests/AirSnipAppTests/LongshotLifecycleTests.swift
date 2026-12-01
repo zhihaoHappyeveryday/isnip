@@ -241,6 +241,7 @@ final class LongshotLifecycleTests: XCTestCase {
         await session.captureLoopTask?.value
         XCTAssertEqual(reads, 3)
         XCTAssertEqual(session.segmentCount, 2)
+        XCTAssertEqual(session.matchApplications, 2)
         XCTAssertNil(session.captureLoopTask)
     }
 
@@ -432,6 +433,57 @@ final class LongshotLifecycleTests: XCTestCase {
         }
     }
 
+    func testReplacementRunWaitsForPhysicalFrameReadToRetire() async throws {
+        let firstRead = expectation(description: "old frame is in flight")
+        let nextRead = expectation(description: "new frame can start")
+        var held: CheckedContinuation<LongshotCaptureSource.Frame, Error>?
+        var reads = 0, active = 0, peak = 0
+        let frame = page(0)
+        let session = LongshotSessionController(screen: try screen(), viewportTopDown: viewport, initialCrop: frame.image,
+            targetWindow: nil, config: AirSnipConfig(), autoStartScroll: false, frameReader: { _ in
+                reads += 1
+                active += 1
+                peak = max(peak, active)
+                defer { active -= 1 }
+                if reads == 1 {
+                    return try await withCheckedThrowingContinuation { held = $0; firstRead.fulfill() }
+                }
+                nextRead.fulfill()
+                return frame
+            })
+        defer { session.stopAndCleanup(); held?.resume(throwing: CancellationError()) }
+        session.hasRecordingPermission = { true }
+        session.hasAccessibilityPermission = { true }
+        session.start(globalInput: false)
+        await fulfillment(of: [firstRead], timeout: 3)
+        session.beginAutoScrolling(initialDelayMs: 0)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !session.matches.hasWaiter && reads == 1 && ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertTrue(session.matches.hasWaiter)
+        held?.resume(throwing: CancellationError())
+        held = nil
+        await fulfillment(of: [nextRead], timeout: 3)
+        XCTAssertEqual(peak, 1)
+    }
+
+    func testPermissionRevokedDuringMatchPreservesConfirmedFrame() async throws {
+        let source = ScriptedSource([page(0), page(16)])
+        let session = try automaticSession(source)
+        let entered = expectation(description: "matching")
+        let release = DispatchSemaphore(value: 0)
+        session.matches.beforeCompute = { entered.fulfill(); release.wait() }
+        defer { release.signal(); session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
+        session.start(globalInput: false)
+        let task = try XCTUnwrap(session.captureLoopTask)
+        await fulfillment(of: [entered], timeout: 5)
+        session.hasRecordingPermission = { false }
+        release.signal()
+        await waitForExit(task)
+        XCTAssertEqual(session.matchApplications, 0)
+        XCTAssertEqual(session.segmentCount, 0)
+        XCTAssertEqual(session.statusHint, "Export only")
+    }
+
     func testUndoWhileBackgroundMatchIsBlockedDoesNotApplyItsLatePixels() async throws {
         let source = ScriptedSource([page(0), page(16)])
         let session = try automaticSession(source)
@@ -452,6 +504,7 @@ final class LongshotLifecycleTests: XCTestCase {
         release.signal()
         await waitForExit(run)
         XCTAssertEqual(session.pixelHeight, height)
+        XCTAssertEqual(session.matchApplications, 0)
         XCTAssertEqual(session.segmentCount, 0)
         XCTAssertFalse(session.undoAvailable)
     }

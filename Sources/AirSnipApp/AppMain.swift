@@ -595,7 +595,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         guard let pid else { showSelectionError(SelectedTextService.SelectionError.noSelection); return }
         selectionTranslation.reads.submit(pid, passive: false) { [weak self] result in
             guard let self, self.ocrBubbleManager.resultID == request,
-                  self.selectionTranslation.frontPID() == pid, !self.pinManager.isQuitting else { return }
+                  self.selectionTranslation.frontPID() == pid, !self.pinManager.isQuitting,
+                  !self.isCapturingSnapshots, self.activeCaptureSession == nil, self.activeLongshotSession == nil else { return }
             switch result {
             case .success(let text):
                 self.ocrBubbleManager.presentSelectedText(text, anchorScreenPoint: anchor, config: self.config, request: request)
@@ -640,7 +641,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let pointer = firstCapture.pointer()
         snapshotTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            @MainActor func isCurrent() -> Bool { !Task.isCancelled && self.snapshotAttempt == attempt }
+            @MainActor func isCurrent() -> Bool {
+                !Task.isCancelled && self.snapshotAttempt == attempt && (result == nil || result == self.ocrBubbleManager.resultID)
+            }
             defer {
                 // Queued hotkeys from a modal permission alert still belong to this attempt.
                 DispatchQueue.main.async {

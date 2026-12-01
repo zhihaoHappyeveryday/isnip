@@ -51,7 +51,13 @@ enum SelectedTextService {
                                   _ remaining: Float) throws -> CFTypeRef? {
         let element = unsafeBitCast(node, to: AXUIElement.self)
         // A zero AX timeout restores the system default; never issue that call.
-        guard remaining > 0, AXUIElementSetMessagingTimeout(element, remaining) == .success else { throw SelectionError.slow }
+        guard remaining > 0 else { throw SelectionError.slow }
+        switch AXUIElementSetMessagingTimeout(element, remaining) {
+        case .success: break
+        case .apiDisabled: throw SelectionError.permissionRequired
+        case .cannotComplete: throw SelectionError.slow
+        default: throw SelectionError.noSelection
+        }
         var value: CFTypeRef?
         let error: AXError
         if let argument {
@@ -181,8 +187,8 @@ final class SelectionTranslationController {
     private var selectionTask: Task<Void, Never>?
     private var mouseDownPoint: NSPoint?
     private var panel: NSPanel?
-    private var selectedText = ""
-    private var selectedProcessID: pid_t?
+    private(set) var selectedText = ""
+    private(set) var selectedProcessID: pid_t?
 
     func clearButton() {
         selectionTask?.cancel()
@@ -227,13 +233,17 @@ final class SelectionTranslationController {
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled, let self, self.canShowButton?() != false,
                   self.frontPID() == pid else { return }
-            self.reads.submit(pid, passive: true) { [weak self] result in
-                guard let self, self.frontPID() == pid, self.canShowButton?() != false,
-                      case .success(let text) = result else { return }
-                self.selectedText = text
-                self.selectedProcessID = pid
-                self.showButton(near: end)
-            }
+            self.offerSelection(pid: pid, near: end)
+        }
+    }
+
+    func offerSelection(pid: pid_t, near point: NSPoint) {
+        reads.submit(pid, passive: true) { [weak self] result in
+            guard let self, self.frontPID() == pid, self.canShowButton?() != false,
+                  case .success(let text) = result else { return }
+            self.selectedText = text
+            self.selectedProcessID = pid
+            self.showButton(near: point)
         }
     }
 
@@ -272,10 +282,10 @@ final class SelectionTranslationController {
         panel?.orderFrontRegardless()
     }
 
-    @objc private func translateSelection() {
+    func translateSelection() {
         defer { clearButton() }
         guard !selectedText.isEmpty,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == selectedProcessID else { return }
+              frontPID() == selectedProcessID, canShowButton?() != false else { return }
         onTranslate?(selectedText, NSEvent.mouseLocation)
     }
 }

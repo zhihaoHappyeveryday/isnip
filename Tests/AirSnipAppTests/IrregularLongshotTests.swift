@@ -1,6 +1,6 @@
 import CoreGraphics
 import XCTest
-import AirSnipCore
+@testable import AirSnipCore
 @testable import AirSnipApp
 
 final class IrregularLongshotTests: XCTestCase {
@@ -74,13 +74,26 @@ final class IrregularLongshotTests: XCTestCase {
                 var canvas = LongshotCanvas(width: width, frameHeight: height)
                 canvas.seed(first.image, context: first.context)
                 let synchronous = canvas.matchSnapshot()
+                func signatures(_ frame: LongshotCaptureSource.Frame) -> RowSignatures {
+                    RowSignatures(rgba: frame.image.rgba, width: width, height: height)
+                }
+                var previousSignature = signatures(first)
                 var offset = 0
                 for step in [2+rng.next(2), 4+rng.next(2), 1+rng.next(2)] {
                     offset += step
                     let frame = try capture(offset)
+                    let nextSignature = signatures(frame)
+                    func score(indexed: Bool) -> (match: LongshotMatch, score: Double) {
+                        LongshotStitcher.locateWithSignaturesScored(prev: previousSignature, next: nextSignature,
+                            fixedTop: header, fixedBottom: footer, activeBins: [], params: .init(), reuseComparisons: indexed)
+                    }
+                    let baseline = score(indexed: false), optimized = score(indexed: true)
+                    XCTAssertEqual(optimized.match, baseline.match, description)
+                    XCTAssertEqual(optimized.score, baseline.score, description)
+                    previousSignature = nextSignature
                     let worker = canvas.matchSnapshot()
                     let motion = LongshotScrollMeasurement(offset: step, viewportRows: (firstBody-captureY)..<(lastBody-captureY))
-                    let result = await lane.run { worker.push(frame.image, context: frame.context, measurement: motion) }
+                    let result = try await lane.run { worker.push(frame.image, context: frame.context, measurement: motion) }
                     XCTAssertEqual(result, synchronous.push(frame.image, context: frame.context, measurement: motion), description)
                     XCTAssertEqual(worker.exportBuffer()?.rgba == synchronous.exportBuffer()?.rgba, true, description)
                     guard case .appended = result else { XCTFail("Missing step \(step): " + description); break }
@@ -93,6 +106,23 @@ final class IrregularLongshotTests: XCTestCase {
                     XCTAssertNil(box.frame(bad, position: nil, measurement: nil), description)
                 }
                 let previous = canvas.exportBuffer()
+                // Exactly the right buffer size, but sampled one pixel to the side of the admitted grid.
+                // Use the available margin (inwards when the selection touches a screen edge).
+                let live = try capture(offset + 2)
+                for horizontal in [true, false] {
+                    let s = box.selection
+                    let dx = horizontal ? (s.x == 0 ? 1 : -1) : 0
+                    let dy = horizontal ? 0 : (s.y == 0 ? 1 : -1)
+                    let wrong = PixelRect(x: s.x + dx, y: s.y + dy, width: width, height: height)
+                    let shifted = try XCTUnwrap(live.context.image.cropped(to: wrong), description)
+                    XCTAssertEqual(shifted.width, width, description)
+                    XCTAssertEqual(shifted.height, height, description)
+                    let shiftedContext = LongshotContext(image: live.context.image, selection: wrong, scrollRegion: box.region)
+                    let probe = canvas.matchSnapshot()
+                    let result = try await lane.run { probe.push(shifted, context: shiftedContext) }
+                    XCTAssertEqual(result, .failed, description)
+                    XCTAssertEqual(probe.exportBuffer() == previous, true, description)
+                }
                 let blank = PixelBufferRGBA(width: width,height: height,rgba: .init(repeating: 255,count: width*height*4))
                 XCTAssertEqual(canvas.push(blank, context: .init(image: blank, selection: .init(x: 0,y: 0,width: width,height: height))), .failed)
                 XCTAssertEqual(canvas.exportBuffer() == previous, true, description)

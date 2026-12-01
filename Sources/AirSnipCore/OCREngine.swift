@@ -49,7 +49,7 @@ public enum OCRLinesJoiner {
 
         for seg in sorted {
             try checkpoint()
-            if let lastRow = rows.last, let head = lastRow.first,
+            if let head = rows.last?.first,
                abs(seg.centerY - head.centerY) <= max(head.height, seg.height) * 0.5 {
                 rows[rows.count - 1].append(seg)
             } else {
@@ -97,11 +97,10 @@ public enum OCRLinesJoiner {
     }
 
     static func mergeWrappedParagraphs(_ raw: String, checkpoint: () throws -> Void) rethrows -> String {
-        let lines = raw.components(separatedBy: "\n")
         var paragraphs: [String] = []
         var current = ""
 
-        for rawLine in lines {
+        func appendLine(_ rawLine: Substring) throws {
             try checkpoint()
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
@@ -109,7 +108,7 @@ public enum OCRLinesJoiner {
                     paragraphs.append(current)
                     current = ""
                 }
-                continue
+                return
             }
 
             if current.isEmpty {
@@ -132,6 +131,19 @@ public enum OCRLinesJoiner {
                 }
             }
         }
+        // Do not split the entire document before the first cancellation checkpoint.
+        let scalars = raw.unicodeScalars
+        var start = scalars.startIndex
+        var visited = 0
+        for index in scalars.indices {
+            if visited % 128 == 0 { try checkpoint() }
+            visited += 1
+            if scalars[index] == "\n" {
+                try appendLine(raw[start..<index])
+                start = scalars.index(after: index)
+            }
+        }
+        try appendLine(raw[start...])
         if !current.isEmpty {
             paragraphs.append(current)
         }
@@ -294,7 +306,8 @@ public enum LocalVisionOCR {
                      box: (Range<String.Index>) throws -> CGRect?) rethrows -> RecognizedLine {
         let whole = RecognizedLine(text: text, bounds: bounds, confidence: confidence, tileIndex: tile)
         var result = whole
-        var claimed = Set<CGRect>()
+        // CGRect only gained native Hashable conformance in macOS 15.
+        var claimed = Set<NSValue>()
         var cursor = text.startIndex
         while cursor < text.endIndex {
             let start = cursor
@@ -309,14 +322,14 @@ public enum LocalVisionOCR {
             // Accurate Vision localizes words, not individual glyphs. If even one word is
             // missing or two lexical units claim the same box, keep the complete candidate.
             guard let rect = try box(range), rect.width.isFinite, rect.height.isFinite,
-                  rect.minX.isFinite, rect.minY.isFinite, !rect.isEmpty,
-                  claimed.insert(rect).inserted else { return whole }
+                  rect.minX.isFinite, rect.minY.isFinite, rect.width > 0, rect.height > 0,
+                  claimed.insert(NSValue(rect: rect)).inserted else { return whole }
             result.fragments.append((range, rect))
         }
         return result
     }
 
-    private static func aligned(_ a: RecognizedLine, _ b: RecognizedLine, checkpoint: () throws -> Void) rethrows -> RecognizedLine? {
+    private static func aligned(_ a: RecognizedLine, _ b: RecognizedLine, tiles: [CGRect], checkpoint: () throws -> Void) rethrows -> RecognizedLine? {
         let (left, right) = a.bounds.minX <= b.bounds.minX ? (a,b) : (b,a)
         let overlap = left.bounds.intersection(right.bounds)
         guard overlap.height >= min(left.bounds.height, right.bounds.height) * 0.5, overlap.width > 0 else { return nil }
@@ -332,13 +345,40 @@ public enum LocalVisionOCR {
             if outer.text.contains(inner.text), outer.bounds.insetBy(dx: -3, dy: -3).contains(inner.bounds) { return outer }
         }
         if !samePlace || left.bounds.maxX < right.bounds.maxX - 3 {
+            // Vision can misread a word cut exactly at a tile edge ("brown" → "vn").
+            // Disregard that partial token only when a longer word spans its box and
+            // agrees at the *uncut* end. Interior words retain their original spelling.
+            func clippedEdge(of partial: RecognizedLine, within full: RecognizedLine, leading: Bool) throws -> Range<String.Index>? {
+                guard let fragment = leading ? partial.fragments.first : partial.fragments.last else { return nil }
+                let tile = tiles[partial.tileIndex]
+                let cut = leading ? fragment.box.minX - tile.minX : tile.maxX - fragment.box.maxX
+                guard abs(cut) <= 4 else { return nil }
+                for other in full.fragments {
+                    try checkpoint()
+                    let intactEdge = leading ? fragment.box.maxX - other.box.maxX : fragment.box.minX - other.box.minX
+                    guard abs(intactEdge) <= 4, other.box.width > fragment.box.width + 4,
+                          other.box.intersects(fragment.box) else { continue }
+                    let short = partial.text[fragment.range], long = full.text[other.range]
+                    if long.count > short.count, leading ? short.last == long.last : short.first == long.first {
+                        return fragment.range
+                    }
+                }
+                return nil
+            }
+            let rightStart = try clippedEdge(of: right, within: left, leading: true)?.upperBound ?? right.text.startIndex
+            let leftEnd = try clippedEdge(of: left, within: right, leading: false)?.lowerBound ?? left.text.endIndex
             // Prefer word-box anchors. This also handles truncated words at opposite tile edges.
             for x in left.fragments.reversed() {
                 try checkpoint()
                 for y in right.fragments {
                     try checkpoint()
                     guard x.box.intersects(y.box) else { continue }
+                    // An interior anchor alone cannot justify dropping distinct words on
+                    // either side. Everything discarded at the splice must also align.
                     if left.text[x.range] == right.text[y.range],
+                       y.range.lowerBound >= rightStart, x.range.upperBound <= leftEnd,
+                       left.text[..<x.range.lowerBound].hasSuffix(right.text[rightStart..<y.range.lowerBound]),
+                       right.text[y.range.upperBound...].hasPrefix(left.text[x.range.upperBound..<leftEnd]),
                        abs(x.box.midX - y.box.midX) <= max(3, min(x.box.width,y.box.width) * 0.3) {
                         return union(String(left.text[..<x.range.lowerBound]) + String(right.text[y.range.lowerBound...]))
                     }
@@ -407,7 +447,7 @@ public enum LocalVisionOCR {
                             let x = root(i), z = root(j)
                             guard x != z, let a = groups[x], let b = groups[z] else { continue }
                             compared()
-                            if let joined = try aligned(a,b, checkpoint: checkpoint) {
+                            if let joined = try aligned(a, b, tiles: tiles, checkpoint: checkpoint) {
                                 parent[z] = x
                                 groups[x] = joined
                                 groups[z] = nil

@@ -61,23 +61,7 @@ public final class BlurPreview {
     private var invalidate: (CGRect) -> Void
     private let queue = DispatchQueue(label: "io.zzusec.isnip.blur-preview", qos: .userInitiated)
     private var tiles: [PreviewTile: (image: CGImage, cost: Int, use: UInt64)] = [:]
-    // Like the tile demand list, text layouts belong only to this overlay's drawing thread.
-    private var textLayouts: [UUID: (TextKey, AnnotationTextLayout)] = [:]
-    private(set) var layoutBuilds = 0
-    struct TextKey: Equatable {
-        let text, family: String
-        let size: Double
-        let bold, italic: Bool
-        let width: Double?
-        let color: RGBAColor
-    }
-    func layout(id: UUID, key: TextKey, make: () -> AnnotationTextLayout) -> AnnotationTextLayout {
-        if let (old, layout) = textLayouts[id], old == key { return layout }
-        let layout = make()
-        textLayouts[id] = (key, layout)
-        layoutBuilds += 1
-        return layout
-    }
+    let textLayouts = AnnotationTextLayoutCache()
 
     private var use: UInt64 = 0
     private(set) var bytes = 0
@@ -110,7 +94,7 @@ public final class BlurPreview {
         let live = Set(objects.compactMap { object -> UUID? in
             if case .text = object.kind { return object.id }; return nil
         })
-        textLayouts = textLayouts.filter { live.contains($0.key) }
+        textLayouts.retain(live)
         let demand: [Demand] = objects.compactMap { object in
             guard case .blur(let a, let b, let radius, _) = object.kind else { return nil }
             return Demand(bounds: .between(a, b), radius: radius)

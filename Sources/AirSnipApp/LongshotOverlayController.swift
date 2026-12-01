@@ -78,6 +78,7 @@ public final class LongshotSessionController: ObservableObject {
     @Published public private(set) var canUndo: Bool = false
     @Published public private(set) var statusHint: String = ""
     @Published public private(set) var thumbnailImage: CGImage?
+    private var pendingThumbnail: Task<Void, Never>?
     @Published public private(set) var isAutoScrolling: Bool = false
     @Published public private(set) var needsAccessibilityAuth: Bool = false
     @Published public private(set) var reachedBottom: Bool = false
@@ -116,6 +117,7 @@ public final class LongshotSessionController: ObservableObject {
 
     private var frameSource: LongshotFrameSource?
     let matches = LongshotMatchLane()
+    private(set) var matchApplications = 0
     private var generation = UUID()
     private var needsSourceRebuild = true
     private var requiresExplicitResume = false
@@ -233,6 +235,8 @@ public final class LongshotSessionController: ObservableObject {
         canvas = nil
         frameSource = nil
         frameReader = nil
+        pendingThumbnail?.cancel()
+        pendingThumbnail = nil
         thumbnailImage = nil
         let panels = [borderWindow, previewWindow, controlWindow].compactMap { $0 }
         borderWindow = nil
@@ -700,7 +704,9 @@ public final class LongshotSessionController: ObservableObject {
         private func captureLiveFrame(
             from source: LongshotFrameSource?, measuringOffset: Bool = false
         ) async throws -> LongshotCaptureSource.Frame? {
-            try await owner().matches.waitUntilIdle()
+            let lane = try owner().matches
+            try await lane.acquire()
+            defer { lane.release() }
             _ = try owner()
             do {
                 let frame: LongshotCaptureSource.Frame?
@@ -1000,11 +1006,17 @@ public final class LongshotSessionController: ObservableObject {
 
         private func match<Value>(commit: Bool = true, _ compute: @escaping (LongshotCanvas) -> Value) async throws -> Value {
             let lane = try owner().matches
-            try await lane.waitUntilIdle()
             guard let snapshot = try owner().canvas?.matchSnapshot() else { throw CancellationError() }
-            let result = await lane.run { compute(snapshot) }
+            let result = try await lane.run { compute(snapshot) }
             let current = try owner()
-            if commit { current.canvas = snapshot }
+            guard current.hasRecordingPermission() else {
+                current.recordingUnavailable()
+                throw CancellationError()
+            }
+            if commit {
+                current.canvas = snapshot
+                current.matchApplications += 1
+            }
             return result
         }
 
@@ -1123,8 +1135,19 @@ public final class LongshotSessionController: ObservableObject {
             refreshPreview()
         case .revisited:
             confirmedPosition = position
-        case .still, .failed:
+        case .still:
+            invalidateThumbnail()
+        case .failed:
             break
+        }
+    }
+
+    private func invalidateThumbnail() {
+        guard pendingThumbnail == nil else { return }
+        pendingThumbnail = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            self.pendingThumbnail = nil
+            self.thumbnailImage = self.canvas?.makeThumbnail(maxWidth: 160, maxHeight: 420)
         }
     }
 
@@ -1133,6 +1156,8 @@ public final class LongshotSessionController: ObservableObject {
         pixelHeight = canvas.totalHeight
         segmentCount = canvas.segmentCount
         canUndo = canvas.canUndo
+        pendingThumbnail?.cancel()
+        pendingThumbnail = nil
         thumbnailImage = canvas.makeThumbnail(maxWidth: 160, maxHeight: 420)
     }
 

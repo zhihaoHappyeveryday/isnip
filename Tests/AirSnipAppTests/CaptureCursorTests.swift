@@ -1406,6 +1406,28 @@ final class CaptureCursorTests: XCTestCase {
         }
     }
 
+    func testSupersededDirectOCRCannotLaunchAnOverlayOrReportCaptureErrors() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let app = fixture.controller
+        app.hasRecordingPermission = { true }
+        app.showRecordingGuidance = { XCTFail("Stale capture requested permission") }
+        app.reportCaptureFailure = { XCTFail("Stale capture reported failure") }
+        app.reportCaptureNotice = { _ in XCTFail("Stale capture reported notice") }
+        for succeed in [true, false] {
+            app.captureDisplays = {
+                _ = app.ocrBubbleManager.beginResult()
+                if succeed { return [try fixture.snapshot()] }
+                throw CocoaError(.fileReadUnknown)
+            }
+            app.triggerDirectOCRCapture()
+            await app.snapshotTask?.value
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            XCTAssertNil(app.activeCaptureSession)
+            app.activeCaptureSession?.cancelSession()
+        }
+    }
+
     func testCaptureStartupClassifiesEmptyErrorsAndRejectsCompetingActions() async throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
