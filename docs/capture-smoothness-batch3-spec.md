@@ -78,7 +78,7 @@
 
 ### 3.3 不改变的光标所有权和优先级
 
-- 完整保留[现有光标规格](capture-overlay-cursor-spec.md#统一光标规则)：两块 `NSTrackingArea` 仍分别是 `[.mouseMoved, .activeAlways, .inVisibleRect]` 和 `[.cursorUpdate, .activeInActiveApp, .inVisibleRect]`；继续接收不带 tracking area 的系统光标回调。App inactive 仍可更新有效悬停和预览，不设光标、不激活应用；已经 key 的重新聚焦、成为 key/active 也要立即生效而不是等下一次移动。
+- 保留[现有光标所有权](capture-overlay-cursor-spec.md#统一光标规则)：两块 `NSTrackingArea` 分别处理 `[.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect]` 和 `[.cursorUpdate, .activeInActiveApp, .inVisibleRect]`。`mouseExited` 只清旧预览，不影响新一次指针采样确认的悬停，不触发采样或候选遍历；继续接收不带 tracking area 的系统光标回调。App inactive 仍可更新有效悬停和预览，不设光标、不激活应用；已经 key 的重新聚焦、成为 key/active 也要立即生效而不是等下一次移动。
 - 先查会话、可见目标、应用 active、保存状态、模态/附加 sheet、原生菜单跟踪（含 `.eventTracking`）及实际 `ownsCursor`，再看拖拽，最后才看悬停。窗口化贴图透明边距让给下方界面，文字 `NSTextView` 与序号 field editor 在其命中区域保有原生 I-beam、选字和 IME；仍通过既有 `hitTest` 处理重叠的工具栏按钮。不得把窗口可见/键盘焦点等同拥有光标。
 - 拖拽优先级不变：新建选区/标注及色板 SV/hue 为十字，移选区/标注为闭手，缩放保留起始手柄方向，圆角/曲线/工具栏按压为指向手。锁绑定起拖画布，指针跨屏仍锁；不向另一屏建选区或按其悬停决定样式，失去所有权仍让给系统。没有新 Carbon 键、事件 monitor、光标栈或 `resetCursorRects`。
 - 无拖拽时严格按原首个匹配项：①工具栏可点击项指向手；②色板快捷色块指向手、色板其余区域十字；③未选区时专门选窗命中为指向手，其余（含普通吸附）十字；④已有选区 Space 张手；⑤未编辑文字时的选中标注缩放手柄、圆角、曲线、边框（对应缩放箭头／指向手／指向手／张手）；⑥ Ctrl/Cmd 命中顶层标注张手；⑦原规则命中的未锁定选区手柄或边缘为对应缩放箭头；⑧无工具且选区内可移动或命中标注张手；⑨可放文字处为放置 I-beam；⑩其余十字。不更改命中几何或大小。
@@ -122,7 +122,7 @@
 | W2 | 直达选窗以多层候选直接首绘；然后同候选移动、换候选/层或离窗；跑普通吸附、`windowSnap == false` 和直达 OCR/长图，验证放大镜仍随动。有选区时横跨按钮/手柄。 | 首帧有正确 `1/n`。无放大镜且候选/几何/标题/层未变才豁免整罩重绘；有放大镜时按位置/像素更新。高亮、手形和 pill 共用摘要，提示和手柄正确，不强制同步绘制。 |
 | W3 | 先让位置 A 有深层悬停，不发移动即按下 B；让 `focusWindow` 同步触发 `onBecomeKey`，当时全局读数仍在 A 或已到 C。含 A/B 前窗相同、C 前窗不同的深层保留用例；两处 `.creatingSelection` 各跑甩鼠、未命中、亚阈值松手，另测后栈变化、选窗 4 pt、按住改深度。 | 两处均按按下坐标及激活前的有效层绑定，已有选区外轻点仍点选窗口。按下点前窗改变则重置、同前窗按其新栈取模，不被激活时的 C 重置；松手不借悬停改目标，空按下/失效绑定不抓，4 pt 仍通过。 |
 | W4 | Tab / Shift+Tab 用当时指针；屏 A 仍 key、实际指针在屏 B（两屏像素不同），投递裸 `C`、`Shift+C`、Space、连发和无合资格目标；跨屏前挂住 A 的选窗。另跑同点换源/模式、最大化遮挡、OCR/长图、Option 阴影，参考 [Z 序遮挡](../Tests/AirSnipCoreTests/AirSnipCoreTests.swift#L1101)。 | 不借 A 的像素、绿勾或深度，只执行 B 的合资格动作；单纯移动/连发不作废，真实跨屏操作照 Batch 1 作废；无合资格目标不回落 A。同一 Tab 不重扫，普通不穿透前窗；OCR/长图资格与 Option 松手语义不变。 |
-| W5 | 不发移动做入场/已 key 重聚焦、非 key 双窗、App inactive→active、菜单/模态/保存取消、窗口化边距与内联文本及序号；含同点变更命中区域。保留[重聚焦](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L89)、[inactive](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L157)、[原生编辑器](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L526)及 [`testSaveCancellationRestoresOnlyTheCurrentCanvasAfterDialog`](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L849)。 | 两块 tracking area 选项不变；不能只比坐标而漏刷新，inactive 更新预览不设光标。对话框、透明区及原生编辑保有所有权，现有优先级回归不变。 |
+| W5 | 不发移动做入场/已 key 重聚焦、非 key 双窗、App inactive→active、菜单/模态/保存取消、窗口化边距与内联文本及序号；含同点变更命中区域。保留[重聚焦](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L89)、[inactive](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L157)、[原生编辑器](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L526)及 [`testSaveCancellationRestoresOnlyTheCurrentCanvasAfterDialog`](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L1662)。 | 两块 tracking area 保持各自的激活范围；退出不依赖后续移动。不能只比坐标而漏刷新，inactive 更新预览不设光标。对话框、透明区及原生编辑保有所有权，现有优先级回归不变。 |
 | W6 | 从各拖拽态跨过另一屏/色板/工具按钮，投递移动、`cursorUpdate`、Space/修饰键；两种点击入口分别测亚阈值、刚到阈值、越阈值拖回；交付已作废选窗回调。参考[跨画布锁](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L468)、[`testLateCallbacksAndIsolatedCaptureCannotWriteIntoAReplacementSession`](../Tests/AirSnipAppTests/CaptureCursorTests.swift#L943)及 Batch 1 的任务完成屏障。 | 拖拽仍属起拖画布；`moved` 一旦成立不恢复成点击，松手正确解锁；迟到帧和退场后通知不改像素、光标或其他会话。 |
 
 ### 必要实机观测

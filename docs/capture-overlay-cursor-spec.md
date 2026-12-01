@@ -48,7 +48,7 @@
 
 | 用途 | `NSTrackingArea.Options` | 行为 |
 | --- | --- | --- |
-| 移动 | `[.mouseMoved, .activeAlways, .inVisibleRect]` | 即使 App 不 active 仍可追踪移动；能追踪不等于可以强设光标。 |
+| 移动与离开 | `[.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect]` | 即使 App 不 active 仍可追踪；离开只清旧悬停，不重读指针或选窗，不改变光标所有权。 |
 | 光标更新 | `[.cursorUpdate, .activeInActiveApp, .inVisibleRect]` | App active 时启用，不要求该覆盖窗是 key；App inactive 时这块区域不派发更新。 |
 
 ### 谁设置、何时锁定

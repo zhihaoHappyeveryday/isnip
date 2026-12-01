@@ -197,6 +197,7 @@ public final class CaptureSessionCoordinator: NSObject {
             let previousHost = controller.hostID.flatMap { previous[$0] }
             guard controller.available != available || (available && previousHost != target) else { continue }
             if controller.canvasView === interactionCanvas { invalidateSelection() }
+            if controller.canvasView === hoverCanvas { setHoverTarget(nil) }
             controller.canvasView.endDrag()
             controller.canvasView.resetWindowHits()
             clearPixelCache()
@@ -214,6 +215,7 @@ public final class CaptureSessionCoordinator: NSObject {
     var pointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
     var didScanWindows: (() -> Void)?
     private weak var hoverCanvas: OverlayCanvasView?
+    private var hoverSampleTime: TimeInterval = 0
     private weak var interactionCanvas: OverlayCanvasView?
     fileprivate private(set) var selectionVersion: UInt64 = 0
     private var windowRequest: UUID?
@@ -486,13 +488,24 @@ public final class CaptureSessionCoordinator: NSObject {
         screenControllers.contains { $0.canvasView === canvas && $0.panel.isVisible }
     }
 
-    private func setHoverTarget(_ canvas: OverlayCanvasView?) {
+    private func setHoverTarget(_ canvas: OverlayCanvasView?, sampledAt: TimeInterval? = nil) {
+        if let sampledAt { hoverSampleTime = sampledAt }
         guard hoverCanvas !== canvas else { return }
         hoverCanvas?.clearTransientHover()
         hoverCanvas = canvas
     }
 
     private typealias PointerTarget = (controller: OverlayScreenController, point: ASPoint)
+
+    private struct PointerSample {
+        let target: PointerTarget?
+        let timestamp: TimeInterval
+    }
+
+    private func samplePointer() -> PointerSample {
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        return PointerSample(target: overlay(at: pointerLocation()), timestamp: timestamp)
+    }
 
     private func ownsPointer(_ target: PointerTarget) -> Bool {
         phase == .editing && NSApp.modalWindow == nil && trackingMenus.isEmpty
@@ -505,11 +518,11 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     /// The event has already been routed. Never sample the pointer or traverse screens here.
-    private func applyCursor(to target: PointerTarget?, at eventPoint: ASPoint? = nil,
+    private func applyCursor(to sample: PointerSample, at eventPoint: ASPoint? = nil,
                              flags: NSEvent.ModifierFlags, updateHover: Bool = true) {
-        guard let target, ownsPointer(target) else { setHoverTarget(nil); return }
+        guard let target = sample.target, ownsPointer(target) else { setHoverTarget(nil); return }
         let canvas = target.controller.canvasView
-        setHoverTarget(canvas)
+        setHoverTarget(canvas, sampledAt: sample.timestamp)
         let point = eventPoint ?? target.point
         let drag = draggingCanvas?.dragCursor
         if updateHover, drag == nil { canvas.trackPointer(at: point) }
@@ -518,11 +531,13 @@ public final class CaptureSessionCoordinator: NSObject {
 
     fileprivate func mouseMoved(from source: OverlayCanvasView, flags: NSEvent.ModifierFlags) {
         guard phase == .editing, isVisible(source) else { return }
-        applyCursor(to: overlay(at: pointerLocation()), flags: flags)
+        applyCursor(to: samplePointer(), flags: flags)
     }
 
-    fileprivate func mouseExited(from source: OverlayCanvasView) {
-        if hoverCanvas === source { setHoverTarget(nil) }
+    fileprivate func mouseExited(from source: OverlayCanvasView, at timestamp: TimeInterval) {
+        // A queued exit must not undo a newer live pointer sample, even on the same canvas.
+        guard hoverCanvas === source, timestamp == 0 || timestamp >= hoverSampleTime else { return }
+        setHoverTarget(nil)
     }
 
     fileprivate func refreshCursor(
@@ -531,14 +546,14 @@ public final class CaptureSessionCoordinator: NSObject {
         flags: NSEvent.ModifierFlags? = nil
     ) {
         guard phase == .editing, NSApp.isActive, source.map(isVisible) ?? true else { return }
-        let target = overlay(at: pointerLocation())
+        let sample = samplePointer()
         var eventPoint: ASPoint?
         if let screenPoint {
-            guard let target, let release = overlay(at: screenPoint), release.controller === target.controller,
+            guard let target = sample.target, let release = overlay(at: screenPoint), release.controller === target.controller,
                   ownsPointer(release) else { return }
             eventPoint = release.point
         }
-        applyCursor(to: target, at: eventPoint, flags: flags ?? NSEvent.modifierFlags)
+        applyCursor(to: sample, at: eventPoint, flags: flags ?? NSEvent.modifierFlags)
     }
 
     fileprivate enum PointerKey {
@@ -559,7 +574,9 @@ public final class CaptureSessionCoordinator: NSObject {
         // A configured C chord still runs its keyboard command, rather than sampling a color.
         if hasConfiguredShortcut && key == .copyColor { return false }
         if event.isARepeat && key != .cycleWindow { return true }
-        guard NSApp.isActive, isVisible(source), let target = overlay(at: pointerLocation()), ownsPointer(target) else { return true }
+        guard NSApp.isActive, isVisible(source) else { return true }
+        let sample = samplePointer()
+        guard let target = sample.target, ownsPointer(target) else { return true }
         let canvas = target.controller.canvasView
         let protectedElsewhere = protectsOtherSource(from: canvas)
         if protectedElsewhere && key != .copyColor { return true }
@@ -567,9 +584,9 @@ public final class CaptureSessionCoordinator: NSObject {
         if let drag = draggingCanvas, drag !== canvas || key != .cycleWindow { return true }
         guard canvas.acceptsPointerKey(key) else { return canvas !== source || !hasConfiguredShortcut || key == .space }
         if !protectedElsewhere { interact(with: canvas) }
-        setHoverTarget(canvas)
+        setHoverTarget(canvas, sampledAt: sample.timestamp)
         canvas.performPointerKey(key, at: target.point, shift: event.modifierFlags.contains(.shift))
-        applyCursor(to: target, flags: event.modifierFlags, updateHover: false)
+        applyCursor(to: sample, flags: event.modifierFlags, updateHover: false)
         return true
     }
 
@@ -733,6 +750,7 @@ public final class CaptureSessionCoordinator: NSObject {
         invalidateSelection()
         spacePressed = false
         endDrags()
+        setHoverTarget(nil)
         let visible = screenControllers.filter { $0.panel.isVisible }
         for controller in visible { controller.panel.orderOut(nil) }
         let permit = SaveCommitPermit()
@@ -1073,6 +1091,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     var isCapturingIsolatedWindow: Bool { coordinator?.isCapturing(on: self) == true }
     private var cursorPoint: ASPoint = ASPoint(200, 200)
     fileprivate private(set) var hasPointerHover = false
+    private var hoverPreviewDrawRect = CGRect.null
     fileprivate var showsColorCopyConfirmation = false {
         didSet { if showsColorCopyConfirmation != oldValue { needsDisplay = true } }
     }
@@ -1659,6 +1678,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        if dirtyRect.contains(hoverPreviewDrawRect) { hoverPreviewDrawRect = .null }
 
         if let snapshot = screenSnapshot {
             // 1. Draw frozen full-screen background upright in flipped coordinates
@@ -1789,6 +1809,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             // Unselected state: keep frozen screen completely still at 100% original brightness;
             // only dim outside a hovered window when window-snap or windowPickerMode highlights one.
             if let cand = hoveredWindowCandidate, (windowPickerMode || coordinator?.config.windowSnap == true) {
+                hoverPreviewDrawRect = bounds
                 let winRect = cand.rect
                 let radius: CGFloat = windowPickerMode ? 10.0 : 0.0
                 let highlightPath = radius > 0
@@ -1837,8 +1858,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 drawDimensionPill(in: ctx, selection: winRect, text: pillLabel)
             }
 
-            if hasPointerHover && !windowPickerMode {
+            if case .creatingSelection(_, true) = dragOp {
+                // A purely horizontal or vertical drag can still have no drawable selection.
                 drawMagnifierHUD(in: ctx, at: cursorPoint)
+            } else if hasPointerHover && !windowPickerMode {
+                let magnifierRect = drawMagnifierHUD(in: ctx, at: cursorPoint).intersection(bounds)
+                hoverPreviewDrawRect = hoverPreviewDrawRect.union(magnifierRect)
             }
 
             if windowPickerMode, cancelConfirmBanner == nil {
@@ -1967,8 +1992,9 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 NSColor(cgColor: RGBAColor(hex: 0xB4F8CB).cgColor) ?? .white
             ])))
 
-    private func drawMagnifierHUD(in ctx: CGContext, at point: ASPoint) {
-        guard let snapshot = screenSnapshot else { return }
+    @discardableResult
+    private func drawMagnifierHUD(in ctx: CGContext, at point: ASPoint) -> CGRect {
+        guard let snapshot = screenSnapshot else { return .null }
         let (pxX, pxY) = magnifierPixel(at: point, in: snapshot)
         let sample = coordinator?.colorSample(snapshot.cgImage, x: pxX, y: pxY)
         let centerColor = sample?(pxX, pxY)
@@ -1987,13 +2013,15 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
         let cardRect = CGRect(x: ox.rounded(), y: oy.rounded(), width: cardW, height: cardH)
         let bgPath = CGPath(roundedRect: cardRect, cornerWidth: 11.0, cornerHeight: 11.0, transform: nil)
+        let shadowOffsetY: CGFloat = 5
+        let shadowBlur: CGFloat = 18
         drawFrostedMaterial(
             in: ctx,
             path: bgPath,
             sampleRect: cardRect,
             dark: true,
-            shadowOffsetY: 5,
-            shadowBlur: 18,
+            shadowOffsetY: shadowOffsetY,
+            shadowBlur: shadowBlur,
             shadowAlpha: 0.34
         )
 
@@ -2103,6 +2131,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             font: coordFont, color: CGColor(gray: 0.74, alpha: 1), in: ctx
         )
         ctx.restoreGState()
+
+        // Invalidate the card and its shadow together when hover ends.
+        let shadowMargin = 3 * shadowBlur + shadowOffsetY
+        return cardRect.insetBy(dx: -shadowMargin, dy: -shadowMargin)
     }
 
     /// The magnifier only shows fixed-format labels, so it can draw glyphs without a typesetter.
@@ -3564,12 +3596,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     fileprivate func trackPointer(at pt: ASPoint) {
         let previous = hoveredWindowCandidate
         let count = windowHits.count, index = effectiveDepth
-        let changedPoint = !hasPointerHover || pt != cursorPoint
+        let loupeMoved = !hasPointerHover || pt != cursorPoint
         hasPointerHover = true
         cursorPoint = pt
         updateWindowHits(at: pt)
         guard let sel = selection else {
-            if (!windowPickerMode && changedPoint) || previous != hoveredWindowCandidate
+            if (!windowPickerMode && loupeMoved) || previous != hoveredWindowCandidate
                 || count != windowHits.count || index != effectiveDepth { needsDisplay = true }
             return
         }
@@ -3642,18 +3674,20 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseExited(with event: NSEvent) {
-        coordinator?.mouseExited(from: self)
+        coordinator?.mouseExited(from: self, at: event.timestamp)
     }
 
     fileprivate func clearTransientHover() {
-        let clearPreview = hasPointerHover && drawableSelection == nil && screenSnapshot != nil
-            && (!windowPickerMode || hoveredWindowCandidate != nil)
-        // Retire the presentation, not the cached hit stack or any candidate bound by a press.
+        // A press can replace the hit stack before the pixels it produced have been repainted.
+        var dirty = hoverPreviewDrawRect
+        hoverPreviewDrawRect = .null
+        // Keep the last hit stack for Tab depth and leave any in-flight click alone.
         hasPointerHover = false
         tooltipTask?.cancel()
         tooltipTask = nil
-        var dirty = CGRect.null
-        if let id = hoveredItemID, let item = toolbarHitItems.first(where: { $0.id == id }) { dirty = item.rect }
+        if let id = hoveredItemID, let item = toolbarHitItems.first(where: { $0.id == id }) {
+            dirty = dirty.union(item.rect)
+        }
         if hoveredItemID == "gizmo.corner", let point = document.selectedObject?.cornerHandlePoint {
             dirty = dirty.union(CGRect(origin: point.cgPoint, size: .zero).insetBy(dx: -10, dy: -10))
         }
@@ -3664,7 +3698,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         activeTooltip = nil
         hoveredItemID = nil
         hoveredResizeHandle = nil
-        if clearPreview { needsDisplay = true }
+        if dirty.contains(bounds) { needsDisplay = true }
         else if !dirty.isNull { setNeedsDisplay(dirty.insetBy(dx: -8, dy: -8)) }
     }
 
