@@ -1,5 +1,13 @@
 # Changelog
 
+## macOS v1.0.11
+
+本版本基于 `zzusec/isnip` 二次开发。 [原项目](https://github.com/zzusec/isnip)
+
+- **截图光标**　截图遮罩显示或重新聚焦时立即更新光标。框选、移动和缩放拖动期间保持对应的光标样式，退出截图后交还系统。
+- **页面长截图**　重新初始化画布时不再混入旧的拼接内容。保存、复制或取消时先关闭面板，之后到达的取帧结果不会再改写已确认的长图。暂停、续截及剪贴板单次发布行为保持不变。
+- **下载**　Apple 芯片 Mac 请选择 arm64，Intel Mac 请选择 amd64。两种架构均提供 DMG、ZIP 和 SHA-256 校验文件。
+
 ## macOS v1.0.10
 
 本版本基于 `zzusec/isnip` 二次开发。 [原项目](https://github.com/zzusec/isnip)
