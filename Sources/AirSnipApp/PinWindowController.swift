@@ -16,6 +16,7 @@ public final class PinManager: ObservableObject {
     private var historyActions: [() -> Void] = []
     private var isSubmittingHistoryActions = false
     private var isUpdatingHistoryLimit = false
+    private var pendingBorder: (id: UUID, shown: Bool)?
     private var pendingTransfers: [UUID: ClosedPinHistory.Transfer] = [:]
     private(set) var quitFailed = false
     private(set) var isQuitting = false
@@ -100,7 +101,7 @@ public final class PinManager: ObservableObject {
             baseSize: size,
             backingScale: scale,
             origin: origin,
-            showBorder: config.pinBorder,
+            showBorder: pendingBorder?.shown ?? config.pinBorder,
             manager: self,
             originalText: originalText,
             visibleFrame: vis
@@ -294,11 +295,19 @@ public final class PinManager: ObservableObject {
     }
 
     public func toggleAllBorders() {
-        let target = !(windows.first?.showBorder ?? getConfig?().pinBorder ?? AirSnipConfig().pinBorder)
+        let current = windows.first?.showBorder ?? pendingBorder?.shown ?? getConfig?().pinBorder ?? AirSnipConfig().pinBorder
+        let target = !current
         for w in windows {
             w.setShowBorder(target)
         }
-        updateConfig? { $0.pinBorder = target }
+        // A history-limit change can delay the config mutation. Later toggles and
+        // newly opened pins must already see this choice, but restored pins must not.
+        let id = UUID()
+        pendingBorder = (id, target)
+        updateConfig? { [weak self] config in
+            config.pinBorder = target
+            if self?.pendingBorder?.id == id { self?.pendingBorder = nil }
+        }
         let message: String
         if windows.isEmpty {
             message = target ? L10n.tr("新贴图将显示边框", "New pins will show borders") : L10n.tr("新贴图将隐藏边框", "New pins will hide borders")
@@ -324,7 +333,7 @@ private final class PinPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-private struct PinViewport {
+struct PinViewport {
     let size: NSSize
     private(set) var imageRect: NSRect
 
@@ -336,8 +345,10 @@ private struct PinViewport {
         pan(to: NSPoint(x: 0, y: size.height - projected.height))
     }
 
-    var isClipped: Bool { imageRect.width > size.width || isClippedVertically }
-    var isClippedVertically: Bool { imageRect.height > size.height }
+    // Multiplying back by a fitted scale can overshoot the limit by one ULP.
+    // That is not scrollable image content; leave both projected axes unrounded.
+    var isClipped: Bool { imageRect.width > size.width.nextUp || isClippedVertically }
+    var isClippedVertically: Bool { imageRect.height > size.height.nextUp }
 
     mutating func pan(to origin: NSPoint) {
         func offset(_ requested: CGFloat, space: CGFloat) -> CGFloat {
@@ -949,10 +960,8 @@ private final class PinCanvasView: NSView {
         if flags.contains(.control) || flags.contains(.command) {
             owner.adjustOpacity(delta: delta)
         } else if flags.contains(.shift) {
-            let point = convert(event.locationInWindow, from: nil)
-            if owner.viewport.imageRect.width < bounds.width || owner.viewport.imageRect.height < bounds.height {
-                guard owner.viewport.imageRect.contains(point) else { return }
-            }
+            let windowPoint = event.window == nil ? owner.window.convertPoint(fromScreen: event.locationInWindow) : event.locationInWindow
+            guard owner.viewport.imageRect.contains(convert(windowPoint, from: nil)) else { return }
             let distance = event.hasPreciseScrollingDeltas ? delta : delta * 36
             owner.browseVertically(by: distance)
         } else {

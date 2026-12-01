@@ -55,6 +55,12 @@ final class ShortcutRecorder: ObservableObject {
 
 final class SettingsWindow: NSWindow {
     var recorder = ShortcutRecorder()
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        let previous = firstResponder
+        let accepted = super.makeFirstResponder(responder)
+        if accepted, previous !== firstResponder { recorder.stop() }
+        return accepted
+    }
     override func resignKey() {
         recorder.stop()
         super.resignKey()
@@ -248,6 +254,8 @@ public struct SettingsRootView: View {
     @State private var selectedTab: SettingsTab
     @State private var searchQuery: String
     @StateObject private var recorder: ShortcutRecorder
+    @StateObject private var login: LoginItemSettings
+    private let readPermissions: @MainActor () -> (screenCapture: Bool, accessibility: Bool)
 
     public init(
         app: AirSnipAppController,
@@ -257,7 +265,13 @@ public struct SettingsRootView: View {
         self.init(app: app, initialTab: initialTab, initialSearchQuery: initialSearchQuery, recorder: ShortcutRecorder())
     }
 
-    init(app: AirSnipAppController, initialTab: SettingsTab = .general, initialSearchQuery: String = "", recorder: ShortcutRecorder) {
+    init(app: AirSnipAppController, initialTab: SettingsTab = .general, initialSearchQuery: String = "",
+         recorder: ShortcutRecorder, login: LoginItemSettings = LoginItemSettings(),
+         readPermissions: @escaping @MainActor () -> (screenCapture: Bool, accessibility: Bool) = {
+             (ScreenCaptureService.hasScreenCapturePermission(), AccessibilityService.hasPermission())
+         }) {
+        _login = StateObject(wrappedValue: login)
+        self.readPermissions = readPermissions
         _recorder = StateObject(wrappedValue: recorder)
         self.app = app
         self._selectedTab = State(initialValue: initialTab)
@@ -354,7 +368,7 @@ public struct SettingsRootView: View {
                     } else {
                         switch selectedTab {
                         case .general:
-                            GeneralSettingsPane(app: app)
+                            GeneralSettingsPane(app: app, readPermissions: readPermissions)
                         case .captureAndPin:
                             CaptureAndPinPane(app: app)
                         case .toolbar:
@@ -377,6 +391,7 @@ public struct SettingsRootView: View {
             }
         }
         .environmentObject(recorder)
+        .environmentObject(login)
         .onChange(of: selectedTab) { recorder.stop() }
         .onChange(of: trimmedSearch) { recorder.stop() }
         .onDisappear { recorder.stop() }
@@ -512,7 +527,7 @@ private struct SettingsSearchField: View {
 
 private struct LoginItemRow: View {
     @Environment(\.appLanguage) private var lang
-    @StateObject private var login = LoginItemSettings()
+    @EnvironmentObject private var login: LoginItemSettings
 
     private var detail: String {
         switch login.status {
@@ -554,8 +569,13 @@ private struct GeneralSettingsPane: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
-    @State private var hasScreenCapture = ScreenCaptureService.hasScreenCapturePermission()
-    @State private var hasAccessibility = AccessibilityService.hasPermission()
+    let readPermissions: @MainActor () -> (screenCapture: Bool, accessibility: Bool)
+    @State private var hasScreenCapture = false
+    @State private var hasAccessibility = false
+
+    private func refreshPermissions() {
+        (hasScreenCapture, hasAccessibility) = readPermissions()
+    }
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
@@ -720,13 +740,9 @@ private struct GeneralSettingsPane: View {
                 }
             }
         }
-        .onAppear {
-            hasScreenCapture = ScreenCaptureService.hasScreenCapturePermission()
-            hasAccessibility = AccessibilityService.hasPermission()
-        }
+        .onAppear(perform: refreshPermissions)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            hasScreenCapture = ScreenCaptureService.hasScreenCapturePermission()
-            hasAccessibility = AccessibilityService.hasPermission()
+            refreshPermissions()
         }
     }
 }

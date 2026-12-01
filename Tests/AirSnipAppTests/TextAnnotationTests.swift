@@ -306,10 +306,7 @@ final class TextAnnotationTests: XCTestCase {
         let size = pin.window.frame.size
         pin.adjustZoom(delta: 1, anchorInWindow: NSPoint(x: size.width / 2, y: size.height))
         XCTAssertGreaterThan(pin.zoomScale, 1)
-        let scroll = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                          wheel1: -Int32(image.height), wheel2: 0, wheel3: 0))
-        scroll.flags = .maskShift
-        pin.window.contentView?.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: scroll)))
+        try scrollPin(pin, by: -Int32(image.height), modifiers: .maskShift)
         let frame = pin.window.frame
         let imageFrame = pin.projectedImageFrame
         XCTAssertEqual(imageFrame.minY, frame.minY, accuracy: 1)

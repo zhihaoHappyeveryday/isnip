@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import AirSnipCore
 import XCTest
 @testable import AirSnipApp
@@ -253,7 +254,11 @@ final class OCRCopyCloseTests: XCTestCase {
         try await waitUntil { manager.translatedText == "Hello world" }
         let panel = try XCTUnwrap(newPanel(since: existing))
         for success in [false, true] {
-            manager.copyTranslation()
+            let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: [.command, .shift], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber, context: nil, characters: "C", charactersIgnoringModifiers: "C",
+                isARepeat: false, keyCode: UInt16(kVK_ANSI_C)))
+            XCTAssertTrue(panel.performKeyEquivalent(with: key))
             XCTAssertEqual(manager.copiedTranslationFeedback, success)
             XCTAssertEqual(manager.translatedText, "Hello world")
             XCTAssertTrue(panel.isVisible)
@@ -264,11 +269,8 @@ final class OCRCopyCloseTests: XCTestCase {
     @MainActor
     func testBarcodeButtonOnlyChecksAfterARealWrite() async throws {
         _ = NSApplication.shared
-        // Enable the in-process AppKit accessibility tree, not system-wide VoiceOver or AX access.
-        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
-        let previous = NSApp.accessibilityAttributeValue(enhanced) as? Bool ?? false
-        NSApp.accessibilitySetValue(true, forAttribute: enhanced)
-        defer { NSApp.accessibilitySetValue(previous, forAttribute: enhanced) }
+        let restoreAX = LocalAccessibility.enable()
+        defer { restoreAX() }
         var writes: [String] = []
         let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
             OCRRecognitionResult(rawText: "text", paragraphText: "text", barcodes: ["1234"])
@@ -282,19 +284,9 @@ final class OCRCopyCloseTests: XCTestCase {
         try await waitForRecognition(manager)
         let panel = try XCTUnwrap(newPanel(since: existing))
         func copyButton() -> NSObject? {
-            func find(_ element: NSObject) -> NSObject? {
-                func field(_ name: String) -> Any? {
-                    element.responds(to: NSSelectorFromString(name)) ? element.value(forKey: name) : nil
-                }
-                let identifier = field("accessibilityIdentifier") as? String
-                if identifier == "barcode.copy.0" { return element }
-                let children = field("accessibilityChildren") as? [NSObject] ?? []
-                for child in children {
-                    if let match = find(child) { return match }
-                }
-                return nil
-            }
-            return find(panel)
+            LocalAccessibility.matches(in: panel) {
+                LocalAccessibility.value("accessibilityIdentifier", on: $0) as? String == "barcode.copy.0"
+            }.first
         }
         try await waitUntil { copyButton() != nil }
         for expected in ["Copy", "Copied"] {

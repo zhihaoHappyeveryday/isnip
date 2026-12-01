@@ -39,6 +39,67 @@ final class PinDisplayTests: XCTestCase {
     }
 
     @MainActor
+    func testNewPinUsesLatestBorderWhileConfigurationWritesAreQueued() throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let manager = PinManager(pasteboard: board)
+        var saved = AirSnipConfig()
+        saved.pinBorder = true
+        saved.pinHistoryLimit = 0
+        manager.getConfig = { saved }
+        var writes: [(inout AirSnipConfig) -> Void] = []
+        manager.updateConfig = { writes.append($0) }
+        let image = try makeImage(width: 48, height: 48)
+        manager.toggleAllBorders()
+        XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: saved))
+        XCTAssertEqual(manager.windows.first?.showBorder, false)
+        manager.closeAll()
+        manager.toggleAllBorders()
+        XCTAssertEqual(writes.count, 2)
+        writes.removeFirst()(&saved)
+        XCTAssertFalse(saved.pinBorder)
+        XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: saved))
+        XCTAssertEqual(manager.windows.first?.showBorder, true)
+        writes.removeFirst()(&saved)
+        XCTAssertTrue(saved.pinBorder)
+        manager.closeAll()
+    }
+
+    @MainActor
+    func testThinPinOnlyBrowsesOverItsImageWhenActuallyClipped() throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let manager = PinManager(pasteboard: board)
+        var config = AirSnipConfig()
+        config.pinHistoryLimit = 0
+        manager.getConfig = { config }
+        let height = Int(try XCTUnwrap(NSScreen.main).visibleFrame.height) * 16
+        let image = try makeImage(width: 1, height: height)
+        XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 2, preferredScreenOriginAppKit: nil, config: config))
+        defer { manager.closeAll() }
+        let pin = try XCTUnwrap(manager.windows.first)
+        let center = NSPoint(x: pin.window.frame.width / 2, y: pin.window.frame.height / 2)
+        pin.adjustZoom(delta: 1, anchorInWindow: center)
+        let before = pin.projectedImageFrame
+        XCTAssertGreaterThan(before.height, pin.window.frame.height)
+        try scrollPin(pin, by: -24, modifiers: .maskShift, inPadding: true)
+        XCTAssertEqual(pin.projectedImageFrame, before)
+        try scrollPin(pin, by: -24, modifiers: .maskShift)
+        XCTAssertNotEqual(pin.projectedImageFrame, before)
+    }
+
+    func testFitDoesNotTreatOneUlpOfRoundoffAsScrollableContent() {
+        let limit = NSSize(width: 1440, height: 1440)
+        for base in [NSSize(width: 2062, height: 1), NSSize(width: 1, height: 2062)] {
+            let viewport = PinViewport(baseSize: base, zoom: 1440.0 / 2062, limit: limit)
+            XCTAssertFalse(viewport.isClipped)
+            XCTAssertFalse(viewport.isClippedVertically)
+        }
+    }
+
+    @MainActor
     func testThinPinsKeepUniformProjectionThroughLegacyRestoreZoomUpdateAndExport() async throws {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -50,12 +111,17 @@ final class PinDisplayTests: XCTestCase {
         var config = AirSnipConfig()
         config.lastSaveDirectory = root.path
         config.askBeforeSave = false
-        config.lastSaveFormat = .png
-        config.smartPngCompression = false
+        // Exercise the actual lossless file export without starting a PNG helper
+        // or registering any workspace in the user's cache.
+        config.lastSaveFormat = .webp
+        config.compressClipboardPng = false
         config.showCompletionToast = false
         manager.getConfig = { config }
         for (w, h) in [(1, 800), (800, 1)] {
-            let image = try makeImage(width: w, height: h)
+            let image = try makeImage(width: w, height: h) { context in
+                context.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+                context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+            }
             let old = NSSize(width: max(32, CGFloat(w) / 2), height: max(32, CGFloat(h) / 2))
             let state = PinDisplayState(frame: NSRect(origin: .zero, size: old), baseSize: old, backingScale: 2,
                 zoomScale: 0.2, preferredOpacity: 1, effectiveWindowOpacity: 1, showBorder: false, isClickThrough: false)
@@ -81,11 +147,12 @@ final class PinDisplayTests: XCTestCase {
             let copied = try XCTUnwrap(OutputService.readImageFromClipboard(from: board)).cgImage
             pin.savePin()
             let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-                .first { $0.pathExtension == "png" })
+                .first { $0.pathExtension == "webp" })
             let source = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))
             for actual in [copied, try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))] {
                 XCTAssertEqual(actual.width, w)
                 XCTAssertEqual(actual.height, h)
+                XCTAssertEqual(PixelBufferRGBA(cgImage: actual), PixelBufferRGBA(cgImage: image))
             }
             try FileManager.default.removeItem(at: file)
             manager.closeAll()
@@ -468,20 +535,6 @@ final class PinDisplayTests: XCTestCase {
     }
 
     @MainActor
-    private func scrollPin(_ pin: PinWindowController, by points: Int32, modifiers: CGEventFlags, inPadding: Bool = false) throws {
-        let view = try XCTUnwrap(pin.window.contentView)
-        let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                         wheel1: points, wheel2: 0, wheel3: 0))
-        event.flags = modifiers
-        let point = inPadding ? NSPoint(x: 1, y: 1) : NSPoint(x: view.bounds.midX, y: view.bounds.midY)
-        // CGEvent locations are global and top-down. Make this a real in-window scroll.
-        let screenPoint = pin.window.convertPoint(toScreen: point)
-        event.location = CGPoint(x: screenPoint.x, y: try XCTUnwrap(NSScreen.screens.first).frame.maxY - screenPoint.y)
-        let wheel = try XCTUnwrap(NSEvent(cgEvent: event))
-        view.scrollWheel(with: wheel)
-    }
-
-    @MainActor
     private func dragPinImage(_ pin: PinWindowController, dx: CGFloat, dy: CGFloat) throws {
         let view = try XCTUnwrap(pin.window.contentView)
         let start = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
@@ -516,4 +569,18 @@ final class PinDisplayTests: XCTestCase {
         draw(context)
         return try XCTUnwrap(context.makeImage())
     }
+}
+
+@MainActor
+func scrollPin(_ pin: PinWindowController, by points: Int32, modifiers: CGEventFlags, inPadding: Bool = false) throws {
+    let view = try XCTUnwrap(pin.window.contentView)
+    let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                     wheel1: points, wheel2: 0, wheel3: 0))
+    event.flags = modifiers
+    let point = inPadding ? NSPoint(x: 1, y: 1) : NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+    // CGEvent locations are global and top-down. Make this a real in-window scroll.
+    let screenPoint = pin.window.convertPoint(toScreen: point)
+    event.location = CGPoint(x: screenPoint.x, y: try XCTUnwrap(NSScreen.screens.first).frame.maxY - screenPoint.y)
+    let wheel = try XCTUnwrap(NSEvent(cgEvent: event))
+    view.scrollWheel(with: wheel)
 }

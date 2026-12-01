@@ -28,6 +28,14 @@ struct TextTranslationRequest: Equatable {
 
 private final class KeyableBubblePanel: NSPanel {
     var onEscape: (() -> Void)?
+    var copyVisibleTranslation: (() -> Bool)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "c",
+           copyVisibleTranslation?() == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
@@ -508,6 +516,11 @@ public final class OCRBubbleManager: ObservableObject {
         newPanel.minSize = NSSize(width: isTranslationVisible ? 400 : 380, height: isTranslationVisible ? 350 : 250)
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         newPanel.onEscape = { [weak self] in self?.dismiss() }
+        newPanel.copyVisibleTranslation = { [weak self] in
+            guard let self, isTranslationVisible, !isTranslating, !translatedText.isEmpty else { return false }
+            copyTranslation()
+            return true
+        }
         applyTheme(theme, to: newPanel)
 
         newPanel.contentView = NSHostingView(rootView: OCRBubbleCardView(manager: self))

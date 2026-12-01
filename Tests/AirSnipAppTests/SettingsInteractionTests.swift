@@ -32,6 +32,8 @@ final class SettingsInteractionTests: XCTestCase {
             return
         }
         let app = NSApplication.shared
+        let restoreAX = LocalAccessibility.enable()
+        defer { restoreAX() }
         let oldPolicy = app.activationPolicy()
         let wasActive = app.isActive
         _ = app.setActivationPolicy(.accessory)
@@ -59,12 +61,22 @@ final class SettingsInteractionTests: XCTestCase {
         let all = controls(host)
         let picker = try XCTUnwrap(all.compactMap { $0 as? NSPopUpButton }.only)
         let slider = try XCTUnwrap(all.compactMap { $0 as? NSSlider }.only)
-        XCTAssertEqual(picker.accessibilityLabel(), "Format")
+        var accessible = [String: NSObject]()
+        for (label, role) in [("Format", NSAccessibility.Role.popUpButton), ("Radius", .slider)] {
+            let elements = LocalAccessibility.matches(in: window) {
+                LocalAccessibility.value("accessibilityRole", on: $0) as? String == role.rawValue
+            }
+            accessible[label] = elements.first
+            XCTAssertEqual(elements.count, 1, "Exactly one accessible control for \(label)")
+            XCTAssertEqual(elements.first.flatMap { LocalAccessibility.value("accessibilityLabel", on: $0) as? String }, label)
+        }
+        let menuAX = try XCTUnwrap(accessible["Format"])
+        let sliderAX = try XCTUnwrap(accessible["Radius"])
         XCTAssertEqual(picker.selectedItem?.title, "PNG")
         XCTAssertTrue(window.makeFirstResponder(picker))
         // Deliver keys only inside the native menu's tracking loop, after any window
         // activation events left by earlier AppKit tests have been dispatched.
-        func openMenu(selectJPEG: Bool) {
+        func openMenu(selectJPEG: Bool, withKeyboard: Bool = false) throws {
             let navigation = Timer(timeInterval: 0.08, repeats: true) { timer in
                 MainActor.assumeIsolated {
                     let key = !selectJPEG ? kVK_Escape : picker.menu?.highlightedItem?.title == "JPEG" ? kVK_Return : kVK_DownArrow
@@ -83,30 +95,44 @@ final class SettingsInteractionTests: XCTestCase {
             RunLoop.main.add(navigation, forMode: .eventTracking)
             RunLoop.main.add(timeout, forMode: .eventTracking)
             defer { navigation.invalidate(); timeout.invalidate() }
-            XCTAssertTrue(picker.accessibilityPerformPress())
+            if withKeyboard {
+                let space = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: UInt16(kVK_Space)))
+                window.sendEvent(space)
+            } else {
+                XCTAssertTrue((menuAX as AnyObject).accessibilityPerformPress?() ?? false)
+            }
         }
-        openMenu(selectJPEG: false)
+        try openMenu(selectJPEG: false)
         XCTAssertEqual(choice, 1)
-        openMenu(selectJPEG: true)
+        try openMenu(selectJPEG: true, withKeyboard: true)
         XCTAssertEqual(choice, 2)
+        XCTAssertFalse(picker.focusRingMaskBounds.isEmpty)
         XCTAssertTrue(window.makeFirstResponder(slider))
-        XCTAssertEqual(slider.accessibilityLabel(), "Radius")
-        XCTAssertEqual(slider.accessibilityValueDescription(), "4 px")
-        XCTAssertTrue(slider.accessibilityPerformIncrement())
+        XCTAssertFalse(slider.focusRingMaskBounds.isEmpty)
+        XCTAssertEqual(LocalAccessibility.value("accessibilityValueDescription", on: sliderAX) as? String, "4 px")
+        XCTAssertTrue((sliderAX as AnyObject).accessibilityPerformIncrement?() ?? false)
         XCTAssertEqual(amount, 6)
         let right = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
             windowNumber: window.windowNumber, context: nil, characters: "\u{f703}", charactersIgnoringModifiers: "\u{f703}",
             isARepeat: false, keyCode: UInt16(kVK_RightArrow)))
         window.sendEvent(right)
         XCTAssertEqual(amount, 8)
-        _ = slider.accessibilityPerformIncrement()
+        _ = (sliderAX as AnyObject).accessibilityPerformIncrement?()
         XCTAssertEqual(writes, 2)
-        XCTAssertTrue(slider.accessibilityPerformDecrement())
+        XCTAssertTrue((sliderAX as AnyObject).accessibilityPerformDecrement?() ?? false)
         XCTAssertEqual(amount, 6)
+        XCTAssertTrue((sliderAX as AnyObject).accessibilityPerformDecrement?() ?? false)
+        XCTAssertEqual(amount, 4)
+        _ = (sliderAX as AnyObject).accessibilityPerformDecrement?()
+        XCTAssertEqual(writes, 4)
+        picker.isEnabled = false
+        XCTAssertFalse((menuAX as AnyObject).accessibilityPerformPress?() ?? true)
         slider.isEnabled = false
-        _ = slider.accessibilityPerformDecrement()
+        _ = (sliderAX as AnyObject).accessibilityPerformDecrement?()
         slider.keyDown(with: right)
-        XCTAssertEqual(writes, 3)
+        XCTAssertEqual(writes, 4)
     }
 
     @MainActor
@@ -128,6 +154,86 @@ final class SettingsInteractionTests: XCTestCase {
                     XCTAssertEqual(keys.filter { $0 == action }.count, available && pass == 0 ? 1 : 0)
                     XCTAssertEqual(mice.filter { $0 == action }.count, available && pass != 0 ? 1 : 0)
                 }
+            }
+        }
+    }
+
+    @MainActor
+    func testSettingsKeyViewLoopReachesEditorOCRAndSearchControls() throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let configURL = root.appendingPathComponent("config.json")
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
+        var config = AirSnipConfig()
+        config.language = .en
+        try config.save(to: configURL)
+        let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+        defer { app.settingsController = nil }
+        let login = LoginItemSettings(read: { .notRegistered }, register: { XCTFail() }, unregister: { XCTFail() })
+        for (tab, query, label) in [(SettingsTab.editor, "", "Stroke Width"), (.ocr, "", "Recognition Language"),
+                                    (.general, "recognition language", "Recognition Language")] {
+            let view = SettingsRootView(app: app, initialTab: tab, initialSearchQuery: query,
+                                        recorder: ShortcutRecorder(), login: login, readPermissions: { (false, false) })
+            let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
+                                        styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: view)
+            window.contentView = host
+            window.makeKeyAndOrderFront(nil)
+            defer { window.close() }
+            host.layoutSubtreeIfNeeded()
+            window.recalculateKeyViewLoop()
+            func find(_ view: NSView) -> NSControl? {
+                if let control = view as? NSControl, control.cell?.accessibilityLabel() == label { return control }
+                return view.subviews.lazy.compactMap(find).first
+            }
+            let control = try XCTUnwrap(find(host))
+            let preceding = try XCTUnwrap(control.previousValidKeyView)
+            window.selectKeyView(following: preceding)
+            XCTAssertTrue(window.firstResponder === control, "Key traversal skipped \(label) on \(tab) / \(query)")
+        }
+    }
+
+    @MainActor
+    func testLoginRowReflectsWindowActivationInGeneralAndSearch() async throws {
+        _ = NSApplication.shared
+        let restoreAX = LocalAccessibility.enable()
+        defer { restoreAX() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let configURL = root.appendingPathComponent("config.json")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
+        var config = AirSnipConfig()
+        config.language = .en
+        config.autoStart = true // The saved bool must not override the external service.
+        try config.save(to: configURL)
+        let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+        defer { app.settingsController = nil }
+        for query in ["", "autostart"] {
+            var status = SMAppService.Status.notRegistered
+            let login = LoginItemSettings(read: { status }, register: { XCTFail() }, unregister: { XCTFail() })
+            let view = SettingsRootView(app: app, initialSearchQuery: query, recorder: ShortcutRecorder(),
+                                        login: login, readPermissions: { (false, false) })
+            let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
+                                        styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: view)
+            window.orderFront(nil)
+            defer { window.close() }
+            for (external, label) in [(SMAppService.Status.notRegistered, "Off"), (.enabled, "Enabled"),
+                                      (.requiresApproval, "Awaiting approval"), (.notFound, "Service unavailable")] {
+                status = external
+                NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+                let clock = ContinuousClock()
+                let deadline = clock.now.advanced(by: .seconds(2))
+                func showsStatus() -> Bool {
+                    login.status == external && !LocalAccessibility.matches(in: window) {
+                        LocalAccessibility.value("accessibilityValue", on: $0) as? String == label
+                    }.isEmpty
+                }
+                while !showsStatus(), clock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
+                XCTAssertTrue(showsStatus(), "Missing status: \(label), query: '\(query)'")
             }
         }
     }
@@ -190,6 +296,14 @@ final class SettingsInteractionTests: XCTestCase {
         XCTAssertNotNil(handlers[1](key))
         XCTAssertEqual(writes, ["B"])
         XCTAssertEqual(active, 0)
+        let search = NSSearchField(frame: NSRect(x: 0, y: 0, width: 160, height: 24))
+        window.contentView?.addSubview(search)
+        window.makeKeyAndOrderFront(nil)
+        _ = window.makeFirstResponder(nil)
+        recorder.start("A") { _ in XCTFail("Typing into the focused search field must not record a shortcut") }
+        XCTAssertTrue(window.makeFirstResponder(search))
+        XCTAssertEqual(active, 0)
+        XCTAssertNotNil(handlers.last?(key) ?? nil)
         for end in [{ window.orderOut(nil) }, { window.resignKey() }, { recorder.stop() }, { window.close() }] {
             recorder.start("A") { _ in XCTFail("Ended recording updated a binding") }
             end()

@@ -37,6 +37,48 @@ final class ClosedPinHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testRemountedLegacyVolumeSurvivesOrdinaryCloseLimitZeroAndQuit() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let volume = root.appendingPathComponent("volume")
+        let offline = root.appendingPathComponent("disconnected")
+        let historyRoot = volume.appendingPathComponent(AirSnipConfig.defaultPinHistoryDirectoryName)
+        let session = historyRoot.appendingPathComponent(UUID().uuidString)
+        let empty = historyRoot.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: session, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        try files.createDirectory(at: empty, withIntermediateDirectories: false)
+        let note = root.appendingPathComponent("external.txt")
+        try Data("keep".utf8).write(to: note)
+        let link = session.appendingPathComponent("user-link")
+        try files.createSymbolicLink(at: link, withDestinationURL: note)
+
+        let config = root.appendingPathComponent("config.json")
+        let registry = config.deletingPathExtension().appendingPathExtension("pin-history-sessions.json")
+        try JSONEncoder().encode([session, empty]).write(to: registry)
+        try files.moveItem(at: volume, to: offline)
+        let history = ClosedPinHistory(configURL: config)
+        await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
+        XCTAssertFalse(files.fileExists(atPath: registry.path))
+        try files.moveItem(at: offline, to: volume)
+        history.remember([try makeSnapshot(width: 32)], historyRoot: historyRoot)
+        await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
+        let applied = await withCheckedContinuation { done in
+            history.updateLimit(to: 0, savingConfig: { _ in }) { done.resume(returning: $0) }
+        }
+        XCTAssertEqual(applied, 0)
+        let saved = await withCheckedContinuation { done in
+            history.prepareQuit(count: 0, root: { historyRoot }, date: Date(), snapshot: { _ in nil }) { done.resume(returning: $0) }
+        }
+        XCTAssertTrue(saved)
+        let reopened = ClosedPinHistory(configURL: config)
+        await withCheckedContinuation { done in reopened.finishPendingWrites { done.resume() } }
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: empty.path), [])
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), note.path)
+        XCTAssertEqual(try Data(contentsOf: note), Data("keep".utf8))
+    }
+
+    @MainActor
     func testTimestampedFilesAndLegacyPinsRestoreTogether() async throws {
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory.appendingPathComponent("isnip-history-test-\(UUID())")

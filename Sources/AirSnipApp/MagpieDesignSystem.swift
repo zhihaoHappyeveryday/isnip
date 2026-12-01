@@ -530,12 +530,28 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
         }
         view.selectItem(at: selectedIndex)
         view.isEnabled = context.environment.isEnabled
-        view.setAccessibilityLabel(accessibilityTitle)
+        view.cell?.setAccessibilityLabel(accessibilityTitle)
         view.onSelect = onSelect
         view.onHoverChanged = { isHovered = $0 }
     }
 
+    final class AccessibleCell: NSPopUpButtonCell {
+        override func accessibilityPerformPress() -> Bool {
+            guard let button = controlView as? NSPopUpButton, button.isEnabled else { return false }
+            button.performClick(nil)
+            return true
+        }
+    }
+
     final class TriggerNSView: NSPopUpButton {
+        override var acceptsFirstResponder: Bool { isEnabled }
+        override var canBecomeKeyView: Bool { isEnabled && !isHiddenOrHasHiddenAncestor && window != nil }
+
+        override class var cellClass: AnyClass? {
+            get { AccessibleCell.self }
+            set {}
+        }
+
         var onSelect: ((Int) -> Void)?
         var onHoverChanged: ((Bool) -> Void)?
         private var trackingAreaRef: NSTrackingArea?
@@ -547,11 +563,6 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
 
         // SwiftUI paints the pill; AppKit owns its sole focus ring, menu and AX element.
         override func draw(_ dirtyRect: NSRect) {}
-        override func accessibilityPerformPress() -> Bool {
-            guard isEnabled else { return false }
-            performClick(nil)
-            return true
-        }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func updateTrackingAreas() {
@@ -576,8 +587,6 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
         override func mouseExited(with event: NSEvent) {
             onHoverChanged?(false)
         }
-
-
     }
 }
 
@@ -833,9 +842,8 @@ public struct MagpieSlider: View {
     public var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         GeometryReader { geo in
-            let width = max(1, geo.size.width)
-            let thumbSize: CGFloat = 15
-            let usable = max(1, width - thumbSize)
+            let thumbSize = SliderInput.thumbSize
+            let usable = SliderInput.travel(in: geo.size.width)
             let span = max(0.0001, range.upperBound - range.lowerBound)
             let progress = max(0, min(1, (value - range.lowerBound) / span))
             let thumbX = CGFloat(progress) * usable
@@ -868,13 +876,20 @@ public struct MagpieSlider: View {
 }
 
 private struct SliderInput: NSViewRepresentable {
+    static let thumbSize: CGFloat = 15
+    static func travel(in width: CGFloat) -> CGFloat { max(1, width - thumbSize) }
+
     @Binding var value: Double
     let range: ClosedRange<Double>
     let step: Double
     let title: String
     let unit: String
 
-    func makeNSView(context: Context) -> Input { Input() }
+    func makeNSView(context: Context) -> Input {
+        let view = Input()
+        view.focusRingType = .exterior
+        return view
+    }
 
     func updateNSView(_ view: Input, context: Context) {
         view.minValue = range.lowerBound
@@ -883,16 +898,36 @@ private struct SliderInput: NSViewRepresentable {
         view.step = step
         view.unit = unit
         view.isEnabled = context.environment.isEnabled
-        view.setAccessibilityLabel(title)
+        view.cell?.setAccessibilityLabel(title)
         view.onChange = { value = $0 }
     }
 
+    // AppKit exposes the cell, not its enclosing NSControl, in the AX tree.
+    final class AccessibleCell: NSSliderCell {
+        private var input: Input? { controlView as? Input }
+        override func accessibilityValueDescription() -> String? { input?.accessibilityValueDescription() }
+        override func accessibilityPerformIncrement() -> Bool { input?.accessibilityPerformIncrement() ?? false }
+        override func accessibilityPerformDecrement() -> Bool { input?.accessibilityPerformDecrement() ?? false }
+    }
+
     final class Input: NSSlider {
+        override var acceptsFirstResponder: Bool { isEnabled }
+        override var canBecomeKeyView: Bool { isEnabled && !isHiddenOrHasHiddenAncestor && window != nil }
+
+        override class var cellClass: AnyClass? {
+            get { AccessibleCell.self }
+            set {}
+        }
+
         var step = 1.0
         var unit = ""
         var onChange: ((Double) -> Void)?
 
         override func draw(_ dirtyRect: NSRect) {}
+        override var focusRingMaskBounds: NSRect { bounds.insetBy(dx: 1, dy: 2) }
+        override func drawFocusRingMask() {
+            NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 8, yRadius: 8).fill()
+        }
         override func accessibilityValueDescription() -> String? {
             unit.isEmpty ? doubleValue.formatted() : "\(doubleValue.formatted()) \(unit)"
         }
@@ -904,7 +939,7 @@ private struct SliderInput: NSViewRepresentable {
             guard next != doubleValue else { return }
             doubleValue = next
             onChange?(next)
-            NSAccessibility.post(element: self, notification: .valueChanged)
+            if let cell { NSAccessibility.post(element: cell, notification: .valueChanged) }
         }
 
         override func accessibilityPerformIncrement() -> Bool {
@@ -934,10 +969,9 @@ private struct SliderInput: NSViewRepresentable {
         }
 
         override func mouseDragged(with event: NSEvent) {
-            let thumb = CGFloat(15)
-            let usable = max(1, bounds.width - thumb)
+            let usable = SliderInput.travel(in: bounds.width)
             let x = convert(event.locationInWindow, from: nil).x
-            let progress = max(0, min(usable, x - thumb / 2)) / usable
+            let progress = max(0, min(usable, x - SliderInput.thumbSize / 2)) / usable
             adjust(to: minValue + progress * (maxValue - minValue))
         }
     }
