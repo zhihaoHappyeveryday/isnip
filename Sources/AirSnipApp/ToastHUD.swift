@@ -49,6 +49,9 @@ enum ToastHUD {
     }
 
     static var getTheme: () -> ThemeSetting = { .follow }
+    static var resolveDisplay: (CGDirectDisplayID) -> (screen: NSScreen, visibleFrame: CGRect)? = { id in
+        NSScreen.screens.first { $0.captureID == id }.map { ($0, $0.visibleFrame) }
+    }
     static var scheduleDismissal: FeedbackScheduler = scheduleFeedback
 
     private static var active: ActiveToast?
@@ -67,14 +70,16 @@ enum ToastHUD {
         countText: String? = nil,
         symbol: String? = nil,
         duration: TimeInterval? = nil,
-        above window: NSWindow? = nil
+        above window: NSWindow? = nil,
+        sourceDisplayID: CGDirectDisplayID? = nil
     ) -> Presentation {
         let presentation = Presentation()
         let content = Content(title: title, kind: kind, detail: detail == "" ? nil : detail,
                               countText: countText, symbol: symbol ?? kind.symbol)
         let lifetime = duration ?? content.defaultDuration
-        let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let screenFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let origin = sourceDisplayID.flatMap(resolveDisplay)
+        let screen = origin?.screen ?? window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let screenFrame = origin?.visibleFrame ?? screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let maxWidth = max(1, floor(screenFrame.width - 48))
         let backingScale = screen?.backingScaleFactor ?? 1
         let visibleLevel = NSApp.windows.lazy

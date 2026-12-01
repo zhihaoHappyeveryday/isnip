@@ -11,7 +11,43 @@ import ServiceManagement
 import UniformTypeIdentifiers
 import AirSnipCore
 
+public struct CapturedWindowImage {
+    public let image: CGImage
+    public let scale: Double
+}
+
+extension NSScreen {
+    var captureID: CGDirectDisplayID? {
+        deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+    }
+}
+
+struct CaptureDisplay {
+    let id: CGDirectDisplayID
+    let screen: NSScreen
+    let frame: CGRect
+    let scale: Double
+
+    @MainActor static func connected() -> [Self] {
+        NSScreen.screens.compactMap { screen in
+            screen.captureID.map { Self(id: $0, screen: screen, frame: screen.frame, scale: screen.backingScaleFactor) }
+        }
+    }
+}
+
 public struct CapturedScreenSnapshot {
+    let displayID: CGDirectDisplayID?
+    init(screen: NSScreen, frameInGlobalAppKit: CGRect, frameTopDown: ASRect, cgImage: CGImage,
+         backingScale: Double, windowsLocalTopDown: [WindowSnapCandidate], displayID: CGDirectDisplayID? = nil) {
+        self.screen = screen
+        self.frameInGlobalAppKit = frameInGlobalAppKit
+        self.frameTopDown = frameTopDown
+        self.cgImage = cgImage
+        self.backingScale = backingScale
+        self.windowsLocalTopDown = windowsLocalTopDown
+        self.displayID = displayID ?? screen.captureID
+    }
+
     public let screen: NSScreen
     public let frameInGlobalAppKit: CGRect
     /// Top-down frame where (0,0) is top-left of primary screen
@@ -151,7 +187,7 @@ public enum ScreenCaptureService {
 
     /// Captures a single independent application window at 1:1 native Retina resolution with transparent rounded corners
     /// and zero occlusion from overlapping windows or desktop wallpaper.
-    public static func captureSingleWindow(windowID: UInt32, fallbackScale: Double) async -> CGImage? {
+    public static func captureSingleWindow(windowID: UInt32, fallbackScale: Double) async -> CapturedWindowImage? {
         guard windowID != 0 else { return nil }
         do {
             let shareable = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -160,7 +196,7 @@ public enum ScreenCaptureService {
             }
             let filter = SCContentFilter(desktopIndependentWindow: scWin)
             let filterScale = Double(filter.pointPixelScale)
-            let scale = max(1.0, filterScale > 0.5 ? filterScale : fallbackScale)
+            let scale = ImageEncoder.effectiveScale(filterScale.isFinite && filterScale > 0 ? filterScale : fallbackScale)
             let rect = filter.contentRect.width > 1 && filter.contentRect.height > 1 ? filter.contentRect : scWin.frame
             let cfg = SCStreamConfiguration()
             cfg.width = max(1, Int((rect.width * scale).rounded()))
@@ -169,91 +205,85 @@ public enum ScreenCaptureService {
             cfg.capturesAudio = false
             cfg.shouldBeOpaque = false
             cfg.ignoreShadowsSingleWindow = true
-            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            return CapturedWindowImage(image: image, scale: scale)
         } catch {
             return nil
         }
     }
 
-    /// Captures all connected displays in parallel at native physical pixel resolution.
-    public static func captureAllDisplays(excludingWindowNumbers: Set<Int> = []) async throws -> [CapturedScreenSnapshot] {
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else { return [] }
-        let primaryHeight = screens[0].frame.height
-        let globalWindows = queryOnScreenWindowsGlobalTopDown(excludingWindowNumbers: excludingWindowNumbers)
-
+    static func displayReaders(for displays: [CaptureDisplay]) async throws -> [CGDirectDisplayID: FirstCapture.FrameRead] {
+        guard let primaryHeight = displays.first?.frame.height else { return [:] }
+        let globalWindows = queryOnScreenWindowsGlobalTopDown()
         let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let excludedSCWindows = shareable.windows.filter { excludingWindowNumbers.contains(Int($0.windowID)) }
+        var readers: [CGDirectDisplayID: FirstCapture.FrameRead] = [:]
+        for display in displays {
+            guard let scDisplay = shareable.displays.first(where: { $0.displayID == display.id }) else { continue }
+            readers[display.id] = {
+                let screen = display.screen
+                let scale = display.scale
+                let pixelW = max(1, Int((display.frame.width * scale).rounded()))
+                let pixelH = max(1, Int((display.frame.height * scale).rounded()))
+                let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                let cfg = SCStreamConfiguration()
+                cfg.width = pixelW
+                cfg.height = pixelH
+                cfg.showsCursor = false
+                cfg.capturesAudio = false
 
-        var results: [CapturedScreenSnapshot] = []
-        for screen in screens {
-            guard let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-                  let scDisplay = shareable.displays.first(where: { $0.displayID == screenNumber }) else {
-                continue
+                guard let cgImg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return nil }
+
+                // Convert AppKit screen frame (bottom-left origin) to CG global top-down coordinates
+                let topDownY = primaryHeight - display.frame.maxY
+                let screenTopDown = ASRect(
+                    x: Double(display.frame.minX),
+                    y: Double(topDownY),
+                    width: Double(display.frame.width),
+                    height: Double(display.frame.height)
+                )
+
+                let localScreenSize = ASRect(x: 0, y: 0, width: screenTopDown.width, height: screenTopDown.height)
+                let localWindows: [WindowSnapCandidate] = globalWindows.compactMap { desc in
+                    let wr = desc.globalRectTopDown
+                    let ix0 = max(screenTopDown.minX, wr.minX)
+                    let iy0 = max(screenTopDown.minY, wr.minY)
+                    let ix1 = min(screenTopDown.maxX, wr.maxX)
+                    let iy1 = min(screenTopDown.maxY, wr.maxY)
+                    let w = ix1 - ix0
+                    let h = iy1 - iy0
+                    let localRect = ASRect(
+                        x: ix0 - screenTopDown.minX,
+                        y: iy0 - screenTopDown.minY,
+                        width: w,
+                        height: h
+                    )
+                    let unclippedLocal = ASRect(
+                        x: wr.minX - screenTopDown.minX,
+                        y: wr.minY - screenTopDown.minY,
+                        width: wr.width,
+                        height: wr.height
+                    )
+                    return WindowSnapCandidate.make(
+                        windowID: desc.windowID,
+                        localRect: localRect,
+                        unclippedLocalRect: unclippedLocal,
+                        ownerName: desc.ownerName,
+                        title: desc.title,
+                        screenSize: localScreenSize
+                    )
+                }
+
+                return CapturedScreenSnapshot(
+                    screen: screen,
+                    frameInGlobalAppKit: display.frame,
+                    frameTopDown: screenTopDown,
+                    cgImage: cgImg,
+                    backingScale: scale,
+                    windowsLocalTopDown: localWindows, displayID: display.id
+                )
             }
-            let scale = Double(screen.backingScaleFactor)
-            let pixelW = max(1, Int((screen.frame.width * screen.backingScaleFactor).rounded()))
-            let pixelH = max(1, Int((screen.frame.height * screen.backingScaleFactor).rounded()))
-
-            let filter = SCContentFilter(display: scDisplay, excludingWindows: excludedSCWindows)
-            let cfg = SCStreamConfiguration()
-            cfg.width = pixelW
-            cfg.height = pixelH
-            cfg.showsCursor = false
-            cfg.capturesAudio = false
-
-            let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-
-            // Convert AppKit screen frame (bottom-left origin) to CG global top-down coordinates
-            let topDownY = primaryHeight - screen.frame.maxY
-            let screenTopDown = ASRect(
-                x: Double(screen.frame.minX),
-                y: Double(topDownY),
-                width: Double(screen.frame.width),
-                height: Double(screen.frame.height)
-            )
-
-            let localScreenSize = ASRect(x: 0, y: 0, width: screenTopDown.width, height: screenTopDown.height)
-            let localWindows: [WindowSnapCandidate] = globalWindows.compactMap { desc in
-                let wr = desc.globalRectTopDown
-                let ix0 = max(screenTopDown.minX, wr.minX)
-                let iy0 = max(screenTopDown.minY, wr.minY)
-                let ix1 = min(screenTopDown.maxX, wr.maxX)
-                let iy1 = min(screenTopDown.maxY, wr.maxY)
-                let w = ix1 - ix0
-                let h = iy1 - iy0
-                let localRect = ASRect(
-                    x: ix0 - screenTopDown.minX,
-                    y: iy0 - screenTopDown.minY,
-                    width: w,
-                    height: h
-                )
-                let unclippedLocal = ASRect(
-                    x: wr.minX - screenTopDown.minX,
-                    y: wr.minY - screenTopDown.minY,
-                    width: wr.width,
-                    height: wr.height
-                )
-                return WindowSnapCandidate.make(
-                    windowID: desc.windowID,
-                    localRect: localRect,
-                    unclippedLocalRect: unclippedLocal,
-                    ownerName: desc.ownerName,
-                    title: desc.title,
-                    screenSize: localScreenSize
-                )
-            }
-
-            results.append(CapturedScreenSnapshot(
-                screen: screen,
-                frameInGlobalAppKit: screen.frame,
-                frameTopDown: screenTopDown,
-                cgImage: cgImg,
-                backingScale: scale,
-                windowsLocalTopDown: localWindows
-            ))
         }
-        return results
+        return readers
     }
 }
 

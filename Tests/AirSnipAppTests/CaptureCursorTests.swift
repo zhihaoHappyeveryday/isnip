@@ -246,7 +246,7 @@ final class CaptureCursorTests: XCTestCase {
         session.captureIsolatedWindow = { id, _ in
             XCTAssertEqual(id, back.windowID, "Tab-selected window depth must survive the click")
             requested.fulfill()
-            return image
+            return CapturedWindowImage(image: image, scale: 1)
         }
 
         try overlay.key(kVK_Tab)
@@ -864,7 +864,7 @@ final class CaptureCursorTests: XCTestCase {
                 center = rect.center
             case .window:
                 (session, overlay) = try fixture.start(.directWindowCapture, candidates: [pickerCandidate()])
-                session.captureIsolatedWindow = { _, _ in image }
+                session.captureIsolatedWindow = { _, scale in CapturedWindowImage(image: image, scale: scale) }
                 session.hasWindowCapturePermission = { true }
                 try overlay.click(at: CGPoint(x: 130, y: 120))
                 await session.windowTask?.value
@@ -1035,11 +1035,12 @@ final class CaptureCursorTests: XCTestCase {
         let requested = XCTestExpectation(description: "Window read started")
         var continuation: CheckedContinuation<CGImage?, Never>?
 
-        func read(_ windowID: UInt32, _ scale: Double) async -> CGImage? {
-            await withCheckedContinuation {
+        func read(_ windowID: UInt32, _ scale: Double) async -> CapturedWindowImage? {
+            let image: CGImage? = await withCheckedContinuation {
                 continuation = $0
                 requested.fulfill()
             }
+            return image.map { CapturedWindowImage(image: $0, scale: scale) }
         }
 
         func deliver(_ image: CGImage?) {
@@ -1115,7 +1116,7 @@ final class CaptureCursorTests: XCTestCase {
             let cg = try XCTUnwrap(CGContext(data: nil, width: width, height: 30000, bitsPerComponent: 8, bytesPerRow: 0,
                                             space: CGColorSpaceCreateDeviceRGB(),
                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
-            session.captureIsolatedWindow = { _, _ in cg }
+            session.captureIsolatedWindow = { _, scale in CapturedWindowImage(image: cg, scale: scale) }
             session.hasWindowCapturePermission = { true }
             try overlay.click(at: CGPoint(x: 130, y: 120))
             await session.windowTask?.value
@@ -1133,7 +1134,7 @@ final class CaptureCursorTests: XCTestCase {
         let (session, overlay) = try fixture.start(.directWindowCapture, candidates: [pickerCandidate()])
         let source = try fixture.image(width: 1193, height: 901)
         session.hasWindowCapturePermission = { true }
-        session.captureIsolatedWindow = { _, _ in source }
+        session.captureIsolatedWindow = { _, scale in CapturedWindowImage(image: source, scale: scale) }
         try overlay.click(at: CGPoint(x: 130, y: 120))
         await session.windowTask?.value
         let fit = min(overlay.canvas.bounds.width * 0.92 / 1193, overlay.canvas.bounds.height * 0.86 / 901)
@@ -1156,6 +1157,79 @@ final class CaptureCursorTests: XCTestCase {
         try overlay.click(at: overlay.button(ToolbarSlot.copy.key).center)
         XCTAssertEqual(projection, expected)
         XCTAssertEqual(dpiScale, 1)
+    }
+
+    func testIsolatedWindowUsesSourceScaleNotPreviewDisplay() async throws {
+        let fixture = try CursorFixture { $0.windowCaptureShadow = false }
+        defer { fixture.cleanup() }
+        let (session, overlay) = try fixture.start(.directWindowCapture, candidates: [pickerCandidate()])
+        let image = try fixture.image(width: 340, height: 240)
+        session.hasWindowCapturePermission = { true }
+        session.captureIsolatedWindow = { _, _ in CapturedWindowImage(image: image, scale: 2) }
+        try overlay.click(at: CGPoint(x: 130, y: 120))
+        await session.windowTask?.value
+        XCTAssertEqual(overlay.canvas.selection?.width, 170)
+        var scale: Double?
+        session.onCompleteCopy = { _, value in scale = value }
+        try overlay.key(kVK_Return)
+        XCTAssertEqual(scale, 2)
+    }
+
+    func testMixedScaleWindowCopySaveAndPinUseFrozenSourceIdentity() async throws {
+        let fixture = try CursorFixture { cfg in
+            cfg.windowCaptureShadow = true
+            cfg.askBeforeSave = true
+            cfg.showCompletionToast = true
+        }
+        defer { fixture.cleanup() }
+        let app = fixture.controller
+        var sources: [UInt32] = []
+        let resolve = ToastHUD.resolveDisplay
+        defer { ToastHUD.resolveDisplay = resolve }
+        ToastHUD.resolveDisplay = { id in
+            sources.append(id)
+            return (fixture.screen, fixture.screen.visibleFrame)
+        }
+        for sourceScale in [1.0, 2.0] {
+            let displayScale = 3 - sourceScale
+            let image = try fixture.image(width: sourceScale == 1 ? 911 : 340, height: 290)
+            let sourceID: UInt32 = 987
+            let snapshot = CapturedScreenSnapshot(screen: fixture.screen, frameInGlobalAppKit: fixture.frame,
+                frameTopDown: .init(x: 0, y: 0, width: fixture.frame.width, height: fixture.frame.height),
+                cgImage: fixture.snapshotImage, backingScale: displayScale, windowsLocalTopDown: [pickerCandidate()], displayID: sourceID)
+            for route in [ToolbarSlot.copy, .save, .pin] {
+                let (session, overlay) = try fixture.start(.directWindowCapture, snapshot: snapshot)
+                session.hasWindowCapturePermission = { true }
+                session.captureIsolatedWindow = { _, scale in
+                    XCTAssertEqual(scale, displayScale)
+                    return .init(image: image, scale: sourceScale)
+                }
+                try overlay.click(at: CGPoint(x: 130, y: 120))
+                await session.windowTask?.value
+                let file = app.configURL.deletingLastPathComponent().appendingPathComponent("window.png")
+                app.selectSaveDestination = { _ in .init(url: file, format: .png, smartPngCompression: false, quality: .balanced) }
+                sources.removeAll()
+                try overlay.click(at: overlay.button(route.key).center)
+                let shadowWidth = image.width + Int(68 * sourceScale)
+                switch route {
+                case .copy:
+                    let output = try XCTUnwrap(OutputService.readImageFromClipboard(from: fixture.board))
+                    XCTAssertEqual(output.cgImage.width, shadowWidth)
+                    XCTAssertEqual(output.pointSize.width, Double(shadowWidth) / sourceScale, accuracy: 0.2)
+                    XCTAssertEqual(sources, [sourceID])
+                case .save:
+                    let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: file)))
+                    XCTAssertEqual(rep.pixelsWide, shadowWidth)
+                    XCTAssertEqual(rep.size.width, Double(shadowWidth) / sourceScale, accuracy: 0.2)
+                    XCTAssertEqual(sources, [sourceID])
+                default:
+                    let pin = try XCTUnwrap(app.pinManager.windows.last)
+                    XCTAssertEqual(pin.cgImage.width, image.width)
+                    XCTAssertEqual(pin.baseSize.width, Double(image.width) / sourceScale)
+                    pin.closeSelf()
+                }
+            }
+        }
     }
 
     func testWindowRequestRetiredBeforeDispatchDoesNotStartSystemRead() async throws {
@@ -1263,7 +1337,7 @@ final class CaptureCursorTests: XCTestCase {
         session.hasWindowCapturePermission = { true }
         session.captureIsolatedWindow = { _, _ in
             var iterator = captures.stream.makeAsyncIterator()
-            return await iterator.next()
+            return await iterator.next().map { CapturedWindowImage(image: $0, scale: 1) }
         }
 
         try overlay.click(at: point)
@@ -1647,11 +1721,12 @@ final class CaptureCursorTests: XCTestCase {
         let requested = expectation(description: "Isolated capture started")
         var response: CheckedContinuation<CGImage?, Never>?
         old.hasWindowCapturePermission = { true }
-        old.captureIsolatedWindow = { _, _ in
-            await withCheckedContinuation {
+        old.captureIsolatedWindow = { _, scale in
+            let image: CGImage? = await withCheckedContinuation {
                 response = $0
                 requested.fulfill()
             }
+            return image.map { CapturedWindowImage(image: $0, scale: scale) }
         }
         try oldOverlay.click(at: point)
         await fulfillment(of: [requested], timeout: 3)
@@ -1791,6 +1866,305 @@ final class CaptureCursorTests: XCTestCase {
 
     private func pickerCandidate(id: UInt32 = 1) -> WindowSnapCandidate {
         WindowSnapCandidate(windowID: id, rect: ASRect(x: 65, y: 65, width: 245, height: 165), isMaximizedLike: false)
+    }
+
+    func testOtherDisplayOnlyTakesOrdinarySelectionAfterValidDrag() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        let initial = CGRect(x: 30, y: 80, width: 290, height: 220)
+        try left.select(initial)
+        let old = left.canvas.selection
+        let point = CGPoint(x: 125, y: 110)
+        session.hasWindowCapturePermission = { XCTFail("A click cannot request a window"); return false }
+        for end in [point, CGPoint(x: point.x + 20, y: point.y + 1)] {
+            try right.down(at: point)
+            XCTAssertTrue(left.window.isKeyWindow)
+            try right.drag(to: end)
+            try right.up(at: end)
+            XCTAssertEqual(left.canvas.selection, old)
+            XCTAssertNil(right.canvas.selection)
+        }
+        try right.select(initial)
+        XCTAssertNil(left.canvas.selection)
+        XCTAssertNotNil(right.canvas.selection)
+        XCTAssertTrue(right.window.isKeyWindow)
+    }
+
+    func testForeignClickAndNewEntryCannotDisplaceInlineDraftOrStealKeyWindow() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        try left.select(CGRect(x: 20, y: 60, width: 335, height: 280))
+        try left.click(at: left.button("tool.text").center)
+        try left.click(at: CGPoint(x: 105, y: 147))
+        let editor = try XCTUnwrap(left.window.firstResponder as? NSTextView)
+        editor.insertText("keep", replacementRange: editor.selectedRange())
+        let point = CGPoint(x: 120, y: 150)
+        right.placePointer(at: point)
+        XCTAssertFalse(right.window.canBecomeKey)
+        try right.click(at: point, count: 2)
+        session.refocus()
+        XCTAssertTrue(left.window.firstResponder === editor)
+        XCTAssertEqual(editor.string, "keep")
+        XCTAssertNil(right.canvas.selection)
+    }
+
+    func testRedoOnlyDraftSurvivesMenuHotkeysAndForeignColorUntilConfirmedDiscard() async throws {
+        let fixture = try CursorFixture { $0.confirmCancel = true }
+        defer { fixture.cleanup() }
+        let app = fixture.controller
+        let a = fixture.frame
+        let b = fixture.frame.offsetBy(dx: fixture.frame.width, dy: 0)
+        app.hasRecordingPermission = { true }
+        app.captureDisplays = { try [fixture.snapshot(in: a), fixture.snapshot(in: b)] }
+        app.triggerCapture()
+        await app.snapshotTask?.value
+        let session = try XCTUnwrap(app.activeCaptureSession)
+        defer { session.cancelSession() }
+        session.pointerLocation = { fixture.probe.location }
+        let left = try fixture.overlay(in: session, frame: a), right = try fixture.overlay(in: session, frame: b)
+        try left.select(CGRect(x: 20, y: 60, width: 335, height: 280))
+        try left.click(at: left.button("tool.rect").center)
+        try left.stroke(from: CGPoint(x: 80, y: 100), to: CGPoint(x: 180, y: 195))
+        try left.key(kVK_ANSI_Z, flags: .command)
+        let clock = FeedbackTestClock()
+        session.scheduleColorCopyConfirmation = clock.schedule
+        right.placePointer(at: CGPoint(x: 120, y: 150))
+        for menu in [true, false] {
+            for mode: CaptureSessionCoordinator.SessionMode in [.normalCapture, .directWindowCapture, .directLongshotCapture, .directOCRCapture] {
+                app.startScreenCaptureOverlay(mode: mode, fromMenu: menu)
+                XCTAssertTrue(app.activeCaptureSession === session)
+                XCTAssertTrue(left.window.isKeyWindow)
+            }
+        }
+        try left.key(kVK_ANSI_C, characters: "c")
+        XCTAssertEqual(fixture.board.string(forType: .string), "#FFFFFF")
+        clock.advance(to: 0.5)
+        try left.key(kVK_ANSI_C, characters: "C", flags: .shift)
+        XCTAssertTrue(session.hasVisibleWindows)
+        session.writeColorToClipboard = { _ in false }
+        try left.key(kVK_ANSI_C, characters: "c")
+        XCTAssertTrue(session.hasVisibleWindows)
+        try right.rightDown(at: CGPoint(x: 120, y: 150))
+        XCTAssertTrue(session.hasVisibleWindows)
+        try left.key(kVK_ANSI_Z, flags: [.shift, .command])
+        try right.rightDown(at: CGPoint(x: 120, y: 150))
+        XCTAssertTrue(session.hasVisibleWindows, "Redo invalidates the previous discard confirmation")
+        try right.rightDown(at: CGPoint(x: 120, y: 150))
+        XCTAssertNil(app.activeCaptureSession)
+    }
+
+    func testFirstCapturePrioritizesInitiatorAndRetainsPhysicalSlotsAfterShortWindow() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let app = fixture.controller
+        app.hasRecordingPermission = { true }
+        let clock = FeedbackTestClock()
+        let pipeline = app.firstCapture
+        pipeline.schedule = clock.schedule
+        pipeline.now = { clock.now }
+        let displays = (1...3).map { id in
+            CaptureDisplay(id: UInt32(id), screen: fixture.screen,
+                           frame: fixture.frame.offsetBy(dx: CGFloat(id) * fixture.frame.width, dy: 0), scale: 1)
+        }
+        pipeline.displays = { displays }
+        pipeline.pointer = { displays[2].frame.center }
+        var held: [CheckedContinuation<CapturedScreenSnapshot?, Never>] = []
+        defer { for call in held { call.resume(returning: nil) } }
+        var starts: [UInt32] = []
+        let hung = expectation(description: "Both bad screens entered the real API")
+        hung.expectedFulfillmentCount = 2
+        pipeline.enumerate = { _ in
+            Dictionary(uniqueKeysWithValues: displays.map { d -> (UInt32, FirstCapture.FrameRead) in
+                (d.id, {
+                    starts.append(d.id)
+                    if d.id == 3 {
+                        return CapturedScreenSnapshot(screen: d.screen, frameInGlobalAppKit: d.frame,
+                            frameTopDown: .init(x: 0, y: 0, width: d.frame.width, height: d.frame.height),
+                            cgImage: fixture.snapshotImage, backingScale: 1, windowsLocalTopDown: [], displayID: d.id)
+                    }
+                    return await withCheckedContinuation { held.append($0); hung.fulfill() }
+                })
+            })
+        }
+        var messages: [FirstCapture.Notice] = []
+        app.reportCaptureNotice = { messages.append($0) }
+        app.triggerCapture()
+        let first = try XCTUnwrap(app.snapshotTask)
+        await fulfillment(of: [hung], timeout: 3)
+        XCTAssertEqual(starts.first, 3)
+        clock.advance(to: 0.1)
+        await first.value
+        let session = try XCTUnwrap(app.activeCaptureSession)
+        defer { session.cancelSession() }
+        XCTAssertEqual(session.screenControllers.count, 1)
+        XCTAssertEqual(messages, [.partial])
+        session.cancelSession()
+        await Task.yield()
+        app.triggerCapture()
+        await app.snapshotTask?.value
+        XCTAssertEqual(messages, [.partial, .busy])
+        XCTAssertEqual(starts.count, 3)
+    }
+
+    func testUnplugMovesSameEditableCanvasAndPreservesSourceCoordinatesAndRedo() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let session = fixture.makeSession(.normalCapture)
+        let a = CaptureDisplay(id: 101, screen: fixture.screen, frame: fixture.frame, scale: 1)
+        let b = CaptureDisplay(id: 102, screen: fixture.screen,
+            frame: fixture.frame.offsetBy(dx: 110, dy: 0).insetBy(dx: 60, dy: 70), scale: 2)
+        var live = [a, b]
+        session.liveDisplays = { live }
+        let snapshot = CapturedScreenSnapshot(screen: a.screen, frameInGlobalAppKit: a.frame,
+            frameTopDown: .init(x: 0, y: 0, width: a.frame.width, height: a.frame.height),
+            cgImage: fixture.snapshotImage, backingScale: 1, windowsLocalTopDown: [], displayID: a.id)
+        session.startWithSnapshots([snapshot])
+        let overlay = try fixture.overlay(in: session)
+        try overlay.select(CGRect(x: 40, y: 70, width: 400, height: 280))
+        try overlay.click(at: overlay.button("tool.rect").center)
+        try overlay.stroke(from: CGPoint(x: 90, y: 100), to: CGPoint(x: 220, y: 210))
+        try overlay.key(kVK_ANSI_Z, flags: .command)
+        try overlay.click(at: overlay.button("tool.text").center)
+        try overlay.click(at: CGPoint(x: 145, y: 175))
+        let editor = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
+        editor.insertText("still editable", replacementRange: editor.selectedRange())
+        live = []
+        session.reconcileDisplays()
+        XCTAssertFalse(session.hasVisibleWindows)
+        live = [b]
+        session.reconcileDisplays()
+        XCTAssertTrue(session.hasVisibleWindows)
+        XCTAssertEqual(overlay.window.frame, b.frame)
+        XCTAssertTrue(overlay.window.firstResponder === editor)
+        XCTAssertEqual(editor.string, "still editable")
+        XCTAssertEqual(overlay.canvas.selection?.width, 400)
+        live.append(a)
+        session.reconcileDisplays()
+        XCTAssertEqual(overlay.window.frame, b.frame, "Reconnection must not take the draft back")
+        try overlay.key(kVK_Escape)
+        try overlay.key(kVK_ANSI_Z, flags: [.command, .shift])
+        let bake = session.bakeAnnotations
+        var restoredObjects = 0
+        session.bakeAnnotations = { image, objects, origin, scale in
+            restoredObjects = objects.count
+            return bake(image, objects, origin, scale)
+        }
+        var copies = 0
+        session.onCompleteCopy = { image, scale in
+            XCTAssertEqual(image.width, 400); XCTAssertEqual(scale, 1); copies += 1
+        }
+        try overlay.key(kVK_Return)
+        XCTAssertEqual(copies, 1)
+        XCTAssertEqual(restoredObjects, 1)
+    }
+
+    func testTimeoutAndMenuCancellationDoNotReturnEnumerationSlotUntilSystemReply() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let app = fixture.controller
+        let clock = FeedbackTestClock()
+        app.hasRecordingPermission = { true }
+        let pipeline = app.firstCapture
+        pipeline.schedule = clock.schedule
+        pipeline.now = { clock.now }
+        var notices: [FirstCapture.Notice] = []
+        app.reportCaptureNotice = { notices.append($0) }
+        for cancel in [false, true] {
+            let entered = expectation(description: "enumeration began")
+            var held: CheckedContinuation<[UInt32: FirstCapture.FrameRead], Never>?
+            pipeline.enumerate = { _ in await withCheckedContinuation { held = $0; entered.fulfill() } }
+            app.triggerCapture()
+            let attempt = try XCTUnwrap(app.snapshotTask)
+            await fulfillment(of: [entered], timeout: 3)
+            if cancel {
+                let menu = NSMenu()
+                app.menuNeedsUpdate(menu)
+                let action = try XCTUnwrap(menu.items.first { $0.action == #selector(app.cancelSnapshotAttempt) })
+                XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(action.action), to: action.target, from: action))
+            } else { clock.advance(to: 5) }
+            await attempt.value
+            XCTAssertFalse(app.isCapturingSnapshots)
+            XCTAssertEqual(notices, cancel ? [] : [.timeout])
+            app.triggerCapture()
+            await app.snapshotTask?.value
+            XCTAssertEqual(notices.last, .busy)
+            held?.resume(returning: [:])
+            held = nil
+            await Task.yield()
+            notices.removeAll()
+        }
+    }
+
+    func testCaptureValidatesDisplayIdentityAndGeometryAtSealingNotOnlyOnArrival() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let pipeline = FirstCapture()
+        let clock = FeedbackTestClock()
+        pipeline.schedule = clock.schedule
+        pipeline.now = { clock.now }
+        let a = CaptureDisplay(id: 51, screen: fixture.screen, frame: fixture.frame, scale: 1)
+        let b = CaptureDisplay(id: 52, screen: fixture.screen, frame: fixture.frame.offsetBy(dx: fixture.frame.width, dy: 0), scale: 1)
+        var live = [a, b]
+        pipeline.displays = { live }
+        for mismatch in [false, true] {
+            let started = expectation(description: "Both displays requested")
+            started.expectedFulfillmentCount = 2
+            var waiting: [UInt32: CheckedContinuation<CapturedScreenSnapshot?, Never>] = [:]
+            pipeline.enumerate = { displays in
+                Dictionary(uniqueKeysWithValues: displays.map { screen -> (UInt32, FirstCapture.FrameRead) in
+                    (screen.id, { await withCheckedContinuation { waiting[screen.id] = $0; started.fulfill() } })
+                })
+            }
+            let capture = Task { try await pipeline.capture([a, b], pointer: a.frame.center) }
+            await fulfillment(of: [started], timeout: 3)
+            func frame(_ display: CaptureDisplay, id: UInt32) -> CapturedScreenSnapshot {
+                CapturedScreenSnapshot(screen: display.screen, frameInGlobalAppKit: display.frame,
+                    frameTopDown: .init(x: 0, y: 0, width: display.frame.width, height: display.frame.height),
+                    cgImage: fixture.snapshotImage, backingScale: display.scale, windowsLocalTopDown: [], displayID: id)
+            }
+            waiting[b.id]?.resume(returning: frame(b, id: mismatch ? a.id : b.id))
+            if mismatch { live = [a, CaptureDisplay(id: b.id, screen: b.screen, frame: b.frame, scale: 2)] }
+            waiting[a.id]?.resume(returning: frame(a, id: a.id))
+            let (accepted, partial) = try await capture.value
+            XCTAssertEqual(accepted.compactMap(\.displayID), mismatch ? [a.id] : [a.id, b.id])
+            XCTAssertEqual(partial, mismatch)
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty, "No timer wait after the last physical reply")
+        }
+    }
+
+    func testTopologyChangeDuringSaveRemainsHiddenUntilCancellationOrFailure() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        for result in [OutputService.SaveResult.cancelled, .failed, .saved(.init(url: URL(fileURLWithPath: "/unused"), updatePreferences: nil))] {
+            let session = fixture.makeSession(.normalCapture)
+            let a = CaptureDisplay(id: 201, screen: fixture.screen, frame: fixture.frame, scale: 1)
+            let b = CaptureDisplay(id: 202, screen: fixture.screen, frame: fixture.frame.insetBy(dx: 50, dy: 30), scale: 2)
+            var live = [a]
+            session.liveDisplays = { live }
+            let snapshot = CapturedScreenSnapshot(screen: a.screen, frameInGlobalAppKit: a.frame,
+                frameTopDown: .init(x: 0, y: 0, width: a.frame.width, height: a.frame.height),
+                cgImage: fixture.snapshotImage, backingScale: 1, windowsLocalTopDown: [], displayID: a.id)
+            session.startWithSnapshots([snapshot])
+            let overlay = try fixture.overlay(in: session)
+            try overlay.select(CGRect(x: 45, y: 65, width: 300, height: 240))
+            session.onSaveImage = { _, _, _, _ in
+                live = [b]
+                NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+                XCTAssertFalse(session.hasVisibleWindows)
+                XCTAssertFalse(overlay.window.isKeyWindow)
+                return result
+            }
+            try overlay.key(kVK_ANSI_S, flags: .command)
+            if case .saved = result { XCTAssertFalse(session.hasVisibleWindows) }
+            else {
+                XCTAssertTrue(overlay.window.isVisible)
+                XCTAssertEqual(overlay.window.frame, b.frame)
+                XCTAssertEqual(overlay.canvas.selection?.width, 300)
+            }
+            session.cancelSession()
+        }
     }
 
     private func makeTwoOverlays(_ fixture: CursorFixture) throws -> (CaptureSessionCoordinator, CursorOverlay, CursorOverlay) {
@@ -2020,7 +2394,7 @@ private final class CursorFixture {
         let window = try XCTUnwrap(app.windows.first {
             session.activeWindowNumbers.contains($0.windowNumber) && (frame == nil || frame == $0.frame)
         })
-        return CursorOverlay(window: window, canvas: try XCTUnwrap(window.contentView as? OverlayCanvasView), probe: probe)
+        return CursorOverlay(window: window, canvas: try XCTUnwrap(window.captureCanvas), probe: probe)
     }
 
     func image(width: Int, height: Int) throws -> CGImage {
@@ -2349,13 +2723,13 @@ private final class StatusMenuProbe {
 
     private var newOverlays: [NSWindow] {
         app.windows.filter {
-            !existingWindows.contains(ObjectIdentifier($0)) && $0.isVisible && $0.contentView is OverlayCanvasView
+            !existingWindows.contains(ObjectIdentifier($0)) && $0.isVisible && $0.captureCanvas != nil
         }
     }
 
     private func dismissOverlays() {
         // A right click on a fresh overlay cancels the session, without publishing.
-        if let window = newOverlays.first, let canvas = window.contentView as? OverlayCanvasView,
+        if let window = newOverlays.first, let canvas = window.captureCanvas,
            let event = NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [],
                                           timestamp: 0, windowNumber: window.windowNumber, context: nil,
                                           eventNumber: 0, clickCount: 1, pressure: 1) {
@@ -2469,7 +2843,7 @@ extension CaptureCursorTests {
             session.pointerLocation = { source.screenPoint(c) }
             var requested: UInt32?
             session.hasWindowCapturePermission = { true }
-            session.captureIsolatedWindow = { id, _ in requested = id; return fixture.snapshotImage }
+            session.captureIsolatedWindow = { id, _ in requested = id; return CapturedWindowImage(image: fixture.snapshotImage, scale: 1) }
             try source.down(at: down)
             XCTAssertTrue(source.window.isKeyWindow)
             let up = CGPoint(x: down.x + 4, y: down.y)
@@ -2492,7 +2866,7 @@ extension CaptureCursorTests {
                 if selected { try overlay.select(CGRect(x: 380, y: 35, width: 120, height: 90)) }
                 var ids: [UInt32] = []
                 session.hasWindowCapturePermission = { true }
-                session.captureIsolatedWindow = { id, _ in ids.append(id); return fixture.snapshotImage }
+                session.captureIsolatedWindow = { id, _ in ids.append(id); return CapturedWindowImage(image: fixture.snapshotImage, scale: 1) }
                 try overlay.move(to: gesture == "miss" ? hit : miss)
                 let down = gesture == "miss" ? miss : hit
                 try overlay.down(at: down)
@@ -2625,7 +2999,7 @@ extension CaptureCursorTests {
             for invert in [false, true] {
                 let (session, overlay) = try fixture.start(.directWindowCapture, at: point, candidates: [pickerCandidate(id: 1)])
                 session.hasWindowCapturePermission = { true }
-                session.captureIsolatedWindow = { _, _ in fixture.snapshotImage }
+                session.captureIsolatedWindow = { _, scale in CapturedWindowImage(image: fixture.snapshotImage, scale: scale) }
                 var shadows = 0, outputs = 0
                 session.addWindowShadow = { image, _ in shadows += 1; return image }
                 session.onCompleteCopy = { _, _ in outputs += 1 }

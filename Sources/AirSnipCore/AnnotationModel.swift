@@ -615,7 +615,8 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
 public final class AnnotationDocument {
     public static let maxHistory = 100
 
-    public private(set) var objects: [AnnotationObject] = []
+    public private(set) var objects: [AnnotationObject] = [] { didSet { revision &+= 1 } }
+    public private(set) var revision: UInt64 = 0
     public var selectedID: UUID?
     private var undoStack: [[AnnotationObject]] = []
     private var redoStack: [[AnnotationObject]] = []

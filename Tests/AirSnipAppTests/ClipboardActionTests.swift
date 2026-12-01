@@ -83,7 +83,7 @@ final class ClipboardActionTests: XCTestCase {
                 session.startWithSnapshots([snapshot])
                 defer { if session.hasVisibleWindows { session.cancelSession() } }
                 let window = try XCTUnwrap(NSApp.windows.first { session.activeWindowNumbers.contains($0.windowNumber) })
-                let canvas = try XCTUnwrap(window.contentView as? OverlayCanvasView)
+                let canvas = try XCTUnwrap(window.captureCanvas)
                 let button = try XCTUnwrap(session.renderToolbarVerificationSample(selection: ASRect(x: 100, y: 100, width: 320, height: 180))?
                     .buttons.first { $0.id == ToolbarSlot.copy.key }?.rect)
                 let publish = try XCTUnwrap(session.onCompleteCopy)

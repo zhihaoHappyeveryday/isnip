@@ -26,7 +26,16 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     private(set) var snapshotTask: Task<Void, Never>?
     var isCapturingSnapshots: Bool { snapshotAttempt != nil }
     var hasRecordingPermission = ScreenCaptureService.hasScreenCapturePermission
-    var captureDisplays: () async throws -> [CapturedScreenSnapshot] = { try await ScreenCaptureService.captureAllDisplays() }
+    let firstCapture = FirstCapture()
+    var captureDisplays: (() async throws -> [CapturedScreenSnapshot])?
+    var reportCaptureNotice: (FirstCapture.Notice) -> Void = { notice in
+        let message: String = switch notice {
+        case .partial: L10n.tr("部分屏幕未能获取", "Some screens could not be captured.")
+        case .busy: L10n.tr("系统抓屏仍未响应，请稍后再试", "Screen capture is still busy. Try again shortly.")
+        case .timeout: L10n.tr("抓屏超时，请重试", "Screen capture timed out. Try again.")
+        }
+        ToastHUD.show(message, kind: .warning)
+    }
     var showRecordingGuidance = { ScreenCaptureService.showPermissionGuidanceAlert() }
     var reportCaptureFailure: () -> Void = {
         ToastHUD.show(L10n.tr("无法获取屏幕画面，请重试", "Could not capture the screen. Try again."), kind: .warning)
@@ -84,7 +93,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             self.ocrBubbleManager.recognizeAndPresent(
                 rawSelectionImage: pin.cgImage,
                 anchorScreenPoint: anchor,
-                config: self.config
+                config: self.config, sourceDisplayID: pin.window.screen?.captureID
             )
         }
 
@@ -338,6 +347,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     private func populateStatusMenu(_ menu: NSMenu) {
         let l = config.language
+        if isCapturingSnapshots {
+            let cancel = menu.addItem(withTitle: L10n.tr("取消抓屏", "Cancel Capture", in: l),
+                                      action: #selector(cancelSnapshotAttempt), keyEquivalent: "")
+            cancel.target = self
+            menu.addItem(.separator())
+        }
         let capTitle = L10n.tr("截图", "Capture Area", in: l)
         let capItem = NSMenuItem(title: capTitle, action: #selector(menuCapture), keyEquivalent: "")
         applyMenuShortcut(config.hotkeys.screenshot, to: capItem, baseTitle: capTitle)
@@ -506,13 +521,18 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     func beginQuit() {
         pinManager.stopAdmission()
-        snapshotAttempt = nil
-        snapshotTask?.cancel()
-        snapshotTask = nil
+        cancelSnapshotAttempt()
         activeCaptureSession?.cancelSession()
         activeLongshotSession?.stopAndCleanup()
         activeLongshotSession = nil
         ocrBubbleManager.dismiss()
+    }
+
+    @objc func cancelSnapshotAttempt() {
+        firstCapture.cancel()
+        snapshotAttempt = nil
+        snapshotTask?.cancel()
+        snapshotTask = nil
     }
 
     public func triggerCapture() {
@@ -574,12 +594,14 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
         if let existing = activeCaptureSession {
             guard existing.phase == .editing else { return }
-            guard fromMenu else { existing.refocus(); return }
+            guard fromMenu, !existing.hasProtectedSource else { existing.refocus(); return }
             existing.cancelSession()
         }
 
         let attempt = UUID()
         snapshotAttempt = attempt
+        let screens = firstCapture.displays()
+        let pointer = firstCapture.pointer()
         snapshotTask = Task { @MainActor [weak self] in
             guard let self else { return }
             @MainActor func isCurrent() -> Bool { !Task.isCancelled && self.snapshotAttempt == attempt }
@@ -595,14 +617,27 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             guard isCurrent() else { return }
             guard self.hasRecordingPermission() else { self.showRecordingGuidance(); return }
             do {
-                let snapshots = try await self.captureDisplays()
+                let snapshots: [CapturedScreenSnapshot]
+                let missing: Bool
+                if let capture = self.captureDisplays { snapshots = try await capture(); missing = false }
+                else { (snapshots, missing) = try await self.firstCapture.capture(screens, pointer: pointer) }
                 guard isCurrent() else { return }
                 if !snapshots.isEmpty {
                     let coordinator = self.makeSessionCoordinator(mode: mode, translateOCR: translateOCR)
                     self.activeCaptureSession = coordinator
+                    self.snapshotAttempt = nil
+                    self.snapshotTask = nil
                     coordinator.startWithSnapshots(snapshots)
+                    if missing { self.reportCaptureNotice(.partial) }
                     return
                 }
+            } catch let notice as FirstCapture.Notice {
+                if isCurrent() {
+                    self.snapshotAttempt = nil
+                    self.snapshotTask = nil
+                    self.reportCaptureNotice(notice)
+                }
+                return
             } catch is CancellationError {
                 return
             } catch { /* Empty snapshots and errors share permission classification below. */ }
@@ -744,8 +779,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         coordinator.onUpdatePreferences = { [weak self] change in
             self?.updateConfig(change)
         }
-        coordinator.onCompleteCopy = { [weak self] cgImg, scale in
-            self?.copyCapturedImage(cgImg, scale: scale)
+        coordinator.onCompleteCopy = { [weak self, weak coordinator] cgImg, scale in
+            self?.copyCapturedImage(cgImg, scale: scale, source: coordinator?.outputDisplayID)
         }
         coordinator.onSaveImage = { [weak self, weak coordinator] image, scale, forceDialog, sessionConfig in
             guard let self, let coordinator, case .saving(let attempt) = coordinator.phase else { return .cancelled }
@@ -759,7 +794,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 },
                 write: self.writeImage, reportFailure: self.reportSaveFailure)
         }
-        coordinator.didSave = { [weak self] outcome in self?.didSave(outcome) }
+        coordinator.didSave = { [weak self, weak coordinator] outcome in self?.didSave(outcome, source: coordinator?.outputDisplayID) }
         coordinator.reservePin = { [weak self] cgImg, scale, origin in
             guard let self else { return nil }
             return self.pinManager.reservePin(
@@ -769,13 +804,13 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 config: self.config
             )
         }
-        coordinator.onStartOCR = { [weak self] rawImg, anchor in
+        coordinator.onStartOCR = { [weak self, weak coordinator] rawImg, anchor in
             guard let self else { return }
             self.ocrBubbleManager.recognizeAndPresent(
                 rawSelectionImage: rawImg,
                 anchorScreenPoint: anchor,
                 config: self.config,
-                translateOnCompletion: translateOCR
+                translateOnCompletion: translateOCR, sourceDisplayID: coordinator?.outputDisplayID
             )
         }
         coordinator.onStartLongshot = { [weak self] screen, vpRect, initBuf, targetWindow, forceAutoScroll in
@@ -797,10 +832,10 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         return coordinator
     }
 
-    private func copyCapturedImage(_ image: CGImage, scale: Double) {
+    private func copyCapturedImage(_ image: CGImage, scale: Double, source: CGDirectDisplayID?) {
         OutputService.copyImageToClipboard(image, backingScale: scale, config: config, to: pinManager.pasteboard) {
             guard self.config.showCompletionToast else { return }
-            ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success)
+            ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success, sourceDisplayID: source)
         }
     }
 
@@ -808,12 +843,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     var writeImage: OutputService.ImageWriter = OutputService.writeEncodedImage
     var reportSaveFailure = OutputService.showSaveFailure
 
-    private func didSave(_ saved: OutputService.SaveOutcome) {
+    private func didSave(_ saved: OutputService.SaveOutcome, source: CGDirectDisplayID?) {
         if let updatePreferences = saved.updatePreferences {
             updateConfig(updatePreferences)
         }
         if config.showCompletionToast {
-            ToastHUD.show(L10n.tr("已保存", "Saved"), kind: .success)
+            ToastHUD.show(L10n.tr("已保存", "Saved"), kind: .success, sourceDisplayID: source)
         }
     }
 
@@ -837,9 +872,10 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             guard let self, let ls, self.activeLongshotSession === ls else { return }
             self.updateConfig { $0.longshotScrollSpeed = newSpeed }
         }
+        let source = screen.captureID
         ls.onFinishCopy = { [weak self, weak ls] cgImg, scale in
             guard let self, self.takeLongshotSession(ls) else { return }
-            self.copyCapturedImage(cgImg, scale: scale)
+            self.copyCapturedImage(cgImg, scale: scale, source: source)
         }
         ls.onFinishSave = { [weak self, weak ls] cgImg, scale, forceDialog in
             guard let self, self.takeLongshotSession(ls) else { return }
@@ -852,7 +888,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 MainActor.assumeIsolated {
                     if case .saved(let outcome) = original.save(config: saveConfig, forceDialog: forceDialog, chooseDestination: chooseSaveDestination,
                         reportFailure: self.reportSaveFailure) {
-                        self.didSave(outcome)
+                        self.didSave(outcome, source: source)
                     }
                 }
             }
@@ -866,7 +902,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             self.ocrBubbleManager.recognizeAndPresent(
                 rawSelectionImage: cgImg,
                 anchorScreenPoint: nil,
-                config: self.config
+                config: self.config, sourceDisplayID: source
             )
         }
         ls.onCancel = { [weak self, weak ls] in _ = self?.takeLongshotSession(ls) }

@@ -2289,7 +2289,7 @@ public enum SmokeTestRunner {
         defer { if coordinator.hasVisibleWindows { coordinator.cancelSession() } }
         guard let number = coordinator.activeWindowNumbers.first,
               let editor = NSApp.window(withWindowNumber: number),
-              let canvas = editor.contentView as? OverlayCanvasView, !pin.window.isVisible else {
+              let canvas = editor.captureCanvas, !pin.window.isVisible else {
             fputs("FAIL: Pin annotation did not open in place\n", stderr)
             return false
         }
@@ -2369,7 +2369,7 @@ public enum SmokeTestRunner {
         defer { if reopenedSession.hasVisibleWindows { reopenedSession.cancelSession() } }
         guard let reopenedNumber = reopenedSession.activeWindowNumbers.first,
               let reopenedEditor = NSApp.window(withWindowNumber: reopenedNumber),
-              let reopened = reopenedEditor.contentView as? OverlayCanvasView,
+              let reopened = reopenedEditor.captureCanvas,
               let escape = key(kVK_Escape, "\u{1b}", in: reopenedEditor),
               reopenedSession.renderStandaloneAnnotatedOutputSample() != nil else { return false }
         reopened.needsDisplay = true
@@ -3320,7 +3320,7 @@ public enum SmokeTestRunner {
     ) {
         guard let rect = sample.buttons.first(where: { $0.id == slot.key })?.rect,
               let window = NSApp.windows.first(where: { session.activeWindowNumbers.contains($0.windowNumber) }),
-              let view = window.contentView as? OverlayCanvasView else { return }
+              let view = window.captureCanvas else { return }
         let point = view.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
         func event(_ type: NSEvent.EventType) -> NSEvent? {
             NSEvent.mouseEvent(

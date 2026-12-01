@@ -7,8 +7,9 @@ import AirSnipCore
 private final class OverlayPanel: NSPanel {
     var onBecomeKey: (() -> Void)?
 
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    var permitsFocus: () -> Bool = { true }
+    override var canBecomeKey: Bool { permitsFocus() }
+    override var canBecomeMain: Bool { permitsFocus() }
 
     override func becomeKey() {
         // AppKit can reset the cursor after posting didBecomeKey.
@@ -173,6 +174,45 @@ public final class CaptureSessionCoordinator: NSObject {
         case editing, saving(UUID), terminated
     }
     private(set) var phase: Phase = .editing
+    var liveDisplays = CaptureDisplay.connected
+    private struct DisplayGeometry: Equatable {
+        let frame: CGRect
+        let scale: Double
+    }
+    private var topology: [CGDirectDisplayID: DisplayGeometry] = [:]
+    private func geometry(_ displays: [CaptureDisplay]) -> [CGDirectDisplayID: DisplayGeometry] {
+        Dictionary(uniqueKeysWithValues: displays.map { ($0.id, .init(frame: $0.frame, scale: $0.scale)) })
+    }
+
+    @objc func reconcileDisplays() {
+        guard phase != .terminated else { return }
+        let displays = liveDisplays()
+        let next = geometry(displays)
+        guard next != topology else { return }
+        let old = topology
+        topology = next
+        let draft = protectedHost ?? screenControllers.first { $0.canvasView.selection != nil && !$0.canvasView.isProvisional }
+        let host = draft.flatMap { owner in displays.first { $0.id == owner.hostID } ?? displays.first }
+        for controller in screenControllers {
+            let target = controller === draft ? host : displays.first { $0.id == controller.sourceID }
+            let available = target != nil && (controller === draft || draft == nil || target?.id != host?.id)
+            let changed = controller.available != available || old[controller.hostID ?? 0] != next[controller.hostID ?? 0]
+                || (available && target?.id != controller.hostID)
+            guard changed else { continue }
+            if controller.canvasView === interactionCanvas { invalidateSelection() }
+            controller.canvasView.endDrag()
+            controller.canvasView.resetWindowHits()
+            clearPixelCache()
+            clearPreview()
+            controller.available = available
+            guard available, let target else { controller.panel.orderOut(nil); continue }
+            controller.project(on: target)
+            if phase == .editing { controller.show() }
+        }
+        if phase == .editing, let draft, draft.available { draft.focusWindow() }
+        refreshCursor()
+    }
+
     var pointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
     var didScanWindows: (() -> Void)?
     private weak var hoverCanvas: OverlayCanvasView?
@@ -181,8 +221,31 @@ public final class CaptureSessionCoordinator: NSObject {
     private var windowRequest: UUID?
     private(set) var windowTask: Task<Void, Never>?
 
+    private var protectedHost: OverlayScreenController? {
+        screenControllers.first { $0.canvasView.protectsSource }
+    }
+
+    var hasProtectedSource: Bool { protectedHost != nil }
+
+    fileprivate func protectsOtherSource(from canvas: OverlayCanvasView) -> Bool {
+        screenControllers.contains { $0.canvasView !== canvas && $0.canvasView.protectsSource }
+    }
+
+    fileprivate func hasOtherSelection(than canvas: OverlayCanvasView) -> Bool {
+        screenControllers.contains { $0.canvasView !== canvas && $0.canvasView.selection != nil && !$0.canvasView.isProvisional }
+    }
+
+    private weak var refocusTarget: OverlayCanvasView?
+
+    fileprivate func permitsFocus(_ canvas: OverlayCanvasView) -> Bool {
+        phase == .editing && !protectsOtherSource(from: canvas)
+            && (refocusTarget === canvas || !hasOtherSelection(than: canvas))
+    }
+
+    fileprivate var discardDeadline: TimeInterval?
+    fileprivate var discardRevision: UInt64?
     fileprivate func interact(with canvas: OverlayCanvasView) {
-        guard phase == .editing, interactionCanvas !== canvas,
+        guard permitsFocus(canvas), interactionCanvas !== canvas,
               screenControllers.contains(where: { $0.canvasView === canvas }) else { return }
         invalidateSelection()
         interactionCanvas = canvas
@@ -201,9 +264,10 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     fileprivate func requestWindow(on canvas: OverlayCanvasView, windowID: UInt32, scale: Double,
-                                   accept: @escaping (CGImage?) -> Void) {
-        guard phase == .editing, windowRequest == nil, interactionCanvas === canvas,
+                                   accept: @escaping (CapturedWindowImage?) -> Void) {
+        guard permitsFocus(canvas), windowRequest == nil, interactionCanvas === canvas,
               screenControllers.contains(where: { $0.canvasView === canvas }) else { return }
+        guard !canvas.protectsSource else { return }
         guard hasWindowCapturePermission() else { cancelSession(); return }
         let request = UUID()
         let version = selectionVersion
@@ -217,6 +281,7 @@ public final class CaptureSessionCoordinator: NSObject {
                   canvas.ownerController?.coordinator === self else { return }
             self.windowRequest = nil
             self.windowTask = nil
+            guard self.permitsFocus(canvas), !canvas.protectsSource else { return }
             self.clearColorCopyConfirmation()
             guard self.hasWindowCapturePermission() else { self.cancelSession(); return }
             accept(image)
@@ -236,6 +301,7 @@ public final class CaptureSessionCoordinator: NSObject {
     fileprivate let presentation: OverlayPresentation
     public private(set) var mode: SessionMode
 
+    private(set) var outputDisplayID: CGDirectDisplayID?
     public var onCompleteCopy: ((CGImage, Double) -> Void)?
     var onSaveImage: ((CGImage, Double, Bool, AirSnipConfig) -> OutputService.SaveResult)?
     var reservePin: ((CGImage, Double, CGPoint?) -> PinWindowController?)?
@@ -344,15 +410,21 @@ public final class CaptureSessionCoordinator: NSObject {
 
     public func refocus() {
         guard phase == .editing else { return }
-        let target = overlay(at: pointerLocation())?.controller ?? screenControllers.first { $0.panel.isVisible }
-        target?.focusWindow()
+        let target = protectedHost ?? overlay(at: pointerLocation())?.controller ?? screenControllers.first { $0.panel.isVisible }
+        if let target, target.available {
+            refocusTarget = target.canvasView
+            target.focusWindow()
+            refocusTarget = nil
+        }
         refreshCursor()
     }
 
     private func presentOverlays(_ controllers: [OverlayScreenController]) {
         clearColorCopyConfirmation()
         if screenControllers.isEmpty {
+            topology = geometry(liveDisplays())
             let notifications = NotificationCenter.default
+            notifications.addObserver(self, selector: #selector(reconcileDisplays), name: NSApplication.didChangeScreenParametersNotification, object: nil)
             notifications.addObserver(self, selector: #selector(appDidBecomeActive(_:)), name: NSApplication.didBecomeActiveNotification, object: NSApp)
             notifications.addObserver(self, selector: #selector(appDidResignActive(_:)), name: NSApplication.didResignActiveNotification, object: NSApp)
             notifications.addObserver(self, selector: #selector(menuTrackingChanged(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
@@ -466,10 +538,12 @@ public final class CaptureSessionCoordinator: NSObject {
         if event.isARepeat && key != .cycleWindow { return true }
         guard NSApp.isActive, isVisible(source), let target = overlay(at: pointerLocation()), ownsPointer(target) else { return true }
         let canvas = target.controller.canvasView
+        let protectedElsewhere = protectsOtherSource(from: canvas)
+        if protectedElsewhere && key != .copyColor { return true }
         guard !canvas.hasInlineEditor else { return true }
         if let drag = draggingCanvas, drag !== canvas || key != .cycleWindow { return true }
         guard canvas.acceptsPointerKey(key) else { return canvas !== source || !hasConfiguredShortcut || key == .space }
-        interact(with: canvas)
+        if !protectedElsewhere { interact(with: canvas) }
         setHoverTarget(canvas)
         canvas.performPointerKey(key, at: target.point, shift: event.modifierFlags.contains(.shift))
         applyCursor(to: target, flags: event.modifierFlags, updateHover: false)
@@ -486,10 +560,10 @@ public final class CaptureSessionCoordinator: NSObject {
         canvas.showsColorCopyConfirmation = true
         let cancel = scheduleColorCopyConfirmation(0.5) { [weak self] in
             guard let self, let current = self.colorCopyConfirmation, current.id == id, self.phase == .editing,
-                  self.interactionCanvas === current.canvas, current.canvas.ownerController?.coordinator === self else { return }
+                  current.canvas.ownerController?.coordinator === self else { return }
             self.clearColorCopyConfirmation()
             guard self.screenControllers.contains(where: { $0.canvasView === current.canvas && $0.panel.isVisible }) else { return }
-            self.cancelSession()
+            if !self.protectsOtherSource(from: current.canvas) { self.cancelSession() }
         }
         colorCopyConfirmation = ColorCopyConfirmation(id: id, canvas: canvas, cancel: cancel)
     }
@@ -576,33 +650,20 @@ public final class CaptureSessionCoordinator: NSObject {
         return pinFrame.union(chrome)
     }
 
-    public func startStandaloneImageEdit(cgImage: CGImage, backingScale: Double, screen: NSScreen) {
+    public func startStandaloneImageEdit(cgImage: CGImage, backingScale: Double, screen: NSScreen, frame: CGRect? = nil) {
         guard phase == .editing else { return }
-        let sFrame = screen.frame
+        let sFrame = frame ?? screen.frame
         let scale = ImageEncoder.effectiveScale(backingScale)
-        let fullW = max(1, Int((sFrame.width * CGFloat(scale)).rounded()))
-        let fullH = max(1, Int((sFrame.height * CGFloat(scale)).rounded()))
-
-        // Fit image nicely within 85% of screen if very tall (e.g., longshot), while preserving 100% original resolution for baking/export
-        let maxPxW = Double(fullW) * 0.88
-        let maxPxH = Double(fullH) * 0.82
-        let fitRatio = min(1.0, min(maxPxW / Double(cgImage.width), maxPxH / Double(cgImage.height)))
-        let dispPxW = max(16.0, (Double(cgImage.width) * fitRatio).rounded())
-        let dispW = dispPxW / scale
-        let effectivePixelScale = Double(cgImage.width) / max(1.0, dispW)
-        let dispH = Double(cgImage.height) / effectivePixelScale
-        let dispPxH = dispH * scale
-
-        guard let pixels = makePixelSource(cgImage) else { failOpeningEditor(); return }
-        let drawX = ((Double(fullW) - dispPxW) * 0.5).rounded()
-        let drawY = ((Double(fullH) - dispPxH) * 0.5).rounded()
-        let selTopDown = ASRect(
-            x: drawX / scale,
-            y: (Double(fullH) - drawY - dispPxH) / scale,
-            width: dispW,
-            height: dispH
-        )
-
+        let pointsPerPixel = min(1 / scale, sFrame.width * 0.88 / Double(cgImage.width),
+                                 sFrame.height * 0.82 / Double(cgImage.height))
+        guard pointsPerPixel.isFinite, pointsPerPixel > 0, let pixels = makePixelSource(cgImage) else {
+            failOpeningEditor(); return
+        }
+        let dispW = Double(cgImage.width) * pointsPerPixel
+        let dispH = Double(cgImage.height) * pointsPerPixel
+        let effectivePixelScale = 1 / pointsPerPixel
+        let selTopDown = ASRect(x: (sFrame.width - dispW) / 2, y: (sFrame.height - dispH) / 2,
+                                width: dispW, height: dispH)
         let image = AnnotationImage(pixels: pixels, pixelsPerPoint: CGSize(width: effectivePixelScale, height: effectivePixelScale),
                                     outputScale: scale, window: nil)
         let ctrl = OverlayScreenController(screen: screen, frameInGlobalAppKit: sFrame,
@@ -627,8 +688,9 @@ public final class CaptureSessionCoordinator: NSObject {
         self.config = config
     }
 
-    func finishPrimaryAction(image: CGImage, scale: Double) {
+    func finishPrimaryAction(image: CGImage, scale: Double, source: CGDirectDisplayID? = nil) {
         guard phase == .editing else { return }
+        outputDisplayID = source ?? interactionCanvas?.ownerController?.sourceID
         let edited = pinBeingAnnotated
         closeAllWindows()
         if let pin = edited {
@@ -639,8 +701,9 @@ public final class CaptureSessionCoordinator: NSObject {
         onSessionEnded?()
     }
 
-    func finishWithSave(image: CGImage, scale: Double, forceDialog: Bool = false) {
+    func finishWithSave(image: CGImage, scale: Double, forceDialog: Bool = false, source: CGDirectDisplayID? = nil) {
         guard phase == .editing else { return }
+        outputDisplayID = source ?? interactionCanvas?.ownerController?.sourceID
         let attempt = UUID()
         phase = .saving(attempt)
         invalidateSelection()
@@ -662,8 +725,9 @@ public final class CaptureSessionCoordinator: NSObject {
             didSave?(outcome)
             onSessionEnded?()
         } else {
+            reconcileDisplays()
             phase = .editing
-            for controller in visible { controller.show() }
+            for controller in screenControllers where controller.available { controller.show() }
             refocus()
         }
     }
@@ -690,8 +754,9 @@ public final class CaptureSessionCoordinator: NSObject {
         pin.finishAnnotation(image: image, preserveGeometry: presentation.windowedToolbarScale != nil)
     }
 
-    func finishWithOCR(rawImage: CGImage, anchorScreenPoint: NSPoint?) {
+    func finishWithOCR(rawImage: CGImage, anchorScreenPoint: NSPoint?, source: CGDirectDisplayID? = nil) {
         guard phase == .editing else { return }
+        outputDisplayID = source ?? interactionCanvas?.ownerController?.sourceID
         let pin = pinBeingAnnotated
         closeAllWindows()
         pin?.finishAnnotation()
@@ -754,9 +819,18 @@ public final class CaptureSessionCoordinator: NSObject {
 }
 
 @MainActor
+extension NSWindow {
+    var captureCanvas: OverlayCanvasView? { contentView?.subviews.compactMap { $0 as? OverlayCanvasView }.first }
+}
+
+@MainActor
 final class OverlayScreenController {
     let panel: NSPanel
-    let expectedFrame: CGRect
+    private(set) var expectedFrame: CGRect
+    let sourceID: CGDirectDisplayID?
+    private(set) var hostID: CGDirectDisplayID?
+    var available = true
+    private let sourceSize: CGSize
     let canvasView: OverlayCanvasView
     weak var coordinator: CaptureSessionCoordinator?
 
@@ -780,6 +854,10 @@ final class OverlayScreenController {
         coordinator: CaptureSessionCoordinator
     ) {
         self.coordinator = coordinator
+        if case .screen(let snapshot, _) = source { sourceID = snapshot.displayID }
+        else { sourceID = screen.captureID }
+        hostID = sourceID
+        sourceSize = frameInGlobalAppKit.size
         self.expectedFrame = frameInGlobalAppKit
         let p = OverlayPanel(
             contentRect: frameInGlobalAppKit,
@@ -812,7 +890,13 @@ final class OverlayScreenController {
             source: source,
             coordinator: coordinator
         )
-        p.contentView = view
+        p.permitsFocus = { [weak coordinator, weak view] in
+            guard let view else { return false }
+            return coordinator?.permitsFocus(view) == true
+        }
+        let host = NSView(frame: CGRect(origin: .zero, size: frameInGlobalAppKit.size))
+        host.addSubview(view)
+        p.contentView = host
         p.onBecomeKey = { [weak coordinator, weak view] in
             guard let view else { return }
             coordinator?.interact(with: view)
@@ -823,12 +907,34 @@ final class OverlayScreenController {
         view.ownerController = self
     }
 
+    func project(on display: CaptureDisplay) {
+        hostID = display.id
+        let frame: CGRect
+        if case .windowedPin = coordinator?.presentation {
+            let bounds = display.screen.visibleFrame
+            let size = CGSize(width: min(expectedFrame.width, bounds.width), height: min(expectedFrame.height, bounds.height))
+            frame = CGRect(x: min(max(expectedFrame.minX, bounds.minX), bounds.maxX - size.width),
+                           y: min(max(expectedFrame.minY, bounds.minY), bounds.maxY - size.height), width: size.width, height: size.height)
+        } else { frame = display.frame }
+        expectedFrame = frame
+        panel.setFrame(frame, display: false)
+        let ratio = min(frame.width / sourceSize.width, frame.height / sourceSize.height)
+        let size = CGSize(width: sourceSize.width * ratio, height: sourceSize.height * ratio)
+        canvasView.frame = CGRect(x: (frame.width - size.width) / 2, y: (frame.height - size.height) / 2,
+                                  width: size.width, height: size.height)
+        canvasView.setBoundsSize(sourceSize)
+        canvasView.screen = display.screen
+        canvasView.needsDisplay = true
+    }
+
     func show() {
+        guard available else { return }
         panel.orderFrontRegardless()
         canvasView.displayCursorHitRegions()
     }
 
     func focusWindow() {
+        guard available, coordinator?.permitsFocus(canvasView) == true else { return }
         panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
         if !canvasView.hasInlineEditor { panel.makeFirstResponder(canvasView) }
@@ -854,7 +960,7 @@ final class OverlayCanvasView: NSView {
         return false
     }
 
-    private let screen: NSScreen
+    fileprivate var screen: NSScreen
     private let frameInGlobalAppKit: CGRect
     private var source: OverlayCanvasSource {
         didSet { resetWindowHits() }
@@ -883,7 +989,13 @@ final class OverlayCanvasView: NSView {
         coordinator?.didScanWindows?()
         return screenSnapshot?.windowsLocalTopDown ?? []
     }
-    private var selection: ASRect? {
+    private var drawableSelection: ASRect? {
+        guard let rect = selection, rect.width.isFinite, rect.height.isFinite else { return nil }
+        if annotationImage != nil { return rect.width > 0 && rect.height > 0 ? rect : nil }
+        return rect.width >= 1 && rect.height >= 1 ? rect : nil
+    }
+
+    private(set) var selection: ASRect? {
         didSet {
             if oldValue != selection {
                 coordinator?.invalidateSelection()
@@ -1013,7 +1125,9 @@ final class OverlayCanvasView: NSView {
     fileprivate var hasInlineEditor: Bool { textEdit != nil || activeNumberField != nil }
 
     // Double-Esc cancel guard (ADR 0027)
-    private var lastCancelAttemptTime: TimeInterval = 0
+    fileprivate var isProvisional = false
+    fileprivate var hasDraft: Bool { !document.isEmpty || hasInlineEditor || document.canUndo || document.canRedo }
+    fileprivate var protectsSource: Bool { selectionLocked || hasDraft }
     private var cancelConfirmBanner: String?
     private var cancelBannerTask: Task<Void, Never>?
 
@@ -1152,6 +1266,7 @@ final class OverlayCanvasView: NSView {
     }
 
     fileprivate func endDrag() {
+        if isProvisional { selection = nil; isProvisional = false; needsDisplay = true }
         clickCandidate = nil
         dragOp = .none
         if pressedItemID != nil {
@@ -1517,7 +1632,7 @@ final class OverlayCanvasView: NSView {
             ctx.clear(dirtyRect)
         }
 
-        if let sel = selection, sel.width >= 1 && sel.height >= 1 {
+        if let sel = drawableSelection {
             let visibleObjects = if let textEdit, !textEdit.isNew {
                 document.objects.filter { $0.id != textEdit.object.id }
             } else {
@@ -3557,7 +3672,9 @@ final class OverlayCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard ownerController != nil, coordinator?.phase == .editing else { return }
-        coordinator?.interact(with: self)
+        guard coordinator?.protectsOtherSource(from: self) == false else { return }
+        let transferring = coordinator?.hasOtherSelection(than: self) == true
+        if !transferring { coordinator?.interact(with: self) }
         coordinator?.invalidateSelection()
         tooltipTask?.cancel()
         activeTooltip = nil
@@ -3622,18 +3739,18 @@ final class OverlayCanvasView: NSView {
         }
 
         // Becoming key may refresh hover on a different window. Bind a new selection first.
-        defer { if coordinator?.phase == .editing { ownerController?.focusWindow() } }
+        defer { if !isProvisional && coordinator?.phase == .editing { ownerController?.focusWindow() } }
 
         // 3. Unselected mode: create selection (or double-click for full screen CAP-7)
         guard let sel = selection else {
-            if let owner = ownerController {
-                coordinator?.clearSelectionOnOtherScreens(except: owner)
-            }
             if event.clickCount == 2 {
+                if let owner = ownerController { coordinator?.clearSelectionOnOtherScreens(except: owner) }
+                coordinator?.interact(with: self)
                 selection = ASRect(x: 0, y: 0, width: Double(bounds.width), height: Double(bounds.height))
                 needsDisplay = true
                 return
             }
+            isProvisional = transferring
             beginSelection(at: pt)
             return
         }
@@ -3971,6 +4088,19 @@ final class OverlayCanvasView: NSView {
             needsDisplay = true
 
         case .creatingSelection(_, let moved):
+            if isProvisional {
+                isProvisional = false
+                let minimum: Double = coordinator?.isDirectLongshotCapture == true ? 24 : 4
+                guard moved, let selection, selection.width >= minimum, selection.height >= minimum,
+                      let owner = ownerController, coordinator?.protectsOtherSource(from: self) == false else {
+                    self.selection = nil
+                    needsDisplay = true
+                    return
+                }
+                coordinator?.clearSelectionOnOtherScreens(except: owner)
+                coordinator?.interact(with: self)
+                owner.focusWindow()
+            }
             if !moved {
                 guard let candidate else { return }
                 if windowPickerMode || coordinator?.canToggleWindowPickerWithSpace == true {
@@ -4135,7 +4265,7 @@ final class OverlayCanvasView: NSView {
             let (x, y) = magnifierPixel(at: cursorPoint, in: snapshot)
             guard let color = coordinator.colorSample(snapshot.cgImage, x: x, y: y)(x, y) else {
                 coordinator.clearColorCopyConfirmation(on: self)
-                if shift || windowPickerMode { coordinator.cancelSession() }
+                if (shift || windowPickerMode) && !coordinator.protectsOtherSource(from: self) { coordinator.cancelSession() }
                 return
             }
             let copied = shift ? color.rgbString : color.hexString
@@ -4147,7 +4277,7 @@ final class OverlayCanvasView: NSView {
             if didCopy, shift, coordinator.showsCompletionToast {
                 ToastHUD.show(L10n.tr("已复制 \(copied)", "Copied \(copied)"), kind: .success, above: window)
             }
-            coordinator.cancelSession()
+            if !coordinator.protectsOtherSource(from: self) { coordinator.cancelSession() }
         }
     }
 
@@ -4177,6 +4307,10 @@ final class OverlayCanvasView: NSView {
 
         let shortcut = configuredShortcut(for: event)
         if coordinator?.routePointerKey(event, from: self, hasConfiguredShortcut: shortcut != nil) == true { return }
+        if coordinator?.protectsOtherSource(from: self) == true {
+            if Int(event.keyCode) == kVK_Escape { attemptCancel() }
+            return
+        }
         coordinator?.interact(with: self)
         let kc = Int(event.keyCode)
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -4491,6 +4625,8 @@ final class OverlayCanvasView: NSView {
             origin: textOrigin.cgPoint, clip: selection.cgRect, layout: layout, text: text,
             font: font, color: object.style.color.nsColor
         )
+        coordinator?.discardDeadline = nil
+        editor.onChange = { [weak coordinator] in coordinator?.discardDeadline = nil }
         editor.onCancel = { [weak self] in self?.cancelInlineEditors() }
         coordinator?.spacePressed = false
         textEdit = TextEdit(editor: editor, object: object, isNew: isNew)
@@ -4630,7 +4766,7 @@ final class OverlayCanvasView: NSView {
         let screenH = Double(bounds.height)
         coordinator.requestWindow(on: self, windowID: candidate.windowID, scale: fallbackScale) { [weak self, weak coordinator] captured in
             guard let self, let coordinator else { return }
-            guard let capturedCG = captured, let pixels = coordinator.makePixelSource(capturedCG) else {
+            guard let captured, let pixels = coordinator.makePixelSource(captured.image) else {
                 ToastHUD.show(
                     L10n.tr("窗口捕获失败", "Window capture failed"),
                     kind: .warning,
@@ -4640,8 +4776,9 @@ final class OverlayCanvasView: NSView {
                 return
             }
 
-            let logicalW = Double(capturedCG.width) / max(1.0, fallbackScale)
-            let logicalH = Double(capturedCG.height) / max(1.0, fallbackScale)
+            let capturedCG = captured.image
+            let logicalW = Double(capturedCG.width) / captured.scale
+            let logicalH = Double(capturedCG.height) / captured.scale
             let maxDispW = max(32.0, screenW * 0.92)
             let maxDispH = max(32.0, screenH * 0.86)
             let fitRatio = min(1.0, min(maxDispW / max(1.0, logicalW), maxDispH / max(1.0, logicalH)))
@@ -4673,7 +4810,7 @@ final class OverlayCanvasView: NSView {
             self.foregroundImage = AnnotationImage(
                 pixels: pixels,
                 pixelsPerPoint: CGSize(width: Double(capturedCG.width) / dispW, height: Double(capturedCG.height) / dispH),
-                outputScale: fallbackScale,
+                outputScale: captured.scale,
                 window: (ownerName: candidate.ownerName, includeShadow: includeShadow)
             )
             self.selection = displayRect
@@ -4734,7 +4871,7 @@ final class OverlayCanvasView: NSView {
     private func bakeCurrentSelectionOutput(forPin: Bool = false) -> CGImage? {
         guard let coordinator, coordinator.phase == .editing else { return nil }
         commitInlineEditorsIfNeeded()
-        guard let sel = selection, sel.width >= 1, sel.height >= 1 else { return nil }
+        guard let sel = drawableSelection else { return nil }
         let raw = cropRawSelectionImage()
         let image = annotationImage
         let output: CGImage
@@ -4766,33 +4903,25 @@ final class OverlayCanvasView: NSView {
 
     private func finishPrimaryAction() {
         guard let out = bakeCurrentSelectionOutput() else { return }
-        coordinator?.finishPrimaryAction(image: out, scale: outputBackingScale)
+        coordinator?.finishPrimaryAction(image: out, scale: outputBackingScale, source: ownerController?.sourceID)
     }
 
     private func triggerSaveOutput(forceDialog: Bool = false) {
         guard let out = bakeCurrentSelectionOutput() else { return }
-        coordinator?.finishWithSave(image: out, scale: outputBackingScale, forceDialog: forceDialog)
+        coordinator?.finishWithSave(image: out, scale: outputBackingScale, forceDialog: forceDialog, source: ownerController?.sourceID)
     }
 
     private func triggerPinOutput() {
         guard let sel = selection, let out = bakeCurrentSelectionOutput(forPin: true) else { return }
-        let sFrame = frameInGlobalAppKit
-        let appKitOrigin = CGPoint(
-            x: sFrame.minX + CGFloat(sel.minX),
-            y: sFrame.maxY - CGFloat(sel.maxY)
-        )
+        let appKitOrigin = window?.convertPoint(toScreen: convert(CGPoint(x: sel.minX, y: sel.maxY), to: nil))
         coordinator?.finishWithPin(image: out, scale: outputBackingScale, appKitOrigin: appKitOrigin)
     }
 
     private func triggerOCR() {
         // OCR-4: Strictly pass RAW selection (without annotations) so arrows/blurs never pollute OCR!
         guard let sel = selection, let raw = cropRawSelectionImage(), let output = annotationImage == nil ? independentPinCrop(raw) : raw else { return }
-        let sFrame = frameInGlobalAppKit
-        let centerScreen = NSPoint(
-            x: sFrame.minX + CGFloat(sel.midX),
-            y: sFrame.maxY - CGFloat(sel.midY)
-        )
-        coordinator?.finishWithOCR(rawImage: output, anchorScreenPoint: centerScreen)
+        let centerScreen = window?.convertPoint(toScreen: convert(CGPoint(x: sel.midX, y: sel.midY), to: nil))
+        coordinator?.finishWithOCR(rawImage: output, anchorScreenPoint: centerScreen, source: ownerController?.sourceID)
     }
 
     private func triggerLongshot(forceAutoScroll: Bool = false, clickedWindow: WindowSnapCandidate? = nil) {
@@ -4825,25 +4954,31 @@ final class OverlayCanvasView: NSView {
     }
 
     private func attemptCancel() {
-        if !document.isEmpty && (coordinator?.config.confirmCancel == true) {
+        if let coordinator, coordinator.config.confirmCancel,
+           let draft = coordinator.screenControllers.first(where: { $0.canvasView.hasDraft })?.canvasView {
             let now = ProcessInfo.processInfo.systemUptime
-            if now - lastCancelAttemptTime <= 1.8 {
-                coordinator?.cancelSession()
+            if let deadline = coordinator.discardDeadline, now <= deadline, coordinator.discardRevision == draft.document.revision {
+                coordinator.cancelSession()
                 return
             }
-            lastCancelAttemptTime = now
-            cancelConfirmBanner = L10n.tr("再按一次 Esc 退出", "Press Esc again to discard annotations")
-            needsDisplay = true
-            cancelBannerTask?.cancel()
-            cancelBannerTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_800_000_000)
-                guard !Task.isCancelled else { return }
-                self?.cancelConfirmBanner = nil
-                self?.needsDisplay = true
-            }
+            coordinator.discardDeadline = now + 1.8
+            coordinator.discardRevision = draft.document.revision
+            draft.showDiscardBanner()
             return
         }
         coordinator?.cancelSession()
+    }
+
+    private func showDiscardBanner() {
+        cancelConfirmBanner = L10n.tr("再按一次 Esc 退出", "Press Esc again to discard annotations")
+        needsDisplay = true
+        cancelBannerTask?.cancel()
+        cancelBannerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.cancelConfirmBanner = nil
+            self?.needsDisplay = true
+        }
     }
 
     // MARK: - Geometry Helpers

@@ -253,6 +253,63 @@ final class TextAnnotationTests: XCTestCase {
     }
 
     @MainActor
+    func testSubpointFixedImageFitsAndExportsEverySourcePixel() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        var source = PixelBufferRGBA(width: 48, height: 30000, rgba: .init(repeating: 255, count: 48 * 30000 * 4))
+        source.rgba[1] = 0
+        source.rgba[source.rgba.count - 4] = 0
+        let image = try XCTUnwrap(source.makeCGImage())
+        for (scale, save) in [(1.0, false), (1, true), (2, false), (2, true)] {
+            let session = CaptureSessionCoordinator(config: AirSnipConfig(), mode: .standaloneImageEdit(image, scale, screen))
+            defer { session.cancelSession() }
+            session.startStandaloneImageEdit(cgImage: image, backingScale: scale, screen: screen,
+                frame: CGRect(x: 80, y: 80, width: 800, height: 600 / 0.82))
+            let window = try AnnotationWindow(session: session)
+            let rect = try XCTUnwrap(window.canvas.selection)
+            XCTAssertEqual(rect.width, 0.96, accuracy: 1e-8)
+            XCTAssertEqual(rect.height, 600, accuracy: 1e-8)
+            _ = try window.preview(in: window.canvas.bounds)
+            try window.clickToolbar(.tool(.freehand))
+            for y in [rect.minY + 18, rect.maxY - 32] {
+                try window.drag(from: CGPoint(x: rect.midX, y: y), to: CGPoint(x: rect.midX, y: y + 12))
+            }
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let output: CGImage
+            if save {
+                session.onSaveImage = { image, dpiScale, _, config in
+                    XCTAssertEqual(dpiScale, scale)
+                    return OutputService.attemptSave(for: image, backingScale: dpiScale, config: config, forceDialog: true,
+                        chooseDestination: { _ in .init(url: url, format: .png, smartPngCompression: false, quality: .balanced) },
+                        reportFailure: { _, error in XCTFail(String(describing: error)) })
+                }
+                try window.clickToolbar(.save)
+                output = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url))?.cgImage)
+            } else {
+                session.onCompleteCopy = { output, dpiScale in
+                    XCTAssertEqual(dpiScale, scale)
+                    var config = AirSnipConfig()
+                    config.compressClipboardPng = false
+                    OutputService.copyImageToClipboard(output, backingScale: dpiScale, config: config, to: board)
+                }
+                try window.pressKey(kVK_Return, characters: "\r")
+                output = try XCTUnwrap(OutputService.readImageFromClipboard(from: board)).cgImage
+            }
+            let pixels = try XCTUnwrap(PixelBufferRGBA(cgImage: output))
+            XCTAssertEqual(pixels.width, 48); XCTAssertEqual(pixels.height, 30000)
+            for (x, y) in [(0, 0), (47, 29999), (23, 15000)] {
+                XCTAssertEqual(pixels.pixel(x: x, y: y), source.pixel(x: x, y: y))
+            }
+            for y in [1200, 28700] {
+                XCTAssertNotEqual(pixels.pixel(x: 24, y: y), source.pixel(x: 24, y: y), "Missing stroke at \(y)")
+            }
+        }
+    }
+
+    @MainActor
     func testAnnotatingAFittedLongScreenshotSavesTheFullSizeImage() throws {
         _ = NSApplication.shared
         let screen = try XCTUnwrap(NSScreen.main)
@@ -403,7 +460,7 @@ final class TextAnnotationTests: XCTestCase {
             self.selection = selection
             self.scale = scale
             window = try XCTUnwrap(NSApp.windows.first { session.activeWindowNumbers.contains($0.windowNumber) })
-            canvas = try XCTUnwrap(window.contentView as? OverlayCanvasView)
+            canvas = try XCTUnwrap(window.captureCanvas)
         }
 
         func textView() throws -> NSTextView {

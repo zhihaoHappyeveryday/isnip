@@ -15,7 +15,7 @@ final class FeedbackTestClock {
         }
     }
 
-    private var now: TimeInterval = 0
+    private(set) var now: TimeInterval = 0
     private var entries: [Entry] = []
 
     var pendingDeadlines: [TimeInterval] {

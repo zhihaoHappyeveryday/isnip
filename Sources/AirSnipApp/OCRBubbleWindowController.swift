@@ -112,6 +112,10 @@ public final class OCRBubbleManager: ObservableObject {
     private let recognizeImage: @MainActor (CGImage, String, Bool) async throws -> OCRRecognitionResult
     private let writeText: (String) -> Bool
 
+    private var recognitionDisplayID: CGDirectDisplayID?
+    private var copyDisplayID: CGDirectDisplayID? {
+        panel?.isVisible == true ? panel?.screen?.captureID : recognitionDisplayID
+    }
     private var panel: KeyableBubblePanel?
     private static let timing = OSSignposter(subsystem: "io.zzusec.airsnip", category: "OCR")
     private var prewarmTask: Task<Void, Never>?
@@ -147,8 +151,12 @@ public final class OCRBubbleManager: ObservableObject {
         rawSelectionImage: CGImage,
         anchorScreenPoint: NSPoint?,
         config: AirSnipConfig,
-        translateOnCompletion: Bool = false
+        translateOnCompletion: Bool = false,
+        sourceDisplayID: CGDirectDisplayID? = nil
     ) {
+        recognitionDisplayID = sourceDisplayID ?? anchorScreenPoint.flatMap { point in
+            NSScreen.screens.first { $0.frame.contains(point) }?.captureID
+        }
         suppressCallback = true
         self.appLanguage = config.language
         self.showCompletionToast = config.showCompletionToast
@@ -181,6 +189,7 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     public func presentSelectedText(_ selectedText: String, anchorScreenPoint: NSPoint?, config: AirSnipConfig) {
+        recognitionDisplayID = nil
         cancelRecognition()
         suppressCallback = true
         appLanguage = config.language
@@ -314,6 +323,7 @@ public final class OCRBubbleManager: ObservableObject {
 
     @discardableResult
     private func copyOriginalText(_ text: String, closePanel: Bool) -> Bool {
+        let source = copyDisplayID
         guard writeText(text) else {
             ToastHUD.show(L10n.tr("无法复制识别结果", "Could Not Copy OCR Result", in: appLanguage), kind: .warning)
             return false
@@ -321,7 +331,7 @@ public final class OCRBubbleManager: ObservableObject {
         if closePanel {
             dismiss()
             if showCompletionToast {
-                ToastHUD.show(L10n.tr("已复制", "Copied", in: appLanguage), kind: .success)
+                ToastHUD.show(L10n.tr("已复制", "Copied", in: appLanguage), kind: .success, sourceDisplayID: source)
             }
         } else {
             triggerCopiedFeedback()
@@ -331,9 +341,10 @@ public final class OCRBubbleManager: ObservableObject {
 
     @discardableResult
     public func copyBarcode(_ payload: String) -> Bool {
+        let source = copyDisplayID
         guard writeResult(payload) else { return false }
         if showCompletionToast {
-            ToastHUD.show(L10n.tr("已复制", "Copied", in: appLanguage), kind: .success)
+            ToastHUD.show(L10n.tr("已复制", "Copied", in: appLanguage), kind: .success, sourceDisplayID: source)
         }
         return true
     }

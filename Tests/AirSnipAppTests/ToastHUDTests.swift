@@ -43,6 +43,26 @@ final class ToastHUDTests: XCTestCase {
     }
 
     @MainActor
+    func testSameCompletionMovesToCurrentSourceFrameAndRetiresOldHandle() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        let base = screen.visibleFrame.insetBy(dx: 100, dy: 80)
+        var destination = base
+        let resolve = ToastHUD.resolveDisplay
+        defer { ToastHUD.resolveDisplay = resolve }
+        ToastHUD.resolveDisplay = { id in id == 41 ? (screen, base) : (screen, destination) }
+        let a = ToastHUD.show("Copied", kind: .success, sourceDisplayID: 41)
+        let panel = try XCTUnwrap(visibleToast)
+        destination = base.offsetBy(dx: 63, dy: -17)
+        let b = ToastHUD.show("Copied", kind: .success, sourceDisplayID: 42)
+        defer { ToastHUD.dismiss(b) }
+        ToastHUD.dismiss(a)
+        XCTAssertTrue(visibleToast === panel)
+        XCTAssertEqual(panel.frame.midX, destination.midX, accuracy: 1)
+        XCTAssertEqual(panel.frame.maxY, destination.maxY - 22, accuracy: 1)
+    }
+
+    @MainActor
     func testAnOlderDismissRequestCannotHideARefreshedToast() async throws {
         _ = NSApplication.shared
         let original = ToastHUD.show("Recognizing Text", kind: .information, duration: .infinity)

@@ -760,27 +760,30 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func copyToClipboard() {
+        let source = window.screen?.captureID
         let cfg = manager?.getConfig?()
         OutputService.copyImageToClipboard(
             cgImage, backingScale: backingScale, config: cfg, to: manager?.pasteboard ?? .general
         ) {
             guard cfg?.showCompletionToast ?? true else { return }
-            ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success)
+            ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success, sourceDisplayID: source)
         }
     }
 
     func copyOriginalText() {
+        let source = window.screen?.captureID
         guard let originalText, let manager else { return }
         guard manager.writeOriginalText(originalText) else {
             ToastHUD.show(L10n.tr("复制失败，可重试", "Could not copy. Try again."), kind: .warning)
             return
         }
         if manager.getConfig?().showCompletionToast ?? true {
-            ToastHUD.show(L10n.tr("已复制原文", "Original Text Copied"), kind: .success)
+            ToastHUD.show(L10n.tr("已复制原文", "Original Text Copied"), kind: .success, sourceDisplayID: source)
         }
     }
 
     public func savePin(forceDialog: Bool = false) {
+        let source = window.screen?.captureID
         guard let config = manager?.getConfig?(),
               let saved = OutputService.saveImage(
                   for: cgImage, backingScale: backingScale, config: config, forceDialog: forceDialog
@@ -789,7 +792,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
             manager?.updateConfig?(updatePreferences)
         }
         if manager?.getConfig?().showCompletionToast ?? config.showCompletionToast {
-            ToastHUD.show(L10n.tr("已保存", "Saved"), kind: .success)
+            ToastHUD.show(L10n.tr("已保存", "Saved"), kind: .success, sourceDisplayID: source)
         }
     }
 
