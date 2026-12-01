@@ -436,6 +436,7 @@ public enum OutputService {
         _ image: CGImage, backingScale: Double, config: AirSnipConfig?, to pasteboard: NSPasteboard,
         encodePNG: (CGImage, Double) throws -> Data,
         resolveQuantizer: () -> URL? = { PngSmartCompressor.resolveHelperBinary(named: "pngquant") },
+        readCandidate: (URL) throws -> Data = { try Data(contentsOf: $0) },
         validateCandidate: (Data, Data) -> Bool = PngSmartCompressor.isCompleteClipboardPNG,
         prepareItem: (NSPasteboardItem, Data) -> Bool = { $0.setData($1, forType: .png) },
         write: (NSPasteboard, NSPasteboardWriting) -> Bool, onPublished: (() -> Void)?
@@ -446,7 +447,8 @@ public enum OutputService {
             let compress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
             let png = compress && allowsClipboardQuantization(width: image.width, height: image.height)
                 ? PngSmartCompressor.clipboardPNG(raw, quality: config?.pngCompressionQuality ?? .visuallyLossless,
-                                                  pngquant: resolveQuantizer(), validateCandidate: validateCandidate)
+                                                  pngquant: resolveQuantizer(), readCandidate: readCandidate,
+                                                  validateCandidate: validateCandidate)
                 : raw
             let item = NSPasteboardItem()
             guard prepareItem(item, png) else { return }

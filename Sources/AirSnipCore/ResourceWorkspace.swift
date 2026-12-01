@@ -3,14 +3,37 @@ import Foundation
 import ImageIO
 
 /// Each operation registers just its own directory, including those on removable volumes.
-/// A locked marker distinguishes a live owner from debris, independently of PID reuse.
+/// Ordinary work uses a locked marker. A modal operation can instead register its process birth identity.
 package final class ResourceWorkspace: @unchecked Sendable {
+    package enum Ownership { case lockedMarker, processLifetime }
+
+    struct ProcessOwner: Codable, Equatable {
+        let pid: pid_t
+        let seconds: UInt64
+        let microseconds: UInt64
+
+        static func identify(_ pid: pid_t) -> Self? {
+            guard pid > 0 else { return nil }
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout.size(ofValue: info))
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+            return Self(pid: pid, seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
+        }
+
+        var isGone: Bool {
+            if let current = Self.identify(pid) { return current != self }
+            // Inaccessible is not the same as dead.
+            return pid > 0 && kill(pid, 0) == -1 && errno == ESRCH
+        }
+    }
+
     struct Registration: Codable {
         let root: URL
         let prefix: String
         let id: UUID
         let device: Int32
         let inode: UInt64
+        var processOwner: ProcessOwner? = nil
         var directory: URL { root.appendingPathComponent(prefix + id.uuidString, isDirectory: true) }
     }
     private static var defaultRegistry: URL {
@@ -22,23 +45,30 @@ package final class ResourceWorkspace: @unchecked Sendable {
     private let marker: Int32
     private let record: URL
 
-    package convenience init(root: URL, prefix: String) throws {
-        try self.init(root: root, prefix: prefix, registry: Self.defaultRegistry)
+    package convenience init(root: URL, prefix: String, ownership: Ownership = .lockedMarker) throws {
+        try self.init(root: root, prefix: prefix, registry: Self.defaultRegistry, ownership: ownership)
     }
 
-    init(root: URL, prefix: String, registry: URL) throws {
+    init(root: URL, prefix: String, registry: URL, ownership: Ownership = .lockedMarker) throws {
         guard !prefix.isEmpty, !prefix.contains("/") else { throw CocoaError(.fileWriteInvalidFileName) }
         let fm = FileManager.default, id = UUID()
         let root = root.resolvingSymlinksInPath()
         let dir = root.appendingPathComponent(prefix + id.uuidString)
         try fm.createDirectory(at: registry, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let lock = dir.appendingPathComponent(".isnip-owner")
-        let fd = open(lock.path, O_RDWR | O_CLOEXEC | O_EXCL | O_CREAT | O_NOFOLLOW, 0o600)
+        var fd: Int32 = -1
         do {
             var st = stat()
-            guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0, lstat(dir.path, &st) == 0 else { throw CocoaError(.fileWriteUnknown) }
-            let registration = Registration(root: root, prefix: prefix, id: id, device: st.st_dev, inode: st.st_ino)
+            guard lstat(dir.path, &st) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            var registration = Registration(root: root, prefix: prefix, id: id, device: st.st_dev, inode: st.st_ino)
+            switch ownership {
+            case .lockedMarker:
+                fd = open(dir.appendingPathComponent(".isnip-owner").path, O_RDWR | O_CLOEXEC | O_EXCL | O_CREAT | O_NOFOLLOW, 0o600)
+                guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            case .processLifetime:
+                guard let owner = ProcessOwner.identify(getpid()) else { throw CocoaError(.fileWriteUnknown) }
+                registration.processOwner = owner
+            }
             record = registry.appendingPathComponent(id.uuidString + ".json")
             try JSONEncoder().encode(registration).write(to: record, options: .atomic)
             self.identity = registration
@@ -57,7 +87,7 @@ package final class ResourceWorkspace: @unchecked Sendable {
            (try? FileManager.default.removeItem(at: url)) != nil {
             try? FileManager.default.removeItem(at: record)
         }
-        close(marker)
+        if marker >= 0 { close(marker) }
     }
 
     package static func cleanOrphans() { cleanOrphans(in: defaultRegistry) }
@@ -70,10 +100,14 @@ package final class ResourceWorkspace: @unchecked Sendable {
             var st = stat()
             guard lstat(dir.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, st.st_uid == geteuid(),
                   st.st_dev == entry.device, st.st_ino == entry.inode else { continue }
-            let fd = open(dir.appendingPathComponent(".isnip-owner").path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { continue }
-            defer { close(fd) }
-            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { continue }
+            var marker: Int32 = -1
+            defer { if marker >= 0 { close(marker) } }
+            if let owner = entry.processOwner {
+                guard owner.isGone else { continue }
+            } else {
+                marker = open(dir.appendingPathComponent(".isnip-owner").path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+                guard marker >= 0, flock(marker, LOCK_EX | LOCK_NB) == 0 else { continue }
+            }
             if (try? fm.removeItem(at: dir)) != nil { try? fm.removeItem(at: record) }
         }
     }

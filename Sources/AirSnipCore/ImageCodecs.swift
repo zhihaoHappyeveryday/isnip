@@ -431,6 +431,7 @@ public enum PngSmartCompressor {
     /// Selects the one PNG to publish. The file encoder retains its separate, untimed pipeline.
     package static func clipboardPNG(
         _ raw: Data, quality: PngCompressionQualityPreset, pngquant: URL? = resolveHelperBinary(named: "pngquant"),
+        readCandidate: (URL) throws -> Data = { try Data(contentsOf: $0) },
         validateCandidate: (Data, Data) -> Bool = isCompleteClipboardPNG
     ) -> Data {
         guard let pngquant else { return raw }
@@ -445,7 +446,7 @@ public enum PngSmartCompressor {
             guard HelperSupervisor.shared.run(pngquant, arguments: args, ticket: ticket, until: .now() + .milliseconds(500)),
                   let info = try? output.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   info.isRegularFile == true, let size = info.fileSize, size > 0, size < raw.count,
-                  let candidate = try? Data(contentsOf: output), candidate.count == size,
+                  let candidate = try? readCandidate(output), candidate.count == size,
                   validateCandidate(candidate, raw), ticket.valid else { return raw }
             return candidate
         } catch {

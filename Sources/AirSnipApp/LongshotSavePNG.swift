@@ -8,13 +8,13 @@ final class LongshotSavePNG {
         var resolveQuantizer = { PngSmartCompressor.resolveHelperBinary(named: "pngquant") }
         var writeClipboard: (NSPasteboard, NSPasteboardWriting) -> Bool = { $0.writeObjects([$1]) }
         var delivery = PNGFileDelivery.shared
-        var workspace = { try ResourceWorkspace(root: FileManager.default.temporaryDirectory, prefix: "isnip-longshot-png-") }
+        var workspace = { try ResourceWorkspace(root: FileManager.default.temporaryDirectory, prefix: "isnip-longshot-png-", ownership: .processLifetime) }
         var encode = ImageEncoder.writeOriginalPNG
         var read = { (url: URL) in try Data(contentsOf: url) }
     }
 
     private enum Original {
-        case unattempted, failed
+        case unattempted, unavailable
         case ready(ResourceWorkspace, URL, FileFingerprint)
     }
 
@@ -36,7 +36,7 @@ final class LongshotSavePNG {
             let fd = open(url.path, O_WRONLY | O_EXCL | O_CREAT | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
             close(fd)
-            original = .failed // From this line on, no format change or retry can call the encoder twice.
+            original = .unavailable // From this line on, no format change or retry can call the encoder twice.
             try files.encode(image, scale, url)
             guard chmod(url.path, 0o600) == 0, let stamp = FileFingerprint(at: url),
                   stamp.size > 0, access(url.path, R_OK) == 0 else { throw CocoaError(.fileReadCorruptFile) }
@@ -54,12 +54,28 @@ final class LongshotSavePNG {
                 let data = try self.files.read(url)
                 guard data.count == stamp.size else { throw CocoaError(.fileReadCorruptFile) }
                 return data
-            }, resolveQuantizer: files.resolveQuantizer, write: files.writeClipboard, onPublished: nil)
+            }, resolveQuantizer: files.resolveQuantizer, readCandidate: files.read, write: files.writeClipboard, onPublished: nil)
         }
     }
 
-    func write(_ image: CGImage, to destination: URL, format: ExportImageFormat, scale: Double, smartCompress: Bool,
-               quality: PngCompressionQualityPreset, onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?) throws {
+    func save(config: AirSnipConfig, forceDialog: Bool, chooseDestination: OutputService.ChooseSaveDestination,
+              reportFailure: @MainActor (AirSnipConfig, Error) -> Void) -> OutputService.SaveResult {
+        OutputService.attemptSave(for: image, backingScale: scale, config: config, forceDialog: forceDialog,
+            chooseDestination: { settings in
+                let selection = chooseDestination(settings)
+                if selection?.format != .png { self.original = .unavailable }
+                return selection
+            }, write: { _, destination, format, _, smart, quality, completion in
+                try self.write(to: destination, format: format, smartCompress: smart, quality: quality, onFinalCompressed: completion)
+            }, reportFailure: { settings, error in
+                self.original = .unavailable
+                reportFailure(settings, error)
+            })
+    }
+
+    private func write(to destination: URL, format: ExportImageFormat, smartCompress: Bool,
+                       quality: PngCompressionQualityPreset,
+                       onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?) throws {
         if format == .png {
             let (url, stamp) = try preparedFile()
             try OutputService.writePNG(.encoded(url, width: image.width, height: image.height, stride: image.bytesPerRow,

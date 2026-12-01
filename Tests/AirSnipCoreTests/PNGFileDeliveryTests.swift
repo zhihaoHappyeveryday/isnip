@@ -200,6 +200,24 @@ final class PNGFileDeliveryTests: XCTestCase {
         XCTAssertEqual(errno, ESRCH)
     }
 
+    func testModalWorkspaceUsesProcessBirthIdentityWithoutAnOpenMarker() throws {
+        let registry = root.appendingPathComponent("registry")
+        let live = try ResourceWorkspace(root: root, prefix: "isnip-longshot-png-", registry: registry, ownership: .processLifetime)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: live.url.appendingPathComponent(".isnip-owner").path))
+        let record = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: registry, includingPropertiesForKeys: nil).first)
+        var entry = try JSONDecoder().decode(ResourceWorkspace.Registration.self, from: Data(contentsOf: record))
+        let owner = try XCTUnwrap(entry.processOwner)
+        ResourceWorkspace.cleanOrphans(in: registry)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: live.url.path))
+
+        // A PID reused for a later process cannot keep an orphaned original alive.
+        entry.processOwner = .init(pid: owner.pid, seconds: owner.seconds - 1, microseconds: owner.microseconds)
+        try JSONEncoder().encode(entry).write(to: record, options: .atomic)
+        ResourceWorkspace.cleanOrphans(in: registry)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: live.url.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
+    }
+
     func testStartupCleanerRemovesOnlyRegisteredUnlockedIdentity() throws {
         let registry = root.appendingPathComponent("registry")
         let live = try ResourceWorkspace(root: root, prefix: "isnip-longshot-png-", registry: registry)

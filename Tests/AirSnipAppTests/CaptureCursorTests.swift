@@ -2057,8 +2057,8 @@ private struct CursorOverlay {
         canvas.mouseDragged(with: try mouseEvent(.leftMouseDragged, at: point))
     }
 
-    func up(at point: NSPoint, count: Int = 1) throws {
-        canvas.mouseUp(with: try mouseEvent(.leftMouseUp, at: point, count: count))
+    func up(at point: NSPoint, count: Int = 1, flags: NSEvent.ModifierFlags = []) throws {
+        canvas.mouseUp(with: try mouseEvent(.leftMouseUp, at: point, count: count, flags: flags))
     }
 
     func move(to point: NSPoint) throws {
@@ -2609,5 +2609,75 @@ extension CaptureCursorTests {
             XCTAssertEqual(oldScans, atSwitch)
             session.pointerLocation = { fixture.probe.location }
         }
+    }
+}
+
+extension CaptureCursorTests {
+    func testPickedWindowShadowUsesReleaseOptionNotPressOption() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let point = NSPoint(x: 120, y: 120)
+        for defaultShadow in [false, true] {
+            fixture.controller.updateConfig { $0.windowCaptureShadow = defaultShadow }
+            for invert in [false, true] {
+                let (session, overlay) = try fixture.start(.directWindowCapture, at: point, candidates: [pickerCandidate(id: 1)])
+                session.hasWindowCapturePermission = { true }
+                session.captureIsolatedWindow = { _, _ in fixture.snapshotImage }
+                var shadows = 0, outputs = 0
+                session.addWindowShadow = { image, _ in shadows += 1; return image }
+                session.onCompleteCopy = { _, _ in outputs += 1 }
+                try overlay.down(at: point, flags: invert ? [] : .option)
+                try overlay.up(at: point, flags: invert ? .option : [])
+                await session.windowTask?.value
+                try overlay.key(kVK_Return)
+                XCTAssertEqual(outputs, 1)
+                XCTAssertEqual(shadows, defaultShadow != invert ? 1 : 0)
+            }
+        }
+    }
+
+    func testConfiguredRecaptureOnOptionCIsNotAColorSample() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.hotkeys.recapture = HotkeyBinding(keyCode: kVK_ANSI_C, modifiers: .option) }
+        let (session, overlay) = try fixture.start()
+        var recaptures = 0
+        session.makePixelSource = { image in recaptures += 1; return ImagePixelSource(image) }
+        let baseline = fixture.board.changeCount
+        try overlay.key(kVK_ANSI_C, flags: .option)
+        XCTAssertEqual(recaptures, 1)
+        XCTAssertEqual(fixture.board.changeCount, baseline)
+    }
+
+    func testNonfiniteScaleReachesPinAndStandaloneOutputsAsTwo() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let image = fixture.snapshotImage
+        let pin = try XCTUnwrap(fixture.controller.pinManager.reservePin(cgImage: image, backingScale: .nan,
+            preferredScreenOriginAppKit: nil, config: fixture.controller.config))
+        XCTAssertEqual(pin.backingScale, 2)
+        XCTAssertEqual(pin.baseSize.width, max(32, Double(image.width) / 2))
+        let session = fixture.makeSession(.normalCapture)
+        var copiedScale: Double?
+        session.onCompleteCopy = { _, scale in copiedScale = scale }
+        session.startStandaloneImageEdit(cgImage: image, backingScale: .nan, screen: fixture.screen)
+        let overlay = try fixture.overlay(in: session, frame: fixture.screen.frame)
+        try overlay.key(kVK_Return)
+        XCTAssertEqual(copiedScale, 2)
+    }
+
+    func testSubthresholdReleaseRedrawsLoupeEvenAfterDragRecordedSamePoint() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.windowSnap = false }
+        let a = NSPoint(x: 100, y: 100), b = NSPoint(x: 102, y: 100)
+        let (_, overlay) = try fixture.start(at: a)
+        try overlay.move(to: a)
+        try overlay.down(at: a)
+        try overlay.drag(to: b)
+        var invalidations = 0
+        try fixture.probe.observeFullInvalidations(of: overlay.canvas) { invalidations += 1 }
+        try overlay.up(at: b)
+        XCTAssertGreaterThan(invalidations, 0)
     }
 }

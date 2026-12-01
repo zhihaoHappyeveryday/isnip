@@ -227,7 +227,9 @@ public final class CaptureSessionCoordinator: NSObject {
     private(set) var config: AirSnipConfig {
         didSet {
             if config.windowSnap != oldValue.windowSnap {
-                for controller in screenControllers { controller.canvasView.resetWindowHits() }
+                for controller in screenControllers where !controller.canvasView.windowPickerMode {
+                    controller.canvasView.resetWindowHits()
+                }
             }
         }
     }
@@ -381,7 +383,7 @@ public final class CaptureSessionCoordinator: NSObject {
         }
     }
 
-    private func overlay(at screenPoint: NSPoint) -> (controller: OverlayScreenController, point: ASPoint)? {
+    private func overlay(at screenPoint: NSPoint) -> PointerTarget? {
         for controller in screenControllers.reversed() where controller.panel.isVisible {
             let point = controller.canvasView.convert(controller.panel.convertPoint(fromScreen: screenPoint), from: nil)
             if controller.canvasView.visibleRect.contains(point) { return (controller, ASPoint(point)) }
@@ -399,25 +401,33 @@ public final class CaptureSessionCoordinator: NSObject {
         hoverCanvas = canvas
     }
 
-    private var cursorAvailable: Bool {
-        NSApp.isActive && phase == .editing && NSApp.modalWindow == nil && trackingMenus.isEmpty
-            && RunLoop.current.currentMode != .eventTracking
+    private typealias PointerTarget = (controller: OverlayScreenController, point: ASPoint)
+
+    private func ownsPointer(_ target: PointerTarget) -> Bool {
+        phase == .editing && NSApp.modalWindow == nil && trackingMenus.isEmpty
+            && RunLoop.current.currentMode != .eventTracking && target.controller.panel.isVisible
+            && target.controller.panel.attachedSheet == nil && target.controller.canvasView.ownsCursor(at: target.point)
     }
 
     private var draggingCanvas: OverlayCanvasView? {
         screenControllers.first { $0.panel.isVisible && $0.canvasView.dragCursor != nil }?.canvasView
     }
 
+    /// The event has already been routed. Never sample the pointer or traverse screens here.
+    private func applyCursor(to target: PointerTarget?, at eventPoint: ASPoint? = nil,
+                             flags: NSEvent.ModifierFlags, updateHover: Bool = true) {
+        guard let target, ownsPointer(target) else { setHoverTarget(nil); return }
+        let canvas = target.controller.canvasView
+        setHoverTarget(canvas)
+        let point = eventPoint ?? target.point
+        let drag = draggingCanvas?.dragCursor
+        if updateHover, drag == nil { canvas.trackPointer(at: point) }
+        if NSApp.isActive { (drag ?? canvas.hoverCursor(at: point, flags: flags)).set() }
+    }
+
     fileprivate func mouseMoved(from source: OverlayCanvasView, flags: NSEvent.ModifierFlags) {
         guard phase == .editing, isVisible(source) else { return }
-        let destination = overlay(at: pointerLocation())
-        setHoverTarget(destination?.controller.canvasView)
-        guard let (target, point) = destination else { return }
-        let canvas = target.canvasView
-        let drag = draggingCanvas?.dragCursor
-        if drag == nil { canvas.trackPointer(at: point) }
-        guard cursorAvailable, target.panel.attachedSheet == nil, canvas.ownsCursor(at: point) else { return }
-        (drag ?? canvas.hoverCursor(at: point, flags: flags)).set()
+        applyCursor(to: overlay(at: pointerLocation()), flags: flags)
     }
 
     fileprivate func refreshCursor(
@@ -425,38 +435,44 @@ public final class CaptureSessionCoordinator: NSObject {
         at screenPoint: NSPoint? = nil,
         flags: NSEvent.ModifierFlags? = nil
     ) {
-        guard cursorAvailable, source.map(isVisible) ?? true else { return }
-        let destination = overlay(at: pointerLocation())
-        setHoverTarget(destination?.controller.canvasView)
-        guard let (target, pointer) = destination,
-              target.panel.attachedSheet == nil, target.canvasView.ownsCursor(at: pointer) else { return }
-        var point = pointer
+        guard phase == .editing, NSApp.isActive, source.map(isVisible) ?? true else { return }
+        let target = overlay(at: pointerLocation())
+        var eventPoint: ASPoint?
         if let screenPoint {
-            guard let release = overlay(at: screenPoint), release.controller === target else { return }
-            point = release.point
+            guard let target, let release = overlay(at: screenPoint), release.controller === target.controller,
+                  ownsPointer(release) else { return }
+            eventPoint = release.point
         }
-        let drag = draggingCanvas?.dragCursor
-        if drag == nil { target.canvasView.trackPointer(at: point) }
-        (drag ?? target.canvasView.hoverCursor(at: point, flags: flags ?? NSEvent.modifierFlags)).set()
+        applyCursor(to: target, at: eventPoint, flags: flags ?? NSEvent.modifierFlags)
     }
 
-    fileprivate func routePointerKey(_ event: NSEvent, from source: OverlayCanvasView) -> Bool {
-        let key = Int(event.keyCode)
-        guard key == kVK_Space || key == kVK_Tab
-                || (key == kVK_ANSI_C && event.modifierFlags.intersection([.command, .control]).isEmpty) else { return false }
-        if event.isARepeat && (key == kVK_ANSI_C || key == kVK_Space) { return true }
-        guard cursorAvailable, isVisible(source),
-              let (target, point) = overlay(at: pointerLocation()), target.panel.attachedSheet == nil else { return true }
-        let canvas = target.canvasView
-        guard !canvas.hasInlineEditor, canvas.ownsCursor(at: point) else { return true }
-        if let drag = draggingCanvas, drag !== canvas || key != kVK_Tab { return true }
-        guard canvas.acceptsPointerKey(key) else { return canvas !== source }
+    fileprivate enum PointerKey {
+        case space, cycleWindow, copyColor
+
+        init?(_ event: NSEvent) {
+            switch Int(event.keyCode) {
+            case kVK_Space: self = .space
+            case kVK_Tab: self = .cycleWindow
+            case kVK_ANSI_C where event.modifierFlags.intersection([.command, .control]).isEmpty: self = .copyColor
+            default: return nil
+            }
+        }
+    }
+
+    fileprivate func routePointerKey(_ event: NSEvent, from source: OverlayCanvasView, hasConfiguredShortcut: Bool) -> Bool {
+        guard let key = PointerKey(event) else { return false }
+        // A configured C chord still runs its keyboard command, rather than sampling a color.
+        if hasConfiguredShortcut && key == .copyColor { return false }
+        if event.isARepeat && key != .cycleWindow { return true }
+        guard NSApp.isActive, isVisible(source), let target = overlay(at: pointerLocation()), ownsPointer(target) else { return true }
+        let canvas = target.controller.canvasView
+        guard !canvas.hasInlineEditor else { return true }
+        if let drag = draggingCanvas, drag !== canvas || key != .cycleWindow { return true }
+        guard canvas.acceptsPointerKey(key) else { return canvas !== source || !hasConfiguredShortcut || key == .space }
         interact(with: canvas)
         setHoverTarget(canvas)
-        canvas.performPointerKey(key, at: point, shift: event.modifierFlags.contains(.shift))
-        if cursorAvailable, target.panel.isVisible {
-            (draggingCanvas?.dragCursor ?? canvas.hoverCursor(at: point, flags: event.modifierFlags)).set()
-        }
+        canvas.performPointerKey(key, at: target.point, shift: event.modifierFlags.contains(.shift))
+        applyCursor(to: target, flags: event.modifierFlags, updateHover: false)
         return true
     }
 
@@ -563,7 +579,7 @@ public final class CaptureSessionCoordinator: NSObject {
     public func startStandaloneImageEdit(cgImage: CGImage, backingScale: Double, screen: NSScreen) {
         guard phase == .editing else { return }
         let sFrame = screen.frame
-        let scale = max(1.0, backingScale)
+        let scale = ImageEncoder.effectiveScale(backingScale)
         let fullW = max(1, Int((sFrame.width * CGFloat(scale)).rounded()))
         let fullH = max(1, Int((sFrame.height * CGFloat(scale)).rounded()))
 
@@ -863,7 +879,10 @@ final class OverlayCanvasView: NSView {
         }
     }
 
-    private var windowCandidates: [WindowSnapCandidate] { screenSnapshot?.windowsLocalTopDown ?? [] }
+    private var windowCandidates: [WindowSnapCandidate] {
+        coordinator?.didScanWindows?()
+        return screenSnapshot?.windowsLocalTopDown ?? []
+    }
     private var selection: ASRect? {
         didSet {
             if oldValue != selection {
@@ -874,7 +893,7 @@ final class OverlayCanvasView: NSView {
         }
     }
     private var selectionLocked: Bool
-    private var windowPickerMode: Bool {
+    fileprivate private(set) var windowPickerMode: Bool {
         didSet { if windowPickerMode != oldValue { resetWindowHits() } }
     }
 
@@ -3354,7 +3373,7 @@ final class OverlayCanvasView: NSView {
 
     private func updateWindowHits(at point: ASPoint, forClick: Bool = false) {
         let mode: HitMode
-        if windowCandidates.isEmpty || (!forClick && selection != nil) { mode = .disabled }
+        if screenSnapshot?.windowsLocalTopDown.isEmpty != false || (!forClick && selection != nil) { mode = .disabled }
         else if windowPickerMode { mode = .picker }
         else if coordinator?.config.windowSnap == true { mode = .first(allowMaximized: coordinator?.isDirectLongshotCapture == true) }
         else { mode = .disabled }
@@ -3364,11 +3383,9 @@ final class OverlayCanvasView: NSView {
         switch mode {
         case .disabled: windowHits = []
         case .picker:
-            coordinator?.didScanWindows?()
             windowHits = WindowSnapResolver.candidatesContaining(at: point, candidatesFrontToBack: windowCandidates,
                                                                 allowMaximizedSnap: true)
         case .first(let allowMaximized):
-            coordinator?.didScanWindows?()
             let front = WindowSnapResolver.resolveCandidate(at: point, candidatesFrontToBack: windowCandidates,
                                                            allowMaximizedSnap: allowMaximized)
             windowHits = front.map { [$0] } ?? []
@@ -3555,11 +3572,10 @@ final class OverlayCanvasView: NSView {
             commitInlineEditorsIfNeeded()
             needsDisplay = true
         }
-        defer { if coordinator?.phase == .editing { ownerController?.focusWindow() } }
-
         // 1. Color picker popover interaction
         if let picker = colorPicker {
             if picker.panelRect.contains(pt.cgPoint) {
+                ownerController?.focusWindow()
                 if picker.svRect.contains(pt.cgPoint) {
                     dragOp = .adjustingColorSV(swatchIndex: picker.swatchIndex)
                     applyColorPickerSV(at: pt.cgPoint, swatchIndex: picker.swatchIndex)
@@ -3588,6 +3604,7 @@ final class OverlayCanvasView: NSView {
 
         // 2. Toolbar hit check (with tactile press state & drag-out cancellation)
         if let hit = toolbarHitItems.first(where: { $0.rect.contains(pt.cgPoint) }) {
+            ownerController?.focusWindow()
             if event.clickCount == 2, let dbl = hit.doubleClickAction {
                 pressedItemID = nil
                 dragOp = .none
@@ -3603,6 +3620,9 @@ final class OverlayCanvasView: NSView {
             }
             return
         }
+
+        // Becoming key may refresh hover on a different window. Bind a new selection first.
+        defer { if coordinator?.phase == .editing { ownerController?.focusWindow() } }
 
         // 3. Unselected mode: create selection (or double-click for full screen CAP-7)
         guard let sel = selection else {
@@ -3774,7 +3794,6 @@ final class OverlayCanvasView: NSView {
             max(0, min(Double(bounds.width), rawPt.x)),
             max(0, min(Double(bounds.height), rawPt.y))
         )
-        cursorPoint = clampedPt
         if case .none = dragOp { return }
         defer { coordinator?.refreshCursor(from: self, flags: event.modifierFlags) }
         let shift = event.modifierFlags.contains(.shift)
@@ -3807,6 +3826,7 @@ final class OverlayCanvasView: NSView {
             let moved = alreadyMoved || origin.distance(to: clampedPt) >= threshold
             dragOp = .creatingSelection(origin: origin, moved: moved)
             if moved {
+                cursorPoint = clampedPt
                 clickCandidate = nil
                 if windowPickerMode {
                     windowPickerMode = false
@@ -3824,6 +3844,7 @@ final class OverlayCanvasView: NSView {
             needsDisplay = true
 
         case .resizingSelection(let handle, let initialRect):
+            cursorPoint = clampedPt
             selection = computeResizedRect(initial: initialRect, handle: handle, to: clampedPt, proportional: shift)
                 .clampedToBounds(width: Double(bounds.width), height: Double(bounds.height))
             needsDisplay = true
@@ -4081,17 +4102,17 @@ final class OverlayCanvasView: NSView {
         coordinator?.refreshCursor(from: self, flags: event.modifierFlags)
     }
 
-    fileprivate func acceptsPointerKey(_ key: Int) -> Bool {
+    fileprivate func acceptsPointerKey(_ key: CaptureSessionCoordinator.PointerKey) -> Bool {
         switch key {
-        case kVK_Space: return selection != nil || coordinator?.canToggleWindowPickerWithSpace == true
-        case kVK_Tab: return selection == nil && windowPickerMode
-        default: return selection == nil && screenSnapshot != nil
+        case .space: return selection != nil || coordinator?.canToggleWindowPickerWithSpace == true
+        case .cycleWindow: return selection == nil && windowPickerMode
+        case .copyColor: return selection == nil && screenSnapshot != nil
         }
     }
 
-    fileprivate func performPointerKey(_ key: Int, at point: ASPoint, shift: Bool) {
+    fileprivate func performPointerKey(_ key: CaptureSessionCoordinator.PointerKey, at point: ASPoint, shift: Bool) {
         guard let coordinator else { return }
-        if key == kVK_Space, selection == nil {
+        if key == .space, selection == nil {
             cursorPoint = point
             coordinator.invalidateSelection()
             windowPickerMode.toggle() // Resolves the new mode, not the old one.
@@ -4099,14 +4120,14 @@ final class OverlayCanvasView: NSView {
         }
         trackPointer(at: point)
         switch key {
-        case kVK_Space: coordinator.spacePressed = true
-        case kVK_Tab:
+        case .space: coordinator.spacePressed = true
+        case .cycleWindow:
             guard windowHits.count > 1 else { return }
             coordinator.invalidateSelection()
             clickCandidate = nil
             windowDepthIndex += shift ? -1 : 1
             needsDisplay = true
-        default:
+        case .copyColor:
             guard let snapshot = screenSnapshot else { return }
             let (x, y) = magnifierPixel(at: cursorPoint, in: snapshot)
             guard let color = coordinator.colorSample(snapshot.cgImage, x: x, y: y)(x, y) else {
@@ -4127,6 +4148,20 @@ final class OverlayCanvasView: NSView {
         }
     }
 
+    private func configuredShortcut(for event: NSEvent) -> (() -> Void)? {
+        guard let cfg = coordinator?.config else { return nil }
+        let binding = HotkeyBinding(keyCode: Int(event.keyCode), modifiers: HotkeyModifiers.fromNSEventFlags(event.modifierFlags))
+        if !isWindowedPinAnnotation, binding == cfg.hotkeys.recapture { return triggerRecaptureSelfUI }
+        guard selection != nil else { return nil }
+        if !selectionLocked, binding == cfg.hotkeys.longshot { return { self.triggerLongshot() } }
+        if binding == cfg.hotkeys.ocr { return triggerOCR }
+        if coordinator?.isPinAnnotation != true, binding == cfg.hotkeys.pin { return triggerPinOutput }
+        if let tool = AnnotationTool.allOrdered.first(where: { binding == cfg.toolKeys.binding(for: $0) }) {
+            return { self.selectTool(tool) }
+        }
+        return nil
+    }
+
     override func keyDown(with event: NSEvent) {
         guard ownerController != nil, coordinator?.phase == .editing else { return }
         if textEdit != nil || activeNumberField != nil {
@@ -4137,7 +4172,8 @@ final class OverlayCanvasView: NSView {
             return
         }
 
-        if coordinator?.routePointerKey(event, from: self) == true { return }
+        let shortcut = configuredShortcut(for: event)
+        if coordinator?.routePointerKey(event, from: self, hasConfiguredShortcut: shortcut != nil) == true { return }
         coordinator?.interact(with: self)
         let kc = Int(event.keyCode)
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -4148,36 +4184,9 @@ final class OverlayCanvasView: NSView {
             coordinator?.refreshCursor(from: self, flags: flags)
         }
 
-        // Custom overlay hotkeys from config (Recapture, Longshot, OCR, Tool 1..0)
-        if let cfg = coordinator?.config {
-            let pressedMods = HotkeyModifiers.fromNSEventFlags(flags)
-            let candidateBinding = HotkeyBinding(keyCode: kc, modifiers: pressedMods)
-
-            if !isWindowedPinAnnotation && !cfg.hotkeys.recapture.isUnbound && candidateBinding == cfg.hotkeys.recapture {
-                triggerRecaptureSelfUI()
-                return
-            }
-            if selection != nil {
-                if !cfg.hotkeys.longshot.isUnbound && candidateBinding == cfg.hotkeys.longshot && !selectionLocked {
-                    triggerLongshot()
-                    return
-                }
-                if !cfg.hotkeys.ocr.isUnbound && candidateBinding == cfg.hotkeys.ocr {
-                    triggerOCR()
-                    return
-                }
-                if !cfg.hotkeys.pin.isUnbound && candidateBinding == cfg.hotkeys.pin && !(coordinator?.isPinAnnotation ?? false) {
-                    triggerPinOutput()
-                    return
-                }
-                for tool in AnnotationTool.allOrdered {
-                    let b = cfg.toolKeys.binding(for: tool)
-                    if !b.isUnbound && candidateBinding == b {
-                        selectTool(tool)
-                        return
-                    }
-                }
-            }
+        if let shortcut {
+            shortcut()
+            return
         }
 
         // Standard shortcuts

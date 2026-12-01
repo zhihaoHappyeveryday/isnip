@@ -688,7 +688,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         pinCfg.pinPosition = .center
         if pinManager.createPin(
             cgImage: clip.cgImage,
-            backingScale: max(1.0, scale),
+            backingScale: ImageEncoder.effectiveScale(scale),
             preferredScreenOriginAppKit: nil,
             config: pinCfg,
             originalText: clip.originalText
@@ -850,8 +850,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             let saveConfig = self.config
             RunLoop.main.perform(inModes: [.common]) {
                 MainActor.assumeIsolated {
-                    if case .saved(let outcome) = OutputService.attemptSave(for: cgImg, backingScale: scale, config: saveConfig,
-                        forceDialog: forceDialog, chooseDestination: chooseSaveDestination, write: original.write,
+                    if case .saved(let outcome) = original.save(config: saveConfig, forceDialog: forceDialog, chooseDestination: chooseSaveDestination,
                         reportFailure: self.reportSaveFailure) {
                         self.didSave(outcome)
                     }

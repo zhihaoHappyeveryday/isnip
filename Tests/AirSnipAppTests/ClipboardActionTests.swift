@@ -373,7 +373,13 @@ extension ClipboardActionTests {
                         }
                         return fault != "write board" && target.writeObjects([object])
                     }
-                    app.reportSaveFailure = { _, _ in errors += 1 }
+                    app.reportSaveFailure = { _, _ in
+                        errors += 1
+                        if let staging {
+                            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.deletingLastPathComponent().path),
+                                           "Terminal errors must not retain the original through another modal")
+                        }
+                    }
                     let previousFormat = app.config.lastSaveFormat
                     try pageSave(app, image, scale: .nan, forceDialog: true) { _ in
                         XCTAssertEqual(writes, 1)
@@ -548,8 +554,27 @@ extension ClipboardActionTests {
                 bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
                 return try XCTUnwrap(PixelBufferRGBA(width: w, height: h, rgba: bytes).makeCGImage())
             }()
-            let small = try XCTUnwrap(pixels(32, 40).makeCGImage())
+            let small = try XCTUnwrap(pixels(480, 320).makeCGImage())
+            let input = dir.appendingPathComponent("quantizer-input.png")
+            let script = dir.appendingPathComponent("quantizer-replay")
+            let replay = script.appendingPathExtension("png")
+            try ImageEncoder.writeOriginalPNG(small, scale: 2, to: input)
+            let prepare = Process()
+            prepare.executableURL = try XCTUnwrap(PngSmartCompressor.resolveHelperBinary(named: "pngquant"))
+            prepare.arguments = ["--speed", "11", "--output", replay.path, "--", input.path]
+            try prepare.run()
+            prepare.waitUntilExit()
+            XCTAssertEqual(prepare.terminationStatus, 0)
+            XCTAssertLessThan(try Data(contentsOf: replay).count, try Data(contentsOf: input).count)
+            try """
+            #!/bin/sh
+            while [ "$1" != "--output" ]; do shift; done
+            exec /bin/cp "$0.png" "$2"
+            """.write(to: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
             for route in ["explicit", "preference", "fallback", "cancel"] {
+                let quantize = route == "preference"
+                app.longshotSaveIO.resolveQuantizer = { script }
                 let expected = dir.appendingPathComponent(UUID().uuidString)
                 let target = dir.appendingPathComponent(UUID().uuidString + ".png")
                 let unavailable = dir.appendingPathComponent("not-a-folder")
@@ -557,19 +582,19 @@ extension ClipboardActionTests {
                 app.updateConfig {
                     $0.askBeforeSave = route == "preference"
                     $0.lastSaveDirectory = route == "fallback" ? unavailable.path : dir.path
-                    $0.smartPngCompression = false; $0.lastSaveFormat = .png
+                    $0.smartPngCompression = quantize; $0.compressClipboardPng = quantize; $0.lastSaveFormat = .png
                 }
                 var stage: URL?, encodes = 0
                 weak var publishedObject: AnyObject?
                 weak var previousSession: LongshotSessionController?
-                var readsReleased = 0
+                var released: [String] = []
                 app.longshotSaveIO.read = { url in
                     let data = try Data(contentsOf: url)
                     let p = UnsafeMutableRawPointer.allocate(byteCount: data.count, alignment: 16)
                     data.copyBytes(to: p.assumingMemoryBound(to: UInt8.self), count: data.count)
                     return Data(bytesNoCopy: p, count: data.count, deallocator: .custom { ptr, _ in
                         ptr.deallocate()
-                        readsReleased += 1
+                        released.append(url.lastPathComponent)
                     })
                 }
                 app.longshotSaveIO.writeClipboard = { pasteboard, object in
@@ -592,7 +617,10 @@ extension ClipboardActionTests {
                 let choose: OutputService.ChooseSaveDestination = { _ in
                     XCTAssertNil(previousSession, "The input action stack must have unwound")
                     XCTAssertEqual(encodes, 1)
-                    XCTAssertEqual(readsReleased, 1)
+                    XCTAssertEqual(released.sorted(), quantize ? ["original.png", "quant.png"] : ["original.png"])
+                    if quantize {
+                        XCTAssertEqual(board.data(forType: .png), try? Data(contentsOf: replay))
+                    }
                     XCTAssertNil(publishedObject)
                     XCTAssertEqual(board.changeCount, baseline + 1)
                     if route == "explicit" {

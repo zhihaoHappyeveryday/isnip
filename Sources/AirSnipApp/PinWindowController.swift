@@ -74,8 +74,9 @@ public final class PinManager: ObservableObject {
     func reservePin(cgImage: CGImage, backingScale: Double, preferredScreenOriginAppKit: CGPoint?,
                     config: AirSnipConfig, originalText: String? = nil) -> PinWindowController? {
         guard !isQuitting, canOpenPin(config: config, image: cgImage) else { return nil }
-        let pointW = max(32.0, Double(cgImage.width) / max(1.0, backingScale))
-        let pointH = max(32.0, Double(cgImage.height) / max(1.0, backingScale))
+        let scale = ImageEncoder.effectiveScale(backingScale)
+        let pointW = max(32.0, Double(cgImage.width) / scale)
+        let pointH = max(32.0, Double(cgImage.height) / scale)
         let size = NSSize(width: pointW, height: pointH)
 
         let preferredOrigin = config.pinPosition == .original ? preferredScreenOriginAppKit : nil
@@ -97,7 +98,7 @@ public final class PinManager: ObservableObject {
         let controller = PinWindowController(
             cgImage: cgImage,
             baseSize: size,
-            backingScale: backingScale,
+            backingScale: scale,
             origin: origin,
             showBorder: config.pinBorder,
             manager: self,
@@ -445,7 +446,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         )
         self.cgImage = cgImage
         self.baseSize = display.baseSize
-        self.backingScale = display.backingScale
+        self.backingScale = ImageEncoder.effectiveScale(display.backingScale)
         self.originalText = originalText
         self.zoomScale = zoom
         self.opacity = display.preferredOpacity
@@ -652,8 +653,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     public func updateImage(_ newImage: CGImage) {
         applyAnnotatedImage(newImage)
         self.baseSize = NSSize(
-            width: max(32.0, Double(newImage.width) / max(1.0, backingScale)),
-            height: max(32.0, Double(newImage.height) / max(1.0, backingScale))
+            width: max(32.0, Double(newImage.width) / backingScale),
+            height: max(32.0, Double(newImage.height) / backingScale)
         )
         showWholeImage(anchor: NSPoint(x: viewport.size.width / 2, y: viewport.size.height / 2))
     }
