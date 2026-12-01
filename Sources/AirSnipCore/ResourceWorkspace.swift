@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import ImageIO
 
 /// Each operation registers just its own directory, including those on removable volumes.
 /// A locked marker distinguishes a live owner from debris, independently of PID reuse.
@@ -80,6 +81,14 @@ package final class ResourceWorkspace: @unchecked Sendable {
 
 package enum PixelCost {
     package static let budget = 256 * 1024 * 1024
+
+    package static func decodedEstimate(_ source: CGImageSource) -> Int? {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int, let height = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let depth = props[kCGImagePropertyDepth] as? Int ?? 8
+        guard width > 0, depth > 0, depth <= 64, width <= Int.max / 32 else { return Int.max }
+        return bytes(width: width, height: height, stride: width * 4 * ((depth + 7) / 8)) ?? Int.max
+    }
 
     package static func bytes(width: Int, height: Int, stride: Int) -> Int? {
         guard width > 0, height > 0, stride >= 0, width <= Int.max / 4 else { return nil }

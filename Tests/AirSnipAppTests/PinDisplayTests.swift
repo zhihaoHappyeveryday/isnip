@@ -260,6 +260,36 @@ final class PinDisplayTests: XCTestCase {
     }
 
     @MainActor
+    func testOrdinaryVisiblePinsMayExceedTheHistoryWatermarkTogether() async throws {
+        let board = NSPasteboard.withUniqueName()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
+        let manager = PinManager(pasteboard: board, historyConfigURL: root.appendingPathComponent("config.json")) { _ in root }
+        let config = AirSnipConfig()
+        let entered = expectation(description: "writer owns the first asset")
+        let release = DispatchSemaphore(value: 0)
+        var first = true
+        manager.history.beforeWrite = {
+            if first { first = false; entered.fulfill(); _ = release.wait(timeout: .now() + 4) }
+        }
+        manager.history.canWrite = { _ in false }
+        for width in [1200, 1201] {
+            XCTAssertTrue(manager.createPin(cgImage: try makeImage(width: width, height: 30000), backingScale: 2,
+                                            preferredScreenOriginAppKit: nil, config: config))
+        }
+        XCTAssertEqual(manager.count, 2)
+        XCTAssertEqual(manager.history.ledger.bytes, 0)
+        manager.closeAll()
+        await fulfillment(of: [entered], timeout: 2)
+        XCTAssertGreaterThan(manager.history.ledger.bytes, PixelCost.budget)
+        XCTAssertEqual(manager.count, 0)
+        release.signal()
+        await withCheckedContinuation { done in manager.finishHistoryWrites { done.resume() } }
+        await withCheckedContinuation { done in manager.updateHistoryLimit(to: 0, savingConfig: { _ in }) { _ in done.resume() } }
+        XCTAssertEqual(manager.history.ledger.bytes, 0)
+    }
+
+    @MainActor
     func testATallOriginalUsesWindowDraggingEvenWhenOnlyItsWidthIsClipped() throws {
         _ = NSApplication.shared
         let visible = try XCTUnwrap(NSScreen.main?.visibleFrame)

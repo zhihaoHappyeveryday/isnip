@@ -10,6 +10,7 @@ public final class PinManager: ObservableObject {
     let history: ClosedPinHistory
     private let historyCloseTime: () -> Date
     private let historyRootURL: (AirSnipConfig) -> URL
+    private var preparingOversizedRestore = false
     private var historyMountObserver: AnyCancellable?
     private var historyActions: [() -> Void] = []
     private var isSubmittingHistoryActions = false
@@ -124,8 +125,8 @@ public final class PinManager: ObservableObject {
         pin.retire(alreadyClosing: alreadyClosing)
         performHistoryAction { [weak self] in
             guard let self, let transferred = self.pendingTransfers.removeValue(forKey: id) else { return }
-            let config = self.getConfig?() ?? AirSnipConfig()
-            self.history.remember(transferred, historyRoot: self.historyRootURL(config), closedAt: date)
+            let resolveRoot = self.historyRootURL
+            self.history.remember(transferred, root: { resolveRoot(config) }, closedAt: date)
         }
     }
 
@@ -188,7 +189,12 @@ public final class PinManager: ObservableObject {
         history.restoreLast(if: { [weak self] hasHistory in
             guard let self, canAcceptRestore(), !self.isQuitting, !handleClipboard() else { return false }
             return !hasHistory || self.canOpenPin(config: self.getConfig?() ?? config)
-        }, accept: { [weak self] snapshot in
+        }, reserveOversized: { [weak self] in
+            guard let self, !self.isQuitting, canAcceptRestore(),
+                  self.canPreparePin(config: self.getConfig?() ?? config, oversized: true) else { return false }
+            self.preparingOversizedRestore = true
+            return true
+        }, releaseOversized: { [weak self] in self?.preparingOversizedRestore = false }, accept: { [weak self] snapshot in
             guard let self, canAcceptRestore(), !self.isQuitting else { return false }
             guard let snapshot else { return true }
             guard self.canOpenPin(config: self.getConfig?() ?? config, image: snapshot.backup == nil ? snapshot.image : nil) else { return false }
@@ -229,7 +235,11 @@ public final class PinManager: ObservableObject {
     }
 
     private func canOpenPin(config: AirSnipConfig, image: CGImage? = nil) -> Bool {
-        if let image, Self.oversized(image), windows.contains(where: { $0.backup == nil && Self.oversized($0.cgImage) }) {
+        canPreparePin(config: config, oversized: image.map(Self.oversized) ?? false)
+    }
+
+    func canPreparePin(config: AirSnipConfig, oversized: Bool) -> Bool {
+        if oversized, preparingOversizedRestore || windows.contains(where: { $0.backup == nil && Self.oversized($0.cgImage) }) {
             showHistoryWarning("请先关闭已有的超大贴图", "Close the existing oversized pin first")
             return false
         }
@@ -263,7 +273,8 @@ public final class PinManager: ObservableObject {
         quitFailed = false
         performHistoryAction {
             let config = self.getConfig?() ?? AirSnipConfig()
-            self.history.prepareQuit(count: self.count, root: self.historyRootURL(config), date: self.historyCloseTime(),
+            let resolveRoot = self.historyRootURL
+            self.history.prepareQuit(count: self.count, root: { resolveRoot(config) }, date: self.historyCloseTime(),
                                      snapshot: { index in self.windows.indices.contains(index) ? self.windows[index].snapshot() : nil }) { saved in
                 self.quitFailed = !saved
                 if saved {
@@ -377,7 +388,6 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     private weak var manager: PinManager?
     private let contentView: PinCanvasView
     fileprivate var backup: PinBackup?
-    private var historyID: UUID?
     private var visibleFrame: NSRect
     private var isFitToWindow: Bool
     private var browsingHint: ToastHUD.Presentation?
@@ -480,7 +490,6 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
             cgImage: snapshot.image, display: display, manager: manager, originalText: snapshot.originalText,
             visibleFrame: Self.screen(containing: display.frame)?.visibleFrame ?? Self.defaultVisibleFrame
         )
-        historyID = snapshot.historyID
         backup = snapshot.backup
     }
 
@@ -618,7 +627,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
                 showBorder: showBorder, isClickThrough: isClickThrough,
                 imageOrigin: viewport.isClipped ? viewport.imageRect.origin : nil
             ),
-            historyID: historyID, backup: backup
+            backup: backup
         )
     }
 
@@ -636,7 +645,6 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     private func applyAnnotatedImage(_ image: CGImage) {
         backup = nil
-        historyID = nil
         cgImage = image
         contentView.needsDisplay = true
     }

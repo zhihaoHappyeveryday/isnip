@@ -4,8 +4,8 @@ import ImageIO
 import zlib
 
 /// Read a regular file through a pinned FD, without trusting its extension or following a symlink/FIFO.
-struct FileFingerprint: Equatable {
-    let device: dev_t, inode: ino_t, size: Int, seconds: Int, nanos: Int
+package struct FileFingerprint: Equatable {
+    package let device: dev_t, inode: ino_t, size: Int, seconds: Int, nanos: Int
     let permissions: mode_t
     init?(_ s: stat) {
         guard s.st_mode & S_IFMT == S_IFREG, let size = Int(exactly: s.st_size), size >= 0 else { return nil }
@@ -13,7 +13,7 @@ struct FileFingerprint: Equatable {
         seconds = s.st_mtimespec.tv_sec; nanos = s.st_mtimespec.tv_nsec
         permissions = s.st_mode & 0o7777
     }
-    init?(at url: URL) {
+    package init?(at url: URL) {
         var s = stat()
         guard lstat(url.path, &s) == 0 else { return nil }
         self.init(s)
@@ -38,50 +38,95 @@ struct PNGGeometry {
 
 private final class PNGScanlines {
     private var stream = z_stream()
-    private var rows: [(count: Int, length: Int)]
+    private var rows: [(count: Int, length: Int, pixels: Int)]
+    private let bits: Int
+    private var rowFilter: UInt8 = 0
+    private var previousIndexedRow = [UInt8]()
+    private var indexedRow = [UInt8]()
     private var rowOffset = 0
     private var ended = false
     private var buffer = [UInt8](repeating: 0, count: 65536)
 
     init?(width: Int, height: Int, bits: Int, interlaced: Bool) {
+        self.bits = bits
         let passes = interlaced ? [(0,0,8,8),(4,0,8,8),(0,4,4,8),(2,0,4,4),(0,2,2,4),(1,0,2,2),(0,1,1,2)] : [(0,0,1,1)]
         rows = passes.reversed().compactMap { x, y, dx, dy in
             guard width > x, height > y else { return nil }
-            return ((height - y + dy - 1) / dy, 1 + (((width - x + dx - 1) / dx) * bits + 7) / 8)
+            let pixels = (width - x + dx - 1) / dx
+            return ((height - y + dy - 1) / dy, 1 + (pixels * bits + 7) / 8, pixels)
         }
         guard inflateInit_(&stream, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
     }
     deinit { inflateEnd(&stream) }
     var complete: Bool { ended && rows.isEmpty && rowOffset == 0 }
 
-    func feed(_ data: Data, valid: () -> Bool) -> Bool {
+    // Indexed PNGs may have fewer palette entries than the bit depth permits. Unfilter
+    // only those rows, including Adam7 pass boundaries, before trusting their indices.
+    private func appendIndexByte(_ byte: UInt8, column: Int, pixels: Int, colors: Int) -> Bool {
+        let left = indexedRow.last ?? 0
+        let above = previousIndexedRow.isEmpty ? 0 : previousIndexedRow[column]
+        let upperLeft = column == 0 || previousIndexedRow.isEmpty ? 0 : previousIndexedRow[column - 1]
+        let predictor: UInt8
+        switch rowFilter {
+        case 1: predictor = left
+        case 2: predictor = above
+        case 3: predictor = UInt8((Int(left) + Int(above)) / 2)
+        case 4:
+            let p = Int(left) + Int(above) - Int(upperLeft)
+            let a = abs(p - Int(left)), b = abs(p - Int(above)), c = abs(p - Int(upperLeft))
+            predictor = a <= b && a <= c ? left : (b <= c ? above : upperLeft)
+        default: predictor = 0
+        }
+        let value = byte &+ predictor
+        indexedRow.append(value)
+        let perByte = 8 / bits, mask = (1 << bits) - 1
+        for i in 0..<min(perByte, pixels - column * perByte) {
+            if (Int(value) >> (8 - (i + 1) * bits)) & mask >= colors { return false }
+        }
+        return true
+    }
+
+    func feed(_ data: Data, paletteCount: Int?, valid: () -> Bool) -> Bool {
         guard !ended || data.isEmpty else { return false }
         return data.withUnsafeBytes { input in
             stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
             stream.avail_in = UInt32(input.count)
-            while stream.avail_in > 0 {
+            guard !input.isEmpty else { return true }
+            repeat {
                 guard valid() else { return false }
                 let rc = buffer.withUnsafeMutableBufferPointer { output in
                     stream.next_out = output.baseAddress
                     stream.avail_out = UInt32(output.count)
                     return inflate(&stream, Z_NO_FLUSH)
                 }
+                if rc == Z_BUF_ERROR, stream.avail_in == 0 { return true }
                 guard rc == Z_OK || rc == Z_STREAM_END else { return false }
                 let end = buffer.count - Int(stream.avail_out)
                 var index = 0
                 while index < end {
                     guard let row = rows.last, rowOffset != 0 || buffer[index] <= 4 else { return false }
                     let n = min(end - index, row.length - rowOffset)
+                    if let colors = paletteCount, colors < (1 << bits) {
+                        for i in 0..<n {
+                            let offset = rowOffset + i
+                            if offset == 0 { rowFilter = buffer[index + i] }
+                            else if !appendIndexByte(buffer[index + i], column: offset - 1, pixels: row.pixels, colors: colors) { return false }
+                        }
+                    }
                     index += n
                     rowOffset += n
                     if rowOffset == row.length {
                         rowOffset = 0
                         rows[rows.count - 1].count -= 1
-                        if rows.last?.count == 0 { rows.removeLast() }
+                        if !indexedRow.isEmpty {
+                            swap(&indexedRow, &previousIndexedRow)
+                            indexedRow.removeAll(keepingCapacity: true)
+                        }
+                        if rows.last?.count == 0 { rows.removeLast(); previousIndexedRow.removeAll(keepingCapacity: true) }
                     }
                 }
                 if rc == Z_STREAM_END { ended = true; return stream.avail_in == 0 }
-            }
+            } while stream.avail_in > 0 || stream.avail_out == 0
             return true
         }
     }
@@ -101,7 +146,8 @@ enum PNGFileValidation {
         }
         func word(_ data: Data) -> UInt32 { data.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) } }
         guard read(8) == Data([137,80,78,71,13,10,26,10]) else { return false }
-        var remaining = identity.size - 8, palette = false, color = 0, sawIDAT = false, previous = ""
+        var remaining = identity.size - 8, paletteCount = 0, depth = 0, color = 0, sawIDAT = false, previous = ""
+        var sawTransparency = false, sawDensity = false
         var raster: PNGScanlines?
         while remaining >= 12 {
             guard let length = read(4).map(word).map(Int.init), length <= remaining - 12,
@@ -109,15 +155,24 @@ enum PNGFileValidation {
             remaining -= length + 12
             let type = String(decoding: name, as: UTF8.self)
             if raster == nil && type != "IHDR" { return false }
+            guard name.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) }), name[2] & 32 == 0 else { return false }
             var crc = name.withUnsafeBytes { crc32(0, $0.bindMemory(to: UInt8.self).baseAddress, 4) }
             var n = length
             switch type {
             case "IHDR": guard previous.isEmpty, length == 13 else { return false }
             case "PLTE":
-                guard !palette, !sawIDAT, ![0,4].contains(color), length > 0, length <= 768, length.isMultiple(of: 3) else { return false }
-                palette = true
+                guard paletteCount == 0, !sawTransparency, !sawIDAT, ![0,4].contains(color), length > 0, length <= 768, length.isMultiple(of: 3) else { return false }
+                paletteCount = length / 3
+                guard color != 3 || paletteCount <= 1 << depth else { return false }
+            case "tRNS":
+                guard !sawTransparency, !sawIDAT, color == 0 && length == 2 || color == 2 && length == 6
+                    || color == 3 && length > 0 && length <= paletteCount else { return false }
+                sawTransparency = true
+            case "pHYs":
+                guard !sawDensity, !sawIDAT, length == 9 else { return false }
+                sawDensity = true
             case "IDAT":
-                guard !sawIDAT || previous == type, color != 3 || palette else { return false }
+                guard !sawIDAT || previous == type, color != 3 || paletteCount > 0 else { return false }
                 sawIDAT = true
             case "IEND": guard length == 0, remaining == 0, raster?.complete == true else { return false }
             default: guard name[0] & 32 != 0 else { return false }
@@ -127,13 +182,15 @@ enum PNGFileValidation {
                 crc = block.withUnsafeBytes { crc32(crc, $0.bindMemory(to: UInt8.self).baseAddress, UInt32(block.count)) }
                 n -= block.count
                 if type == "IHDR" {
+                    depth = Int(block[8])
                     color = Int(block[9])
                     let validDepths = [0:[1,2,4,8,16], 2:[8,16], 3:[1,2,4,8], 4:[8,16], 6:[8,16]]
                     guard word(block) == geometry.width, word(block.dropFirst(4)) == geometry.height,
                           let channels = [0:1,2:3,3:1,4:2,6:4][color], validDepths[color]?.contains(Int(block[8])) == true,
                           block[10] == 0, block[11] == 0, block[12] <= 1 else { return false }
                     raster = PNGScanlines(width: geometry.width, height: geometry.height, bits: channels * Int(block[8]), interlaced: block[12] == 1)
-                } else if type == "IDAT", raster?.feed(block, valid: valid) != true { return false }
+                } else if type == "pHYs", block[8] > 1 { return false }
+                else if type == "IDAT", raster?.feed(block, paletteCount: color == 3 ? paletteCount : nil, valid: valid) != true { return false }
             }
             guard read(4).map(word) == UInt32(crc) else { return false }
             if type == "IEND" {

@@ -4534,8 +4534,8 @@ final class OverlayCanvasView: NSView {
             let maxDispW = max(32.0, screenW * 0.92)
             let maxDispH = max(32.0, screenH * 0.86)
             let fitRatio = min(1.0, min(maxDispW / max(1.0, logicalW), maxDispH / max(1.0, logicalH)))
-            let dispW = (logicalW * fitRatio).rounded()
-            let dispH = (logicalH * fitRatio).rounded()
+            let dispW = max(1, (logicalW * fitRatio).rounded())
+            let dispH = max(1, (logicalH * fitRatio).rounded())
 
             let targetX: Double
             let targetY: Double
@@ -4552,7 +4552,6 @@ final class OverlayCanvasView: NSView {
             }
 
             let displayRect = ASRect(x: targetX, y: targetY, width: dispW, height: dispH)
-            let effectiveScale = Double(capturedCG.width) / max(1.0, dispW)
 
             if let owner = self.ownerController {
                 self.coordinator?.clearSelectionOnOtherScreens(except: owner)
@@ -4562,8 +4561,8 @@ final class OverlayCanvasView: NSView {
             self.colorPicker = nil
             self.foregroundImage = AnnotationImage(
                 pixels: pixels,
-                pixelsPerPoint: CGSize(width: effectiveScale, height: effectiveScale),
-                outputScale: effectiveScale,
+                pixelsPerPoint: CGSize(width: Double(capturedCG.width) / dispW, height: Double(capturedCG.height) / dispH),
+                outputScale: fallbackScale,
                 window: (ownerName: candidate.ownerName, includeShadow: includeShadow)
             )
             self.selection = displayRect

@@ -173,6 +173,13 @@ package final class HelperSupervisor: @unchecked Sendable {
             var rc: pid_t
             repeat { rc = waitpid(pid, &status, WNOHANG) } while rc == -1 && errno == EINTR
             if rc == pid || rc == -1 {
+                // A leader can exit while descendants still have our workspace open. Do not
+                // accept that output or release its ticket until the private group is gone.
+                if kill(-pid, 0) == 0 {
+                    if !stopping { stop() }
+                    else { queue.asyncAfter(deadline: .now() + .milliseconds(50)) { self.probe(exitNotified: true) } }
+                    return
+                }
                 finish(rc == pid && status == 0 && !stopping && DispatchTime.now() < deadline)
             } else if exitNotified {
                 // NOTE_EXIT or KILL can precede the status becoming waitable.

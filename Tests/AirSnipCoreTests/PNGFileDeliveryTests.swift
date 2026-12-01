@@ -32,7 +32,7 @@ final class PNGFileDeliveryTests: XCTestCase {
     }
 
     func testOriginalPrecedesBothStagesAndOnlyFinalCandidateCanCommit() throws {
-        for mode in ["missing", "rejected", "same", "corrupt", "fifo", "valid", "no-gain", "wrong-dpi", "expired"] {
+        for mode in ["missing", "rejected", "same", "corrupt", "fifo", "valid", "no-gain", "wrong-dpi", "expired", "combined-deadline"] {
             let original = try png(noise: true), compact = try png(noise: false)
             let src = root.appendingPathComponent("private.png"), target = root.appendingPathComponent("delivered.png")
             try original.write(to: src)
@@ -51,10 +51,12 @@ final class PNGFileDeliveryTests: XCTestCase {
             corrupt) /bin/echo broken > "$out";;
             fifo) /usr/bin/mkfifo "$out";;
             expired) /bin/sleep 1;;
+            combined-deadline) /bin/sleep 0.5; exit 99;;
             *) exit 99;;
             esac
             """)
             let oxi = try script("oxi", """
+            if [ '\(mode)' = 'combined-deadline' ]; then /bin/sleep 0.5; fi
             /usr/bin/basename "$7" > '\(log.path)'
             if [ '\(mode)' = 'no-gain' ]; then /bin/cp "$7" "$6"; else /bin/cp '\(final.path)' "$6"; fi
             """)
@@ -63,6 +65,7 @@ final class PNGFileDeliveryTests: XCTestCase {
                 try ImageEncoder.encode(try XCTUnwrap(bytes.makeCGImage()), format: .png, scale: 1).write(to: final)
             }
             if mode == "expired" { delivery.deadline = { .now() + .milliseconds(100) } }
+            if mode == "combined-deadline" { delivery.deadline = { .now() + .milliseconds(800) } }
             delivery.helper = { name in
                 XCTAssertEqual(try? Data(contentsOf: target), original)
                 return name == "oxipng" ? oxi : (mode == "missing" ? nil : quant)
@@ -72,10 +75,10 @@ final class PNGFileDeliveryTests: XCTestCase {
                           original: { result in
                 if case .failure(let error) = result { XCTFail("original: \(error)"); done.fulfill() }
             }, finished: { outcome in
-                let replace = !["expired", "no-gain", "wrong-dpi"].contains(mode)
+                let replace = !["expired", "combined-deadline", "no-gain", "wrong-dpi"].contains(mode)
                 XCTAssertEqual(outcome, replace ? .replaced(bytes: compact.count) : .keptOriginal, mode)
                 XCTAssertEqual(try? Data(contentsOf: target), replace ? compact : original)
-                if mode != "expired" {
+                if !["expired", "combined-deadline"].contains(mode) {
                     XCTAssertEqual(try? String(contentsOf: log).trimmingCharacters(in: .newlines),
                                    mode == "valid" ? "quant.png" : "original.png")
                 }
@@ -138,6 +141,18 @@ final class PNGFileDeliveryTests: XCTestCase {
         }
     }
 
+    func testRasterValidationChecksPaletteIndicesAfterUnfiltering() throws {
+        // Two-bit indexed PNGs with two palette entries. The second row uses PNG's Up filter.
+        let valid = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACAgMAAAAP2OW3AAAABlBMVEUAAAD///+l2Z/dAAAADElEQVR4nGMQYDIAAABoAENr4RHmAAAAAElFTkSuQmCC"
+        let invalid = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACAgMAAAAP2OW3AAAABlBMVEUAAAD///+l2Z/dAAAADElEQVR4nGMQYAoAAACIAGNi4Qq7AAAAAElFTkSuQmCC"
+        let path = root.appendingPathComponent("indexed.png")
+        try XCTUnwrap(Data(base64Encoded: valid)).write(to: path)
+        let geometry = try XCTUnwrap(PNGGeometry(path))
+        XCTAssertTrue(PNGFileValidation.accepts(path, smallerThan: 200, matching: geometry, valid: { true }))
+        try XCTUnwrap(Data(base64Encoded: invalid)).write(to: path)
+        XCTAssertFalse(PNGFileValidation.accepts(path, smallerThan: 200, matching: geometry, valid: { true }))
+    }
+
     func testFileAdmissionAndQuitEpochDoNotDependOnClipboardOrHistory() throws {
         let supervisor = HelperSupervisor(), budget = PixelCost.budget
         func file(_ n: Int) -> HelperSupervisor.Ticket? { supervisor.admit(.file(n), deadline: .distantFuture) }
@@ -162,6 +177,27 @@ final class PNGFileDeliveryTests: XCTestCase {
         XCTAssertNotNil(file(1))
         XCTAssertNil(PNGFileDelivery.weight(Int.max, 12))
         XCTAssertNil(PixelCost.bytes(width: 2, height: Int.max, stride: 8))
+    }
+
+    func testExitedLeaderCannotReleaseTheClipboardSlotWithALiveDescendant() throws {
+        let supervisor = HelperSupervisor()
+        let pidFile = root.appendingPathComponent("descendant")
+        let script = try script("leader", """
+        /bin/sleep 20 &
+        echo $! > "$1"
+        exit 0
+        """)
+        var ticket = supervisor.admit(.clipboard, deadline: .now() + .seconds(10))
+        let ran = supervisor.run(URL(fileURLWithPath: "/bin/sh"), arguments: [script.path, pidFile.path],
+                                 ticket: try XCTUnwrap(ticket), until: .now() + .seconds(6))
+        XCTAssertFalse(ran)
+        ticket = nil
+        let idle = expectation(description: "no private process group remains")
+        supervisor.whenClipboardIsIdle { idle.fulfill() }
+        wait(for: [idle], timeout: 5)
+        let child = try XCTUnwrap(Int32(try String(contentsOf: pidFile).trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertEqual(kill(child, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
     }
 
     func testStartupCleanerRemovesOnlyRegisteredUnlockedIdentity() throws {

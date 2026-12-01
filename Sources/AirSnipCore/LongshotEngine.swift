@@ -1283,7 +1283,10 @@ package final class LongshotOutput {
         }
     }
     package func makeCGImage() -> CGImage? {
-        guard let provider = CGDataProvider(data: bytes as CFData) else { return nil }
+        let owner = Unmanaged.passRetained(bytes)
+        guard let provider = CGDataProvider(dataInfo: owner.toOpaque(), data: bytes.bytes, size: bytes.length, releaseData: { info, _, _ in
+            if let info { Unmanaged<NSMutableData>.fromOpaque(info).release() }
+        }) else { owner.release(); return nil }
         return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                        space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider,

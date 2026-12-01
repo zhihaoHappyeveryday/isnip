@@ -102,6 +102,7 @@ final class LongshotLifecycleTests: XCTestCase {
         var wheels: [Int] = []
         var reads: [Bool] = []
         var restores = 0
+        var unavailableAfterSeed = 0
         let selectedBodyHeight = 96
         let hasInnerViewportAnchor = false
         let positionTracksViewport = true
@@ -111,6 +112,10 @@ final class LongshotLifecycleTests: XCTestCase {
         func capture(measuringOffset: Bool) async throws -> LongshotCaptureSource.Frame {
             reads.append(measuringOffset)
             if !frames.isEmpty { return frames.removeFirst() }
+            if unavailableAfterSeed > 0 {
+                unavailableAfterSeed -= 1
+                throw LongshotCaptureSource.Failure.frameUnavailable
+            }
             return try await withCheckedThrowingContinuation {
                 reply = $0
                 waiting.fulfill()
@@ -181,6 +186,31 @@ final class LongshotLifecycleTests: XCTestCase {
         }
     }
 
+    func testAutomaticRollbackAndRestartWaitsCannotKeepTheOldSessionOrDeliverTwice() async throws {
+        for failedReads in [0, 4, 7] {
+            for lateError in [false, true] {
+                let source = ScriptedSource([page(0)])
+                source.unavailableAfterSeed = failedReads
+                var session: LongshotSessionController? = try automaticSession(source)
+                weak let old = session
+                var deliveries = 0
+                session?.onFinishCopy = { _, _ in deliveries += 1 }
+                session?.start()
+                let loop = try XCTUnwrap(session?.captureLoopTask)
+                await fulfillment(of: [source.waiting], timeout: 6)
+                XCTAssertEqual(source.restores, failedReads == 0 ? 0 : 1)
+                XCTAssertEqual(source.reads.last, failedReads != 7)
+                session?.finishAndCopy()
+                session = nil
+                for _ in 0..<50 where old != nil { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertNil(old)
+                source.deliver(lateError ? .failure(LongshotCaptureSource.Failure.targetChanged) : .success(page(16)))
+                await waitForExit(loop)
+                XCTAssertEqual(deliveries, 1)
+            }
+        }
+    }
+
     func testManualSamplingSleepsUntilAnEventAndStopsAtTheVirtualDeadline() async throws {
         var now = 10.0, reads: [Double] = [], waits = 0
         let seed = page(0)
@@ -197,8 +227,12 @@ final class LongshotLifecycleTests: XCTestCase {
         now += 30
         XCTAssertEqual(waits, 0)
         XCTAssertNil(session.captureLoopTask)
-        session.receivedManualScroll()
-        session.receivedManualScroll()
+        session.receiveWheel(delta: 7, phase: [], momentum: [], tag: AccessibilityService.syntheticScrollEventTag)
+        session.receiveWheel(delta: 0.4, phase: [], momentum: [], tag: nil)
+        XCTAssertNil(session.captureLoopTask)
+        session.receiveWheel(delta: 0.1, phase: .changed, momentum: [], tag: nil)
+        session.receiveWheel(delta: 0.1, phase: [], momentum: .changed, tag: nil)
+        session.receiveWheel(delta: 4, phase: [], momentum: [], tag: nil)
         await session.captureLoopTask?.value
         XCTAssertEqual(reads.count, 9)
         XCTAssertEqual(waits, 9)
@@ -213,9 +247,15 @@ final class LongshotLifecycleTests: XCTestCase {
         defer { session.stopAndCleanup(); replacement.deliver(.failure(CancellationError())) }
         var sources = [first, replacement]
         session.makeSource = { _, _, _, _, _ in sources.removeFirst() }
-        var ax = false
-        session.hasAccessibilityPermission = { ax }
+        var ax = false, checks = 0
+        session.hasAccessibilityPermission = { checks += 1; return ax }
         session.requestAccessibility = { false }
+        let notifications = NotificationCenter()
+        session.activationNotifications = notifications
+        session.activatedBundleID = { $0.object as? String }
+        func activate(_ bundle: String) {
+            notifications.post(name: NSWorkspace.didActivateApplicationNotification, object: bundle)
+        }
         let accepted = expectation(description: "Confirmed single frame while awaiting AX")
         let preview = session.$thumbnailImage.dropFirst().prefix(1).sink { _ in accepted.fulfill() }
         session.start()
@@ -223,9 +263,19 @@ final class LongshotLifecycleTests: XCTestCase {
         preview.cancel()
         XCTAssertTrue(session.needsAccessibilityAuth)
         session.openAccessibilitySettings = {}
+        let initial = checks
+        activate("third.party")
+        XCTAssertEqual(checks, initial)
+        session.openAccessibilityAuthorization()
+        activate("com.apple.systempreferences")
+        XCTAssertEqual(checks, initial)
+        activate("third.party")
+        XCTAssertEqual(checks, initial + 1)
+        activate("third.party")
+        XCTAssertEqual(checks, initial + 1)
         session.openAccessibilityAuthorization()
         ax = true
-        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        activate("third.party")
         await fulfillment(of: [replacement.waiting], timeout: 3)
         let loop = try XCTUnwrap(session.captureLoopTask)
         session.hasRecordingPermission = { false }

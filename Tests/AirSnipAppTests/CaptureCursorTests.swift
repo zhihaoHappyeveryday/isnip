@@ -592,14 +592,57 @@ final class CaptureCursorTests: XCTestCase {
             manager.reservePin(cgImage: image, backingScale: scale, preferredScreenOriginAppKit: origin, config: config)
         }
         session.onCompletePin = nil
-        session.finishWithPin(image: image, scale: 1, appKitOrigin: nil)
+        let selection = CGRect(x: 80, y: 90, width: 320, height: 230)
+        try overlay.select(selection)
+        try overlay.click(at: overlay.button("tool.rect").center)
+        try overlay.stroke(from: CGPoint(x: 140, y: 150), to: CGPoint(x: 220, y: 210))
+        let action = try overlay.button(ToolbarSlot.pin.key).center
+        try overlay.click(at: action)
         XCTAssertEqual(session.phase, .editing)
         XCTAssertTrue(overlay.window.isVisible)
         manager.windows[0].closeSelf()
-        session.finishWithPin(image: image, scale: 1, appKitOrigin: nil)
+        try overlay.click(at: action)
         XCTAssertFalse(session.hasVisibleWindows)
-        XCTAssertTrue(try XCTUnwrap(manager.windows.last).window.isVisible)
+        let accepted = try XCTUnwrap(manager.windows.last)
+        XCTAssertTrue(accepted.window.isVisible)
+        XCTAssertEqual(accepted.cgImage.width, 320)
         manager.closeAll()
+    }
+
+    func testTwoPhysical2880DisplaysSampleOnlyTheActiveCornerIncludingNegativeOrigin() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let session = fixture.makeSession(.normalCapture)
+        var reads: [PixelRect] = []
+        session.readPixels = { source, rect in
+            reads.append(rect)
+            return source.pixels(in: rect)
+        }
+        let width = 2880, height = 1800
+        let corners = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)]
+        let snapshots = try [1, 2].enumerated().map { display, scale -> CapturedScreenSnapshot in
+            var bytes = [UInt8](repeating: 255, count: width * height * 4)
+            for (corner, point) in corners.enumerated() { bytes[(point.1 * width + point.0) * 4] = UInt8(display * 16 + corner) }
+            let frame = CGRect(x: display == 0 ? -width : 0, y: -100, width: width / scale, height: height / scale)
+            return CapturedScreenSnapshot(screen: fixture.screen, frameInGlobalAppKit: frame,
+                                          frameTopDown: ASRect(x: frame.minX, y: 100, width: frame.width, height: frame.height),
+                                          cgImage: try XCTUnwrap(PixelBufferRGBA(width: width, height: height, rgba: bytes).makeCGImage()),
+                                          backingScale: Double(scale), windowsLocalTopDown: [])
+        }
+        fixture.probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots(snapshots) }
+        var color: String?
+        session.writeColorToClipboard = { color = $0; return true }
+        for (display, snapshot) in snapshots.enumerated() {
+            let overlay = try fixture.overlay(in: session, frame: snapshot.frameInGlobalAppKit)
+            for (corner, point) in corners.enumerated() {
+                try overlay.move(to: CGPoint(x: Double(point.0) / snapshot.backingScale, y: Double(point.1) / snapshot.backingScale))
+                try overlay.key(kVK_ANSI_C)
+                XCTAssertEqual(color, String(format: "#%02XFFFF", display * 16 + corner))
+                XCTAssertTrue(session.hasVisibleWindows)
+            }
+        }
+        XCTAssertFalse(reads.isEmpty)
+        XCTAssertTrue(reads.allSatisfy { $0.width <= 11 && $0.height <= 11 })
     }
 
     func testLocalSampleFailureNeverPublishesOrShowsAConfirmation() throws {
@@ -1061,6 +1104,58 @@ final class CaptureCursorTests: XCTestCase {
                 session.cancelSession()
             }
         }
+    }
+
+    func testBothLongIsolatedWindowSourcesKeepFullResolutionForVectorOutput() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.windowCaptureShadow = false }
+        for width in [1200, 2880] {
+            let (session, overlay) = try fixture.start(.directWindowCapture, candidates: [pickerCandidate()])
+            let cg = try XCTUnwrap(CGContext(data: nil, width: width, height: 30000, bitsPerComponent: 8, bytesPerRow: 0,
+                                            space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+            session.captureIsolatedWindow = { _, _ in cg }
+            session.hasWindowCapturePermission = { true }
+            try overlay.click(at: CGPoint(x: 130, y: 120))
+            await session.windowTask?.value
+            let result = try XCTUnwrap(session.renderStandaloneAnnotatedOutputSample())
+            XCTAssertEqual(result.width, width)
+            XCTAssertEqual(result.height, 30000)
+            session.cancelSession()
+        }
+    }
+
+    func testFittedIsolatedWindowUsesBothRoundedAxesAndOriginalDPI() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.windowCaptureShadow = false }
+        let (session, overlay) = try fixture.start(.directWindowCapture, candidates: [pickerCandidate()])
+        let source = try fixture.image(width: 1193, height: 901)
+        session.hasWindowCapturePermission = { true }
+        session.captureIsolatedWindow = { _, _ in source }
+        try overlay.click(at: CGPoint(x: 130, y: 120))
+        await session.windowTask?.value
+        let fit = min(overlay.canvas.bounds.width * 0.92 / 1193, overlay.canvas.bounds.height * 0.86 / 901)
+        let expected = CGSize(width: 1193 / (1193 * fit).rounded(), height: 901 / (901 * fit).rounded())
+        XCTAssertNotEqual(expected.width, expected.height)
+        let center = overlay.canvas.bounds.center
+        try overlay.click(at: overlay.button("tool.blur").center)
+        try overlay.stroke(from: CGPoint(x: center.x - 27, y: center.y - 21), to: center)
+        let bake = session.bakeAnnotations
+        var projection: CGSize?, dpiScale: Double?
+        session.bakeAnnotations = { raw, objects, origin, scales in
+            projection = scales
+            return bake(raw, objects, origin, scales)
+        }
+        session.onCompleteCopy = { image, scale in
+            XCTAssertEqual(image.width, source.width)
+            XCTAssertEqual(image.height, source.height)
+            dpiScale = scale
+        }
+        try overlay.click(at: overlay.button(ToolbarSlot.copy.key).center)
+        XCTAssertEqual(projection, expected)
+        XCTAssertEqual(dpiScale, 1)
     }
 
     func testWindowRequestRetiredBeforeDispatchDoesNotStartSystemRead() async throws {

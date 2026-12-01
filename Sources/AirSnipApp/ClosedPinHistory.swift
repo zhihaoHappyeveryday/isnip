@@ -44,7 +44,6 @@ struct PinSnapshot {
     let image: CGImage
     let originalText: String?
     let displayState: PinDisplayState
-    var historyID: UUID? = nil
     var backup: PinBackup? = nil
 }
 
@@ -77,11 +76,12 @@ final class ClosedPinHistory: @unchecked Sendable {
         let size: off_t
         let seconds: Int
         let nanos: Int
-        init?(_ url: URL) {
-            var s = stat()
-            guard lstat(url.path, &s) == 0, s.st_mode & S_IFMT == S_IFREG else { return nil }
-            dev = s.st_dev; inode = s.st_ino; size = s.st_size
-            seconds = s.st_mtimespec.tv_sec; nanos = s.st_mtimespec.tv_nsec
+        let adoptedLegacyFile: Bool?
+        init?(_ url: URL, legacy: Bool = false) {
+            adoptedLegacyFile = legacy ? true : nil
+            guard let file = FileFingerprint(at: url) else { return nil }
+            dev = file.device; inode = file.inode; size = off_t(file.size)
+            seconds = file.seconds; nanos = file.nanos
         }
     }
 
@@ -101,8 +101,23 @@ final class ClosedPinHistory: @unchecked Sendable {
 
         var imageID: FileID?
         var textID: FileID?
-        var matches: Bool { isHistoryRootAvailable && (imageID == nil || imageID == FileID(imageURL))
-            && (textID == nil || textID == textURL.flatMap(FileID.init)) }
+        func capturingIDs(legacy: Bool = false) -> Self {
+            var files = self
+            if imageID == nil || !legacy { files.imageID = FileID(imageURL, legacy: legacy) }
+            if let textURL, textID == nil || !legacy { files.textID = FileID(textURL, legacy: legacy) }
+            return files
+        }
+
+        var matches: Bool {
+            func matches(_ expected: FileID?, at url: URL) -> Bool {
+                guard let expected else { return true }
+                guard let actual = FileID(url) else { return false }
+                if expected.adoptedLegacyFile == true { return actual.dev == expected.dev && actual.inode == expected.inode }
+                return actual == expected
+            }
+            return isHistoryRootAvailable && matches(imageID, at: imageURL)
+                && (textURL.map { matches(textID, at: $0) } ?? true)
+        }
 
         private var baseURL: URL {
             // Older manifests derived the filename from the record ID.
@@ -171,14 +186,58 @@ final class ClosedPinHistory: @unchecked Sendable {
         func loadImage() -> CGImage? { image ?? backup.flatMap { ClosedPinHistory.readImageFile($0.image) } }
     }
 
-    private struct Entry {
-        var record: Record
-        var payload: Transfer?
-        var storedRecord: Record? { payload == nil ? record : nil }
+    private final class PendingClose {
+        let id = UUID()
+        let transfer: Transfer
+        private let root: () -> URL
+        private let day: String
+        private let name: String
+
+        init(_ transfer: Transfer, root: @escaping () -> URL, date: Date) {
+            self.transfer = transfer
+            self.root = root
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyy-MM-dd"
+            day = formatter.string(from: date)
+            name = NameStyle.datetime.formatBaseName(date: date)
+        }
+
+        // Accessed only on the single writer. Freeze the original destination across retries.
+        lazy var target: PinFiles = {
+            let directory = root()
+            return PinFiles(dayDirectory: directory.appendingPathComponent(day, isDirectory: true),
+                            id: id, baseName: name, hasOriginalText: transfer.text != nil,
+                            rootIdentity: HistoryRootIdentity(at: directory))
+        }()
+    }
+
+    private enum Entry {
+        case pending(PendingClose)
+        case stored(Record)
+
+        var id: UUID {
+            switch self {
+            case .pending(let close): return close.id
+            case .stored(let record): return record.files.id
+            }
+        }
+        var storedRecord: Record? {
+            if case .stored(let record) = self { return record }
+            return nil
+        }
+        var needsWrite: Bool {
+            switch self {
+            case .pending: return true
+            case .stored(let record): return record.target != nil
+            }
+        }
     }
 
     private enum SnapshotReadResult {
-        case loaded(PinSnapshot)
+        case loaded(PinSnapshot, files: PinFiles?)
         case rootUnavailable
         case unreadable
     }
@@ -195,13 +254,14 @@ final class ClosedPinHistory: @unchecked Sendable {
     private var eligibleIDs: Set<UUID> = []
     private var entries: [Entry] = [] {
         didSet {
-            let ids = Set(entries.map { $0.record.files.id })
+            let ids = Set(entries.map { $0.id })
             offerLock.withLock { eligibleIDs = ids }
             failedIDs.formIntersection(ids)
         }
     }
     private var cleanupCandidates: Set<PinFiles> = []
-    private var inFlightWrite: PinFiles?
+    private var inFlightWrite: UUID?
+    private var readingID: UUID?
     private var failedIDs = Set<UUID>()
     private var failureReported = false
     private var retiredFiles = Set<PinFiles>()
@@ -238,7 +298,10 @@ final class ClosedPinHistory: @unchecked Sendable {
         legacySessions = LegacyPinHistorySessions(registryURL: legacyRegistryURL)
         guard let manifestURL, let data = try? Data(contentsOf: manifestURL),
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return }
-        entries = manifest.records.filter { $0.files.dayDirectory.isFileURL }.map { Entry(record: $0, payload: nil) }
+        entries = manifest.records.filter { $0.files.dayDirectory.isFileURL }.map { record in
+            let files = record.files.isHistoryRootAvailable ? record.files.capturingIDs(legacy: true) : record.files
+            return .stored(Record(files: files, displayState: record.displayState, target: record.target))
+        }
         cleanupCandidates = manifest.cleanupCandidates.filter { $0.dayDirectory.isFileURL }
         cleanUnusedFiles()
         _ = enforceLimit()
@@ -250,15 +313,14 @@ final class ClosedPinHistory: @unchecked Sendable {
     }
 
     func remember(_ snapshot: PinSnapshot, historyRoot: URL, closedAt: Date) {
-        remember(Transfer(snapshot, ledger: ledger), historyRoot: historyRoot, closedAt: closedAt)
+        remember(Transfer(snapshot, ledger: ledger), root: { historyRoot }, closedAt: closedAt)
     }
 
-    func remember(_ transfer: Transfer, historyRoot: URL, closedAt: Date) {
+    func remember(_ transfer: Transfer, root: @escaping () -> URL, closedAt: Date) {
         queue.async {
             guard self.limit > 0 else { return }
-            self.legacySessions?.cleanUp(in: historyRoot)
             if self.ledger.bytes >= PixelCost.budget { self.failedIDs.removeAll() }
-            let entry = self.makeEntry(transfer, root: historyRoot, date: closedAt)
+            let entry = Entry.pending(PendingClose(transfer, root: root, date: closedAt))
             self.entries.append(entry)
             self.failureReported = !self.failedIDs.isEmpty && self.failureReported
             let excess = self.entries.count - self.limit
@@ -269,18 +331,6 @@ final class ClosedPinHistory: @unchecked Sendable {
             }
             self.writeNext()
         }
-    }
-
-    private func makeEntry(_ snapshot: Transfer, root: URL, date: Date) -> Entry {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = .current
-        formatter.dateFormat = "yyyy-MM-dd"
-        let files = PinFiles(dayDirectory: root.appendingPathComponent(formatter.string(from: date), isDirectory: true),
-                             id: UUID(), baseName: NameStyle.datetime.formatBaseName(date: date),
-                             hasOriginalText: snapshot.text != nil, rootIdentity: HistoryRootIdentity(at: root))
-        return Entry(record: Record(files: files, displayState: snapshot.displayState), payload: snapshot)
     }
 
     func updateLimit(to requested: Int, savingConfig: @escaping (Int) throws -> Void, completion: @escaping @MainActor (Int) -> Void) {
@@ -324,6 +374,8 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     func restoreLast(
         if shouldRestore: @escaping @MainActor (_ hasHistory: Bool) -> Bool,
+        reserveOversized: @escaping @MainActor () -> Bool = { true },
+        releaseOversized: @escaping @MainActor () -> Void = {},
         accept: @escaping @MainActor (PinSnapshot?) -> Bool,
         completion: @escaping @MainActor (_ restored: Bool, _ skippedUnreadable: Bool) -> Void
     ) {
@@ -332,12 +384,16 @@ final class ClosedPinHistory: @unchecked Sendable {
             self.writeNext()
             _ = self.enforceLimit()
             if !self.cleanupCandidates.isEmpty || !self.retiredFiles.isEmpty { _ = self.persist() }
-            let eligible = self.entries.suffix(self.limit).reversed().map { $0.record.files.id }
+            let eligible = self.entries.suffix(self.limit).reversed().map { $0.id }
             self.restoreQueue.append {
                 Self.onMain {
                     let proceed = shouldRestore(!eligible.isEmpty)
                     self.queue.async {
-                        if proceed { self.offer(eligible[...], accept: accept, skipped: false, completion: completion) }
+                        if proceed {
+                            let request = RestoreRequest(reserveOversized: reserveOversized, releaseOversized: releaseOversized,
+                                                         accept: accept, completion: completion)
+                            self.offer(eligible[...], to: request, skipped: false)
+                        }
                         else { self.finishRestore(false, false, completion) }
                     }
                 }
@@ -353,44 +409,69 @@ final class ClosedPinHistory: @unchecked Sendable {
     }
 
     private func finishRestore(_ restored: Bool, _ skipped: Bool, _ completion: @escaping @MainActor (Bool, Bool) -> Void) {
+        readingID = nil
+        cleanUnusedFiles()
         Self.onMain { completion(restored, skipped) }
         restoring = false
         startRestore()
     }
 
-    private func offer(_ ids: ArraySlice<UUID>, accept: @escaping @MainActor (PinSnapshot?) -> Bool, skipped: Bool,
-                       completion: @escaping @MainActor (Bool, Bool) -> Void) {
-        guard let id = ids.first else { finishRestore(false, skipped, completion); return }
-        guard let entry = entries.first(where: { $0.record.files.id == id }) else {
-            offer(ids.dropFirst(), accept: accept, skipped: skipped, completion: completion); return
+    private struct RestoreRequest {
+        let reserveOversized: @MainActor () -> Bool
+        let releaseOversized: @MainActor () -> Void
+        let accept: @MainActor (PinSnapshot?) -> Bool
+        let completion: @MainActor (Bool, Bool) -> Void
+    }
+
+    private struct ReadPlan {
+        var oversized = false
+        let load: () -> SnapshotReadResult
+    }
+
+    private func offer(_ ids: ArraySlice<UUID>, to request: RestoreRequest, skipped: Bool) {
+        guard let id = ids.first else { finishRestore(false, skipped, request.completion); return }
+        guard let entry = entries.first(where: { $0.id == id }) else {
+            offer(ids.dropFirst(), to: request, skipped: skipped); return
         }
+        readingID = id
         readQueue.async {
-            let read = self.readSnapshot(entry)
-            self.queue.async {
-                guard self.entries.contains(where: { $0.record.files.id == id }) else {
-                    self.offer(ids.dropFirst(), accept: accept, skipped: skipped, completion: completion); return
-                }
+            let plan = self.planRead(entry)
+            func deliver() {
+                let read = plan.load()
                 Self.onMain {
+                    // Release and accept in one main-thread turn, also on a stale or failed read.
+                    if plan.oversized { request.releaseOversized() }
                     guard self.offerLock.withLock({ self.eligibleIDs.contains(id) }) else {
-                        self.queue.async { self.offer(ids.dropFirst(), accept: accept, skipped: skipped, completion: completion) }
+                        self.queue.async { self.offer(ids.dropFirst(), to: request, skipped: skipped) }
                         return
                     }
                     let snapshot: PinSnapshot?
-                    if case .loaded(let pin) = read { snapshot = pin } else { snapshot = nil }
-                    let accepted = accept(snapshot)
+                    if case .loaded(let pin, _) = read { snapshot = pin } else { snapshot = nil }
+                    let accepted = request.accept(snapshot)
                     self.queue.async {
-                        guard accepted else { self.finishRestore(false, skipped, completion); return }
-                        if case .rootUnavailable = read {
-                            self.offer(ids.dropFirst(), accept: accept, skipped: skipped, completion: completion); return
+                        guard accepted else { self.finishRestore(false, skipped, request.completion); return }
+                        switch read {
+                        case .loaded(_, let verifiedFiles):
+                            if let index = self.entries.firstIndex(where: { $0.id == id }) {
+                                let entry = self.entries.remove(at: index)
+                                if let files = verifiedFiles { self.retiredFiles.insert(files) }
+                                if let files = entry.storedRecord?.files { self.retiredFiles.insert(files) }
+                                if !self.persist() { self.report(.savePin) }
+                            }
+                            self.finishRestore(true, skipped, request.completion)
+                        case .rootUnavailable: self.offer(ids.dropFirst(), to: request, skipped: skipped)
+                        case .unreadable: self.offer(ids.dropFirst(), to: request, skipped: true)
                         }
-                        if let index = self.entries.firstIndex(where: { $0.record.files.id == id }) {
-                            if let files = self.entries.remove(at: index).storedRecord?.files { self.retiredFiles.insert(files) }
-                            if !self.persist() { self.report(.savePin) }
-                        }
-                        if snapshot != nil { self.finishRestore(true, skipped, completion) }
-                        else { self.offer(ids.dropFirst(), accept: accept, skipped: true, completion: completion) }
                     }
                 }
+            }
+            guard plan.oversized else { deliver(); return }
+            Self.onMain {
+                guard request.reserveOversized() else {
+                    self.queue.async { self.finishRestore(false, skipped, request.completion) }
+                    return
+                }
+                self.readQueue.async { deliver() }
             }
         }
     }
@@ -405,7 +486,7 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     /// Prepare only the suffix which would survive a successful quit. Until the single
     /// manifest commit, neither the existing history nor the visible windows change.
-    func prepareQuit(count: Int, root: URL, date: Date,
+    func prepareQuit(count: Int, root: @escaping () -> URL, date: Date,
                      snapshot: @escaping @MainActor (Int) -> PinSnapshot?,
                      completion: @escaping @MainActor (Bool) -> Void) {
         queue.async {
@@ -425,7 +506,7 @@ final class ClosedPinHistory: @unchecked Sendable {
         }
     }
 
-    private func prepareWindow(at index: Int, count: Int, root: URL, date: Date, previous: [Entry], prepared: [Record],
+    private func prepareWindow(at index: Int, count: Int, root: @escaping () -> URL, date: Date, previous: [Entry], prepared: [Record],
                                snapshot: @escaping @MainActor (Int) -> PinSnapshot?,
                                completion: @escaping @MainActor (Bool) -> Void) {
         func abort() {
@@ -433,9 +514,9 @@ final class ClosedPinHistory: @unchecked Sendable {
             Self.onMain { completion(false) }
         }
         if index == count {
-            let proposed = previous + prepared.map { Entry(record: $0, payload: nil) }
-            let keep = Set(previous.map { $0.record.files.id })
-            let retired = entries.filter { !keep.contains($0.record.files.id) }.compactMap { $0.storedRecord?.files }
+            let proposed = previous + prepared.map { Entry.stored($0) }
+            let keep = Set(previous.map { $0.id })
+            let retired = entries.filter { !keep.contains($0.id) }.compactMap { $0.storedRecord?.files }
             guard saveAndApply(proposed, cleanupCandidates: cleanupCandidates.union(retired).union(retiredFiles)) else { abort(); return }
             retiredFiles.removeAll()
             cleanUnusedFiles()
@@ -446,7 +527,7 @@ final class ClosedPinHistory: @unchecked Sendable {
             let current = snapshot(index)
             self.queue.async {
                 guard let current else { abort(); return }
-                let entry = self.makeEntry(Transfer(current), root: root, date: date)
+                let entry = Entry.pending(PendingClose(Transfer(current), root: root, date: date))
                 self.writeQueue.async {
                     self.beforeWrite?()
                     let record = self.store(entry)
@@ -484,18 +565,18 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     private func writeNext() {
         guard inFlightWrite == nil else { return }
-        if let entry = entries.first(where: { ($0.payload != nil || $0.record.target != nil) && !failedIDs.contains($0.record.files.id) }) {
-            let id = entry.record.files.id
-            inFlightWrite = entry.record.files
+        if let entry = entries.first(where: { $0.needsWrite && !failedIDs.contains($0.id) }) {
+            let id = entry.id
+            inFlightWrite = id
             writeQueue.async {
                 self.beforeWrite?()
                 let stored = self.store(entry)
                 self.queue.async {
                     self.inFlightWrite = nil
-                    if let index = self.entries.firstIndex(where: { $0.record.files.id == id }) {
+                    if let index = self.entries.firstIndex(where: { $0.id == id }) {
                         if let stored {
                             var next = self.entries
-                            next[index] = Entry(record: stored, payload: nil)
+                            next[index] = Entry.stored(stored)
                             let old = entry.storedRecord.map { [$0.files] } ?? []
                             if !self.saveAndApply(next, cleanupCandidates: self.cleanupCandidates.union(old)) {
                                 self.retiredFiles.insert(stored.files)
@@ -529,22 +610,51 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     /// Perform heavy I/O on the writer, using private fallback only for a newly closed payload.
     private func store(_ entry: Entry) -> Record? {
-        let intended = entry.record.target ?? entry.record.files
+        let intended: PinFiles
         let payload: Transfer
-        if let resident = entry.payload { payload = resident }
-        else if let restored = readStoredSnapshot(entry.record) { payload = Transfer(restored) }
-        else { return nil }
-        if let files = write(payload, target: intended) {
-            return Record(files: files, displayState: entry.record.displayState)
+        switch entry {
+        case .pending(let close):
+            intended = close.target
+            payload = close.transfer
+            legacySessions?.cleanUp(in: intended.dayDirectory.deletingLastPathComponent())
+        case .stored(let record):
+            guard let target = record.target else { return nil }
+            // This is a durable private retry, not an F3 open. Reuse its encoded files
+            // without bringing another full decoded history asset above the soft watermark.
+            guard let files = publish(target, stage: { temp, textTemp in
+                guard record.files.matches else { return false }
+                try FileManager.default.copyItem(at: record.files.imageURL, to: temp)
+                if let text = record.files.textURL { try FileManager.default.copyItem(at: text, to: textTemp) }
+                return record.files.matches
+            }) else { return nil }
+            return Record(files: files, displayState: record.displayState)
         }
-        guard entry.payload != nil else { return nil }
+        if let files = write(payload, target: intended) {
+            return Record(files: files, displayState: payload.displayState)
+        }
         let retry = PinFiles(dayDirectory: privateRoot.appendingPathComponent("retry"), id: intended.id, baseName: intended.id.uuidString,
                              hasOriginalText: intended.hasOriginalText, rootIdentity: nil)
         guard let files = write(payload, target: retry) else { return nil }
-        return Record(files: files, displayState: entry.record.displayState, target: intended)
+        return Record(files: files, displayState: payload.displayState, target: intended)
     }
 
     private func write(_ payload: Transfer, target: PinFiles) -> PinFiles? {
+        publish(target) { temp, textTemp in
+            if let backup = payload.backup, clonefile(backup.image.path, temp.path, 0) == 0 {
+                if let text = backup.text, clonefile(text.path, textTemp.path, 0) != 0 { return false }
+            } else {
+                guard let image = payload.loadImage(),
+                      let dest = CGImageDestinationCreateWithURL(temp as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
+                self.willEncode?()
+                CGImageDestinationAddImage(dest, image, nil)
+                guard CGImageDestinationFinalize(dest) else { return false }
+                if let text = payload.text { try text.write(to: textTemp, atomically: true, encoding: .utf8) }
+            }
+            return true
+        }
+    }
+
+    private func publish(_ target: PinFiles, stage: (URL, URL) throws -> Bool) -> PinFiles? {
         let fm = FileManager.default
         let root = target.dayDirectory.deletingLastPathComponent()
         guard canWrite(root) else { return nil }
@@ -556,16 +666,7 @@ final class ClosedPinHistory: @unchecked Sendable {
             defer { try? fm.removeItem(at: temp) }
             let textTemp = temp.appendingPathExtension("txt")
             defer { try? fm.removeItem(at: textTemp) }
-            if let backup = payload.backup, clonefile(backup.image.path, temp.path, 0) == 0 {
-                if let text = backup.text, clonefile(text.path, textTemp.path, 0) != 0 { return nil }
-            } else {
-                guard let image = payload.loadImage(),
-                      let dest = CGImageDestinationCreateWithURL(temp as CFURL, UTType.png.identifier as CFString, 1, nil) else { return nil }
-                willEncode?()
-                CGImageDestinationAddImage(dest, image, nil)
-                guard CGImageDestinationFinalize(dest) else { return nil }
-                if let text = payload.text { try text.write(to: textTemp, atomically: true, encoding: .utf8) }
-            }
+            guard try stage(temp, textTemp) else { return nil }
             let base = target.baseName ?? target.id.uuidString
             var suffix = 1
             while true {
@@ -574,10 +675,13 @@ final class ClosedPinHistory: @unchecked Sendable {
                 var files = PinFiles(dayDirectory: target.dayDirectory, id: target.id, baseName: name,
                                      hasOriginalText: target.hasOriginalText, rootIdentity: rootID)
                 if fm.fileExists(atPath: target.dayDirectory.appendingPathComponent(name + ".txt").path) { continue }
-                guard link(temp.path, files.imageURL.path) == 0 else { if errno == EEXIST { continue }; return nil }
+                guard renamex_np(temp.path, files.imageURL.path, UInt32(RENAME_EXCL)) == 0 else { if errno == EEXIST { continue }; return nil }
                 files.imageID = FileID(files.imageURL)
                 if let textURL = files.textURL {
-                    guard link(textTemp.path, textURL.path) == 0 else { try? fm.removeItem(at: files.imageURL); return nil }
+                    guard renamex_np(textTemp.path, textURL.path, UInt32(RENAME_EXCL)) == 0 else {
+                        _ = Self.removeFile(at: files.imageURL, from: files)
+                        return nil
+                    }
                     files.textID = FileID(textURL)
                 }
                 return files
@@ -598,7 +702,7 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     private func cleanUnusedFiles() {
         let protected = Set(entries.compactMap { $0.storedRecord?.files })
-        let removed = cleanupCandidates.filter { $0 != inFlightWrite && !protected.contains($0) && Self.removeFiles($0) }
+        let removed = cleanupCandidates.filter { $0.id != inFlightWrite && $0.id != readingID && !protected.contains($0) && Self.removeFiles($0) }
         if !removed.isEmpty {
             _ = saveAndApply(entries, cleanupCandidates: cleanupCandidates.subtracting(removed))
         }
@@ -620,16 +724,33 @@ final class ClosedPinHistory: @unchecked Sendable {
         return true
     }
 
-    private func readSnapshot(_ entry: Entry) -> SnapshotReadResult {
-        let record = entry.record
-        if let payload = entry.payload {
-            guard let image = payload.loadImage() else { return .rootUnavailable }
-            return .loaded(PinSnapshot(image: image, originalText: payload.text, displayState: record.displayState,
-                                       historyID: record.files.id, backup: payload.backup))
+    private func planRead(_ entry: Entry) -> ReadPlan {
+        switch entry {
+        case .pending(let close):
+            let transfer = close.transfer
+            // These pixels already belong to one registered history asset; do not duplicate them.
+            return ReadPlan {
+                guard let image = transfer.loadImage() else { return .rootUnavailable }
+                return .loaded(PinSnapshot(image: image, originalText: transfer.text,
+                                           displayState: transfer.displayState, backup: transfer.backup), files: nil)
+            }
+        case .stored(let record):
+            guard record.files.matches else { return ReadPlan { .rootUnavailable } }
+            let files = record.files.capturingIDs()
+            guard record.files.matches else { return ReadPlan { .rootUnavailable } }
+            let backup = makeBackup(files.imageURL, files.textURL, privateRoot.appendingPathComponent("leases"))
+            let cost = backup == nil ? Self.decodedCost(at: files.imageURL) : nil
+            return ReadPlan(oversized: (cost ?? 0) > PixelCost.budget) {
+                let owned = Record(files: files, displayState: record.displayState)
+                if let snapshot = self.readStoredSnapshot(owned, backup: backup) { return .loaded(snapshot, files: files) }
+                return files.isHistoryRootAvailable ? .unreadable : .rootUnavailable
+            }
         }
-        guard record.files.matches else { return .rootUnavailable }
-        if let snapshot = readStoredSnapshot(record) { return .loaded(snapshot) }
-        return record.files.isHistoryRootAvailable ? .unreadable : .rootUnavailable
+    }
+
+    private static func decodedCost(at url: URL) -> Int? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return PixelCost.decodedEstimate(source)
     }
 
     static func readImageFile(_ url: URL) -> CGImage? {
@@ -638,11 +759,10 @@ final class ClosedPinHistory: @unchecked Sendable {
         return CGImageSourceCreateImageAtIndex(source, 0, options)
     }
 
-    private func readStoredSnapshot(_ record: Record) -> PinSnapshot? {
+    private func readStoredSnapshot(_ record: Record, backup: PinBackup? = nil) -> PinSnapshot? {
         guard record.files.matches else { return nil }
         // Decode from the immutable lease when available; a public file can be replaced while
         // the decoder is running. Across volumes no clone or byte-copy is attempted by F3.
-        let backup = makeBackup(record.files.imageURL, record.files.textURL, privateRoot.appendingPathComponent("leases"))
         guard record.files.matches, let image = readImage(backup?.image ?? record.files.imageURL) else { return nil }
         var originalText: String?
         if let textURL = backup?.text ?? record.files.textURL {
@@ -650,7 +770,7 @@ final class ClosedPinHistory: @unchecked Sendable {
             originalText = text
         }
         guard record.files.matches else { return nil }
-        return PinSnapshot(image: image, originalText: originalText, displayState: record.displayState, historyID: record.files.id, backup: backup)
+        return PinSnapshot(image: image, originalText: originalText, displayState: record.displayState, backup: backup)
     }
 
     private static func removeFiles(_ files: PinFiles) -> Bool {
@@ -662,7 +782,12 @@ final class ClosedPinHistory: @unchecked Sendable {
     private static func removeFile(at url: URL, from files: PinFiles) -> Bool {
         guard files.isHistoryRootAvailable else { return false }
         let expected = url == files.imageURL ? files.imageID : files.textID
-        if let expected, FileID(url) != expected { return true }
+        guard let expected, let actual = FileID(url) else {
+            // No identity in an old cleanup record is not proof that a file there belongs to iSnip.
+            return expected == nil || access(url.path, F_OK) != 0 && errno == ENOENT
+        }
+        guard actual.dev == expected.dev, actual.inode == expected.inode, actual.size == expected.size,
+              actual.seconds == expected.seconds, actual.nanos == expected.nanos else { return true }
         return url.withUnsafeFileSystemRepresentation { path in
             guard let path else { return false }
             if unlink(path) == 0 { return true }

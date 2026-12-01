@@ -65,7 +65,8 @@ final class BlurResourceTests: XCTestCase {
                                               phaseX: 0, phaseY: 0, originX: 0, originY: 0),
                                core: .init(x: 0, y: 0, width: 10, height: 20))
         }
-        for x in 0...32 {
+        for n in 0..<(33 * 65) {
+            let x = n % 33
             cache.beginFrame(selection: .init(x: Double(x), y: 0, width: 10, height: 20), objects: [])
             XCTAssertNil(cache.request(key(x), source: source, dest: frame.cgRect))
             cache.endFrame()
@@ -78,4 +79,30 @@ final class BlurResourceTests: XCTestCase {
         cache.stop()
         XCTAssertEqual(cache.bytes, 0)
     }
+    func testActualSixteenMiBPreviewBudgetEvictsTheLeastRecentlyUsedTile() throws {
+        let raster = ImagePixelSource(try XCTUnwrap(pattern(width: 256, height: 256).makeCGImage()))
+        var ready: XCTestExpectation?
+        let cache = BlurPreview { _ in ready?.fulfill() }
+        defer { cache.stop() }
+        let rect = PixelRect(x: 0, y: 0, width: 256, height: 256)
+        let dest = CGRect(x: 0, y: 0, width: 256, height: 256)
+        func tile(_ n: Int) -> PreviewTile {
+            PreviewTile(grid: BlurGrid(source: cache.sourceID, region: rect, radius: 2, scaleX: 1, scaleY: 1,
+                                       phaseX: Double(n) / 128, phaseY: 0, originX: 0, originY: 0), core: rect)
+        }
+        func fill(_ n: Int) {
+            ready = expectation(description: "raster installed")
+            XCTAssertNil(cache.request(tile(n), source: raster, dest: dest))
+            cache.endFrame()
+            wait(for: [ready!], timeout: 5)
+            XCTAssertLessThanOrEqual(cache.bytes, 16 * 1024 * 1024)
+        }
+        for n in 0..<64 { fill(n) }
+        XCTAssertEqual(cache.bytes, 16 * 1024 * 1024)
+        XCTAssertNotNil(cache.request(tile(0), source: raster, dest: dest))
+        fill(64)
+        XCTAssertNotNil(cache.request(tile(0), source: raster, dest: dest))
+        XCTAssertNil(cache.request(tile(1), source: raster, dest: dest))
+    }
+
 }

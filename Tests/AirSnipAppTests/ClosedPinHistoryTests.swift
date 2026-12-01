@@ -127,7 +127,13 @@ final class ClosedPinHistoryTests: XCTestCase {
         let history = ClosedPinHistory(configURL: root.appendingPathComponent("config.json"))
         var encodes = 0
         history.willEncode = { encodes += 1 }
-        let original = try makeSnapshot(width: 48, text: "unmodified")
+        let state = try makeSnapshot(width: 48).displayState
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 48, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(red: 1, green: 0.2, blue: 0.1, alpha: 0.5)
+        ctx.fill(CGRect(x: 0, y: 0, width: 48, height: 32))
+        let original = PinSnapshot(image: try XCTUnwrap(ctx.makeImage()), originalText: "unmodified", displayState: state)
         func close(_ pin: PinSnapshot) async {
             history.remember([pin], historyRoot: root)
             await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
@@ -146,6 +152,84 @@ final class ClosedPinHistoryTests: XCTestCase {
         XCTAssertEqual(unbacked.originalText, original.originalText)
         await close(unbacked)
         XCTAssertEqual(encodes, 2)
+        XCTAssertEqual(unbacked.image.colorSpace?.name, original.image.colorSpace?.name)
+        XCTAssertTrue(PixelBufferRGBA(cgImage: unbacked.image) == PixelBufferRGBA(cgImage: original.image))
+
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let manager = PinManager(pasteboard: board, historyConfigURL: root.appendingPathComponent("config.json")) { _ in root }
+        var editedEncodes = 0
+        manager.history.willEncode = { editedEncodes += 1 }
+        await withCheckedContinuation { done in manager.restoreLastClosedPin(config: AirSnipConfig(), completion: { done.resume() }) }
+        let window = try XCTUnwrap(manager.windows.last)
+        window.finishAnnotation(image: try makeSnapshot(width: 37).image, preserveGeometry: true)
+        manager.closeAll()
+        await withCheckedContinuation { done in manager.finishHistoryWrites { done.resume() } }
+        XCTAssertEqual(editedEncodes, 1)
+        let edited = await restoreLast(from: manager.history)
+        XCTAssertEqual(edited?.image.width, 37)
+    }
+
+    @MainActor
+    func testTemporaryReadFailureSkipsWithoutConsumingImageTextOrRecoveryRecord() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("config.json")
+        var readable = false
+        let history = ClosedPinHistory(configURL: configURL, readImage: {
+            readable ? ClosedPinHistory.readImageFile($0) : nil
+        })
+        history.remember([try makeSnapshot(width: 48, text: "Still mine")], historyRoot: root)
+        await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
+        let before = try Data(contentsOf: ClosedPinHistory.manifestURL(for: configURL))
+        let rejected = await restoreLast(from: history, expectReadable: false)
+        XCTAssertNil(rejected)
+        XCTAssertEqual(try Data(contentsOf: ClosedPinHistory.manifestURL(for: configURL)), before)
+        readable = true
+        let retry = await restoreLast(from: history)
+        XCTAssertEqual(retry?.originalText, "Still mine")
+    }
+
+    @MainActor
+    func testLegacyTrimPreservesExternallyReplacedPNGAndText() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let day = root.appendingPathComponent("2026-11-21")
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = root.appendingPathComponent("config.json")
+        let name = try saveLegacyPin(makeSnapshot(width: 24, text: "mine"), in: day, configURL: config)
+        let history = ClosedPinHistory(configURL: config)
+        await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
+        let replacement = Data("User-owned replacement".utf8)
+        let paths = ["png", "txt"].map { day.appendingPathComponent(name).appendingPathExtension($0) }
+        for path in paths { try replacement.write(to: path, options: .atomic) }
+        await withCheckedContinuation { done in
+            history.updateLimit(to: 0, savingConfig: { _ in }) { value in XCTAssertEqual(value, 0); done.resume() }
+        }
+        for path in paths { XCTAssertEqual(try Data(contentsOf: path), replacement) }
+    }
+
+    @MainActor
+    func testBlockedDestinationProbeDoesNotBlockF3OrNextCloseRegistration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let history = ClosedPinHistory(configURL: root.appendingPathComponent("config.json"))
+        let started = expectation(description: "Resolving the first history volume")
+        let release = DispatchSemaphore(value: 0)
+        history.remember(.init(try makeSnapshot(width: 120)), root: {
+            XCTAssertFalse(Thread.isMainThread)
+            started.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            return root
+        }, closedAt: Date())
+        await fulfillment(of: [started], timeout: 2)
+        history.remember([try makeSnapshot(width: 96, text: "new")], historyRoot: root)
+        let restored = await restoreLast(from: history)
+        XCTAssertEqual(restored?.image.width, 96)
+        release.signal()
+        await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
     }
 
     private func saveLegacyPin(_ snapshot: PinSnapshot, in day: URL, configURL: URL) throws -> String {
@@ -190,15 +274,15 @@ final class ClosedPinHistoryTests: XCTestCase {
     }
 
     @MainActor
-    private func restoreLast(from history: ClosedPinHistory) async -> PinSnapshot? {
+    private func restoreLast(from history: ClosedPinHistory, expectReadable: Bool = true) async -> PinSnapshot? {
         await withCheckedContinuation { done in
             var snapshot: PinSnapshot?
             history.restoreLast(if: { $0 }, accept: { pin in
                 snapshot = pin
                 return true
             }, completion: { restored, skippedUnreadable in
-                XCTAssertTrue(restored)
-                XCTAssertFalse(skippedUnreadable)
+                XCTAssertEqual(restored, expectReadable)
+                XCTAssertEqual(skippedUnreadable, !expectReadable)
                 done.resume(returning: snapshot)
             })
         }

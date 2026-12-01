@@ -121,6 +121,10 @@ public final class LongshotSessionController: ObservableObject {
     @Published private(set) var exportOnly = false
     private var hasConfirmedFrame = false
     private var activationObserver: NSObjectProtocol?
+    var activationNotifications = NSWorkspace.shared.notificationCenter
+    var activatedBundleID: (Notification) -> String? = {
+        ($0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+    }
     var uptime = { ProcessInfo.processInfo.systemUptime }
     var manualDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 100_000_000) }
     private var manualScrollUntil: TimeInterval = 0
@@ -304,19 +308,20 @@ public final class LongshotSessionController: ObservableObject {
     public func openAccessibilityAuthorization() {
         guard lifecycle == .running, !exportOnly, needsAccessibilityAuth else { return }
         removeActivationObserver()
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        activationObserver = activationNotifications.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            guard app?.bundleIdentifier != "com.apple.systempreferences" else { return }
-            MainActor.assumeIsolated { self?.recheckAccessibility() }
+            MainActor.assumeIsolated {
+                guard let self, self.activatedBundleID(note) != "com.apple.systempreferences" else { return }
+                self.recheckAccessibility()
+            }
         }
         _ = requestAccessibility()
         openAccessibilitySettings()
     }
 
     private func removeActivationObserver() {
-        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
+        if let activationObserver { activationNotifications.removeObserver(activationObserver) }
         activationObserver = nil
     }
 
@@ -530,15 +535,18 @@ public final class LongshotSessionController: ObservableObject {
 
         // 2. Automatically yield auto-scrolling if the user physically touches the trackpad or rolls a mouse wheel
         globalScrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] ev in
-            let isSynthetic = (ev.cgEvent?.getIntegerValueField(.eventSourceUserData) == AccessibilityService.syntheticScrollEventTag)
-            guard !isSynthetic else { return }
-            let userTouchedTrackpad = (ev.phase != [] || ev.momentumPhase != []) && abs(ev.scrollingDeltaY) > 0
-            let userRolledDiscreteWheel = (ev.phase == [] && ev.momentumPhase == [] && abs(ev.scrollingDeltaY) > 0.5)
-            guard userTouchedTrackpad || userRolledDiscreteWheel else { return }
-            // AppKit dispatches event monitors on the main thread. Do not enqueue an
-            // unversioned task that could restart capture after undo or failed export.
-            MainActor.assumeIsolated { self?.receivedManualScroll() }
+            MainActor.assumeIsolated {
+                self?.receiveWheel(delta: ev.scrollingDeltaY, phase: ev.phase, momentum: ev.momentumPhase,
+                                   tag: ev.cgEvent?.getIntegerValueField(.eventSourceUserData))
+            }
         }
+    }
+
+    func receiveWheel(delta: CGFloat, phase: NSEvent.Phase, momentum: NSEvent.Phase, tag: Int64?) {
+        guard tag != AccessibilityService.syntheticScrollEventTag else { return }
+        let continuous = !phase.isEmpty || !momentum.isEmpty
+        guard abs(delta) > (continuous ? 0 : 0.5) else { return }
+        receivedManualScroll()
     }
 
     func receivedManualScroll() {
@@ -604,7 +612,16 @@ public final class LongshotSessionController: ObservableObject {
         }
 
         func runCaptureLoop(automatically: Bool, initialDelayMs: UInt64) async {
-            defer { if session?.generation == generation { session?.captureLoopTask = nil } }
+            defer {
+                if let session, session.generation == generation {
+                    session.captureLoopTask = nil
+                    // A wheel can arrive after the last manual read but before its task retires.
+                    if !session.isAutoScrolling, !session.requiresExplicitResume, session.hasConfirmedFrame,
+                       session.pixelHeight < session.config.longshotMaxHeight, session.uptime() < session.manualScrollUntil {
+                        session.startSessionLoop()
+                    }
+                }
+            }
             do {
                 try await Task.sleep(nanoseconds: initialDelayMs * 1_000_000)
                 _ = try owner()

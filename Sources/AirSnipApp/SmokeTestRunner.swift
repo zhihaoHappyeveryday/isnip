@@ -427,10 +427,9 @@ public enum SmokeTestRunner {
             context.fill(CGRect(x: 42, y: 172, width: 46, height: 26))
             context.setFillColor(NSColor(displayP3Red: 0, green: 0.8, blue: 1, alpha: 1).cgColor)
             context.fill(CGRect(x: 100, y: 155, width: 20, height: 24))
-            guard let source = context.makeImage(),
-                  let rawBuffer = PixelBufferRGBA(cgImage: source) else { return false }
+            guard let source = context.makeImage() else { return false }
             screenshot = source
-            expectedPixels = rawBuffer.cropped(to: PixelRect(x: 32, y: 40, width: 96, height: 64))
+            expectedPixels = ImagePixelSource(source).pixels(in: PixelRect(x: 32, y: 40, width: 96, height: 64))
             let snapshot = CapturedScreenSnapshot(
                 screen: screen, frameInGlobalAppKit: frame,
                 frameTopDown: ASRect(x: 0, y: 0, width: 160, height: 128),

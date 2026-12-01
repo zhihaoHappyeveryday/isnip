@@ -21,7 +21,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     private let lastPinnedClipboardCopyURL: URL
     private var lastPinnedClipboardCopy: OutputService.ClipboardCopyID?
     private var pendingClipboardReaders = 0
-    private var preparedClipboardPin: OutputService.ClipboardPin?
+    private var preparedClipboardPin: OutputService.ClipboardOffer?
     private var snapshotAttempt: UUID?
     private(set) var snapshotTask: Task<Void, Never>?
     var isCapturingSnapshots: Bool { snapshotAttempt != nil }
@@ -648,7 +648,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let revision = OutputService.clipboardCopyID(for: board, currentRevision: board.changeCount)
         var wantsClipboard = revision != lastPinnedClipboardCopy
         if wantsClipboard, preparedClipboardPin == nil {
-            preparedClipboardPin = OutputService.readPinFromClipboard(from: board, excluding: lastPinnedClipboardCopy)
+            preparedClipboardPin = OutputService.ClipboardOffer(from: board, excluding: lastPinnedClipboardCopy)
             wantsClipboard = preparedClipboardPin != nil
         } else if wantsClipboard, preparedClipboardPin?.copyID != revision {
             wantsClipboard = board.availableType(from: NSImage.imageTypes.map(NSPasteboard.PasteboardType.init(rawValue:)) + [.string]) != nil
@@ -664,10 +664,14 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             if self.preparedClipboardPin?.copyID != revision {
                 self.preparedClipboardPin = nil
                 if OutputService.clipboardCopyID(for: board, currentRevision: board.changeCount) == revision {
-                    self.preparedClipboardPin = OutputService.readPinFromClipboard(from: board, excluding: self.lastPinnedClipboardCopy)
+                    self.preparedClipboardPin = OutputService.ClipboardOffer(from: board, excluding: self.lastPinnedClipboardCopy)
                 }
             }
-            if let clip = self.preparedClipboardPin, clip.copyID == revision { self.pinFromClipboard(clip) }
+            if let offer = self.preparedClipboardPin, offer.copyID == revision {
+                guard self.pinManager.canPreparePin(config: self.config, oversized: (offer.estimatedBytes ?? 0) > PixelCost.budget) else { return true }
+                if let clip = offer.prepare() { self.pinFromClipboard(clip) }
+                else { return false }
+            }
             return true
         }, completion: { [weak self] in
             if wantsClipboard, let self {

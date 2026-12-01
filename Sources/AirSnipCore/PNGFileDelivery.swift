@@ -119,6 +119,7 @@ package final class PNGFileDelivery: @unchecked Sendable {
         let target = parent.appendingPathComponent(destination.lastPathComponent)
         let gate = gate(for: target)
         let version = gate.reserve()
+        let sameParent = { destination.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL == parent }
         let size = source.dimensions
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -129,9 +130,8 @@ package final class PNGFileDelivery: @unchecked Sendable {
                 let prepared = work.url.appendingPathComponent("original.png")
                 try source.prepare(at: prepared) { gate.current(version) && isCurrent() }
                 let identity = try gate.commits.sync {
-                    guard gate.current(version), isCurrent(), DirectoryIdentity(parent) == directory,
-                          destination.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL == parent else { throw CancellationError() }
-                    try self.transfer(prepared, to: target, expected: FileFingerprint(at: target)) { gate.current(version) && isCurrent() && DirectoryIdentity(parent) == directory }
+                    guard gate.current(version), isCurrent(), DirectoryIdentity(parent) == directory, sameParent() else { throw CancellationError() }
+                    try self.transfer(prepared, to: target, expected: FileFingerprint(at: target)) { gate.current(version) && isCurrent() && DirectoryIdentity(parent) == directory && sameParent() }
                     return FileFingerprint(at: target)
                 }
                 guard optimize, let identity, let pixels = PixelCost.bytes(width: size.width, height: size.height, stride: size.stride),
@@ -186,7 +186,10 @@ package final class PNGFileDelivery: @unchecked Sendable {
                     guard current(), DirectoryIdentity(target.deletingLastPathComponent()) == directory, FileFingerprint(at: target) == identity, FileFingerprint(at: oxi) == candidate,
                           originalPath.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL == target.deletingLastPathComponent().standardizedFileURL
                     else { return }
-                    try self.transfer(oxi, to: target, expected: identity, current: current)
+                    try self.transfer(oxi, to: target, expected: identity) {
+                        current() && DirectoryIdentity(target.deletingLastPathComponent()) == directory
+                            && originalPath.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL == target.deletingLastPathComponent().standardizedFileURL
+                    }
                     result = .replaced(bytes: candidate.size)
                 }
             } catch { return }

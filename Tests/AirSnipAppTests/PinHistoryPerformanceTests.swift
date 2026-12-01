@@ -154,15 +154,26 @@ final class PinHistoryPerformanceTests: XCTestCase {
                     .write(to: tool, atomically: true, encoding: .utf8)
                 try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
                 let children = [root.appendingPathComponent("clipboard.pid"), root.appendingPathComponent("file.pid")]
+                let ready = self.expectation(description: "both process groups installed their TERM handlers")
+                ready.expectedFulfillmentCount = children.count
+                var sources: [DispatchSourceFileSystemObject] = []
                 for (n, file) in children.enumerated() {
-                    let ticket = try XCTUnwrap(supervisor.admit(n == 0 ? .clipboard : .file(1), deadline: .now() + .seconds(15)))
+                    try Data().write(to: file)
+                    let fd = open(file.path, O_EVTONLY | O_CLOEXEC)
+                    XCTAssertGreaterThanOrEqual(fd, 0)
+                    let event = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
+                    event.setCancelHandler { close(fd) }
+                    event.setEventHandler { event.cancel(); ready.fulfill() }
+                    event.activate()
+                    sources.append(event)
+                    let ticket = try XCTUnwrap(supervisor.admit(n == 0 ? .clipboard : .file(1), deadline: .now() + .seconds(30)))
                     DispatchQueue.global().async {
-                        XCTAssertFalse(supervisor.run(tool, arguments: [file.path], ticket: ticket, until: ticket.deadline))
+                        let shell = URL(fileURLWithPath: "/bin/sh")
+                        XCTAssertFalse(supervisor.run(shell, arguments: [tool.path, file.path], ticket: ticket, until: ticket.deadline))
                     }
                 }
-                for _ in 0..<200 where !children.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) {
-                    try await Task.sleep(for: .milliseconds(10))
-                }
+                defer { sources.forEach { $0.cancel() }; supervisor.beginQuit() }
+                await self.fulfillment(of: [ready], timeout: 10)
                 let pids = try children.map { url in try XCTUnwrap(Int32(try String(contentsOf: url).trimmingCharacters(in: .whitespacesAndNewlines))) }
                 let history = app.pinManager.history
                 let hold = DispatchSemaphore(value: 0), entered = self.expectation(description: "blocked history")

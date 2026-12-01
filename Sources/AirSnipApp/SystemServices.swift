@@ -469,22 +469,36 @@ public enum OutputService {
         cgImage: CGImage, pointSize: NSSize, copyID: ClipboardCopyID, originalText: String?, isTextPreviewClipped: Bool
     )
 
-    static func readPinFromClipboard(
-        from pasteboard: NSPasteboard,
-        excluding previousCopy: ClipboardCopyID?,
-        reusing prepared: ClipboardPin? = nil
-    ) -> ClipboardPin? {
-        let currentRevision = pasteboard.changeCount
-        let copyID = clipboardCopyID(for: pasteboard, currentRevision: currentRevision)
-        guard copyID != previousCopy else { return nil }
-        if let prepared, prepared.copyID == copyID, pasteboard.changeCount == currentRevision { return prepared }
-        if let image = readPasteboardImage(pasteboard) {
-            guard pasteboard.changeCount == currentRevision else { return nil }
-            return (image.cgImage, image.pointSize, copyID, nil, false)
+    @MainActor struct ClipboardOffer {
+        let copyID: ClipboardCopyID
+        let estimatedBytes: Int?
+        private let materialize: () -> ClipboardPin?
+
+        init?(from board: NSPasteboard, excluding previous: ClipboardCopyID?) {
+            let revision = board.changeCount
+            let id = OutputService.clipboardCopyID(for: board, currentRevision: revision)
+            guard id != previous else { return nil }
+            copyID = id
+            // Freeze the offered representation, not a display bitmap. Only the accepted F3
+            // request renders it; another writer cannot change the pixels under its copy ID.
+            let types = NSImage.imageTypes.map(NSPasteboard.PasteboardType.init(rawValue:))
+            let data = board.availableType(from: types).flatMap { board.data(forType: $0) }
+            let text = board.string(forType: .string)
+            guard board.changeCount == revision, data != nil || text?.isEmpty == false else { return nil }
+            estimatedBytes = data.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }.flatMap(PixelCost.decodedEstimate)
+            materialize = {
+                if let data, let image = NSImage(data: data).flatMap(OutputService.pinImage) {
+                    return (image.cgImage, image.pointSize, id, nil, false)
+                }
+                guard let text, !text.isEmpty, let image = OutputService.renderPinText(text) else { return nil }
+                return (image.cgImage, image.pointSize, id, text, image.isClipped)
+            }
         }
-        guard let text = pasteboard.string(forType: .string), !text.isEmpty,
-              let image = renderPinText(text), pasteboard.changeCount == currentRevision else { return nil }
-        return (image.cgImage, image.pointSize, copyID, text, image.isClipped)
+        func prepare() -> ClipboardPin? { materialize() }
+    }
+
+    static func readPinFromClipboard(from pasteboard: NSPasteboard, excluding previousCopy: ClipboardCopyID?) -> ClipboardPin? {
+        ClipboardOffer(from: pasteboard, excluding: previousCopy)?.prepare()
     }
 
     static func clipboardCopyID(for pasteboard: NSPasteboard, currentRevision: Int) -> ClipboardCopyID {
@@ -504,6 +518,10 @@ public enum OutputService {
 
     private static func readPasteboardImage(_ pasteboard: NSPasteboard) -> (cgImage: CGImage, pointSize: NSSize)? {
         guard let nsImage = NSImage(pasteboard: pasteboard) else { return nil }
+        return pinImage(nsImage)
+    }
+
+    private static func pinImage(_ nsImage: NSImage) -> (cgImage: CGImage, pointSize: NSSize)? {
         var rect = NSRect(origin: .zero, size: nsImage.size)
         guard let cg = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil),
               cg.width > 0, cg.height > 0 else {
@@ -613,7 +631,7 @@ public enum OutputService {
         return nil
     }
 
-    public static func defaultSaveDirectoryURL(for config: AirSnipConfig) -> URL {
+    nonisolated public static func defaultSaveDirectoryURL(for config: AirSnipConfig) -> URL {
         let fm = FileManager.default
         if let custom = config.lastSaveDirectory, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let expanded = (custom as NSString).expandingTildeInPath
@@ -637,7 +655,7 @@ public enum OutputService {
         (url.path as NSString).abbreviatingWithTildeInPath
     }
 
-    static func pinHistoryRootURL(for config: AirSnipConfig) -> URL {
+    nonisolated static func pinHistoryRootURL(for config: AirSnipConfig) -> URL {
         if let path = config.pinHistoryDirectory, !path.isEmpty {
             return URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
         }
