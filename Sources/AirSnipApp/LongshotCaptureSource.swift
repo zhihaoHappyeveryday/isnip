@@ -37,7 +37,9 @@ final class LongshotCaptureSource {
         screen: NSScreen, viewport: ASRect, initialCrop: PixelBufferRGBA,
         targetWindow: WindowSnapCandidate?, excludingWindowNumbers: Set<Int>
     ) async throws {
+        try Task.checkCancellation()
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        try Task.checkCancellation()
         guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
               let display = content.displays.first(where: { $0.displayID == number }) else {
             throw Failure.targetChanged
@@ -59,6 +61,7 @@ final class LongshotCaptureSource {
             area = await Task.detached {
                 ScrollArea.find(in: selectionOnScreen, points: points, processID: processID)
             }.value
+            try Task.checkCancellation()
         } else {
             area = nil
         }
@@ -175,7 +178,8 @@ final class LongshotCaptureSource {
         }
     }
 
-    func rememberScrollAnchor(includeViewport: Bool) async {
+    func rememberScrollAnchor(includeViewport: Bool) async throws {
+        try Task.checkCancellation()
         guard let scrollArea else { return }
         var point = scrollPoint
         if let confirmedViewport {
@@ -184,15 +188,21 @@ final class LongshotCaptureSource {
             point.y = captureTopOnScreen + row / captureScale
         }
         let samplePoint = point
-        scrollAnchor = await Task.detached { scrollArea.anchor(at: samplePoint, includeViewport: includeViewport) }.value
+        let anchor = await Task.detached { scrollArea.anchor(at: samplePoint, includeViewport: includeViewport) }.value
+        try Task.checkCancellation()
+        scrollAnchor = anchor
     }
 
     func capture(measuringOffset: Bool = false) async throws -> Frame {
+        try Task.checkCancellation()
         guard targetIsInPlace else { throw Failure.targetChanged }
         let anchor = measuringOffset ? scrollAnchor : nil
         let before = await scrollPosition(anchor: anchor)
+        try Task.checkCancellation()
         let screenshot = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        try Task.checkCancellation()
         let after = await scrollPosition(anchor: anchor)
+        try Task.checkCancellation()
         guard targetIsInPlace else { throw Failure.targetChanged }
         guard before.position == after.position, screenshot.width == configuration.width, screenshot.height == configuration.height,
               let pixels = PixelBufferRGBA(cgImage: screenshot),
@@ -232,7 +242,7 @@ final class LongshotCaptureSource {
     }
 
     func restorePosition(_ position: Double) async -> Bool {
-        guard canScroll, positionTracksViewport, let scrollArea else { return false }
+        guard !Task.isCancelled, canScroll, positionTracksViewport, let scrollArea else { return false }
         let operation = Task.detached { scrollArea.restore(position) }
         return await withTaskCancellationHandler {
             await operation.value

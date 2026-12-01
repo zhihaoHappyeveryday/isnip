@@ -1267,21 +1267,32 @@ public final class LongshotCanvas {
 
     public func seed(_ frame: PixelBufferRGBA) {
         precondition(frame.width == width && frame.height == frameHeight)
-        discardVisibleTail()
-        let sig = RowSignatures(rgba: frame.rgba, width: width, height: frameHeight)
-        firstFrame = frame.rgba
-        firstSignatures = sig
-        prevFrame = frame.rgba
-        prevSignatures = sig
-        lockedActiveBins = nil
-        leftSidebarFill = nil
-        contextSidebarFills = []
         previousContext = nil
         contextBody = nil
         checkpoints = []
         currentOffset = 0
         earliestOffset = 0
         furthestOffset = 0
+        lockedActiveBins = nil
+        leftSidebarFill = nil
+        contextSidebarFills = []
+        headerBytes = []
+        footerBytes = []
+        headerHeight = 0
+        footerHeight = 0
+        topRowsData = []
+        bottomRowsData = []
+        topRowCount = 0
+        bottomRowCount = 0
+        visibleTailRows = 0
+        segments = []
+        unstitchedOffset = nil
+
+        let sig = RowSignatures(rgba: frame.rgba, width: width, height: frameHeight)
+        firstFrame = frame.rgba
+        firstSignatures = sig
+        prevFrame = frame.rgba
+        prevSignatures = sig
     }
 
     public func seed(_ frame: PixelBufferRGBA, context: LongshotContext) {

@@ -241,58 +241,68 @@ final class AirSnipCoreTests: XCTestCase {
         }
     }
 
-    func testLongshotUsesSurroundingContentToStitchSmallSelection() throws {
-        let width = 96
-        let selection = PixelRect(x: 0, y: 0, width: width, height: 60)
-        let scrollRegion = PixelRect(x: 0, y: 36, width: width, height: 144)
-        let headerPixel: [UInt8] = [12, 34, 56, 255]
-        let header = Array(repeating: headerPixel, count: width * 36).flatMap { $0 }
-        let page: [UInt8] = (0..<220).flatMap { row in
-            (0..<width).flatMap { column in
-                let red = UInt8((row * 37 + column * 19) % 251)
-                let green = UInt8((row * 53 + column * 13) % 253)
-                let blue = UInt8((row * 17 + column * 31) % 247)
-                return [red, green, blue, UInt8(255)]
+    private struct SmallSelectionLongshotFixture {
+        let selection = PixelRect(x: 0, y: 0, width: 96, height: 60)
+        let scrollRegion = PixelRect(x: 0, y: 36, width: 96, height: 144)
+        let header: [UInt8]
+        let page: [UInt8]
+        var stride: Int { selection.width * 4 }
+
+        init() {
+            let width = selection.width
+            let headerPixel: [UInt8] = [12, 34, 56, 255]
+            header = Array(repeating: headerPixel, count: width * 36).flatMap { $0 }
+            page = (0..<220).flatMap { row in
+                (0..<width).flatMap { column in
+                    let red = UInt8((row * 37 + column * 19) % 251)
+                    let green = UInt8((row * 53 + column * 13) % 253)
+                    let blue = UInt8((row * 17 + column * 31) % 247)
+                    return [red, green, blue, UInt8(255)]
+                }
             }
         }
-        let stride = width * 4
 
         func frame(at offset: Int) throws -> (PixelBufferRGBA, LongshotContext) {
             let window = PixelBufferRGBA(
-                width: width, height: 180,
+                width: selection.width, height: 180,
                 rgba: header + page[(offset * stride)..<((offset + 144) * stride)]
             )
             return (try XCTUnwrap(window.cropped(to: selection)),
                     LongshotContext(image: window, selection: selection, scrollRegion: scrollRegion))
         }
+    }
 
-        let canvas = LongshotCanvas(width: width, frameHeight: selection.height)
-        let (first, firstContext) = try frame(at: 0)
+    func testLongshotUsesSurroundingContentToStitchSmallSelection() throws {
+        let fixture = SmallSelectionLongshotFixture()
+        let frame = fixture.frame(at:)
+        let (header, page, stride) = (fixture.header, fixture.page, fixture.stride)
+        let canvas = LongshotCanvas(width: fixture.selection.width, frameHeight: fixture.selection.height)
+        let (first, firstContext) = try frame(0)
         canvas.seed(first, context: firstContext)
         for offset in [12, 24, 36] {
-            let (image, context) = try frame(at: offset)
+            let (image, context) = try frame(offset)
             XCTAssertEqual(canvas.push(image, context: context), .appended(offset: 12, rows: 12))
         }
         XCTAssertTrue(canvas.isAtStart(first, context: firstContext, positionMatches: true))
         XCTAssertEqual(canvas.offsetFromStart(in: firstContext), 0)
-        let (later, laterContext) = try frame(at: 36)
+        let (later, laterContext) = try frame(36)
         XCTAssertFalse(canvas.isAtStart(later, context: laterContext, positionMatches: true))
         XCTAssertEqual(canvas.offsetFromStart(in: laterContext), 36)
         XCTAssertEqual(try XCTUnwrap(canvas.exportBuffer()).rgba,
                        header + page[..<((24 + 36) * stride)])
 
-        let (beyondOverlap, distantContext) = try frame(at: 66)
+        let (beyondOverlap, distantContext) = try frame(66)
         XCTAssertEqual(canvas.push(beyondOverlap, context: distantContext, downwardOnly: true), .failed)
         XCTAssertEqual(try XCTUnwrap(canvas.exportBuffer()).rgba,
                        header + page[..<((24 + 36) * stride)])
 
-        let (next, nextContext) = try frame(at: 48)
+        let (next, nextContext) = try frame(48)
         XCTAssertEqual(canvas.push(next, context: nextContext, downwardOnly: true), .appended(offset: 12, rows: 12))
         XCTAssertEqual(try XCTUnwrap(canvas.exportBuffer()).rgba,
                        header + page[..<((24 + 48) * stride)])
 
         for offset in [36, 48] {
-            let (image, context) = try frame(at: offset)
+            let (image, context) = try frame(offset)
             _ = canvas.push(image, context: context)
         }
         XCTAssertEqual(try XCTUnwrap(canvas.exportBuffer()).rgba,
@@ -300,22 +310,22 @@ final class AirSnipCoreTests: XCTestCase {
 
         XCTAssertEqual(canvas.reconnect(first, context: firstContext), .revisited(offset: -48))
         for offset in [12, 24, 36, 48] {
-            let (image, context) = try frame(at: offset)
+            let (image, context) = try frame(offset)
             XCTAssertEqual(canvas.push(image, context: context, downwardOnly: true), .revisited(offset: 12))
         }
-        let (unseen, unseenContext) = try frame(at: 60)
+        let (unseen, unseenContext) = try frame(60)
         XCTAssertEqual(canvas.push(unseen, context: unseenContext, downwardOnly: true), .appended(offset: 12, rows: 12))
         XCTAssertEqual(try XCTUnwrap(canvas.exportBuffer()).rgba,
                        header + page[..<((24 + 60) * stride)])
 
         XCTAssertTrue(canvas.undoLast())
-        let (partiallyUndone, undoContext) = try frame(at: 54)
+        let (partiallyUndone, undoContext) = try frame(54)
         XCTAssertEqual(canvas.push(partiallyUndone, context: undoContext), .appended(offset: -6, rows: 6))
         XCTAssertEqual(try XCTUnwrap(canvas.exportBuffer()).rgba,
                        header + page[..<((24 + 54) * stride)])
 
         for offset in [66, 76] {
-            let (image, context) = try frame(at: offset)
+            let (image, context) = try frame(offset)
             _ = canvas.push(image, context: context, downwardOnly: true)
         }
         canvas.includeVisibleTail()
@@ -327,10 +337,46 @@ final class AirSnipCoreTests: XCTestCase {
                        header + page[..<((24 + 76) * stride)])
 
         // The view can return between two previously observed positions.
-        let (alreadyCaptured, earlierContext) = try frame(at: 13)
+        let (alreadyCaptured, earlierContext) = try frame(13)
         XCTAssertEqual(canvas.reconnect(alreadyCaptured, context: earlierContext), .revisited(offset: -63))
         XCTAssertEqual(try XCTUnwrap(canvas.exportBuffer()).rgba,
                        header + page[..<((24 + 76) * stride)])
+    }
+
+    func testLongshotReseedWithContextClearsStitchedRowsTailAndFailedOffset() throws {
+        let fixture = SmallSelectionLongshotFixture()
+        let (first, firstContext) = try fixture.frame(at: 24)
+        let canvas = LongshotCanvas(width: first.width, frameHeight: first.height, maxHeight: 240)
+        canvas.seed(first, context: firstContext)
+        let (beforeFirst, earlierContext) = try fixture.frame(at: 12)
+        XCTAssertEqual(canvas.push(beforeFirst, context: earlierContext), .appended(offset: -12, rows: 12))
+        XCTAssertEqual(canvas.push(first, context: firstContext), .revisited(offset: 12))
+        let (afterFirst, laterContext) = try fixture.frame(at: 36)
+        XCTAssertEqual(canvas.push(afterFirst, context: laterContext), .appended(offset: 12, rows: 12))
+        XCTAssertEqual(canvas.segmentCount, 2)
+        let heightWithoutTail = canvas.totalHeight
+        canvas.includeVisibleTail()
+        XCTAssertGreaterThan(canvas.totalHeight, heightWithoutTail)
+        let (tooFar, tooFarContext) = try fixture.frame(at: 66)
+        XCTAssertEqual(canvas.push(tooFar, context: tooFarContext, downwardOnly: true,
+                                   measurement: LongshotScrollMeasurement(offset: 30)), .failed)
+        XCTAssertEqual(canvas.unstitchedOffset, 30)
+        XCTAssertGreaterThan(canvas.totalHeight, heightWithoutTail)
+
+        let (replacement, replacementContext) = try fixture.frame(at: 6)
+        canvas.seed(replacement, context: replacementContext)
+        try assertLongshotReseeded(canvas, with: replacement)
+        XCTAssertTrue(canvas.isAtStart(replacement, context: replacementContext, positionMatches: true))
+
+        let fresh = LongshotCanvas(width: canvas.width, frameHeight: canvas.frameHeight,
+                                   params: canvas.params, maxHeight: canvas.maxHeight)
+        fresh.seed(replacement, context: replacementContext)
+        let (next, nextContext) = try fixture.frame(at: 18)
+        let expected = fresh.push(next, context: nextContext)
+        XCTAssertEqual(expected, .appended(offset: 12, rows: 12))
+        XCTAssertEqual(canvas.push(next, context: nextContext), expected)
+        XCTAssertEqual(canvas.totalHeight, fresh.totalHeight)
+        XCTAssertTrue(canvas.exportBuffer() == fresh.exportBuffer())
     }
 
     func testLongshotStitchesAcrossLocalAppearanceChange() throws {
@@ -591,46 +637,36 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(canvas.exportBuffer()).rgba == colors)
     }
 
-    func testLongshotDownwardUpwardFixedHeaderFooterAndUndo() {
+    private func longshotFrameWithFixedBars(yOffset: Int) -> PixelBufferRGBA {
         let w = 64
-        let totalContent = 200
-        var content = [UInt8](repeating: 255, count: w * totalContent * 4)
-        for y in 0..<totalContent {
+        let fh = 60
+        var buf = [UInt8](repeating: 255, count: w * fh * 4)
+        for y in 0..<fh {
             for x in 0..<w {
-                let o = (y * w + x) * 4
-                content[o] = UInt8((y * 3) & 0xFF)
-                content[o+1] = UInt8((x * 7 + y) & 0xFF)
-                content[o+2] = UInt8((y * 13) & 0xFF)
-                content[o+3] = 255
-            }
-        }
-
-        func frameAt(yOffset: Int) -> PixelBufferRGBA {
-            let fh = 60
-            var buf = [UInt8](repeating: 255, count: w * fh * 4)
-            for y in 0..<fh {
-                for x in 0..<w {
-                    let d = (y * w + x) * 4
-                    if y < 10 {
-                        buf[d] = 12; buf[d+1] = 34; buf[d+2] = UInt8(x * 2); buf[d+3] = 255
-                    } else if y >= 50 {
-                        buf[d] = 56; buf[d+1] = 78; buf[d+2] = UInt8(x * 2); buf[d+3] = 255
-                    } else {
-                        let sy = yOffset + (y - 10)
-                        let s = (sy * w + x) * 4
-                        buf[d] = content[s]; buf[d+1] = content[s+1]; buf[d+2] = content[s+2]; buf[d+3] = 255
-                    }
+                let d = (y * w + x) * 4
+                if y < 10 {
+                    buf[d] = 12; buf[d+1] = 34; buf[d+2] = UInt8(x * 2)
+                } else if y >= 50 {
+                    buf[d] = 56; buf[d+1] = 78; buf[d+2] = UInt8(x * 2)
+                } else {
+                    let sy = yOffset + (y - 10)
+                    buf[d] = UInt8((sy * 3) & 0xFF)
+                    buf[d+1] = UInt8((x * 7 + sy) & 0xFF)
+                    buf[d+2] = UInt8((sy * 13) & 0xFF)
                 }
             }
-            return PixelBufferRGBA(width: w, height: fh, rgba: buf)
         }
+        return PixelBufferRGBA(width: w, height: fh, rgba: buf)
+    }
 
+    func testLongshotDownwardUpwardFixedHeaderFooterAndUndo() {
+        let frameAt = longshotFrameWithFixedBars(yOffset:)
         // Downward scroll with fixed header (10) & footer (10)
-        let downCanvas = LongshotCanvas(width: w, frameHeight: 60)
-        downCanvas.seed(frameAt(yOffset: 0))
-        XCTAssertEqual(downCanvas.push(frameAt(yOffset: 0)), .still)
-        XCTAssertEqual(downCanvas.push(frameAt(yOffset: 12)), .appended(offset: 12, rows: 12))
-        XCTAssertEqual(downCanvas.push(frameAt(yOffset: 26)), .appended(offset: 14, rows: 14))
+        let downCanvas = LongshotCanvas(width: 64, frameHeight: 60)
+        downCanvas.seed(frameAt(0))
+        XCTAssertEqual(downCanvas.push(frameAt(0)), .still)
+        XCTAssertEqual(downCanvas.push(frameAt(12)), .appended(offset: 12, rows: 12))
+        XCTAssertEqual(downCanvas.push(frameAt(26)), .appended(offset: 14, rows: 14))
         XCTAssertEqual(downCanvas.headerHeight, 10)
         XCTAssertEqual(downCanvas.footerHeight, 10)
         XCTAssertEqual(downCanvas.totalHeight, 10 + (40 + 12 + 14) + 10)
@@ -641,10 +677,53 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertNotNil(downCanvas.makeThumbnail(maxWidth: 80, maxHeight: 200))
 
         // Upward scroll (e.g., scrolling chat history upwards)
-        let upCanvas = LongshotCanvas(width: w, frameHeight: 60)
-        upCanvas.seed(frameAt(yOffset: 50))
-        XCTAssertEqual(upCanvas.push(frameAt(yOffset: 36)), .appended(offset: -14, rows: 14))
+        let upCanvas = LongshotCanvas(width: 64, frameHeight: 60)
+        upCanvas.seed(frameAt(50))
+        XCTAssertEqual(upCanvas.push(frameAt(36)), .appended(offset: -14, rows: 14))
         XCTAssertEqual(upCanvas.totalHeight, 10 + (40 + 14) + 10)
+    }
+
+    func testLongshotReseedWithoutContextClearsFixedBarsAndBothDirections() throws {
+        let frameAt = longshotFrameWithFixedBars(yOffset:)
+        let first = frameAt(50)
+        let canvas = LongshotCanvas(width: first.width, frameHeight: first.height, maxHeight: 160)
+        canvas.seed(first)
+        XCTAssertEqual(canvas.push(frameAt(36)), .appended(offset: -14, rows: 14))
+        XCTAssertEqual(canvas.push(first), .appended(offset: 14, rows: 14))
+        XCTAssertEqual(canvas.segmentCount, 2)
+        XCTAssertEqual(canvas.headerHeight, 10)
+        XCTAssertEqual(canvas.footerHeight, 10)
+
+        let replacement = frameAt(0)
+        canvas.seed(replacement)
+        try assertLongshotReseeded(canvas, with: replacement)
+
+        let fresh = LongshotCanvas(width: canvas.width, frameHeight: canvas.frameHeight,
+                                   params: canvas.params, maxHeight: canvas.maxHeight)
+        fresh.seed(replacement)
+        let next = frameAt(12)
+        let expected = fresh.push(next)
+        XCTAssertEqual(expected, .appended(offset: 12, rows: 12))
+        XCTAssertEqual(canvas.push(next), expected)
+        XCTAssertEqual(canvas.totalHeight, fresh.totalHeight)
+        XCTAssertTrue(canvas.exportBuffer() == fresh.exportBuffer())
+    }
+
+    private func assertLongshotReseeded(
+        _ canvas: LongshotCanvas, with replacement: PixelBufferRGBA, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        // Check caches first: the old exporter traps on stale bytes when its reported height is only the new seed.
+        _ = try XCTUnwrap(canvas.contentHeight == 0 ? true : nil, "Reseed kept old body rows", file: file, line: line)
+        XCTAssertTrue(canvas.exportBuffer() == replacement, file: file, line: line)
+        XCTAssertNotNil(canvas.makeThumbnail(maxWidth: 80, maxHeight: 200), file: file, line: line)
+        XCTAssertEqual(canvas.totalHeight, replacement.height, file: file, line: line)
+        XCTAssertEqual(canvas.headerHeight, 0, file: file, line: line)
+        XCTAssertEqual(canvas.footerHeight, 0, file: file, line: line)
+        XCTAssertEqual(canvas.viewportOffset, 0, file: file, line: line)
+        XCTAssertEqual(canvas.segmentCount, 0, file: file, line: line)
+        XCTAssertNil(canvas.unstitchedOffset, file: file, line: line)
+        XCTAssertFalse(canvas.canUndo, file: file, line: line)
+        XCTAssertFalse(canvas.undoLast(), file: file, line: line)
     }
 
     func testOCRLinesJoinerCJKAndOutOfOrderSorting() {
