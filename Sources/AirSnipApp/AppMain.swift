@@ -20,6 +20,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     private var activeLongshotSession: LongshotSessionController?
     private let lastPinnedClipboardCopyURL: URL
     private var lastPinnedClipboardCopy: OutputService.ClipboardCopyID?
+    private var pendingClipboardReaders = 0
     private var preparedClipboardPin: OutputService.ClipboardPin?
     private var snapshotAttempt: UUID?
     private(set) var snapshotTask: Task<Void, Never>?
@@ -130,6 +131,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     public func bootstrap() {
+        DispatchQueue.global(qos: .utility).async { ResourceWorkspace.cleanOrphans() }
         setupStatusBarItem()
         hotkeyRegistrationErrors = hotkeyManager.apply(hotkeys: config.hotkeys)
         if #available(macOS 15.0, *) {
@@ -502,6 +504,17 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         settingsController?.show()
     }
 
+    func beginQuit() {
+        pinManager.stopAdmission()
+        snapshotAttempt = nil
+        snapshotTask?.cancel()
+        snapshotTask = nil
+        activeCaptureSession?.cancelSession()
+        activeLongshotSession?.stopAndCleanup()
+        activeLongshotSession = nil
+        ocrBubbleManager.dismiss()
+    }
+
     public func triggerCapture() {
         startScreenCaptureOverlay(mode: .normalCapture)
     }
@@ -557,7 +570,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     func startScreenCaptureOverlay(mode: CaptureSessionCoordinator.SessionMode, fromMenu: Bool = false, translateOCR: Bool = false) {
-        guard activeLongshotSession == nil, !isCapturingSnapshots else { return }
+        guard !pinManager.isQuitting, activeLongshotSession == nil, !isCapturingSnapshots else { return }
 
         if let existing = activeCaptureSession {
             guard existing.phase == .editing else { return }
@@ -631,19 +644,38 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             completion()
             return
         }
-        let clip = OutputService.readPinFromClipboard(
-            from: pasteboard ?? pinManager.pasteboard, excluding: lastPinnedClipboardCopy, reusing: preparedClipboardPin
-        )
-        preparedClipboardPin = clip
+        let board = pasteboard ?? pinManager.pasteboard
+        let revision = OutputService.clipboardCopyID(for: board, currentRevision: board.changeCount)
+        var wantsClipboard = revision != lastPinnedClipboardCopy
+        if wantsClipboard, preparedClipboardPin == nil {
+            preparedClipboardPin = OutputService.readPinFromClipboard(from: board, excluding: lastPinnedClipboardCopy)
+            wantsClipboard = preparedClipboardPin != nil
+        } else if wantsClipboard, preparedClipboardPin?.copyID != revision {
+            wantsClipboard = board.availableType(from: NSImage.imageTypes.map(NSPasteboard.PasteboardType.init(rawValue:)) + [.string]) != nil
+        }
+        if wantsClipboard { pendingClipboardReaders += 1 }
         pinManager.restoreLastClosedPin(config: config, canAcceptRestore: { [weak self] in
             guard let self else { return false }
             return !self.isCapturingSnapshots && self.activeCaptureSession == nil
         }, handleClipboard: { [weak self] in
-            guard let self, let clip, clip.copyID != self.lastPinnedClipboardCopy else { return false }
-            if self.preparedClipboardPin?.copyID == clip.copyID { self.preparedClipboardPin = nil }
-            self.pinFromClipboard(clip)
+            guard let self, wantsClipboard, revision != self.lastPinnedClipboardCopy else { return false }
+            // Queued requests carry only the revision. If the board changed while the sole
+            // preparation slot was busy, never substitute a different copy or consume history.
+            if self.preparedClipboardPin?.copyID != revision {
+                self.preparedClipboardPin = nil
+                if OutputService.clipboardCopyID(for: board, currentRevision: board.changeCount) == revision {
+                    self.preparedClipboardPin = OutputService.readPinFromClipboard(from: board, excluding: self.lastPinnedClipboardCopy)
+                }
+            }
+            if let clip = self.preparedClipboardPin, clip.copyID == revision { self.pinFromClipboard(clip) }
             return true
-        }, completion: completion)
+        }, completion: { [weak self] in
+            if wantsClipboard, let self {
+                self.pendingClipboardReaders -= 1
+                if self.pendingClipboardReaders == 0 { self.preparedClipboardPin = nil }
+            }
+            completion()
+        })
     }
 
     private func pinFromClipboard(_ clip: OutputService.ClipboardPin) {
@@ -677,14 +709,14 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     func startPinAnnotation(pin: PinWindowController) {
-        guard !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        guard !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
         let coordinator = makeSessionCoordinator(mode: .pinAnnotation(pin))
         activeCaptureSession = coordinator
         coordinator.startPinAnnotation()
     }
 
     func startStandaloneAnnotateSession(image: CGImage, scale: Double, screen: NSScreen) {
-        guard !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        guard !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
         let coordinator = makeSessionCoordinator(mode: .standaloneImageEdit(image, scale, screen))
         activeCaptureSession = coordinator
         coordinator.startStandaloneImageEdit(cgImage: image, backingScale: scale, screen: screen)
@@ -724,9 +756,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 write: self.writeImage, reportFailure: self.reportSaveFailure)
         }
         coordinator.didSave = { [weak self] outcome in self?.didSave(outcome) }
-        coordinator.onCompletePin = { [weak self] cgImg, scale, origin in
-            guard let self else { return }
-            self.pinManager.createPin(
+        coordinator.reservePin = { [weak self] cgImg, scale, origin in
+            guard let self else { return nil }
+            return self.pinManager.reservePin(
                 cgImage: cgImg,
                 backingScale: scale,
                 preferredScreenOriginAppKit: origin,
@@ -842,6 +874,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 }
 
 public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
+    private var supervisor = HelperSupervisor.shared
+    var quitReply: (NSApplication, Bool) -> Void = { $0.reply(toApplicationShouldTerminate: $1) }
     private var controller: AirSnipAppController?
     private var isSavingOnQuit = false
 
@@ -849,7 +883,8 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
-    init(controller: AirSnipAppController) {
+    init(controller: AirSnipAppController, supervisor: HelperSupervisor = .shared) {
+        self.supervisor = supervisor
         self.controller = controller
         super.init()
     }
@@ -879,22 +914,25 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
         guard let controller else { return .terminateNow }
         guard !isSavingOnQuit else { return .terminateLater }
         isSavingOnQuit = true
-        controller.ocrBubbleManager.dismiss()
-
+        let helperDeadline = DispatchTime.now() + .milliseconds(500)
+        supervisor.beginQuit()
+        controller.beginQuit()
+        var presentation: ToastHUD.Presentation?
         let progress = scheduleQuitTimer(after: 1) {
-            ToastHUD.show(
-                L10n.tr("正在保存贴图历史", "Saving pin history", in: controller.config.language),
-                kind: .information, duration: .infinity
-            )
+            presentation = ToastHUD.show(L10n.tr("正在保存贴图历史", "Saving pin history", in: controller.config.language),
+                                         kind: .information, duration: .infinity)
         }
         controller.pinManager.saveOpenPinsOnQuit { [self] in
             progress.invalidate()
-            if controller.pinManager.showQuitHistoryFailure() {
-                scheduleQuitTimer(after: 1.5) {
-                    sender.reply(toApplicationShouldTerminate: true)
-                }
+            if let presentation { ToastHUD.dismiss(presentation) }
+            if controller.pinManager.quitFailed {
+                isSavingOnQuit = false
+                supervisor.cancelQuit()
+                ToastHUD.show(L10n.tr("贴图历史未能安全保存，已取消退出", "Quit cancelled: pin history could not be saved."),
+                              kind: .warning)
+                quitReply(sender, false)
             } else {
-                sender.reply(toApplicationShouldTerminate: true)
+                supervisor.settleQuit(by: helperDeadline) { [quitReply] in quitReply(sender, true) }
             }
         }
         return .terminateLater

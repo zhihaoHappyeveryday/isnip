@@ -65,7 +65,7 @@ final class ClipboardActionTests: XCTestCase {
             let bounds = ASRect(x: 0, y: 0, width: 720, height: 520)
             let snapshot = CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: CGRect(x: 0, y: 0, width: 720, height: 520),
                                                   frameTopDown: bounds, cgImage: try XCTUnwrap(buffer.makeCGImage()),
-                                                  rawBuffer: buffer, backingScale: 1, windowsLocalTopDown: [])
+                                                  backingScale: 1, windowsLocalTopDown: [])
             for (index, action) in ["Done", "Enter", "Cmd-C", "Ctrl-C", "Double click"].enumerated() {
                 let show = index.isMultiple(of: 2)
                 app.updateConfig { $0.showCompletionToast = show }
@@ -155,7 +155,7 @@ final class ClipboardActionTests: XCTestCase {
                     let buffer = pixels(420, 240)
                     let snapshot = CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: CGRect(x: 0, y: 0, width: 420, height: 240),
                         frameTopDown: .init(x: 0, y: 0, width: 420, height: 240), cgImage: try XCTUnwrap(buffer.makeCGImage()),
-                        rawBuffer: buffer, backingScale: 1, windowsLocalTopDown: [])
+                        backingScale: 1, windowsLocalTopDown: [])
                     session.startWithSnapshots([snapshot])
                     session.scheduleColorCopyConfirmation = clock.schedule
                     let overlay = try XCTUnwrap(session.screenControllers.first)

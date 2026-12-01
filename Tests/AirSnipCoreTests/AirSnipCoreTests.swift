@@ -7,6 +7,15 @@ import ImageIO
 
 final class AirSnipCoreTests: XCTestCase {
 
+    func testSeedPreviewUsesThumbnailBoundsBeforeFirstScroll() throws {
+        let canvas = LongshotCanvas(width: 320, frameHeight: 960)
+        canvas.seed(PixelBufferRGBA(width: 320, height: 960, rgba: Array(repeating: 255, count: 320 * 960 * 4)))
+        let thumb = try XCTUnwrap(canvas.makeThumbnail(maxWidth: 160, maxHeight: 420))
+        XCTAssertEqual(thumb.width, 140)
+        XCTAssertEqual(thumb.height, 420)
+        XCTAssertEqual(canvas.totalHeight, 960)
+    }
+
     func testBlurFailureOnlyAbortsWhenTheSampleCoversOutputPixels() throws {
         let image = try XCTUnwrap(PixelBufferRGBA(width: 10, height: 10, rgba: Array(repeating: 255, count: 400)).makeCGImage())
         let scale = CGSize(width: 1.3, height: 1.3)
@@ -679,6 +688,40 @@ final class AirSnipCoreTests: XCTestCase {
             }
         }
         return PixelBufferRGBA(width: w, height: fh, rgba: buf)
+    }
+
+    func testUpwardPagesCopyOnlyNewRowsAndFooterRevisionsShareEqualRows() throws {
+        let width = 64, height = 60, stride = width * 4
+        let canvas = LongshotCanvas(width: width, frameHeight: height)
+        canvas.seed(longshotFrameWithFixedBars(yOffset: 2000))
+        var firstInterval = 0
+        for step in 1...60 {
+            XCTAssertEqual(canvas.push(longshotFrameWithFixedBars(yOffset: 2000 - step * 8)), .appended(offset: -8, rows: 8))
+            if step == 30 { firstInterval = canvas.rowStorageWrites }
+        }
+        XCTAssertEqual(canvas.rowStorageWrites - firstInterval, 30 * 8 * stride)
+        let output = try XCTUnwrap(canvas.exportBuffer())
+        XCTAssertEqual(output.height, 60 + 60 * 8)
+        for y in 10..<(output.height - 10) {
+            XCTAssertEqual(output.pixel(x: 30, y: y).r, UInt8(truncatingIfNeeded: (1520 + y - 10) * 3))
+        }
+        for _ in 0..<60 { XCTAssertTrue(canvas.undoLast()) }
+        canvas.seed(longshotFrameWithFixedBars(yOffset: 0))
+        for step in 1...60 {
+            XCTAssertEqual(canvas.push(longshotFrameWithFixedBars(yOffset: step * 8)), .appended(offset: 8, rows: 8))
+        }
+        XCTAssertEqual(canvas.footerStorageBytes, canvas.footerHeight * stride)
+        for step in 61...70 {
+            var next = longshotFrameWithFixedBars(yOffset: step * 8)
+            next.rgba[(height - 1) * stride] = UInt8(step)
+            XCTAssertEqual(canvas.push(next), .appended(offset: 8, rows: 8))
+        }
+        XCTAssertEqual(canvas.footerStorageBytes, (canvas.footerHeight + 10) * stride)
+        for step in (61...70).reversed() {
+            XCTAssertEqual(try XCTUnwrap(canvas.exportBuffer()).pixel(x: 0, y: canvas.totalHeight - 1).r, UInt8(step))
+            XCTAssertTrue(canvas.undoLast())
+        }
+        XCTAssertEqual(canvas.footerStorageBytes, canvas.footerHeight * stride)
     }
 
     func testLongshotDownwardUpwardFixedHeaderFooterAndUndo() {

@@ -3,7 +3,7 @@ import CoreText
 import ImageIO
 import zlib
 import XCTest
-import AirSnipCore
+@testable import AirSnipCore
 @testable import AirSnipApp
 
 final class ClipboardPublicationTests: XCTestCase {
@@ -333,6 +333,7 @@ extension ClipboardPublicationTests {
                 XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(495), mode)
                 XCTAssertLessThan(elapsed, .seconds(1.5), mode)
             }
+            await withCheckedContinuation { done in HelperSupervisor.shared.whenClipboardIsIdle { done.resume() } }
             let pid = try XCTUnwrap(Int32(try String(contentsOf: dir.appendingPathComponent("pid")).trimmingCharacters(in: .newlines)))
             let probe = kill(pid, 0)
             let probeError = errno
@@ -349,6 +350,16 @@ extension ClipboardPublicationTests {
             XCTAssertFalse(fm.fileExists(atPath: (path as NSString).deletingLastPathComponent), mode)
         }
 
+        // Own the slot explicitly: even on a slow CI runner the previous process can already
+        // have been reaped by the time the test thread is scheduled again.
+        do {
+            let callsBefore = try String(contentsOf: calls)
+            let held = try XCTUnwrap(HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture))
+            withExtendedLifetime(held) {
+                publish(expected: raw, label: "busy clipboard slot")
+                XCTAssertEqual(try? String(contentsOf: calls), callsBefore)
+            }
+        }
         try "ok".write(to: modeURL, atomically: true, encoding: .utf8)
         var badCRC = smallPNG
         badCRC[badCRC.count - 13] ^= 1

@@ -17,7 +17,7 @@ public struct CapturedScreenSnapshot {
     /// Top-down frame where (0,0) is top-left of primary screen
     public let frameTopDown: ASRect
     public let cgImage: CGImage
-    public let rawBuffer: PixelBufferRGBA
+    var pixels: ImagePixelSource { ImagePixelSource(cgImage) }
     public let backingScale: Double
     /// Visible windows in strict front-to-back Z-order localized to this screen's top-down point coordinates (0,0 = screen top-left)
     public let windowsLocalTopDown: [WindowSnapCandidate]
@@ -203,7 +203,6 @@ public enum ScreenCaptureService {
             cfg.capturesAudio = false
 
             let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-            guard let rawBuf = PixelBufferRGBA(cgImage: cgImg) else { continue }
 
             // Convert AppKit screen frame (bottom-left origin) to CG global top-down coordinates
             let topDownY = primaryHeight - screen.frame.maxY
@@ -250,7 +249,6 @@ public enum ScreenCaptureService {
                 frameInGlobalAppKit: screen.frame,
                 frameTopDown: screenTopDown,
                 cgImage: cgImg,
-                rawBuffer: rawBuf,
                 backingScale: scale,
                 windowsLocalTopDown: localWindows
             ))
@@ -355,6 +353,14 @@ public enum AccessibilityService {
     }
 }
 
+final class SaveCommitPermit: @unchecked Sendable {
+    @TaskLocal static var current: SaveCommitPermit?
+    private let lock = NSLock()
+    private var valid = true
+    func isCurrent() -> Bool { lock.withLock { valid } }
+    func invalidate() { lock.withLock { valid = false } }
+}
+
 @MainActor
 public enum OutputService {
     struct SaveOutcome {
@@ -367,7 +373,7 @@ public enum OutputService {
     }
 
     typealias ImageWriter = @MainActor (CGImage, URL, ExportImageFormat, Double, Bool, PngCompressionQualityPreset,
-                                        (@MainActor @Sendable (URL, PngCompressionResult) -> Void)?) throws -> Void
+                                        (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?) throws -> Void
 
     struct SavePanelSelection {
         let url: URL
@@ -481,7 +487,7 @@ public enum OutputService {
         return (image.cgImage, image.pointSize, copyID, text, image.isClipped)
     }
 
-    private static func clipboardCopyID(for pasteboard: NSPasteboard, currentRevision: Int) -> ClipboardCopyID {
+    static func clipboardCopyID(for pasteboard: NSPasteboard, currentRevision: Int) -> ClipboardCopyID {
         let name = pasteboard.name.rawValue
         var originalCopyRevision = currentRevision
         // A recopy may carry the marker into a new pasteboard revision.
@@ -671,39 +677,24 @@ public enum OutputService {
         scale: Double,
         smartCompress: Bool,
         quality: PngCompressionQualityPreset,
-        onFinalCompressed: (@MainActor @Sendable (URL, PngCompressionResult) -> Void)?
+        onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?
     ) throws {
         let effectiveScale = max(1.0, scale.isFinite ? scale : 2.0)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if format == .png && smartCompress {
-            // Phase 0 (~16-80ms): write valid lossless raw PNG synchronously so the file is guaranteed on disk right away
-            let rawPngData = try ImageEncoder.encode(cgImage, format: .png, scale: effectiveScale)
-            try rawPngData.write(to: url, options: .atomic)
-            let savedURL = url
-
-            // Phase 1 & 2 in background: atomic `pngquant --speed 1` write followed by atomic `oxipng -o max` write
-            Task.detached(priority: .userInitiated) {
-                let stage1 = PngSmartCompressor.compress(
-                    rawPngData,
-                    quality: quality,
-                    mode: .fastQuantizeOnly
-                )
-                if stage1.compressedBytes < rawPngData.count {
-                    try? stage1.data.write(to: savedURL, options: .atomic)
-                }
-                let finalRes = PngSmartCompressor.optimizeWithOxipng(
-                    stage1.data,
-                    originalBytes: stage1.originalBytes,
-                    usedPngquant: stage1.usedPngquant,
-                    oxipngMax: true
-                )
-                if finalRes.compressedBytes < stage1.compressedBytes {
-                    try? finalRes.data.write(to: savedURL, options: .atomic)
-                }
-                await MainActor.run {
-                    onFinalCompressed?(savedURL, finalRes)
-                }
+        if format == .png {
+            // Preserve the existing synchronous save contract while the short filesystem commit runs
+            // off the UI thread. The run loop remains responsive to cancellation and modal callbacks.
+            let loop = CFRunLoopGetCurrent()
+            var result: Result<Void, Error>?
+            PNGFileDelivery.shared.save(.image(cgImage, scale: effectiveScale), to: url, optimize: smartCompress,
+                                        quality: quality, isCurrent: SaveCommitPermit.current?.isCurrent ?? { true }) { value in
+                CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { result = value; CFRunLoopStop(loop) }
+                CFRunLoopWakeUp(loop)
+            } finished: { outcome in
+                if let onFinalCompressed { DispatchQueue.main.async { onFinalCompressed(url, outcome) } }
             }
+            while result == nil { CFRunLoopRunInMode(.defaultMode, 60, true) }
+            try result!.get()
         } else {
             let encoded = try ImageEncoder.encode(cgImage, format: format, scale: effectiveScale)
             try encoded.write(to: url, options: .atomic)
@@ -716,7 +707,7 @@ public enum OutputService {
         config: AirSnipConfig,
         forceDialog: Bool = false,
         chooseDestination: ChooseSaveDestination = chooseSaveDestination,
-        onFinalCompressed: (@MainActor @Sendable (URL, PngCompressionResult) -> Void)? = nil
+        onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)? = nil
     ) -> SaveOutcome? {
         if case .saved(let outcome) = attemptSave(for: cgImage, backingScale: backingScale, config: config,
             forceDialog: forceDialog, chooseDestination: chooseDestination, onFinalCompressed: onFinalCompressed) {
@@ -729,7 +720,7 @@ public enum OutputService {
         for cgImage: CGImage, backingScale: Double?, config: AirSnipConfig, forceDialog: Bool,
         chooseDestination: ChooseSaveDestination, isCurrent: () -> Bool = { true },
         write: ImageWriter = writeEncodedImage, reportFailure: @MainActor (AirSnipConfig, Error) -> Void = showSaveFailure,
-        onFinalCompressed: (@MainActor @Sendable (URL, PngCompressionResult) -> Void)? = nil
+        onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)? = nil
     ) -> SaveResult {
         guard isCurrent() else { return .cancelled }
         let resolvedScale = max(1.0, backingScale ?? Double(NSScreen.main?.backingScaleFactor ?? 2.0))

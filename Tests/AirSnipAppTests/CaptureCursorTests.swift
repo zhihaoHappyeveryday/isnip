@@ -577,6 +577,55 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertEqual(reopened.string, "42")
     }
 
+    func testPinSlotRejectionKeepsTheSameEditorUntilRetryIsAccepted() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let point = NSPoint(x: 115, y: 105)
+        let (session, overlay) = try fixture.start(at: point)
+        defer { session.cancelSession() }
+        let image = try fixture.colorSnapshot().cgImage
+        let manager = fixture.controller.pinManager
+        var config = fixture.controller.config
+        config.pinMaxCount = 1
+        XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: config))
+        session.reservePin = { image, scale, origin in
+            manager.reservePin(cgImage: image, backingScale: scale, preferredScreenOriginAppKit: origin, config: config)
+        }
+        session.onCompletePin = nil
+        session.finishWithPin(image: image, scale: 1, appKitOrigin: nil)
+        XCTAssertEqual(session.phase, .editing)
+        XCTAssertTrue(overlay.window.isVisible)
+        manager.windows[0].closeSelf()
+        session.finishWithPin(image: image, scale: 1, appKitOrigin: nil)
+        XCTAssertFalse(session.hasVisibleWindows)
+        XCTAssertTrue(try XCTUnwrap(manager.windows.last).window.isVisible)
+        manager.closeAll()
+    }
+
+    func testLocalSampleFailureNeverPublishesOrShowsAConfirmation() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let snapshot = try fixture.colorSnapshot()
+        for shift in [false, true] {
+            let (session, overlay) = try fixture.start(at: NSPoint(x: 115, y: 105), snapshot: snapshot)
+            defer { session.cancelSession() }
+            let clock = FeedbackTestClock()
+            session.scheduleColorCopyConfirmation = clock.schedule
+            var reads = 0
+            session.readPixels = { _, rect in
+                reads += 1
+                XCTAssertLessThanOrEqual(rect.width * rect.height, 121)
+                return nil
+            }
+            let change = fixture.board.changeCount
+            try overlay.key(kVK_ANSI_C, characters: "c", flags: shift ? [.shift] : [])
+            XCTAssertGreaterThan(reads, 0)
+            XCTAssertEqual(fixture.board.changeCount, change)
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+            XCTAssertEqual(session.hasVisibleWindows, !shift)
+        }
+    }
+
     func testBareCImmediatelyCopiesHEXAndKeepsOnlyTheMagnifierFeedback() throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
@@ -897,7 +946,7 @@ final class CaptureCursorTests: XCTestCase {
         ToastHUD.scheduleDismissal = { delay, action in warnings += 1; return schedule(delay, action) }
         defer { ToastHUD.scheduleDismissal = schedule }
         let standalone = fixture.makeSession(.standaloneImageEdit(image, 1, screen))
-        standalone.makePixelBuffer = { $0 === image ? nil : PixelBufferRGBA(cgImage: $0) }
+        standalone.makePixelSource = { $0 === image ? nil : ImagePixelSource($0) }
         standalone.startStandaloneImageEdit(cgImage: image, backingScale: 1, screen: screen)
         XCTAssertEqual(standalone.phase, .terminated)
         XCTAssertFalse(standalone.hasVisibleWindows)
@@ -908,7 +957,7 @@ final class CaptureCursorTests: XCTestCase {
                                      config: fixture.controller.config))
         let pin = try XCTUnwrap(pins.windows.first)
         let editor = fixture.makeSession(.pinAnnotation(pin))
-        editor.makePixelBuffer = { _ in nil }
+        editor.makePixelSource = { _ in nil }
         editor.startPinAnnotation()
         XCTAssertEqual(editor.phase, .terminated)
         XCTAssertTrue(pin.window.isVisible)
@@ -916,18 +965,15 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertEqual(warnings, 2)
 
         let base = try fixture.snapshot()
-        let shortBuffer = PixelBufferRGBA(width: 1, height: 1, rgba: [255, 255, 255, 255])
-        let missingCrop = CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: base.frameInGlobalAppKit,
-            frameTopDown: base.frameTopDown, cgImage: base.cgImage, rawBuffer: shortBuffer,
-            backingScale: base.backingScale, windowsLocalTopDown: [])
-        let (session, overlay) = try fixture.start(snapshot: missingCrop)
+        let (session, overlay) = try fixture.start(snapshot: base)
+        session.readPixels = { _, _ in nil }
         try overlay.select(CGRect(x: 80, y: 75, width: 400, height: 260))
         try overlay.click(at: overlay.button("tool.rect").center)
         try overlay.stroke(from: CGPoint(x: 140, y: 125), to: CGPoint(x: 215, y: 190))
         session.onStartLongshot = { _, _, _, _, _ in XCTFail("Delivered a missing crop") }
         try overlay.click(at: overlay.button(ToolbarSlot.longshot.key).center)
         XCTAssertEqual(warnings, 3)
-        session.makePixelBuffer = { _ in nil }
+        session.makePixelSource = { _ in nil }
         try overlay.key(kVK_F1, flags: .shift)
         XCTAssertEqual(warnings, 4)
         XCTAssertTrue(session.hasVisibleWindows)
@@ -1093,7 +1139,7 @@ final class CaptureCursorTests: XCTestCase {
             let pending = ["empty", "conversion", "denied"].contains(result)
             XCTAssertEqual(overlay.canvas.isCapturingIsolatedWindow, pending)
             XCTAssertEqual(clock.pendingDeadlines.isEmpty, !pending)
-            session.makePixelBuffer = { _ in nil }
+            session.makePixelSource = { _ in nil }
             ToastHUD.dismiss(ToastHUD.show("Reset", kind: .information))
             session.hasWindowCapturePermission = { result != "denied" }
             read.deliver(result == "conversion" ? fixture.snapshotImage : nil)
@@ -1558,7 +1604,7 @@ final class CaptureCursorTests: XCTestCase {
         controller.captureDisplays = {
             [CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: frame,
                 frameTopDown: ASRect(x: 0, y: 0, width: 200, height: 100), cgImage: image,
-                rawBuffer: pixels, backingScale: 1, windowsLocalTopDown: [])]
+                backingScale: 1, windowsLocalTopDown: [])]
         }
         defer {
             controller.settingsController = nil
@@ -1833,7 +1879,7 @@ private final class CursorFixture {
         return CapturedScreenSnapshot(
             screen: screen, frameInGlobalAppKit: bounds,
             frameTopDown: ASRect(x: 0, y: 0, width: bounds.width, height: bounds.height),
-            cgImage: snapshotImage, rawBuffer: buffer, backingScale: 1,
+            cgImage: snapshotImage, backingScale: 1,
             windowsLocalTopDown: candidates
         )
     }
@@ -1854,7 +1900,7 @@ private final class CursorFixture {
         return CapturedScreenSnapshot(
             screen: screen, frameInGlobalAppKit: frame,
             frameTopDown: ASRect(x: 0, y: 0, width: frame.width, height: frame.height),
-            cgImage: try XCTUnwrap(buffer.makeCGImage()), rawBuffer: buffer, backingScale: 2, windowsLocalTopDown: []
+            cgImage: try XCTUnwrap(buffer.makeCGImage()), backingScale: 2, windowsLocalTopDown: []
         )
     }
 

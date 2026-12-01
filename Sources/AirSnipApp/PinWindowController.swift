@@ -7,14 +7,15 @@ import AirSnipCore
 public final class PinManager: ObservableObject {
     @Published public private(set) var windows: [PinWindowController] = []
     let pasteboard: NSPasteboard
-    private let history: ClosedPinHistory
+    let history: ClosedPinHistory
     private let historyCloseTime: () -> Date
     private let historyRootURL: (AirSnipConfig) -> URL
     private var historyMountObserver: AnyCancellable?
     private var historyActions: [() -> Void] = []
     private var isSubmittingHistoryActions = false
     private var isUpdatingHistoryLimit = false
-    private var quitHistoryFailure: ClosedPinHistory.Failure?
+    private var pendingTransfers: [UUID: ClosedPinHistory.Transfer] = [:]
+    private(set) var quitFailed = false
     private(set) var isQuitting = false
     public var onRequestAnnotatePin: ((PinWindowController) -> Void)?
     public var onRequestOCRPin: ((PinWindowController) -> Void)?
@@ -41,9 +42,7 @@ public final class PinManager: ObservableObject {
         history = ClosedPinHistory(configURL: historyConfigURL, limit: historyLimit, readImage: readHistoryImage)
         history.onFailure = { [weak self] failure in
             guard let self else { return }
-            if self.isQuitting {
-                self.quitHistoryFailure = failure
-            } else {
+            if !self.isQuitting {
                 self.showHistoryFailure(failure)
             }
         }
@@ -65,7 +64,15 @@ public final class PinManager: ObservableObject {
         config: AirSnipConfig,
         originalText: String? = nil
     ) -> Bool {
-        guard !isQuitting, canOpenPin(config: config) else { return false }
+        guard let pin = reservePin(cgImage: cgImage, backingScale: backingScale, preferredScreenOriginAppKit: preferredScreenOriginAppKit,
+                                   config: config, originalText: originalText) else { return false }
+        pin.show()
+        return true
+    }
+
+    func reservePin(cgImage: CGImage, backingScale: Double, preferredScreenOriginAppKit: CGPoint?,
+                    config: AirSnipConfig, originalText: String? = nil) -> PinWindowController? {
+        guard !isQuitting, canOpenPin(config: config, image: cgImage) else { return nil }
         let pointW = max(32.0, Double(cgImage.width) / max(1.0, backingScale))
         let pointH = max(32.0, Double(cgImage.height) / max(1.0, backingScale))
         let size = NSSize(width: pointW, height: pointH)
@@ -97,24 +104,34 @@ public final class PinManager: ObservableObject {
             visibleFrame: vis
         )
         windows.append(controller)
-        controller.show()
-        return true
+        return controller
     }
 
     public func remove(_ pin: PinWindowController) {
-        guard let index = windows.firstIndex(where: { $0 === pin }) else { return }
-        let closedAt = historyCloseTime()
-        pin.hide()
-        rememberClosedPins([windows.remove(at: index)], closedAt: closedAt)
+        guard !isQuitting, let index = windows.firstIndex(where: { $0 === pin }) else { return }
+        close(at: index, date: historyCloseTime())
     }
 
-    private func rememberClosedPins(_ pins: [PinWindowController], closedAt: Date) {
-        let snapshots = pins.map { $0.snapshot() }
-        performHistoryAction { [weak self] in
-            guard let self else { return }
-            let config = self.getConfig?() ?? AirSnipConfig()
-            self.history.remember(snapshots, historyRoot: self.historyRootURL(config), closedAt: closedAt)
+    private func close(at index: Int, date: Date, alreadyClosing: Bool = false) {
+        let pin = windows.remove(at: index)
+        let id = UUID()
+        let config = getConfig?() ?? AirSnipConfig()
+        guard config.pinHistoryLimit != 0 || isUpdatingHistoryLimit || !historyActions.isEmpty else {
+            pin.retire(alreadyClosing: alreadyClosing)
+            return
         }
+        pendingTransfers[id] = ClosedPinHistory.Transfer(pin.snapshot(), ledger: history.ledger)
+        pin.retire(alreadyClosing: alreadyClosing)
+        performHistoryAction { [weak self] in
+            guard let self, let transferred = self.pendingTransfers.removeValue(forKey: id) else { return }
+            let config = self.getConfig?() ?? AirSnipConfig()
+            self.history.remember(transferred, historyRoot: self.historyRootURL(config), closedAt: date)
+        }
+    }
+
+    fileprivate func windowIsClosing(_ pin: PinWindowController) {
+        guard !isQuitting, let index = windows.firstIndex(where: { $0 === pin }) else { return }
+        close(at: index, date: historyCloseTime(), alreadyClosing: true)
     }
 
     // A settings change must be applied before submitting any later close or restore.
@@ -168,24 +185,18 @@ public final class PinManager: ObservableObject {
         handleClipboard: @escaping () -> Bool,
         completion: @escaping () -> Void
     ) {
-        var openedPin: PinWindowController?
         history.restoreLast(if: { [weak self] hasHistory in
             guard let self, canAcceptRestore(), !self.isQuitting, !handleClipboard() else { return false }
             return !hasHistory || self.canOpenPin(config: self.getConfig?() ?? config)
         }, accept: { [weak self] snapshot in
             guard let self, canAcceptRestore(), !self.isQuitting else { return false }
             guard let snapshot else { return true }
-            guard self.canOpenPin(config: self.getConfig?() ?? config) else { return false }
+            guard self.canOpenPin(config: self.getConfig?() ?? config, image: snapshot.backup == nil ? snapshot.image : nil) else { return false }
             let pin = PinWindowController(restoring: snapshot, manager: self)
-            openedPin = pin
             self.windows.append(pin)
             pin.show()
             return true
         }, completion: { [weak self] restored, skippedUnreadable in
-            if let self, !restored, let pin = openedPin {
-                pin.hide()
-                self.windows.removeAll { $0 === pin }
-            }
             if skippedUnreadable {
                 self?.showHistoryWarning("部分贴图历史文件无法读取", "Some closed pin files could not be read")
             }
@@ -197,7 +208,7 @@ public final class PinManager: ObservableObject {
         let language = getConfig?().language
         switch failure {
         case .savePin:
-            showHistoryWarning("部分贴图未存入历史，无法恢复", "Some pins were not saved to history and cannot be restored")
+            showHistoryWarning("暂未写入历史目录，已保留可恢复副本", "Could not write the history directory. A recoverable copy was kept.")
         case .trim:
             ToastHUD.show(
                 L10n.tr("无法更新可恢复贴图数", "Could not update the recoverable pin limit", in: language),
@@ -217,7 +228,11 @@ public final class PinManager: ObservableObject {
         ToastHUD.show(L10n.tr(zh, en, in: getConfig?().language), kind: .warning)
     }
 
-    private func canOpenPin(config: AirSnipConfig) -> Bool {
+    private func canOpenPin(config: AirSnipConfig, image: CGImage? = nil) -> Bool {
+        if let image, Self.oversized(image), windows.contains(where: { $0.backup == nil && Self.oversized($0.cgImage) }) {
+            showHistoryWarning("请先关闭已有的超大贴图", "Close the existing oversized pin first")
+            return false
+        }
         guard count < config.pinMaxCount else {
             ToastHUD.show(
                 L10n.tr("贴图已达上限", "Pin limit reached", in: config.language),
@@ -230,30 +245,33 @@ public final class PinManager: ObservableObject {
         return true
     }
 
-    public func closeAll() {
-        onWillCloseAll?()
-        guard !windows.isEmpty else { return }
-        let closedAt = historyCloseTime()
-        let pins = windows
-        for pin in pins {
-            pin.hide()
-        }
-        windows.removeAll()
-        rememberClosedPins(pins, closedAt: closedAt)
+    private static func oversized(_ image: CGImage) -> Bool {
+        (PixelCost.bytes(width: image.width, height: image.height, stride: image.bytesPerRow) ?? Int.max) > PixelCost.budget
     }
+
+    public func closeAll() {
+        guard !isQuitting else { return }
+        onWillCloseAll?()
+        let date = historyCloseTime()
+        while !windows.isEmpty { close(at: 0, date: date) }
+    }
+
+    func stopAdmission() { isQuitting = true }
 
     func saveOpenPinsOnQuit(completion: @escaping () -> Void) {
-        isQuitting = true
-        closeAll()
-        performHistoryAction { [history] in
-            history.finishPendingWrites(enforcingLimit: true, completion: completion)
+        stopAdmission()
+        quitFailed = false
+        performHistoryAction {
+            let config = self.getConfig?() ?? AirSnipConfig()
+            self.history.prepareQuit(count: self.count, root: self.historyRootURL(config), date: self.historyCloseTime(),
+                                     snapshot: { index in self.windows.indices.contains(index) ? self.windows[index].snapshot() : nil }) { saved in
+                self.quitFailed = !saved
+                if saved {
+                    while let pin = self.windows.popLast() { pin.retire() }
+                } else { self.isQuitting = false }
+                completion()
+            }
         }
-    }
-
-    func showQuitHistoryFailure() -> Bool {
-        guard let quitHistoryFailure else { return false }
-        showHistoryFailure(quitHistoryFailure)
-        return true
     }
 
     public func restoreAllClickThrough() {
@@ -350,7 +368,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     public private(set) var cgImage: CGImage
     public private(set) var baseSize: NSSize
     public let backingScale: Double
-    let originalText: String?
+    private(set) var originalText: String?
     public private(set) var zoomScale: CGFloat = 1.0
     public private(set) var opacity: CGFloat = 1.0
     public private(set) var showBorder: Bool
@@ -358,6 +376,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     private weak var manager: PinManager?
     private let contentView: PinCanvasView
+    fileprivate var backup: PinBackup?
     private var historyID: UUID?
     private var visibleFrame: NSRect
     private var isFitToWindow: Bool
@@ -462,6 +481,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
             visibleFrame: Self.screen(containing: display.frame)?.visibleFrame ?? Self.defaultVisibleFrame
         )
         historyID = snapshot.historyID
+        backup = snapshot.backup
     }
 
     private static func screen(containing frame: NSRect) -> NSScreen? {
@@ -568,6 +588,27 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         window.orderOut(nil)
     }
 
+    private static let retiredImage = PixelBufferRGBA(width: 1, height: 1, rgba: [0, 0, 0, 0]).makeCGImage()!
+
+    fileprivate func retire(alreadyClosing: Bool = false) {
+        hide()
+        contentView.detach()
+        window.delegate = nil
+        window.contentView = nil
+        if !alreadyClosing { window.close() }
+        cgImage = Self.retiredImage
+        backup = nil
+        originalText = nil
+        manager = nil
+    }
+
+    public func windowWillClose(_ notification: Notification) { manager?.windowIsClosing(self) }
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        closeSelf()
+        return false
+    }
+
     fileprivate func snapshot() -> PinSnapshot {
         PinSnapshot(
             image: cgImage, originalText: originalText,
@@ -577,7 +618,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
                 showBorder: showBorder, isClickThrough: isClickThrough,
                 imageOrigin: viewport.isClipped ? viewport.imageRect.origin : nil
             ),
-            historyID: historyID
+            historyID: historyID, backup: backup
         )
     }
 
@@ -594,6 +635,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     private func applyAnnotatedImage(_ image: CGImage) {
+        backup = nil
+        historyID = nil
         cgImage = image
         contentView.needsDisplay = true
     }
@@ -739,6 +782,13 @@ private final class PinCanvasView: NSView {
     private var drag: Drag?
     private var badgeText: String?
     private var badgeClearTask: Task<Void, Never>?
+
+    func detach() {
+        owner = nil
+        badgeClearTask?.cancel()
+        badgeClearTask = nil
+        drag = nil
+    }
 
     var isMovingWindow: Bool {
         if case .window = drag { return true }

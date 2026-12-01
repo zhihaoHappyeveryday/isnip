@@ -218,6 +218,48 @@ final class PinDisplayTests: XCTestCase {
     }
 
     @MainActor
+    func testTallSourceEditsNeverRequestAFullSourceRasterAndRetainOriginalResolution() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let manager = PinManager(pasteboard: board, historyConfigURL: nil, historyLimit: 0) { _ in FileManager.default.temporaryDirectory }
+        var config = AirSnipConfig()
+        config.pinHistoryLimit = 0
+        manager.getConfig = { config }
+        for width in [1200, 2880] {
+            try autoreleasepool {
+                let image = try makeImage(width: width, height: 30000)
+                XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 2, preferredScreenOriginAppKit: nil, config: config))
+                let pin = try XCTUnwrap(manager.windows.last)
+                XCTAssertEqual(manager.history.ledger.bytes, 0)
+                if width == 2880 {
+                    XCTAssertFalse(manager.createPin(cgImage: image, backingScale: 2, preferredScreenOriginAppKit: nil, config: config))
+                }
+                for kind in ["windowed", "full", "standalone"] {
+                    try autoreleasepool {
+                        config.pinAnnotationCoversDesktop = kind == "full"
+                        let mode: CaptureSessionCoordinator.SessionMode = kind == "standalone" ? .standaloneImageEdit(image, 2, screen) : .pinAnnotation(pin)
+                        let editor = CaptureSessionCoordinator(config: config, mode: mode)
+                        editor.readPixels = { _, request in
+                            XCTFail("Unexpected source pixel read while rendering vector annotations: "+String(describing: request))
+                            return nil
+                        }
+                        defer { editor.cancelSession() }
+                        if kind == "standalone" { editor.startStandaloneImageEdit(cgImage: image, backingScale: 2, screen: screen) }
+                        else { editor.startPinAnnotation() }
+                        let output = try XCTUnwrap(editor.renderStandaloneAnnotatedOutputSample())
+                        XCTAssertEqual(output.width, width)
+                        XCTAssertEqual(output.height, 30000)
+                    }
+                }
+                manager.closeAll()
+                XCTAssertEqual(manager.history.ledger.bytes, 0)
+            }
+        }
+    }
+
+    @MainActor
     func testATallOriginalUsesWindowDraggingEvenWhenOnlyItsWidthIsClipped() throws {
         _ = NSApplication.shared
         let visible = try XCTUnwrap(NSScreen.main?.visibleFrame)

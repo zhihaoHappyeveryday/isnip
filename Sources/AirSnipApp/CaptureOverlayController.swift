@@ -103,8 +103,8 @@ fileprivate enum OverlayPresentation {
 }
 
 fileprivate struct AnnotationImage {
-    let cgImage: CGImage
-    let rawBuffer: PixelBufferRGBA
+    let pixels: ImagePixelSource
+    var cgImage: CGImage { pixels.image }
     let pixelsPerPoint: CGSize
     let outputScale: Double
     let window: (ownerName: String, includeShadow: Bool)?
@@ -112,6 +112,7 @@ fileprivate struct AnnotationImage {
 }
 
 fileprivate enum OverlayCanvasSource {
+    case released
     case screen(CapturedScreenSnapshot, lockedSelection: ASRect? = nil)
     case fixedImage(AnnotationImage, displayRect: ASRect)
 }
@@ -222,18 +223,51 @@ public final class CaptureSessionCoordinator: NSObject {
     fileprivate var spacePressed = false
     private(set) var config: AirSnipConfig
     fileprivate let presentation: OverlayPresentation
-    public let mode: SessionMode
+    public private(set) var mode: SessionMode
 
     public var onCompleteCopy: ((CGImage, Double) -> Void)?
     var onSaveImage: ((CGImage, Double, Bool, AirSnipConfig) -> OutputService.SaveResult)?
+    var reservePin: ((CGImage, Double, CGPoint?) -> PinWindowController?)?
     public var onCompletePin: ((CGImage, Double, CGPoint?) -> Void)?
     public var onStartOCR: ((CGImage, NSPoint?) -> Void)?
     public var onStartLongshot: ((NSScreen, ASRect, PixelBufferRGBA, WindowSnapCandidate?, Bool) -> Void)?
     var getShowCompletionToast: (() -> Bool)?
     var onUpdatePreferences: ((@escaping (inout AirSnipConfig) -> Void) -> Void)?
     public var onSessionEnded: (() -> Void)?
+    private var savePermit: SaveCommitPermit?
     var didSave: ((OutputService.SaveOutcome) -> Void)?
-    var makePixelBuffer = PixelBufferRGBA.init(cgImage:)
+    var makePixelSource: (CGImage) -> ImagePixelSource? = ImagePixelSource.init
+    var readPixels: (ImagePixelSource, PixelRect) -> PixelBufferRGBA? = { $0.pixels(in: $1) }
+    private weak var previewCanvas: OverlayCanvasView?
+    private var previewCache: BlurPreview?
+    fileprivate func preview(for canvas: OverlayCanvasView) -> BlurPreview {
+        if previewCanvas === canvas, let previewCache { return previewCache }
+        let invalidate: (CGRect) -> Void = { [weak canvas] rect in canvas?.setNeedsDisplay(rect) }
+        previewCanvas = canvas
+        if let previewCache { previewCache.changeSource(invalidate: invalidate); return previewCache }
+        let cache = BlurPreview(invalidate: invalidate)
+        previewCache = cache
+        return cache
+    }
+
+    fileprivate func clearPreview() {
+        previewCache?.changeSource { _ in }
+        previewCanvas = nil
+    }
+
+    private var colorTile: (source: ObjectIdentifier, rect: PixelRect, pixels: PixelBufferRGBA)?
+
+    fileprivate func clearPixelCache() { colorTile = nil }
+
+    fileprivate func colorSample(_ image: CGImage, x: Int, y: Int) -> (Int, Int) -> RGBAColor? {
+        let request = PixelRect(x: x - 5, y: y - 5, width: 11, height: 11).clamped(toWidth: image.width, height: image.height)
+        let id = ObjectIdentifier(image)
+        if colorTile?.source != id || colorTile?.rect != request {
+            colorTile = readPixels(ImagePixelSource(image), request).map { (id, request, $0) }
+        }
+        let pixels = colorTile?.pixels
+        return { x, y in pixels?.pixel(x: x - request.x, y: y - request.y) }
+    }
     var bakeAnnotations = AnnotationRenderer.bakeOutput(rawSelection:objects:selectionOrigin:pixelsPerPoint:)
     var addWindowShadow = AnnotationRenderer.applyWindowDropShadow(to:scale:)
     var hasWindowCapturePermission = ScreenCaptureService.hasScreenCapturePermission
@@ -390,7 +424,8 @@ public final class CaptureSessionCoordinator: NSObject {
         colorCopyConfirmation = ColorCopyConfirmation(id: id, canvas: canvas, cancel: cancel)
     }
 
-    fileprivate func clearColorCopyConfirmation() {
+    fileprivate func clearColorCopyConfirmation(on canvas: OverlayCanvasView? = nil) {
+        if let canvas, colorCopyConfirmation?.canvas !== canvas { return }
         guard let current = colorCopyConfirmation else { return }
         colorCopyConfirmation = nil
         current.cancel()
@@ -416,7 +451,7 @@ public final class CaptureSessionCoordinator: NSObject {
         guard phase == .editing else { return }
         guard let pin = pinBeingAnnotated,
               let screen = pin.window.screen ?? NSScreen.main ?? NSScreen.screens.first,
-              let rawBuf = makePixelBuffer(pin.cgImage) else {
+              let pixels = makePixelSource(pin.cgImage) else {
             failOpeningEditor()
             return
         }
@@ -433,11 +468,10 @@ public final class CaptureSessionCoordinator: NSObject {
         }
         let projected = topDown(pin.projectedImageFrame)
         let image = AnnotationImage(
-            cgImage: pin.cgImage,
-            rawBuffer: rawBuf,
+            pixels: pixels,
             pixelsPerPoint: CGSize(
-                width: CGFloat(rawBuf.width) / projected.width,
-                height: CGFloat(rawBuf.height) / projected.height
+                width: CGFloat(pixels.width) / projected.width,
+                height: CGFloat(pixels.height) / projected.height
             ),
             outputScale: pin.backingScale,
             window: nil,
@@ -489,34 +523,9 @@ public final class CaptureSessionCoordinator: NSObject {
         let dispH = Double(cgImage.height) / effectivePixelScale
         let dispPxH = dispH * scale
 
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: fullW,
-            height: fullH,
-            bitsPerComponent: 8,
-            bytesPerRow: fullW * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            failOpeningEditor()
-            return
-        }
-
-        ctx.setFillColor(CGColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 1.0))
-        ctx.fill(CGRect(x: 0, y: 0, width: fullW, height: fullH))
-
+        guard let pixels = makePixelSource(cgImage) else { failOpeningEditor(); return }
         let drawX = ((Double(fullW) - dispPxW) * 0.5).rounded()
         let drawY = ((Double(fullH) - dispPxH) * 0.5).rounded()
-        ctx.interpolationQuality = .high
-        ctx.draw(cgImage, in: CGRect(x: drawX, y: drawY, width: dispPxW, height: dispPxH))
-
-        guard let fullCG = ctx.makeImage(),
-              let fullBuf = makePixelBuffer(fullCG) else {
-            failOpeningEditor()
-            return
-        }
-
         let selTopDown = ASRect(
             x: drawX / scale,
             y: (Double(fullH) - drawY - dispPxH) / scale,
@@ -524,23 +533,10 @@ public final class CaptureSessionCoordinator: NSObject {
             height: dispH
         )
 
-        let snap = CapturedScreenSnapshot(
-            screen: screen,
-            frameInGlobalAppKit: sFrame,
-            frameTopDown: ASRect(x: 0, y: 0, width: Double(sFrame.width), height: Double(sFrame.height)),
-            cgImage: fullCG,
-            rawBuffer: fullBuf,
-            backingScale: scale,
-            windowsLocalTopDown: []
-        )
-
-        let ctrl = OverlayScreenController(snapshot: snap, coordinator: self, lockedInitialSelection: selTopDown)
-        guard let srcBuf = makePixelBuffer(cgImage) else { failOpeningEditor(); return }
-        ctrl.canvasView.attachStandaloneSourceImage(
-            cgImage: cgImage,
-            rawBuffer: srcBuf,
-            pixelScale: effectivePixelScale
-        )
+        let image = AnnotationImage(pixels: pixels, pixelsPerPoint: CGSize(width: effectivePixelScale, height: effectivePixelScale),
+                                    outputScale: scale, window: nil)
+        let ctrl = OverlayScreenController(screen: screen, frameInGlobalAppKit: sFrame,
+                                           source: .fixedImage(image, displayRect: selTopDown), coordinator: self)
         presentOverlays([ctrl])
     }
 
@@ -563,8 +559,9 @@ public final class CaptureSessionCoordinator: NSObject {
 
     func finishPrimaryAction(image: CGImage, scale: Double) {
         guard phase == .editing else { return }
+        let edited = pinBeingAnnotated
         closeAllWindows()
-        if let pin = pinBeingAnnotated {
+        if let pin = edited {
             applyAnnotation(image, to: pin)
         } else {
             onCompleteCopy?(image, scale)
@@ -581,11 +578,17 @@ public final class CaptureSessionCoordinator: NSObject {
         endDrags()
         let visible = screenControllers.filter { $0.panel.isVisible }
         for controller in visible { controller.panel.orderOut(nil) }
-        let result = onSaveImage?(image, scale, forceDialog || config.askBeforeSave, config)
+        let permit = SaveCommitPermit()
+        savePermit = permit
+        let result = SaveCommitPermit.$current.withValue(permit) {
+            onSaveImage?(image, scale, forceDialog || config.askBeforeSave, config)
+        }
+        savePermit = nil
         guard phase == .saving(attempt) else { return }
         if case .saved(let outcome) = result {
+            let edited = pinBeingAnnotated
             closeAllWindows()
-            if let pin = pinBeingAnnotated { applyAnnotation(image, to: pin) }
+            if let pin = edited { applyAnnotation(image, to: pin) }
             didSave?(outcome)
             onSessionEnded?()
         } else {
@@ -597,8 +600,15 @@ public final class CaptureSessionCoordinator: NSObject {
 
     func finishWithPin(image: CGImage, scale: Double, appKitOrigin: CGPoint?) {
         guard phase == .editing else { return }
+        let edited = pinBeingAnnotated
+        let reserved: PinWindowController?
+        if edited == nil, onCompletePin == nil, let reservePin {
+            guard let accepted = reservePin(image, scale, appKitOrigin) else { return }
+            reserved = accepted
+        } else { reserved = nil }
         closeAllWindows()
-        if let pin = pinBeingAnnotated {
+        reserved?.show()
+        if let pin = edited {
             applyAnnotation(image, to: pin)
         } else {
             onCompletePin?(image, scale, appKitOrigin)
@@ -612,8 +622,9 @@ public final class CaptureSessionCoordinator: NSObject {
 
     func finishWithOCR(rawImage: CGImage, anchorScreenPoint: NSPoint?) {
         guard phase == .editing else { return }
+        let pin = pinBeingAnnotated
         closeAllWindows()
-        pinBeingAnnotated?.finishAnnotation()
+        pin?.finishAnnotation()
         onStartOCR?(rawImage, anchorScreenPoint)
         onSessionEnded?()
     }
@@ -633,8 +644,9 @@ public final class CaptureSessionCoordinator: NSObject {
 
     public func cancelSession() {
         guard phase != .terminated else { return }
+        let pin = pinBeingAnnotated
         closeAllWindows()
-        pinBeingAnnotated?.finishAnnotation()
+        pin?.finishAnnotation()
         onSessionEnded?()
     }
 
@@ -645,6 +657,8 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     private func closeAllWindows() {
+        savePermit?.invalidate()
+        savePermit = nil
         phase = .terminated
         invalidateSelection()
         let closing = screenControllers
@@ -652,10 +666,19 @@ public final class CaptureSessionCoordinator: NSObject {
         NotificationCenter.default.removeObserver(self)
         trackingMenus.removeAll()
         spacePressed = false
+        switch mode {
+        case .pinAnnotation, .standaloneImageEdit: mode = .normalCapture
+        default: break
+        }
+        clearPixelCache()
+        previewCache?.stop()
+        previewCache = nil
         for c in closing {
             c.canvasView.ownerController = nil
-            c.canvasView.endDrag()
-            c.panel.orderOut(nil)
+            c.canvasView.releaseResources()
+            (c.panel as? OverlayPanel)?.onBecomeKey = nil
+            c.panel.contentView = nil
+            c.panel.close()
         }
     }
 }
@@ -764,7 +787,7 @@ final class OverlayCanvasView: NSView {
     private let screen: NSScreen
     private let frameInGlobalAppKit: CGRect
     private var source: OverlayCanvasSource
-    private var foregroundImage: AnnotationImage?
+    private var foregroundImage: AnnotationImage? { didSet { coordinator?.clearPreview() } }
 
     private var screenSnapshot: CapturedScreenSnapshot? {
         if case .screen(let snapshot, _) = source { return snapshot }
@@ -778,6 +801,7 @@ final class OverlayCanvasView: NSView {
 
     private var canvasBackingScale: Double {
         switch source {
+        case .released: return 1
         case .screen(let snapshot, _): return snapshot.backingScale
         case .fixedImage(let image, _): return image.outputScale
         }
@@ -786,7 +810,7 @@ final class OverlayCanvasView: NSView {
     private var windowCandidates: [WindowSnapCandidate] { screenSnapshot?.windowsLocalTopDown ?? [] }
     private var selection: ASRect? {
         didSet {
-            if oldValue != selection { coordinator?.invalidateSelection() }
+            if oldValue != selection { coordinator?.invalidateSelection(); if selection == nil { coordinator?.clearPreview() } }
         }
     }
     private var selectionLocked: Bool
@@ -892,7 +916,9 @@ final class OverlayCanvasView: NSView {
     private var cancelBannerTask: Task<Void, Never>?
 
     // Cached full-screen Gaussian-approximated backdrop for 120Hz Liquid Glass translucency
-    private lazy var blurredBackdropCGImage: CGImage? = {
+    private var blurredBackdropCGImage: CGImage?
+    private func backdrop() -> CGImage? {
+        if let blurredBackdropCGImage { return blurredBackdropCGImage }
         guard let snapshot = screenSnapshot else { return nil }
         let srcW = snapshot.cgImage.width
         let srcH = snapshot.cgImage.height
@@ -914,8 +940,9 @@ final class OverlayCanvasView: NSView {
         ctx.interpolationQuality = .medium
         ctx.draw(snapshot.cgImage, in: CGRect(x: 0, y: 0, width: dsW, height: dsH))
         let downsampled = PixelBufferRGBA(width: dsW, height: dsH, rgba: buf)
-        return BoxBlurEngine.blur(downsampled, radius: 10).makeCGImage()
-    }()
+        blurredBackdropCGImage = BoxBlurEngine.blur(downsampled, radius: 10).makeCGImage()
+        return blurredBackdropCGImage
+    }
 
     fileprivate init(
         screen: NSScreen,
@@ -941,6 +968,7 @@ final class OverlayCanvasView: NSView {
         self.textItalic = cfg.defaultFontItalic
         let initialSelection: ASRect?
         switch source {
+        case .released: initialSelection = nil
         case .screen(_, let lockedSelection): initialSelection = lockedSelection
         case .fixedImage(_, let displayRect): initialSelection = displayRect
         }
@@ -1030,6 +1058,17 @@ final class OverlayCanvasView: NSView {
         layer?.displayIfNeeded()
     }
 
+    fileprivate func releaseResources() {
+        cancelInlineEditors()
+        endDrag()
+        tooltipTask?.cancel()
+        cancelBannerTask?.cancel()
+        foregroundImage = nil
+        source = .released
+        blurredBackdropCGImage = nil
+        coordinator = nil
+    }
+
     func resetSelectionState() {
         coordinator?.invalidateSelection()
         guard !selectionLocked else { return }
@@ -1043,21 +1082,6 @@ final class OverlayCanvasView: NSView {
         toolbarHitItems.removeAll()
         document.clearAll()
         colorPicker = nil
-        needsDisplay = true
-    }
-
-    func attachStandaloneSourceImage(
-        cgImage: CGImage,
-        rawBuffer: PixelBufferRGBA,
-        pixelScale: Double
-    ) {
-        foregroundImage = AnnotationImage(
-            cgImage: cgImage,
-            rawBuffer: rawBuffer,
-            pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale),
-            outputScale: canvasBackingScale,
-            window: nil
-        )
         needsDisplay = true
     }
 
@@ -1084,11 +1108,9 @@ final class OverlayCanvasView: NSView {
     }
 
     func renderIsolatedWindowVerificationSample(windowImage: CGImage, rect: ASRect, includeShadow: Bool) -> CGImage? {
-        guard let rawBuf = PixelBufferRGBA(cgImage: windowImage) else { return nil }
         let pxScale = Double(windowImage.width) / max(1.0, rect.width)
         foregroundImage = AnnotationImage(
-            cgImage: windowImage,
-            rawBuffer: rawBuf,
+            pixels: ImagePixelSource(windowImage),
             pixelsPerPoint: CGSize(width: pxScale, height: pxScale),
             outputScale: pxScale,
             window: (ownerName: "SampleApp", includeShadow: includeShadow)
@@ -1341,7 +1363,7 @@ final class OverlayCanvasView: NSView {
         ctx.addPath(path)
         ctx.clip()
 
-        if let blurCG = blurredBackdropCGImage {
+        if let blurCG = backdrop() {
             ctx.saveGState()
             ctx.interpolationQuality = .high
             ctx.translateBy(x: 0, y: bounds.height)
@@ -1391,6 +1413,9 @@ final class OverlayCanvasView: NSView {
             } else {
                 document.objects
             }
+            let preview = coordinator?.preview(for: self)
+            preview?.beginFrame(selection: sel, objects: visibleObjects, transform: ctx.ctm)
+            defer { preview?.endFrame() }
             if let image = annotationImage {
                 let projected = image.projectedRect ?? sel
                 let r = projected.cgRect
@@ -1427,10 +1452,10 @@ final class OverlayCanvasView: NSView {
                 AnnotationRenderer.drawAnnotations(
                     in: ctx,
                     objects: visibleObjects,
-                    rawBuffer: image.rawBuffer,
+                    source: image.pixels,
                     rawOrigin: ASPoint(projected.minX, projected.minY),
                     pixelsPerPoint: image.pixelsPerPoint,
-                    clipBounds: sel
+                    clipBounds: sel, preview: preview
                 )
 
                 drawSelectionFrameAndHandles(in: ctx, selection: sel)
@@ -1459,10 +1484,11 @@ final class OverlayCanvasView: NSView {
                 AnnotationRenderer.drawAnnotations(
                     in: ctx,
                     objects: visibleObjects,
-                    rawBuffer: snapshot.rawBuffer,
-                    rawOrigin: ASPoint(0, 0),
+                    source: visibleObjects.contains(where: { if case .blur = $0.kind { return true }; return false })
+                        ? selectionPixels.map(ImagePixelSource.init) : nil,
+                    rawOrigin: selectionPixelOrigin,
                     pixelScale: snapshot.backingScale,
-                    clipBounds: sel
+                    clipBounds: sel, preview: preview
                 )
 
                 // 4. Precision 1px pixel-snapped selection border & 8 circular control knots
@@ -1676,8 +1702,8 @@ final class OverlayCanvasView: NSView {
     }
 
     private func magnifierPixel(at point: ASPoint, in snapshot: CapturedScreenSnapshot) -> (x: Int, y: Int) {
-        let x = max(0, min(snapshot.rawBuffer.width - 1, Int((point.x * snapshot.backingScale).rounded())))
-        let y = max(0, min(snapshot.rawBuffer.height - 1, Int((point.y * snapshot.backingScale).rounded())))
+        let x = max(0, min(snapshot.cgImage.width - 1, Int((point.x * snapshot.backingScale).rounded())))
+        let y = max(0, min(snapshot.cgImage.height - 1, Int((point.y * snapshot.backingScale).rounded())))
         return (x, y)
     }
 
@@ -1690,7 +1716,8 @@ final class OverlayCanvasView: NSView {
     private func drawMagnifierHUD(in ctx: CGContext, at point: ASPoint) {
         guard let snapshot = screenSnapshot else { return }
         let (pxX, pxY) = magnifierPixel(at: point, in: snapshot)
-        let centerColor = snapshot.rawBuffer.pixel(x: pxX, y: pxY)
+        let sample = coordinator?.colorSample(snapshot.cgImage, x: pxX, y: pxY)
+        let centerColor = sample?(pxX, pxY)
 
         let gridCells = 11
         let cellSize: CGFloat = 10.5
@@ -1728,14 +1755,14 @@ final class OverlayCanvasView: NSView {
         let half = gridCells / 2
         for dy in -half...half {
             for dx in -half...half {
-                let c = snapshot.rawBuffer.pixel(x: pxX + dx, y: pxY + dy)
+                let c = sample?(pxX + dx, pxY + dy)
                 let r = CGRect(
                     x: gx0 + CGFloat(dx + half) * cellSize,
                     y: gy0 + CGFloat(dy + half) * cellSize,
                     width: cellSize,
                     height: cellSize
                 )
-                ctx.setFillColor(c.cgColor)
+                ctx.setFillColor(c?.cgColor ?? CGColor(gray: 0.35, alpha: 1))
                 ctx.fill(r)
                 ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.05))
                 ctx.setLineWidth(0.5)
@@ -1769,7 +1796,7 @@ final class OverlayCanvasView: NSView {
         // Color dot + HEX + mini [C] keycap + live size or pixel coordinate
         let infoY = gy0 + gridSide + 7
         let swatchRect = CGRect(x: gx0, y: infoY + 1.5, width: 12.5, height: 12.5)
-        ctx.setFillColor(centerColor.cgColor)
+        ctx.setFillColor(centerColor?.cgColor ?? CGColor(gray: 0.35, alpha: 1))
         ctx.fillEllipse(in: swatchRect)
         ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.72))
         ctx.setLineWidth(1.0)
@@ -1780,7 +1807,7 @@ final class OverlayCanvasView: NSView {
         let keycapFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
 
         drawMagnifierLabel(
-            centerColor.hexString, at: CGPoint(x: gx0 + 17.5, y: infoY),
+            centerColor?.hexString ?? "—", at: CGPoint(x: gx0 + 17.5, y: infoY),
             font: monoFont, color: CGColor(gray: 1, alpha: 1), in: ctx
         )
 
@@ -4035,7 +4062,11 @@ final class OverlayCanvasView: NSView {
             // Shift can change while the same physical C press is repeating.
             guard !event.isARepeat else { return }
             let (x, y) = magnifierPixel(at: cursorPoint, in: snapshot)
-            let color = snapshot.rawBuffer.pixel(x: x, y: y)
+            guard let color = coordinator.colorSample(snapshot.cgImage, x: x, y: y)(x, y) else {
+                coordinator.clearColorCopyConfirmation(on: self)
+                if shift || windowPickerMode { coordinator.cancelSession() }
+                return
+            }
             let copied = shift ? color.rgbString : color.hexString
             let didCopy = coordinator.writeColorToClipboard(copied)
             if didCopy, !shift, !windowPickerMode, window?.isVisible == true {
@@ -4455,17 +4486,18 @@ final class OverlayCanvasView: NSView {
         guard let bitmapRep = bitmapImageRepForCachingDisplay(in: bounds) else { warnPixelPreparation(); return }
         cacheDisplay(in: bounds, to: bitmapRep)
         guard let cg = bitmapRep.cgImage,
-              let newBuf = coordinator?.makePixelBuffer(cg) else {
+              coordinator?.makePixelSource(cg) != nil else {
             warnPixelPreparation()
             return
         }
         let frame = frameInGlobalAppKit
+        blurredBackdropCGImage = nil
+        coordinator?.clearPixelCache()
         source = .screen(CapturedScreenSnapshot(
             screen: screen,
             frameInGlobalAppKit: frame,
             frameTopDown: screenSnapshot?.frameTopDown ?? ASRect(x: 0, y: 0, width: frame.width, height: frame.height),
             cgImage: cg,
-            rawBuffer: newBuf,
             backingScale: Double(cg.width) / max(1.0, Double(bounds.width)),
             windowsLocalTopDown: []
         ))
@@ -4487,7 +4519,7 @@ final class OverlayCanvasView: NSView {
         let screenH = Double(bounds.height)
         coordinator.requestWindow(on: self, windowID: candidate.windowID, scale: fallbackScale) { [weak self, weak coordinator] captured in
             guard let self, let coordinator else { return }
-            guard let capturedCG = captured, let rawBuf = coordinator.makePixelBuffer(capturedCG) else {
+            guard let capturedCG = captured, let pixels = coordinator.makePixelSource(capturedCG) else {
                 ToastHUD.show(
                     L10n.tr("窗口捕获失败", "Window capture failed"),
                     kind: .warning,
@@ -4529,8 +4561,7 @@ final class OverlayCanvasView: NSView {
             self.activeTool = nil
             self.colorPicker = nil
             self.foregroundImage = AnnotationImage(
-                cgImage: capturedCG,
-                rawBuffer: rawBuf,
+                pixels: pixels,
                 pixelsPerPoint: CGSize(width: effectiveScale, height: effectiveScale),
                 outputScale: effectiveScale,
                 window: (ownerName: candidate.ownerName, includeShadow: includeShadow)
@@ -4545,8 +4576,7 @@ final class OverlayCanvasView: NSView {
 
     // MARK: - Baking Raw vs Output & Finalizing
 
-    private func cropRawSelectionImage() -> CGImage? {
-        if let image = annotationImage { return image.cgImage }
+    private var selectionPixelRect: CGRect? {
         guard let snapshot = screenSnapshot, let sel = selection, sel.width >= 1 && sel.height >= 1 else { return nil }
         let pxRect = CGRect(
             x: (sel.minX * snapshot.backingScale).rounded(.down),
@@ -4554,7 +4584,21 @@ final class OverlayCanvasView: NSView {
             width: max(1, (sel.width * snapshot.backingScale).rounded()),
             height: max(1, (sel.height * snapshot.backingScale).rounded())
         )
-        return snapshot.cgImage.cropping(to: pxRect)
+        return pxRect.intersection(CGRect(x: 0, y: 0, width: snapshot.cgImage.width, height: snapshot.cgImage.height))
+    }
+
+    private var selectionPixelOrigin: ASPoint {
+        guard let rect = selectionPixelRect else { return ASPoint(0, 0) }
+        return ASPoint(rect.minX / canvasBackingScale, rect.minY / canvasBackingScale)
+    }
+
+    private var selectionPixels: CGImage? {
+        guard let rect = selectionPixelRect else { return nil }
+        return screenSnapshot?.cgImage.cropping(to: rect)
+    }
+
+    private func cropRawSelectionImage() -> CGImage? {
+        annotationImage?.cgImage ?? selectionPixels
     }
 
     private func independentPinCrop(_ crop: CGImage) -> CGImage? {
@@ -4585,7 +4629,7 @@ final class OverlayCanvasView: NSView {
         let image = annotationImage
         let output: CGImage
         if document.isEmpty {
-            guard let raw, let prepared = forPin && image == nil ? independentPinCrop(raw) : raw else {
+            guard let raw, let prepared = image == nil ? independentPinCrop(raw) : raw else {
                 warnPixelPreparation()
                 return nil
             }
@@ -4593,7 +4637,7 @@ final class OverlayCanvasView: NSView {
         } else {
             let rect = image?.projectedRect ?? sel
             let scale = image?.pixelsPerPoint ?? CGSize(width: canvasBackingScale, height: canvasBackingScale)
-            guard let raw, let baked = coordinator.bakeAnnotations(raw, document.objects, ASPoint(rect.minX, rect.minY), scale) else {
+            guard let raw, let baked = coordinator.bakeAnnotations(raw, document.objects, image == nil ? selectionPixelOrigin : ASPoint(rect.minX, rect.minY), scale) else {
                 ToastHUD.show(L10n.tr("标注未完整生成，未输出，可重试", "Annotations incomplete. Nothing exported. Try again."),
                               kind: .warning, above: window)
                 return nil
@@ -4632,13 +4676,13 @@ final class OverlayCanvasView: NSView {
 
     private func triggerOCR() {
         // OCR-4: Strictly pass RAW selection (without annotations) so arrows/blurs never pollute OCR!
-        guard let sel = selection, let raw = cropRawSelectionImage() else { return }
+        guard let sel = selection, let raw = cropRawSelectionImage(), let output = annotationImage == nil ? independentPinCrop(raw) : raw else { return }
         let sFrame = frameInGlobalAppKit
         let centerScreen = NSPoint(
             x: sFrame.minX + CGFloat(sel.midX),
             y: sFrame.maxY - CGFloat(sel.midY)
         )
-        coordinator?.finishWithOCR(rawImage: raw, anchorScreenPoint: centerScreen)
+        coordinator?.finishWithOCR(rawImage: output, anchorScreenPoint: centerScreen)
     }
 
     private func triggerLongshot(forceAutoScroll: Bool = false) {
@@ -4658,7 +4702,7 @@ final class OverlayCanvasView: NSView {
             width: max(1, Int((sel.width * snapshot.backingScale).rounded())),
             height: max(1, Int((sel.height * snapshot.backingScale).rounded()))
         )
-        guard let initialCrop = snapshot.rawBuffer.cropped(to: pxRect) else { warnPixelPreparation(); return }
+        guard let initialCrop = coordinator?.readPixels(snapshot.pixels, pxRect) else { warnPixelPreparation(); return }
         let center = ASPoint(sel.midX, sel.midY)
         let window = snapshot.windowsLocalTopDown.first { $0.rect.contains(center) }
         coordinator?.finishIntoLongshot(

@@ -416,21 +416,12 @@ public enum PngSmartCompressor {
 
     @discardableResult
     private static func runTool(_ executable: URL, arguments: [String]) -> Int32 {
-        let proc = Process()
-        proc.executableURL = executable
-        proc.arguments = arguments
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            return proc.terminationStatus
-        } catch {
-            return -1
-        }
+        let deadline = DispatchTime.now() + .seconds(15)
+        guard let ticket = HelperSupervisor.shared.admit(.file(PixelCost.budget + 1), deadline: deadline) else { return -1 }
+        return HelperSupervisor.shared.run(executable, arguments: arguments, ticket: ticket, until: deadline) ? 0 : -1
     }
 
-    private static func quantizeArguments(speed: Int, quality: PngCompressionQualityPreset,
+    static func quantizeArguments(speed: Int, quality: PngCompressionQualityPreset,
                                           input: URL, output: URL) -> [String] {
         var args = ["--speed", String(speed)]
         if let range = quality.qualityArgument { args += ["--quality", range] }
@@ -442,20 +433,19 @@ public enum PngSmartCompressor {
         _ raw: Data, quality: PngCompressionQualityPreset, pngquant: URL? = resolveHelperBinary(named: "pngquant")
     ) -> Data {
         guard let pngquant else { return raw }
-        let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("isnip-clipboard-" + UUID().uuidString)
-        let input = dir.appendingPathComponent("input.png")
-        let output = dir.appendingPathComponent("quant.png")
+        guard let ticket = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture) else { return raw }
         do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
-            defer { try? fm.removeItem(at: dir) }
+            let workspace = try ResourceWorkspace(root: FileManager.default.temporaryDirectory, prefix: "isnip-clipboard-")
+            ticket.workspace = workspace
+            let input = workspace.url.appendingPathComponent("input.png")
+            let output = workspace.url.appendingPathComponent("quant.png")
             try raw.write(to: input)
             let args = quantizeArguments(speed: 11, quality: quality, input: input, output: output)
-            guard runClipboardTool(pngquant, arguments: args),
+            guard HelperSupervisor.shared.run(pngquant, arguments: args, ticket: ticket, until: .now() + .milliseconds(500)),
                   let info = try? output.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   info.isRegularFile == true, let size = info.fileSize, size > 0, size < raw.count,
                   let candidate = try? Data(contentsOf: output), candidate.count == size,
-                  isCompleteClipboardPNG(candidate, matching: raw) else { return raw }
+                  isCompleteClipboardPNG(candidate, matching: raw), ticket.valid else { return raw }
             return candidate
         } catch {
             return raw
@@ -575,46 +565,6 @@ public enum PngSmartCompressor {
                 return inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.avail_out == 1 && stream.avail_in == 0
             }
         }
-    }
-
-    private static func runClipboardTool(_ executable: URL, arguments: [String]) -> Bool {
-        var actions: posix_spawn_file_actions_t?
-        guard posix_spawn_file_actions_init(&actions) == 0 else { return false }
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] {
-            guard posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0) == 0 else { return false }
-        }
-        var attributes: posix_spawnattr_t?
-        guard posix_spawnattr_init(&attributes) == 0 else { return false }
-        defer { posix_spawnattr_destroy(&attributes) }
-        guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0,
-              posix_spawnattr_setpgroup(&attributes, 0) == 0 else { return false }
-        var argv = ([executable.path] + arguments).map { strdup($0) }
-        defer { argv.forEach { free($0) } }
-        argv.append(nil)
-        var pid: pid_t = 0
-        let deadline = DispatchTime.now() + .milliseconds(500)
-        guard posix_spawn(&pid, executable.path, &actions, &attributes, &argv, environ) == 0 else { return false }
-
-        // Own waitpid: even if the child exits during escalation its PID cannot be reused
-        // before we reap it. Neither notification nor timeout needs the main run loop.
-        let exit = DispatchSemaphore(value: 0)
-        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global(qos: .userInitiated))
-        source.setEventHandler { exit.signal() }
-        source.activate()
-        defer { source.cancel() }
-        let timely = exit.wait(timeout: deadline) == .success && DispatchTime.now() < deadline
-        if !timely {
-            // A wrapper can exit on TERM while its worker ignores it. Kill the private
-            // process group before reaping its leader (and releasing the group ID).
-            kill(-pid, SIGTERM)
-            _ = exit.wait(timeout: .now() + .milliseconds(30))
-            kill(-pid, SIGKILL)
-        }
-        var status: Int32 = 0
-        var reaped: pid_t
-        repeat { reaped = waitpid(pid, &status, 0) } while reaped == -1 && errno == EINTR
-        return timely && reaped == pid && status == 0
     }
 
     public static func compress(

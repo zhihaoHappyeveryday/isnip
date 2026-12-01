@@ -1,6 +1,6 @@
 import AppKit
 import XCTest
-import AirSnipCore
+@testable import AirSnipCore
 @testable import AirSnipApp
 
 final class PinHistoryPerformanceTests: XCTestCase {
@@ -54,6 +54,155 @@ final class PinHistoryPerformanceTests: XCTestCase {
             }
             XCTAssertEqual(app.pinManager.windows.map { $0.cgImage.width }, [64])
         }
+    }
+
+    @MainActor
+    func testBlockedWriterDoesNotBlockClosingAWindowOrRestoringPendingPixels() async throws {
+        try await withHistory([]) { app, _ in
+            let history = app.pinManager.history
+            let entered = self.expectation(description: "writer reached")
+            let release = DispatchSemaphore(value: 0)
+            var first = true
+            history.beforeWrite = {
+                if first {
+                    first = false
+                    entered.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+            try self.openPin(width: 64, in: app)
+            try self.openPin(width: 80, in: app)
+            XCTAssertEqual(history.ledger.bytes, 0)
+            app.pinManager.windows[0].window.close()
+            await self.fulfillment(of: [entered], timeout: 2)
+            app.pinManager.closeAll()
+            XCTAssertEqual(app.pinManager.count, 0)
+            XCTAssertGreaterThanOrEqual(history.ledger.bytes, (64 + 80) * 32 * 4)
+            await withCheckedContinuation { done in app.triggerPinOrRestore { done.resume() } }
+            XCTAssertEqual(app.pinManager.windows.map { $0.cgImage.width }, [80])
+            release.signal()
+            await withCheckedContinuation { done in app.pinManager.finishHistoryWrites { done.resume() } }
+            XCTAssertEqual(history.ledger.bytes, 0)
+        }
+    }
+
+    @MainActor
+    func testFailedQuitKeepsEveryWindowAndOldHistoryUntilDurableRetry() async throws {
+        try await withHistory([48]) { app, board in
+            await withCheckedContinuation { done in app.updateConfig({ $0.pinHistoryLimit = 2 }) { done.resume() } }
+            for width in [64, 80, 96] { try self.openPin(width: width, in: app) }
+            let history = app.pinManager.history
+            history.canWrite = { _ in false }
+            await withCheckedContinuation { done in app.pinManager.saveOpenPinsOnQuit { done.resume() } }
+            XCTAssertTrue(app.pinManager.quitFailed)
+            XCTAssertFalse(app.pinManager.isQuitting)
+            XCTAssertEqual(app.pinManager.windows.map { $0.cgImage.width }, [64, 80, 96])
+            XCTAssertTrue(app.pinManager.windows.allSatisfy { $0.window.isVisible })
+            // Now allow only the private retry area, not the intended target.
+            history.canWrite = { $0.pathExtension == "pin-assets" }
+            await withCheckedContinuation { done in app.pinManager.saveOpenPinsOnQuit { done.resume() } }
+            XCTAssertFalse(app.pinManager.quitFailed)
+            XCTAssertEqual(app.pinManager.count, 0)
+            let reopened = AirSnipAppController(configURL: app.configURL, pinPasteboard: board)
+            defer { self.hidePins(in: reopened) }
+            for _ in 0..<3 { await withCheckedContinuation { done in reopened.triggerPinOrRestore { done.resume() } } }
+            XCTAssertEqual(reopened.pinManager.windows.map { $0.cgImage.width }, [96, 80])
+        }
+    }
+
+    @MainActor
+    func testTargetAndPrivateWriteFailNewestRemainsFirstAndEvictionDoesNotResurrect() async throws {
+        try await withHistory([]) { app, _ in
+            await withCheckedContinuation { done in app.updateConfig({ $0.pinHistoryLimit = 2 }) { done.resume() } }
+            app.pinManager.history.canWrite = { _ in false }
+            for width in [48, 64, 80] { try self.openPin(width: width, in: app) }
+            app.pinManager.closeAll()
+            await withCheckedContinuation { done in app.pinManager.finishHistoryWrites { done.resume() } }
+            XCTAssertGreaterThan(app.pinManager.history.ledger.bytes, 0)
+            for _ in 0..<3 { await withCheckedContinuation { done in app.triggerPinOrRestore { done.resume() } } }
+            XCTAssertEqual(app.pinManager.windows.map { $0.cgImage.width }, [80, 64])
+            await withCheckedContinuation { done in app.pinManager.finishHistoryWrites { done.resume() } }
+            XCTAssertEqual(app.pinManager.history.ledger.bytes, 0)
+        }
+    }
+
+    @MainActor
+    func testQuitManifestFailureDoesNotConsumeOldHistoryOrDestroyOpenPins() async throws {
+        try await withHistory([48]) { app, _ in
+            try self.openPin(width: 64, in: app)
+            let manifest = ClosedPinHistory.manifestURL(for: app.configURL)
+            let original = try Data(contentsOf: manifest)
+            app.pinManager.history.canCommitManifest = { false }
+            await withCheckedContinuation { done in app.pinManager.saveOpenPinsOnQuit { done.resume() } }
+            XCTAssertTrue(app.pinManager.quitFailed)
+            XCTAssertEqual(try Data(contentsOf: manifest), original)
+            XCTAssertEqual(app.pinManager.windows.map { $0.cgImage.width }, [64])
+            app.pinManager.history.canCommitManifest = { true }
+            await withCheckedContinuation { done in app.triggerPinOrRestore { done.resume() } }
+            XCTAssertEqual(app.pinManager.windows.map { $0.cgImage.width }, [64, 48])
+        }
+    }
+
+    @MainActor
+    func testQuitCancelsBothProcessGroupsBeforeBlockedHistoryAndRepliesExactlyOnce() async throws {
+        for shouldSave in [false, true] {
+            try await withHistory([]) { app, _ in
+                try self.openPin(width: 96, in: app)
+                let root = app.configURL.deletingLastPathComponent(), supervisor = HelperSupervisor()
+                let tool = root.appendingPathComponent("hold")
+                try "#!/bin/sh\ntrap '' TERM\necho $$ > \"$1\"\nexec /bin/sleep 15\n"
+                    .write(to: tool, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+                let children = [root.appendingPathComponent("clipboard.pid"), root.appendingPathComponent("file.pid")]
+                for (n, file) in children.enumerated() {
+                    let ticket = try XCTUnwrap(supervisor.admit(n == 0 ? .clipboard : .file(1), deadline: .now() + .seconds(15)))
+                    DispatchQueue.global().async {
+                        XCTAssertFalse(supervisor.run(tool, arguments: [file.path], ticket: ticket, until: ticket.deadline))
+                    }
+                }
+                for _ in 0..<200 where !children.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                let pids = try children.map { url in try XCTUnwrap(Int32(try String(contentsOf: url).trimmingCharacters(in: .whitespacesAndNewlines))) }
+                let history = app.pinManager.history
+                let hold = DispatchSemaphore(value: 0), entered = self.expectation(description: "blocked history")
+                history.beforeWrite = { entered.fulfill(); _ = hold.wait(timeout: .now() + 5) }
+                history.canWrite = { _ in shouldSave }
+                let delegate = AirSnipAppDelegate(controller: app, supervisor: supervisor)
+                let replied = self.expectation(description: "single asynchronous quit reply")
+                var replies: [Bool] = []
+                delegate.quitReply = { _, saved in replies.append(saved); replied.fulfill() }
+                XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+                await self.fulfillment(of: [entered], timeout: 2)
+                try await Task.sleep(for: .milliseconds(1100)) // the actual progress toast has appeared
+                XCTAssertTrue(ToastHUD.isShowing)
+                XCTAssertTrue(replies.isEmpty)
+                XCTAssertTrue(app.pinManager.windows[0].window.isVisible)
+                for pid in pids { XCTAssertEqual(kill(pid, 0), -1); XCTAssertEqual(errno, ESRCH) }
+                hold.signal()
+                await self.fulfillment(of: [replied], timeout: 3)
+                XCTAssertEqual(replies, [shouldSave])
+                XCTAssertEqual(app.pinManager.count, shouldSave ? 0 : 1)
+                XCTAssertEqual(app.pinManager.isQuitting, shouldSave)
+            }
+        }
+    }
+
+    @MainActor
+    func testDiskHistorySmokeBaselinesWithPrivateBoardsAndTemporaryConfigurations() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let image = try XCTUnwrap(CGContext(data: nil, width: 256, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
+                                            space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        func config(_ name: String) -> URL { root.appendingPathComponent(name + "/config.json") }
+        XCTAssertTrue(SmokeTestRunner.runDiskPinHistoryCheck(image: image, configURL: config("disk")))
+        XCTAssertTrue(try SmokeTestRunner.runFailedPinHistoryWriteCheck(image: image, directory: root))
+        XCTAssertTrue(try SmokeTestRunner.runPinHistoryLimitRecoveryCheck(image: image, configURL: config("limit")))
+        XCTAssertTrue(try SmokeTestRunner.runUnavailablePinHistoryCheck(image: image, configURL: config("offline")))
+        XCTAssertTrue(SmokeTestRunner.runPinHistoryQuitCheck(image: image, configURL: config("quit")))
     }
 
     @MainActor

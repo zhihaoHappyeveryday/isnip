@@ -45,9 +45,16 @@ struct RowSignatures: Sendable {
     let structuredBinCount: [UInt8]
 
     init(rgba: [UInt8], width: Int, height: Int, startX: Int? = nil, endX: Int? = nil) {
+        let stride = width * 4
+        self.init(width: width, height: height, startX: startX, endX: endX,
+                  valid: rgba.count >= stride * height) { y in rgba[(y * stride)..<((y + 1) * stride)] }
+    }
+
+    init(width: Int, height: Int, startX: Int? = nil, endX: Int? = nil, valid: Bool = true,
+         row: (Int) -> ArraySlice<UInt8>) {
         self.width = width
         self.height = height
-        guard width > 0, height > 0, rgba.count >= width * height * 4 else {
+        guard width > 0, height > 0, valid else {
             self.binCount = 0
             self.startX = 0
             self.endX = 0
@@ -68,7 +75,6 @@ struct RowSignatures: Sendable {
 
         var out = [UInt16](repeating: 0, count: height * bins * 4)
         var structCounts = [UInt8](repeating: 0, count: height)
-        let stride = width * 4
 
         // Precompute `[bx0, bx1, xStep]` per bin
         var binRanges: [(bx0: Int, bx1: Int, step: Int)] = []
@@ -81,10 +87,9 @@ struct RowSignatures: Sendable {
             binRanges.append((bx0, bx1, step))
         }
 
-        rgba.withUnsafeBufferPointer { ptr in
-            guard let base = ptr.baseAddress else { return }
-            for y in 0..<height {
-                let rowPtr = base.advanced(by: y * stride)
+        for y in 0..<height {
+            row(y).withUnsafeBufferPointer { ptr in
+                guard let rowPtr = ptr.baseAddress else { return }
                 let rowOutBase = y * bins * 4
 
                 for b in 0..<bins {
@@ -1204,6 +1209,88 @@ public struct LongshotScrollMeasurement: Equatable, Sendable {
     }
 }
 
+/// Signed logical rows allow either end to grow without relocating existing pixels.
+private final class StitchedRows {
+    private final class Page {
+        var bytes: [UInt8]
+        init(byteCount: Int) { bytes = Array(repeating: 0, count: byteCount) }
+    }
+    private let stride: Int
+    private(set) var bytesWritten = 0
+    private let pageRows = 16
+    private var pages: [Int: Page] = [:]
+    private(set) var first = 0
+    private(set) var end = 0
+    init(width: Int) { stride = width * 4 }
+
+    private func address(_ row: Int) -> (page: Int, byte: Int) {
+        let index = row >= 0 ? row / pageRows : (row + 1) / pageRows - 1
+        return (index, (row - index * pageRows) * stride)
+    }
+
+    func row(_ index: Int) -> ArraySlice<UInt8> {
+        let (page, offset) = address(index)
+        return pages[page]!.bytes[offset..<(offset + stride)]
+    }
+
+    func write(_ bytes: [UInt8], startingAt start: Int) {
+        bytesWritten += bytes.count
+        let count = bytes.count / stride
+        for row in 0..<count {
+            let (id, offset) = address(start + row)
+            let page: Page
+            if let found = pages[id] { page = found }
+            else { page = Page(byteCount: pageRows * stride); pages[id] = page }
+            page.bytes.replaceSubrange(offset..<(offset + stride), with: bytes[(row * stride)..<((row + 1) * stride)])
+        }
+        first = min(first, start)
+        end = max(end, start + count)
+    }
+
+    func trim(first newFirst: Int, end newEnd: Int) {
+        if newFirst == newEnd { pages.removeAll() }
+        else {
+            for id in address(first).page..<address(newFirst).page { pages[id] = nil }
+            for id in (address(newEnd - 1).page + 1)..<(address(end - 1).page + 1) { pages[id] = nil }
+        }
+        first = newFirst
+        end = newEnd
+    }
+}
+
+/// The provider retains this single finished backing; no second full-size Data/premultiply copy.
+package final class LongshotOutput {
+    private let bytes: NSMutableData
+    private let width: Int
+    private let height: Int
+    fileprivate init?(width: Int, height: Int, row: (Int) -> ArraySlice<UInt8>) {
+        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, pixels > 0, pixels <= Int.max / 4, let storage = NSMutableData(length: pixels * 4) else { return nil }
+        self.width = width
+        self.height = height
+        self.bytes = storage
+        let dest = storage.mutableBytes.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<height {
+            row(y).withUnsafeBufferPointer { source in
+                let start = y * width * 4
+                for x in 0..<width {
+                    let i = x * 4
+                    let alpha = Int(source[i + 3])
+                    for c in 0..<3 { dest[start + i + c] = UInt8((Int(source[i + c]) * alpha + 127) / 255) }
+                    dest[start + i + 3] = UInt8(alpha)
+                }
+            }
+        }
+    }
+    package func makeCGImage() -> CGImage? {
+        guard let provider = CGDataProvider(data: bytes as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider,
+                       decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+}
+
 public final class LongshotCanvas {
     private struct Checkpoint {
         let offset: Int
@@ -1231,23 +1318,35 @@ public final class LongshotCanvas {
 
     private var headerBytes: [UInt8] = []
     public private(set) var headerHeight: Int = 0
-    private var footerBytes: [UInt8] = []
+    private var footerRows: [[UInt8]] = []
     public private(set) var footerHeight: Int = 0
 
-    /// Deque-like row chunks: prepended rows in reverse order + appended rows in forward order
-    private var topRowsData: [UInt8] = []
+    /// Body rows keep their signed address across appends, prepends and overlap refreshes.
+    private let bodyRows: StitchedRows
     private var topRowCount: Int = 0
-    private var bottomRowsData: [UInt8] = []
     private var bottomRowCount: Int = 0
     private var visibleTailRows: Int = 0
 
-    private var segments: [(prepended: Bool, rows: Int, prevFooter: [UInt8]?)] = []
+    private var segments: [(prepended: Bool, rows: Int, prevFooter: [[UInt8]]?)] = []
 
     public init(width: Int, frameHeight: Int, params: LongshotParams = LongshotParams(), maxHeight: Int = 30000) {
         self.width = width
         self.frameHeight = frameHeight
+        bodyRows = StitchedRows(width: width)
         self.params = params
         self.maxHeight = maxHeight
+    }
+
+    var rowStorageWrites: Int { bodyRows.bytesWritten }
+    /// Diagnostics inspect storage identities, not byte equality (equal-but-copied rows count separately).
+    var footerStorageBytes: Int {
+        var addresses = Set<UInt>()
+        for version in [footerRows] + segments.compactMap({ $0.prevFooter }) {
+            for row in version {
+                row.withUnsafeBytes { _ = addresses.insert(UInt(bitPattern: $0.baseAddress)) }
+            }
+        }
+        return addresses.count * width * 4
     }
 
     public var contentHeight: Int { topRowCount + bottomRowCount }
@@ -1277,11 +1376,10 @@ public final class LongshotCanvas {
         leftSidebarFill = nil
         contextSidebarFills = []
         headerBytes = []
-        footerBytes = []
+        footerRows = []
         headerHeight = 0
         footerHeight = 0
-        topRowsData = []
-        bottomRowsData = []
+        bodyRows.trim(first: 0, end: 0)
         topRowCount = 0
         bottomRowCount = 0
         visibleTailRows = 0
@@ -1426,8 +1524,7 @@ public final class LongshotCanvas {
         guard features.count >= 4 else { return nil }
         let probes = [features[0], features[features.count / 3],
                       features[features.count * 2 / 3], features[features.count - 1]]
-        let bytes = topRowsData.isEmpty ? bottomRowsData : topRowsData + bottomRowsData
-        let captured = RowSignatures(rgba: bytes, width: width, height: capturedHeight)
+        let captured = RowSignatures(width: width, height: capturedHeight) { bodyRows.row(bodyRows.first + $0) }
         let left = contextSidebarFills.first { $0.columns.lowerBound == 0 }?.columns.upperBound ?? live.startX
         let right = contextSidebarFills.first { $0.columns.upperBound == width }?.columns.lowerBound ?? live.endX
         guard left < right else { return nil }
@@ -1444,7 +1541,8 @@ public final class LongshotCanvas {
             guard matches.count * 100 >= body.count * 98 else { continue }
             let offset = earliestOffset + start
             if body.allSatisfy({ row in
-                let previous = (row + shift) * stride
+                let bytes = bodyRows.row(bodyRows.first + row + shift)
+                let previous = bytes.startIndex
                 let visible = row * stride
                 return bytes[(previous + columnBytes.lowerBound)..<(previous + columnBytes.upperBound)]
                     == frame.rgba[(visible + columnBytes.lowerBound)..<(visible + columnBytes.upperBound)]
@@ -1732,7 +1830,7 @@ public final class LongshotCanvas {
             headerHeight = t
         }
         if b > 0 {
-            footerBytes = Array(first[(first.count - b * stride)..<first.count])
+            footerRows = (frameHeight - b..<frameHeight).map { Array(first[$0 * stride..<($0 + 1) * stride]) }
             footerHeight = b
         }
         if !preserveFirstFrame {
@@ -1787,7 +1885,7 @@ public final class LongshotCanvas {
                     }
                 }
             }
-            bottomRowsData.append(contentsOf: seedBody)
+            bodyRows.write(seedBody, startingAt: 0)
             bottomRowCount += seedRows
         }
     }
@@ -1827,13 +1925,10 @@ public final class LongshotCanvas {
             let refreshSrcStart = refreshSrcEnd - refreshRows
             if refreshRows > 0 && refreshSrcStart >= headerHeight && refreshSrcEnd <= frameHeight - footerHeight {
                 let byteLen = refreshRows * stride
-                if bottomRowsData.count >= byteLen {
+                if bottomRowCount * stride >= byteLen {
                     var refreshed = Array(rgba[(refreshSrcStart * stride)..<(refreshSrcEnd * stride)])
                     applySidebarExtrusionIfNeeded(to: &refreshed, rowCount: refreshRows)
-                    bottomRowsData.replaceSubrange(
-                        (bottomRowsData.count - byteLen)..<bottomRowsData.count,
-                        with: refreshed
-                    )
+                    bodyRows.write(refreshed, startingAt: bodyRows.end - refreshRows)
                 }
             }
         }
@@ -1853,34 +1948,35 @@ public final class LongshotCanvas {
         }
         let start = prepend ? match.endRow - rows : match.startRow
         var sliceBytes = Array(rgba[(start * stride)..<((start + rows) * stride)])
-        var savedPrevFooter: [UInt8]? = nil
+        var savedPrevFooter: [[UInt8]]?
         if prepend {
             if !contextSidebarFills.isEmpty {
                 applySidebarExtrusionIfNeeded(to: &sliceBytes, rowCount: rows)
             }
-            sliceBytes.append(contentsOf: topRowsData)
-            topRowsData = sliceBytes
+            bodyRows.write(sliceBytes, startingAt: bodyRows.first - rows)
             topRowCount += rows
         } else {
             applySidebarExtrusionIfNeeded(to: &sliceBytes, rowCount: rows)
-            bottomRowsData.append(contentsOf: sliceBytes)
+            bodyRows.write(sliceBytes, startingAt: bodyRows.end)
             bottomRowCount += rows
             if footerHeight > 0 {
-                savedPrevFooter = footerBytes
-                var newFooter = Array(rgba[((frameHeight - footerHeight) * stride)..<rgba.count])
-                // Clean any clipped sidebar text in the upper portion of the rolling bottom cap while preserving bottom corners & border
-                if let sb = leftSidebarFill, sb.endX > 32, footerHeight > 6 {
-                    let safeStartCol = 32 * 4
-                    let safeEndCol = sb.endX * 4
-                    if safeEndCol > safeStartCol {
-                        let cleanSpan = sb.rowBytes[safeStartCol..<safeEndCol]
-                        for fy in 0..<(footerHeight - 4) {
-                            let rowStart = fy * stride
-                            newFooter.replaceSubrange((rowStart + safeStartCol)..<(rowStart + safeEndCol), with: cleanSpan)
-                        }
+                savedPrevFooter = footerRows
+                for y in 0..<footerHeight {
+                    let start = (frameHeight - footerHeight + y) * stride
+                    let original = rgba[start..<(start + stride)]
+                    if let sb = leftSidebarFill, sb.endX > 32, footerHeight > 6, y < footerHeight - 4 {
+                        let clean = (32 * 4)..<(sb.endX * 4)
+                        let prior = footerRows[y]
+                        if prior[..<clean.lowerBound].elementsEqual(rgba[start..<(start + clean.lowerBound)]),
+                           prior[clean].elementsEqual(sb.rowBytes[clean]),
+                           prior[clean.upperBound...].elementsEqual(rgba[(start + clean.upperBound)..<(start + stride)]) { continue }
+                        var row = Array(original)
+                        row.replaceSubrange(clean, with: sb.rowBytes[clean])
+                        footerRows[y] = row
+                    } else if !footerRows[y].elementsEqual(original) {
+                        footerRows[y] = Array(original)
                     }
                 }
-                footerBytes = newFooter
             }
         }
         segments.append((prepended: prepend, rows: rows, prevFooter: savedPrevFooter))
@@ -1984,14 +2080,14 @@ public final class LongshotCanvas {
         guard let tail = context.image.cropped(to: rect), tail.width == width else { return }
         var bytes = tail.rgba
         applySidebarExtrusionIfNeeded(to: &bytes, rowCount: tail.height)
-        bottomRowsData.append(contentsOf: bytes)
+        bodyRows.write(bytes, startingAt: bodyRows.end)
         bottomRowCount += tail.height
         visibleTailRows = tail.height
     }
 
     private func discardVisibleTail() {
         guard visibleTailRows > 0 else { return }
-        bottomRowsData.removeLast(visibleTailRows * width * 4)
+        bodyRows.trim(first: bodyRows.first, end: bodyRows.end - visibleTailRows)
         bottomRowCount -= visibleTailRows
         visibleTailRows = 0
     }
@@ -2003,82 +2099,56 @@ public final class LongshotCanvas {
             return true
         }
         guard let last = segments.popLast() else { return false }
-        let byteCount = last.rows * width * 4
         if last.prepended {
-            guard topRowsData.count >= byteCount else { return false }
-            topRowsData.removeFirst(byteCount)
+            bodyRows.trim(first: bodyRows.first + last.rows, end: bodyRows.end)
             topRowCount -= last.rows
             if previousContext != nil { earliestOffset += last.rows }
         } else {
-            guard bottomRowsData.count >= byteCount else { return false }
-            bottomRowsData.removeLast(byteCount)
+            bodyRows.trim(first: bodyRows.first, end: bodyRows.end - last.rows)
             bottomRowCount -= last.rows
             if previousContext != nil { furthestOffset -= last.rows }
             if let oldFooter = last.prevFooter {
-                footerBytes = oldFooter
+                footerRows = oldFooter
             }
         }
         return true
     }
 
-    public func exportBuffer() -> PixelBufferRGBA? {
-        if let first = firstFrame {
-            let rows = min(frameHeight, maxHeight)
-            var bytes = rows == frameHeight ? first : Array(first.prefix(rows * width * 4))
-            bytes.append(contentsOf: bottomRowsData)
-            return PixelBufferRGBA(width: width, height: totalHeight, rgba: bytes)
+    private func outputRow(_ y: Int) -> ArraySlice<UInt8> {
+        let stride = width * 4
+        if let firstFrame {
+            let seedHeight = min(frameHeight, maxHeight)
+            if y < seedHeight { return firstFrame[y * stride..<(y + 1) * stride] }
+            return bodyRows.row(y - seedHeight)
         }
-        let totalH = headerHeight + contentHeight + footerHeight
-        guard totalH > 0 else { return nil }
-        var out: [UInt8] = []
-        out.reserveCapacity(totalH * width * 4)
-        out.append(contentsOf: headerBytes)
-        out.append(contentsOf: topRowsData)
-        out.append(contentsOf: bottomRowsData)
-        out.append(contentsOf: footerBytes)
-        return PixelBufferRGBA(width: width, height: totalH, rgba: out)
+        if y < headerHeight { return headerBytes[y * stride..<(y + 1) * stride] }
+        let index = y - headerHeight
+        if index < contentHeight { return bodyRows.row(bodyRows.first + index) }
+        return footerRows[index - contentHeight][...]
+    }
+
+    package func makeOutput() -> LongshotOutput? {
+        LongshotOutput(width: width, height: totalHeight, row: outputRow)
+    }
+
+    public func exportBuffer() -> PixelBufferRGBA? {
+        guard totalHeight > 0 else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(totalHeight * width * 4)
+        for y in 0..<totalHeight { bytes.append(contentsOf: outputRow(y)) }
+        return PixelBufferRGBA(width: width, height: totalHeight, rgba: bytes)
     }
 
     public func makeThumbnail(maxWidth: Int, maxHeight: Int) -> CGImage? {
-        guard width > 0, maxWidth > 0, maxHeight > 0 else { return nil }
-        if firstFrame != nil {
-            return exportBuffer()?.makeCGImage()
-        }
-        let totalH = headerHeight + contentHeight + footerHeight
-        guard totalH > 0 else { return nil }
-
-        let scale = min(Double(maxWidth) / Double(width), Double(maxHeight) / Double(totalH))
+        let totalH = totalHeight
+        guard width > 0, totalH > 0, maxWidth > 0, maxHeight > 0 else { return nil }
+        let scale = min(1, Double(maxWidth) / Double(width), Double(maxHeight) / Double(totalH))
         let tw = max(1, min(maxWidth, Int((Double(width) * scale).rounded())))
         let th = max(1, min(maxHeight, Int((Double(totalH) * scale).rounded())))
         var thumb = [UInt8](repeating: 0, count: tw * th * 4)
-        let stride = width * 4
-
-        func rowSlice(_ y: Int) -> ArraySlice<UInt8>? {
-            if y < headerHeight {
-                let o = y * stride
-                return headerBytes[o..<(o + stride)]
-            }
-            let cy = y - headerHeight
-            if cy < topRowCount {
-                let o = cy * stride
-                return topRowsData[o..<(o + stride)]
-            }
-            let by = cy - topRowCount
-            if by < bottomRowCount {
-                let o = by * stride
-                return bottomRowsData[o..<(o + stride)]
-            }
-            let fy = by - bottomRowCount
-            if fy < footerHeight {
-                let o = fy * stride
-                return footerBytes[o..<(o + stride)]
-            }
-            return nil
-        }
-
         for ty in 0..<th {
             let sy = (ty * totalH) / th
-            guard let row = rowSlice(sy) else { continue }
+            let row = outputRow(sy)
             let rowStart = row.startIndex
             for tx in 0..<tw {
                 let sx = ((tx * width) / tw) * 4

@@ -358,7 +358,7 @@ final class TextAnnotationTests: XCTestCase {
             let snapshot = CapturedScreenSnapshot(
                 screen: screen, frameInGlobalAppKit: frame,
                 frameTopDown: ASRect(x: 0, y: 0, width: frame.width, height: frame.height),
-                cgImage: try XCTUnwrap(pixels.makeCGImage()), rawBuffer: pixels, backingScale: scale,
+                cgImage: try XCTUnwrap(pixels.makeCGImage()), backingScale: scale,
                 windowsLocalTopDown: []
             )
             let session = CaptureSessionCoordinator(config: config)

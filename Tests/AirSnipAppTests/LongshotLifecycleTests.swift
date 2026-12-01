@@ -159,6 +159,53 @@ final class LongshotLifecycleTests: XCTestCase {
         return session
     }
 
+    func testBlockedFrameAndSourceCreationDoNotOwnTheSession() async throws {
+        for blockSource in [false, true] {
+            let reader = SuspendedFrameReader()
+            var session: LongshotSessionController? = try blockSource ? automaticSession(ScriptedSource([])) : makeSession(initial: pixels(2), reader: reader)
+            let requested = blockSource ? expectation(description: "source request") : reader.requested
+            var waiting: CheckedContinuation<LongshotFrameSource, Error>?
+            session?.makeSource = { _, _, _, _, _ in
+                try await withCheckedThrowingContinuation { waiting = $0; requested.fulfill() }
+            }
+            weak let old = session
+            session?.start()
+            await fulfillment(of: [requested], timeout: 3)
+            session?.stopAndCleanup()
+            session = nil
+            // AppKit may retire the detached hosting graph on its next run-loop turn.
+            for _ in 0..<50 where old != nil { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNil(old, "an uncancellable native request must not own the ended session")
+            waiting?.resume(throwing: CancellationError())
+            reader.resolve(.success(page(0)))
+        }
+    }
+
+    func testManualSamplingSleepsUntilAnEventAndStopsAtTheVirtualDeadline() async throws {
+        var now = 10.0, reads: [Double] = [], waits = 0
+        let seed = page(0)
+        let session = LongshotSessionController(screen: try screen(), viewportTopDown: viewport, initialCrop: seed.image,
+                                               targetWindow: nil, config: AirSnipConfig(), autoStartScroll: false,
+                                               frameReader: { _ in reads.append(now); return seed })
+        defer { session.stopAndCleanup() }
+        session.hasRecordingPermission = { true }
+        session.uptime = { now }
+        session.manualDelay = { waits += 1; now += 0.1 }
+        session.start()
+        await session.captureLoopTask?.value
+        XCTAssertEqual(reads.count, 1)
+        now += 30
+        XCTAssertEqual(waits, 0)
+        XCTAssertNil(session.captureLoopTask)
+        session.receivedManualScroll()
+        session.receivedManualScroll()
+        await session.captureLoopTask?.value
+        XCTAssertEqual(reads.count, 9)
+        XCTAssertEqual(waits, 9)
+        XCTAssertNil(session.captureLoopTask)
+        for (a, b) in zip(reads, reads.dropFirst()) { XCTAssertGreaterThanOrEqual(b - a, 0.09999) }
+    }
+
     func testLossDuringAXRebuildKeepsConfirmedSingleFrame() async throws {
         let first = ScriptedSource([page(0)])
         let replacement = ScriptedSource([])
@@ -170,12 +217,15 @@ final class LongshotLifecycleTests: XCTestCase {
         session.hasAccessibilityPermission = { ax }
         session.requestAccessibility = { false }
         let accepted = expectation(description: "Confirmed single frame while awaiting AX")
-        let preview = session.$thumbnailImage.dropFirst().sink { _ in accepted.fulfill() }
+        let preview = session.$thumbnailImage.dropFirst().prefix(1).sink { _ in accepted.fulfill() }
         session.start()
         await fulfillment(of: [accepted], timeout: 3)
         preview.cancel()
         XCTAssertTrue(session.needsAccessibilityAuth)
+        session.openAccessibilitySettings = {}
+        session.openAccessibilityAuthorization()
         ax = true
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
         await fulfillment(of: [replacement.waiting], timeout: 3)
         let loop = try XCTUnwrap(session.captureLoopTask)
         session.hasRecordingPermission = { false }
@@ -262,20 +312,13 @@ final class LongshotLifecycleTests: XCTestCase {
         source.deliver(.success(page(16)))
         await waitForExit(first)
 
-        let resumeStarted = expectation(description: "Manual capture loop running after explicit resume")
-        var enteredManualLoop = false
-        session.hasAccessibilityPermission = { [weak session] in
-            if session?.needsAccessibilityAuth == true, !enteredManualLoop {
-                enteredManualLoop = true
-                resumeStarted.fulfill()
-            }
-            return false
-        }
+        session.hasAccessibilityPermission = { false }
         session.requestAccessibility = { false }
         source.frames = [page(0)]
         let wheels = source.wheels
         session.toggleAutoScroll()
-        await fulfillment(of: [resumeStarted], timeout: 3)
+        await waitForExit(try XCTUnwrap(session.captureLoopTask))
+        XCTAssertNil(session.captureLoopTask, "Idle manual mode has no polling task")
         let append = expectation(description: "Manual wheel appended verified rows")
         let preview = session.$segmentCount.filter { $0 == 1 }.first().sink { _ in append.fulfill() }
         source.frames = [page(16)]
@@ -411,7 +454,7 @@ final class LongshotLifecycleTests: XCTestCase {
         let session = try makeSession(initial: pixels(31), reader: read)
         defer { session.stopAndCleanup() }
         let accepted = expectation(description: "Live pixels accepted")
-        let subscription = session.$thumbnailImage.dropFirst().sink { _ in accepted.fulfill() }
+        let subscription = session.$thumbnailImage.dropFirst().prefix(1).sink { _ in accepted.fulfill() }
         session.start()
         let loop = try XCTUnwrap(session.captureLoopTask)
         await fulfillment(of: [read.requested], timeout: 3)
@@ -499,7 +542,7 @@ final class LongshotLifecycleTests: XCTestCase {
         XCTAssertNotNil(reader.continuation)
 
         let hint = session.statusHint
-        let thumbnail = session.thumbnailImage
+        weak let thumbnail = session.thumbnailImage
         let speed = session.scrollSpeed
         var callbacks: [String] = []
 
@@ -517,6 +560,7 @@ final class LongshotLifecycleTests: XCTestCase {
         }
 
         func verifyTeardownInCallback() {
+            XCTAssertNil(session.thumbnailImage)
             assertClosed(panels)
             XCTAssertTrue(loop.isCancelled)
             XCTAssertNil(session.captureLoopTask)
@@ -559,7 +603,8 @@ final class LongshotLifecycleTests: XCTestCase {
         XCTAssertEqual(callbacks, expectedCallbacks)
         XCTAssertEqual(reader.requestCount, 1)
         XCTAssertEqual(session.statusHint, hint)
-        XCTAssertTrue(session.thumbnailImage === thumbnail)
+        XCTAssertNil(session.thumbnailImage)
+        XCTAssertNil(thumbnail)
         XCTAssertEqual(session.pixelHeight, initial.height)
         XCTAssertEqual(session.segmentCount, 0)
         XCTAssertEqual(session.scrollSpeed, speed)
@@ -598,13 +643,13 @@ final class LongshotLifecycleTests: XCTestCase {
         XCTAssertFalse(loop.isCancelled)
 
         let accepted = expectation(description: "The session accepted the first live frame")
-        let preview = session.$thumbnailImage.dropFirst().sink { _ in accepted.fulfill() }
+        let preview = session.$thumbnailImage.dropFirst().prefix(1).sink { _ in accepted.fulfill() }
         defer { preview.cancel() }
         reader.resolve(.success(frame(live)))
         await fulfillment(of: [accepted], timeout: 5)
         session.finishAndCopy()
         XCTAssertTrue(copied == [live])
-        XCTAssertTrue(loop.isCancelled)
+        XCTAssertNil(session.captureLoopTask)
         await waitForExit(loop)
     }
 

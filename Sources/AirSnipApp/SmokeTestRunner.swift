@@ -45,7 +45,7 @@ public enum SmokeTestRunner {
             let snapshot = CapturedScreenSnapshot(
                 screen: screen, frameInGlobalAppKit: canvasFrame,
                 frameTopDown: ASRect(x: 0, y: 0, width: 640, height: 480),
-                cgImage: backgroundImage, rawBuffer: background, backingScale: 1,
+                cgImage: backgroundImage, backingScale: 1,
                 windowsLocalTopDown: [WindowSnapCandidate(windowID: windowID, rect: candidateRect, isMaximizedLike: false)]
             )
             coordinator.startWithSnapshots([snapshot])
@@ -434,7 +434,7 @@ public enum SmokeTestRunner {
             let snapshot = CapturedScreenSnapshot(
                 screen: screen, frameInGlobalAppKit: frame,
                 frameTopDown: ASRect(x: 0, y: 0, width: 160, height: 128),
-                cgImage: source, rawBuffer: rawBuffer, backingScale: 2, windowsLocalTopDown: []
+                cgImage: source, backingScale: 2, windowsLocalTopDown: []
             )
 
             let session = CaptureSessionCoordinator(config: config)
@@ -1345,7 +1345,7 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func runUnavailablePinHistoryCheck(image: CGImage, configURL: URL) throws -> Bool {
+    static func runUnavailablePinHistoryCheck(image: CGImage, configURL: URL) throws -> Bool {
         let files = FileManager.default
         let base = configURL.deletingLastPathComponent()
         let previous = base.appendingPathComponent("previous-history", isDirectory: true)
@@ -1463,7 +1463,7 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func runDiskPinHistoryCheck(image: CGImage, configURL: URL) -> Bool {
+    static func runDiskPinHistoryCheck(image: CGImage, configURL: URL) -> Bool {
         let files = FileManager.default
         let base = configURL.deletingLastPathComponent()
         let defaultDirectory = base.appendingPathComponent("iSnip Pin History", isDirectory: true)
@@ -1598,6 +1598,7 @@ public enum SmokeTestRunner {
         guard pins.count == 0 else { return false }
         app.updateConfig { $0.pinHistoryDirectory = customDirectory.path }
 
+        waitForPinOperation(pins.finishHistoryWrites)
         // Rebuild the app after saving without going through the normal quit callback.
         app.settingsController = nil
         app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
@@ -1607,12 +1608,17 @@ public enum SmokeTestRunner {
             return false
         }
         triggerPinAndWait(app, from: pasteboard)
-        guard pins.count == 1, pins.windows.last?.cgImage.width == 64, pinHistoryPNGCount(at: customDirectory) == 0 else {
+        guard pins.count == 1, pins.windows.last?.cgImage.width == image.width else {
+            fputs("FAIL: The pin closed to an unavailable directory should be first after restart\n", stderr)
+            return false
+        }
+        triggerPinAndWait(app, from: pasteboard)
+        guard pins.count == 2, pins.windows.last?.cgImage.width == 64, pinHistoryPNGCount(at: customDirectory) == 0 else {
             fputs("FAIL: After reopening, F3 should recover the most recently saved pin and consume its file\n", stderr)
             return false
         }
         triggerPinAndWait(app, from: pasteboard)
-        guard pins.count == 2, let restored = pins.windows.last,
+        guard pins.count == 3, let restored = pins.windows.last,
               restored.cgImage.colorSpace?.isWideGamutRGB == true, PixelBufferRGBA(cgImage: restored.cgImage) == expectedImage,
               restored.window.frame == expectedFrame, restored.backingScale == 2, restored.zoomScale == expectedZoom,
               restored.opacity == expectedOpacity, restored.window.alphaValue == 0.82,
@@ -1643,7 +1649,7 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func runPinHistoryQuitCheck(image: CGImage, configURL: URL) -> Bool {
+    static func runPinHistoryQuitCheck(image: CGImage, configURL: URL) -> Bool {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         guard var now = calendar.date(from: DateComponents(year: 2024, month: 12, day: 30, hour: 12)),
@@ -1808,7 +1814,7 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func runPinHistoryLimitRecoveryCheck(image: CGImage, configURL: URL) throws -> Bool {
+    static func runPinHistoryLimitRecoveryCheck(image: CGImage, configURL: URL) throws -> Bool {
         let pasteboard = NSPasteboard.withUniqueName()
         let directory = configURL.deletingLastPathComponent()
         var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
@@ -1875,7 +1881,7 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func runFailedPinHistoryWriteCheck(image: CGImage, directory: URL) throws -> Bool {
+    static func runFailedPinHistoryWriteCheck(image: CGImage, directory: URL) throws -> Bool {
         let files = FileManager.default
         let history = ClosedPinHistory(configURL: nil, limit: 2)
         defer {
@@ -1921,12 +1927,13 @@ public enum SmokeTestRunner {
         )
         history.remember([snapshot(image, text: "failed")], historyRoot: failingRoot, closedAt: closedAt)
         guard waitForPinHistoryWork({ failures > 0 }), failures == 1,
+              restoreHistoryAndWait(history)?.originalText == "failed",
               restoreHistoryAndWait(history)?.originalText == "newest", restoreHistoryAndWait(history) == nil,
               pinHistoryPNGCount(at: workingRoot) == 0 else {
-            fputs("FAIL: A failed history write should drop its entry and clean up the earlier eviction\n", stderr)
+            fputs("FAIL: A failed history write must remain first without reviving the earlier eviction\n", stderr)
             return false
         }
-        print("[pins] PASS: 写盘失败移除失败项，保留其余历史并清理已淘汰的在途文件")
+        print("[pins] PASS: 写盘失败仍可恢复，历史上限内顺序正确，已淘汰文件未复活")
         return true
     }
 
@@ -2155,12 +2162,12 @@ public enum SmokeTestRunner {
         ) else { return false }
         bitmap.setFillColor(CGColor(srgbRed: 0.12, green: 0.20, blue: 0.31, alpha: 1))
         bitmap.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-        guard let image = bitmap.makeImage(), let pixels = PixelBufferRGBA(cgImage: image) else { return false }
+        guard let image = bitmap.makeImage() else { return false }
 
         let snapshot = CapturedScreenSnapshot(
             screen: screen, frameInGlobalAppKit: frame,
             frameTopDown: ASRect(x: 0, y: 0, width: frame.width, height: frame.height),
-            cgImage: image, rawBuffer: pixels, backingScale: Double(scale), windowsLocalTopDown: []
+            cgImage: image, backingScale: Double(scale), windowsLocalTopDown: []
         )
         let coordinator = CaptureSessionCoordinator(config: AirSnipConfig())
         let overlay = OverlayScreenController(snapshot: snapshot, coordinator: coordinator)
@@ -2682,7 +2689,6 @@ public enum SmokeTestRunner {
                     frameInGlobalAppKit: sFrame,
                     frameTopDown: ASRect(x: 0, y: 0, width: Double(sFrame.width), height: Double(sFrame.height)),
                     cgImage: baseCG,
-                    rawBuffer: rawBuf,
                     backingScale: max(1.0, Double(screen.backingScaleFactor)),
                     windowsLocalTopDown: []
                 )
@@ -3154,8 +3160,8 @@ public enum SmokeTestRunner {
         defer { session.cancelSession() }
         let selection = ASRect(
             x: 20, y: 20,
-            width: Double(snapshot.rawBuffer.width) / snapshot.backingScale / 2,
-            height: Double(snapshot.rawBuffer.height) / snapshot.backingScale / 2
+            width: Double(snapshot.cgImage.width) / snapshot.backingScale / 2,
+            height: Double(snapshot.cgImage.height) / snapshot.backingScale / 2
         )
         guard let custom = session.renderToolbarVerificationSample(selection: selection),
               custom.buttonIDs == reorderedToolbarIDs, hasUniformToolbarSpacing(custom) else {

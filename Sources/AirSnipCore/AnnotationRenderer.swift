@@ -73,7 +73,7 @@ public enum AnnotationRenderer {
         let outW = rawSelection.width
         let outH = rawSelection.height
         guard outW > 0, outH > 0 else { return nil }
-        guard let rawBuffer = PixelBufferRGBA(cgImage: rawSelection) else { return nil }
+        let source = ImagePixelSource(rawSelection)
 
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
@@ -107,7 +107,7 @@ public enum AnnotationRenderer {
         let complete = renderAnnotations(
             in: ctx,
             objects: objects,
-            rawBuffer: rawBuffer,
+            source: source,
             rawOrigin: selectionOrigin,
             pixelsPerPoint: pixelsPerPoint,
             clipBounds: logicalRect, blurImage: blurImage
@@ -163,36 +163,36 @@ public enum AnnotationRenderer {
     public static func drawAnnotations(
         in ctx: CGContext,
         objects: [AnnotationObject],
-        rawBuffer: PixelBufferRGBA?,
+        source: ImagePixelSource?,
         rawOrigin: ASPoint,
         pixelScale: Double,
-        clipBounds: ASRect
+        clipBounds: ASRect, preview: BlurPreview? = nil
     ) {
         drawAnnotations(
             in: ctx,
             objects: objects,
-            rawBuffer: rawBuffer,
+            source: source,
             rawOrigin: rawOrigin,
             pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale),
-            clipBounds: clipBounds
+            clipBounds: clipBounds, preview: preview
         )
     }
 
     public static func drawAnnotations(
         in ctx: CGContext,
         objects: [AnnotationObject],
-        rawBuffer: PixelBufferRGBA?,
+        source: ImagePixelSource?,
         rawOrigin: ASPoint,
         pixelsPerPoint: CGSize,
-        clipBounds: ASRect
+        clipBounds: ASRect, preview: BlurPreview? = nil
     ) {
-        _ = renderAnnotations(in: ctx, objects: objects, rawBuffer: rawBuffer, rawOrigin: rawOrigin,
-                              pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage)
+        _ = renderAnnotations(in: ctx, objects: objects, source: source, rawOrigin: rawOrigin,
+                              pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage, preview: preview)
     }
 
     private static func renderAnnotations(
-        in ctx: CGContext, objects: [AnnotationObject], rawBuffer: PixelBufferRGBA?, rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize, clipBounds: ASRect, blurImage: (PixelBufferRGBA, Int) -> CGImage?
+        in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?, rawOrigin: ASPoint,
+        pixelsPerPoint: CGSize, clipBounds: ASRect, blurImage: (PixelBufferRGBA, Int) -> CGImage?, preview: BlurPreview? = nil
     ) -> Bool {
         ctx.saveGState()
         ctx.clip(to: clipBounds.cgRect)
@@ -228,9 +228,9 @@ public enum AnnotationRenderer {
             if !drawSingleObject(
                 in: ctx,
                 object: obj,
-                rawBuffer: rawBuffer,
+                source: source,
                 rawOrigin: rawOrigin,
-                pixelsPerPoint: pixelsPerPoint, blurImage: blurImage
+                pixelsPerPoint: pixelsPerPoint, blurImage: blurImage, preview: preview
             ) { complete = false }
         }
 
@@ -241,14 +241,14 @@ public enum AnnotationRenderer {
     public static func drawSingleObject(
         in ctx: CGContext,
         object: AnnotationObject,
-        rawBuffer: PixelBufferRGBA?,
+        source: ImagePixelSource?,
         rawOrigin: ASPoint,
         pixelScale: Double
     ) {
         _ = drawSingleObject(
             in: ctx,
             object: object,
-            rawBuffer: rawBuffer,
+            source: source,
             rawOrigin: rawOrigin,
             pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale), blurImage: makeBlurImage
         )
@@ -257,9 +257,9 @@ public enum AnnotationRenderer {
     private static func drawSingleObject(
         in ctx: CGContext,
         object: AnnotationObject,
-        rawBuffer: PixelBufferRGBA?,
+        source: ImagePixelSource?,
         rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize, blurImage: (PixelBufferRGBA, Int) -> CGImage?
+        pixelsPerPoint: CGSize, blurImage: (PixelBufferRGBA, Int) -> CGImage?, preview: BlurPreview? = nil
     ) -> Bool {
         let color = object.style.color
         let lineW = CGFloat(object.style.lineWidth)
@@ -272,7 +272,7 @@ public enum AnnotationRenderer {
         case .blur(let a, let b, let blurRadius, let cornerRadius):
             let box = ASRect.between(a, b)
             guard box.width >= 2 && box.height >= 2 else { break }
-            guard let raw = rawBuffer else { return false }
+            guard let raw = source else { return false }
             let scaleX = Double(pixelsPerPoint.width)
             let scaleY = Double(pixelsPerPoint.height)
             guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0 else { return false }
@@ -286,22 +286,59 @@ public enum AnnotationRenderer {
             let x = pixelRange(a.x, b.x, origin: rawOrigin.x, scale: scaleX, limit: raw.width)
             let y = pixelRange(a.y, b.y, origin: rawOrigin.y, scale: scaleY, limit: raw.height)
             guard !x.isEmpty, !y.isEmpty else { break }
-            let cropRect = PixelRect(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count)
-            guard let sub = raw.cropped(to: cropRect) else { return false }
-            let scaledRadius = max(2, Int((blurRadius * max(1.0, scaleX * 0.65)).rounded()))
-            guard let blurredCG = blurImage(sub, scaledRadius) else { return false }
-
+            let radius = Int(max(2, min(96, (blurRadius * max(1.0, scaleX * 0.65)).rounded())))
             ctx.saveGState()
             let r = CGFloat(min(cornerRadius, min(box.width, box.height) * 0.5))
             let clipPath = CGPath(roundedRect: box.cgRect, cornerWidth: r, cornerHeight: r, transform: nil)
             ctx.addPath(clipPath)
             ctx.clip()
-            // Draw the sampled pixels back at their actual positions; do not stretch a clipped sample.
-            ctx.translateBy(x: rawOrigin.x + Double(x.lowerBound) / scaleX,
-                            y: rawOrigin.y + Double(y.upperBound) / scaleY)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(blurredCG, in: CGRect(x: 0, y: 0, width: Double(x.count) / scaleX, height: Double(y.count) / scaleY))
-            ctx.restoreGState()
+            defer { ctx.restoreGState() }
+            let visible = ctx.boundingBoxOfClipPath
+            let tileSize = 256
+            if let preview {
+                let device = ctx.convertToDeviceSpace(CGRect(x: rawOrigin.x, y: rawOrigin.y, width: 1 / scaleX, height: 1 / scaleY))
+                let grid = BlurGrid(source: preview.sourceID,
+                                    region: PixelRect(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count),
+                                    radius: radius, scaleX: device.width, scaleY: device.height,
+                                    phaseX: device.minX, phaseY: device.minY, originX: rawOrigin.x, originY: rawOrigin.y)
+                let dx = Double(x.count) / Double(grid.width) / scaleX, dy = Double(y.count) / Double(grid.height) / scaleY
+                for ty in stride(from: 0, to: grid.height, by: tileSize) {
+                    for tx in stride(from: 0, to: grid.width, by: tileSize) {
+                        let core = PixelRect(x: tx, y: ty, width: min(grid.width - tx, tileSize), height: min(grid.height - ty, tileSize))
+                        let dest = CGRect(x: rawOrigin.x + Double(x.lowerBound) / scaleX + Double(tx) * dx,
+                                          y: rawOrigin.y + Double(y.lowerBound) / scaleY + Double(ty) * dy,
+                                          width: Double(core.width) * dx, height: Double(core.height) * dy)
+                        guard visible.intersects(dest),
+                              let tile = preview.request(PreviewTile(grid: grid, core: core), source: raw, dest: dest) else { continue }
+                        ctx.saveGState()
+                        ctx.translateBy(x: dest.minX, y: dest.maxY)
+                        ctx.scaleBy(x: 1, y: -1)
+                        ctx.draw(tile, in: CGRect(origin: .zero, size: dest.size))
+                        ctx.restoreGState()
+                    }
+                }
+                break
+            }
+            let halo = radius * 3
+            for ty in stride(from: y.lowerBound, to: y.upperBound, by: tileSize) {
+                for tx in stride(from: x.lowerBound, to: x.upperBound, by: tileSize) {
+                    let right = min(tx + tileSize, x.upperBound), bottom = min(ty + tileSize, y.upperBound)
+                    let dest = CGRect(x: rawOrigin.x + Double(tx) / scaleX, y: rawOrigin.y + Double(ty) / scaleY,
+                                      width: Double(right - tx) / scaleX, height: Double(bottom - ty) / scaleY)
+                    guard visible.intersects(dest) else { continue }
+                    let left = max(x.lowerBound, tx - halo), top = max(y.lowerBound, ty - halo)
+                    let sample = PixelRect(x: left, y: top, width: min(right + halo, x.upperBound) - left,
+                                           height: min(bottom + halo, y.upperBound) - top)
+                    guard let pixels = raw.pixels(in: sample), let blurred = blurImage(pixels, radius),
+                          let core = blurred.cropping(to: CGRect(x: tx - left, y: ty - top, width: right - tx, height: bottom - ty))
+                    else { return false }
+                    ctx.saveGState()
+                    ctx.translateBy(x: dest.minX, y: dest.maxY)
+                    ctx.scaleBy(x: 1, y: -1)
+                    ctx.draw(core, in: CGRect(origin: .zero, size: dest.size))
+                    ctx.restoreGState()
+                }
+            }
 
         case .highlight(let a, let b, let cornerRadius):
             let box = ASRect.between(a, b)

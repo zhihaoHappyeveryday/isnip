@@ -119,6 +119,35 @@ final class ClosedPinHistoryTests: XCTestCase {
         await withCheckedContinuation { done in manager.finishHistoryWrites { done.resume() } }
     }
 
+    @MainActor
+    func testRestoredBackupAvoidsEncodingButUnavailableCloneAndEditedImageReencode() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let history = ClosedPinHistory(configURL: root.appendingPathComponent("config.json"))
+        var encodes = 0
+        history.willEncode = { encodes += 1 }
+        let original = try makeSnapshot(width: 48, text: "unmodified")
+        func close(_ pin: PinSnapshot) async {
+            history.remember([pin], historyRoot: root)
+            await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
+        }
+        await close(original)
+        let restored = await restoreLast(from: history)
+        let pin = try XCTUnwrap(restored)
+        XCTAssertNotNil(pin.backup)
+        await close(pin)
+        XCTAssertEqual(encodes, 1)
+        // A volume that cannot supply a local clone must deliver independent decoded pixels instead.
+        history.makeBackup = { _, _, _ in nil }
+        let memory = await restoreLast(from: history)
+        let unbacked = try XCTUnwrap(memory)
+        XCTAssertNil(unbacked.backup)
+        XCTAssertEqual(unbacked.originalText, original.originalText)
+        await close(unbacked)
+        XCTAssertEqual(encodes, 2)
+    }
+
     private func saveLegacyPin(_ snapshot: PinSnapshot, in day: URL, configURL: URL) throws -> String {
         let id = UUID()
         let baseName = "pin-\(id.uuidString)"

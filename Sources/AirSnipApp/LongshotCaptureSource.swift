@@ -50,7 +50,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
     private var usesNestedViewport = false
 
     init(
-        screen: NSScreen, viewport: ASRect, initialCrop: PixelBufferRGBA,
+        screen: NSScreen, viewport: ASRect, size: CGSize,
         targetWindow: WindowSnapCandidate?, excludingWindowNumbers: Set<Int>
     ) async throws {
         try Task.checkCancellation()
@@ -107,7 +107,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
         }
         let output = PixelRect(x: Int((viewport.minX * scale).rounded()),
                                y: Int((viewport.minY * scale).rounded()),
-                               width: initialCrop.width, height: initialCrop.height)
+                               width: Int(size.width), height: Int(size.height))
         let context = contextOnScreen.isNull || contextOnScreen.isEmpty ? output : pixels(contextOnScreen)
         let x = min(context.x, output.x)
         let y = min(context.y, output.y)
