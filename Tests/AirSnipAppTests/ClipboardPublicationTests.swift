@@ -406,15 +406,24 @@ extension ClipboardPublicationTests {
         let calls = dir.appendingPathComponent("calls")
         try Data().write(to: calls)
         config.smartPngCompression = false
-        let plain = try XCTUnwrap(OutputService.saveImage(for: image, backingScale: 2, config: config))
+        func save(_ optimized: OutputService.OptimizationReply? = nil) async -> OutputService.SaveOutcome? {
+            let operations = SaveOperations()
+            return await withCheckedContinuation { done in
+                operations.save(image: image, scale: 2, config: config, forceDialog: false, choose: { _ in nil },
+                                write: isolatedPNGWriter(registry: dir.appendingPathComponent("registry")), report: { _, _ in }, optimized: optimized) { result in
+                    if case .saved(let saved) = result { done.resume(returning: saved) } else { done.resume(returning: nil) }
+                }
+            }
+        }
+        let original = await save()
+        let plain = try XCTUnwrap(original)
         XCTAssertEqual(try Data(contentsOf: plain.url), raw)
         XCTAssertEqual(try String(contentsOf: calls), "")
 
         config.smartPngCompression = true
         let finished = expectation(description: "File optimization completed")
-        let saved = try XCTUnwrap(OutputService.saveImage(for: image, backingScale: 2, config: config, onFinalCompressed: { _, _ in
-            finished.fulfill()
-        }))
+        let result = await save { _, _ in finished.fulfill() }
+        let saved = try XCTUnwrap(result)
         XCTAssertNotNil(NSImage(contentsOf: saved.url))
         await fulfillment(of: [finished], timeout: 5)
         XCTAssertEqual(try String(contentsOf: calls), "pngquant\noxipng\n")

@@ -41,15 +41,34 @@ final class PermissionResetTests: XCTestCase {
         ])
     }
 
+    func testPermissionTimeoutTerminatesAndReapsWithoutReportingSuccess() {
+        var remaining = true, terminated = 0, killed = 0, reaped = 0, time = 0.0
+        let ok = PermissionReset.waitForReset(running: { remaining }, status: { 0 }, terminate: { terminated += 1 },
+                                               kill: { killed += 1; remaining = false }, reap: { reaped += 1 },
+                                               now: { time }, pause: { time += 1 })
+        XCTAssertFalse(ok)
+        XCTAssertEqual([terminated, killed, reaped], [1, 1, 1])
+    }
+
+    func testWaiterNeedsPermissionAndActualExitAndNeverLaunchesTwice() {
+        for scenario in ["EOF", "still alive", "launch failure", "started"] {
+            var time = 0.0, launches = 0
+            let result = RestartWaiter.waitForExit(receive: { scenario != "EOF" }, gone: { scenario != "still alive" && time >= 2 },
+                now: { time }, pause: { time += 1 }, launch: { launches += 1; return scenario == "started" })
+            XCTAssertEqual(result, scenario == "started")
+            XCTAssertEqual(launches, ["started", "launch failure"].contains(scenario) ? 1 : 0)
+        }
+    }
+
     @MainActor
     private func recordActions(_ scope: PermissionReset, failing: Set<String> = []) -> [[String]] {
         var actions: [[String]] = []
-        scope.resetAndRelaunch(reset: { permission in
+        scope.resetAndRelaunch(reset: { permission, complete in
             actions.append(["reset", permission])
-            return !failing.contains(permission)
+            complete(!failing.contains(permission))
         }, relaunch: { arguments in
             actions.append(["relaunch"] + arguments)
-        })
+        }, reportFailure: {})
         return actions
     }
 }

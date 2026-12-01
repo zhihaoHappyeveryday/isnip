@@ -1212,10 +1212,11 @@ final class CaptureCursorTests: XCTestCase {
                     let projection = try XCTUnwrap(overlay.canvas.selection)
                     XCTAssertEqual(projection.width < Double(image.width) / sourceScale, preview.width == 600)
                     let file = app.configURL.deletingLastPathComponent().appendingPathComponent("window.png")
-                    app.writeImage = isolatedPNGWriter(registry: file.deletingLastPathComponent().appendingPathComponent("registry"))
-                    app.selectSaveDestination = { _ in .init(url: file, format: .png, smartPngCompression: false, quality: .balanced) }
+                    app.saves.writeOriginal = isolatedPNGWriter(registry: file.deletingLastPathComponent().appendingPathComponent("registry"))
+                    app.saves.chooseDestination = { _ in .init(url: file, format: .png, smartPngCompression: false, quality: .balanced) }
                     sources.removeAll()
                     try overlay.click(at: overlay.button(route.key).center)
+                    waitForSave(app)
                     let shadowWidth = image.width + Int(68 * sourceScale)
                     switch route {
                     case .copy:
@@ -1499,7 +1500,7 @@ final class CaptureCursorTests: XCTestCase {
             else { dispatch(action) }
         }
         let destination = app.configURL.deletingLastPathComponent().appendingPathComponent("saved.png")
-        app.selectSaveDestination = { _ in
+        app.saves.chooseDestination = { _ in
             do {
                 try self.deliverCarbonHotkey(.screenshot)
                 try self.deliverCarbonHotkey(.pin)
@@ -1508,6 +1509,7 @@ final class CaptureCursorTests: XCTestCase {
                          format: .png, smartPngCompression: false, quality: .balanced)
         }
         session.finishWithSave(image: image, scale: 1, forceDialog: true)
+        waitForSave(app)
         XCTAssertNil(app.activeCaptureSession)
         await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         XCTAssertTrue(late.isEmpty)
@@ -1529,6 +1531,7 @@ final class CaptureCursorTests: XCTestCase {
             var replacement: CaptureSessionCoordinator?
             let configBefore = try Data(contentsOf: app.configURL)
             let dest = app.configURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + "/saved.png")
+            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
             var writes = 0, alerts = 0, didSave = 0
             old.didSave = { _ in didSave += 1 }
             func compete() {
@@ -1551,20 +1554,23 @@ final class CaptureCursorTests: XCTestCase {
                 app.startStandaloneAnnotateSession(image: image, scale: 1, screen: fixture.screen)
                 replacement = app.activeCaptureSession
             }
-            app.selectSaveDestination = { _ in
+            app.saves.chooseDestination = { _ in
                 compete()
                 if boundary.hasPrefix("choose") { closeAndReplace() }
                 return boundary == "choose and cancel" ? nil : .init(url: dest, format: .png, smartPngCompression: false, quality: .balanced)
             }
-            app.writeImage = { image, url, format, scale, smart, quality, compressed in
+            app.saves.writeOriginal = { image, target, format, scale, smart, quality, permit, compressed, complete in
                 writes += 1
-                if boundary == "failed write alert" { throw CocoaError(.fileWriteUnknown) }
-                try OutputService.writeEncodedImage(image, to: url, format: format, scale: scale, smartCompress: smart,
-                                                    quality: quality, onFinalCompressed: compressed)
-                closeAndReplace()
+                if boundary == "failed write alert" { complete(.failure(CocoaError(.fileWriteUnknown))); return }
+                OutputService.writeEncodedImage(image, target: target, format: format, scale: scale, smartCompress: smart,
+                                                    quality: quality, permit: permit, onFinalCompressed: compressed) { result in
+                    closeAndReplace()
+                    complete(result)
+                }
             }
-            app.reportSaveFailure = { _, _ in alerts += 1; compete(); closeAndReplace() }
+            app.saves.reportFailure = { _, _ in alerts += 1; compete(); closeAndReplace() }
             old.finishWithSave(image: image, scale: 1, forceDialog: true)
+            waitForSave(app)
             oldEnd()
             XCTAssertNotNil(replacement)
             XCTAssertTrue(app.activeCaptureSession === replacement)
@@ -1576,9 +1582,9 @@ final class CaptureCursorTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: app.configURL), configBefore)
             replacement?.cancelSession()
         }
-        app.selectSaveDestination = OutputService.chooseSaveDestination
-        app.writeImage = OutputService.writeEncodedImage
-        app.reportSaveFailure = OutputService.showSaveFailure
+        app.saves.chooseDestination = nil
+        app.saves.writeOriginal = OutputService.writeEncodedImage
+        app.saves.reportFailure = OutputService.showSaveFailure
     }
 
     func testQuickSaveCancellationKeepsSessionAndDoesNotReviveColorTimer() throws {
@@ -2431,6 +2437,7 @@ private final class CursorFixture {
         probe = cursorProbe
         board = NSPasteboard.withUniqueName()
         controller = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+        controller.saves.reportFailure = { _, error in XCTFail("Unexpected save error: \(error)") }
         XCTAssertTrue(app.setActivationPolicy(.accessory))
         keepDirectory = true
     }

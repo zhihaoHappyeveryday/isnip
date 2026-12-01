@@ -828,10 +828,12 @@ public struct MagpieSlider: View {
     let range: ClosedRange<Double>
     var step: Double = 1.0
 
+    var onEnd: () -> Void = {}
     let title: String
     let unit: String
 
-    public init(_ title: String = "", unit: String = "", value: Binding<Double>, in range: ClosedRange<Double>, step: Double = 1.0) {
+    public init(_ title: String = "", unit: String = "", value: Binding<Double>, in range: ClosedRange<Double>, step: Double = 1.0, onEnd: @escaping () -> Void = {}) {
+        self.onEnd = onEnd
         self.title = title
         self.unit = unit
         self._value = value
@@ -869,7 +871,7 @@ public struct MagpieSlider: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .accessibilityHidden(true)
-            .overlay(SliderInput(value: $value, range: range, step: step, title: title, unit: unit))
+            .overlay(SliderInput(value: $value, range: range, step: step, title: title, unit: unit, onEnd: onEnd))
         }
         .frame(height: 22)
     }
@@ -884,6 +886,7 @@ private struct SliderInput: NSViewRepresentable {
     let step: Double
     let title: String
     let unit: String
+    var onEnd: () -> Void
 
     func makeNSView(context: Context) -> Input {
         let view = Input()
@@ -892,6 +895,7 @@ private struct SliderInput: NSViewRepresentable {
     }
 
     func updateNSView(_ view: Input, context: Context) {
+        view.onEnd = onEnd
         view.minValue = range.lowerBound
         view.maxValue = range.upperBound
         view.doubleValue = value
@@ -961,6 +965,9 @@ private struct SliderInput: NSViewRepresentable {
             default: super.keyDown(with: event)
             }
         }
+
+        var onEnd: (() -> Void)?
+        override func mouseUp(with event: NSEvent) { onEnd?() }
 
         override func mouseDown(with event: NSEvent) {
             guard isEnabled else { return }

@@ -317,15 +317,17 @@ public final class CaptureSessionCoordinator: NSObject {
 
     private(set) var outputDisplayID: CGDirectDisplayID?
     public var onCompleteCopy: ((CGImage, Double) -> Void)?
-    var onSaveImage: ((CGImage, Double, Bool, AirSnipConfig) -> OutputService.SaveResult)?
+    var saveImage: ((CGImage, Double, Bool, AirSnipConfig, SaveCommitPermit, @escaping (OutputService.SaveResult) -> Void) -> Void)?
     var reservePin: ((CGImage, Double, CGPoint?) -> PinWindowController?)?
     public var onCompletePin: ((CGImage, Double, CGPoint?) -> Void)?
     public var onStartOCR: ((CGImage, NSPoint?) -> Void)?
     public var onStartLongshot: ((NSScreen, ASRect, PixelBufferRGBA, WindowSnapCandidate?, Bool) -> Void)?
     var getShowCompletionToast: (() -> Bool)?
+    var endPreferenceGesture: (() -> Void)?
     var onUpdatePreferences: ((@escaping (inout AirSnipConfig) -> Void) -> Void)?
     public var onSessionEnded: (() -> Void)?
-    private var savePermit: SaveCommitPermit?
+    private var saveProgress: ToastHUD.Presentation?
+    private(set) var savePermit: SaveCommitPermit?
     var didSave: ((OutputService.SaveOutcome) -> Void)?
     var makePixelSource: (CGImage) -> ImagePixelSource? = ImagePixelSource.init
     var readPixels: (ImagePixelSource, PixelRect) -> PixelBufferRGBA? = { $0.pixels(in: $1) }
@@ -727,12 +729,22 @@ public final class CaptureSessionCoordinator: NSObject {
         let visible = screenControllers.filter { $0.panel.isVisible }
         for controller in visible { controller.panel.orderOut(nil) }
         let permit = SaveCommitPermit()
+        permit.previousChoice = savePermit?.previousChoice
+        savePermit?.invalidate()
         savePermit = permit
-        let result = SaveCommitPermit.$current.withValue(permit) {
-            onSaveImage?(image, scale, forceDialog || config.askBeforeSave, config)
+        let progress = ToastHUD.show(L10n.tr("正在保存", "Saving"), kind: .information, duration: .infinity)
+        saveProgress = progress
+        let complete: (OutputService.SaveResult) -> Void = { [weak self] result in
+            ToastHUD.dismiss(progress)
+            self?.finishSave(result, attempt: attempt, image: image)
         }
-        savePermit = nil
+        if let saveImage { saveImage(image, scale, forceDialog || config.askBeforeSave, config, permit, complete) }
+        else { complete(.cancelled) }
+    }
+
+    private func finishSave(_ result: OutputService.SaveResult, attempt: UUID, image: CGImage) {
         guard phase == .saving(attempt) else { return }
+        saveProgress = nil
         if case .saved(let outcome) = result {
             let edited = pinBeingAnnotated
             closeAllWindows()
@@ -807,9 +819,10 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     private func closeAllWindows() {
+        if let saveProgress { ToastHUD.dismiss(saveProgress); self.saveProgress = nil }
+        phase = .terminated
         savePermit?.invalidate()
         savePermit = nil
-        phase = .terminated
         invalidateSelection()
         let closing = screenControllers
         screenControllers.removeAll()
@@ -4089,6 +4102,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        defer { coordinator?.endPreferenceGesture?() }
         guard ownerController != nil, coordinator?.phase == .editing else { return }
         let candidate = clickVersion == coordinator?.selectionVersion ? clickCandidate : nil
         clickCandidate = nil
@@ -4195,6 +4209,9 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        defer {
+            if event.phase == .ended || event.momentumPhase == .ended { coordinator?.endPreferenceGesture?() }
+        }
         guard coordinator?.phase == .editing else { return }
         coordinator?.interact(with: self)
         guard selection != nil, textEdit == nil else { return }

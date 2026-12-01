@@ -12,6 +12,7 @@ public final class PinManager: ObservableObject {
     private let historyCloseTime: () -> Date
     private let historyRootURL: (AirSnipConfig) -> URL
     private var preparingOversizedRestore = false
+    var cleanMountedWorkspaces: (() -> Void)?
     private var historyMountObserver: AnyCancellable?
     private var historyActions: [() -> Void] = []
     private var isSubmittingHistoryActions = false
@@ -20,6 +21,7 @@ public final class PinManager: ObservableObject {
     private var pendingTransfers: [UUID: ClosedPinHistory.Transfer] = [:]
     private(set) var quitFailed = false
     private(set) var isQuitting = false
+    let saves = SaveOperations()
     public var onRequestAnnotatePin: ((PinWindowController) -> Void)?
     public var onRequestOCRPin: ((PinWindowController) -> Void)?
     var onWillCloseAll: (() -> Void)?
@@ -36,6 +38,7 @@ public final class PinManager: ObservableObject {
         historyConfigURL: URL?,
         historyCloseTime: @escaping () -> Date = Date.init,
         historyLimit: Int = AirSnipConfig.defaultPinHistoryLimit,
+        beforeLoad: @escaping () -> Void = {},
         readHistoryImage: @escaping (URL) -> CGImage? = ClosedPinHistory.readImageFile,
         historyRootURL: @escaping (AirSnipConfig) -> URL
     ) {
@@ -43,7 +46,7 @@ public final class PinManager: ObservableObject {
         writeOriginalText = { OutputService.copyStringToClipboard($0, to: pasteboard) }
         self.historyCloseTime = historyCloseTime
         self.historyRootURL = historyRootURL
-        history = ClosedPinHistory(configURL: historyConfigURL, limit: historyLimit, readImage: readHistoryImage)
+        history = ClosedPinHistory(configURL: historyConfigURL, limit: historyLimit, beforeLoad: beforeLoad, readImage: readHistoryImage)
         history.onFailure = { [weak self] failure in
             guard let self else { return }
             if !self.isQuitting {
@@ -52,9 +55,17 @@ public final class PinManager: ObservableObject {
         }
         historyMountObserver = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak history] _ in
-                history?.retryCleanup()
+            .sink { [weak self] _ in
+                self?.history.retryCleanup()
+                self?.cleanMountedWorkspaces?()
             }
+    }
+
+    func didSave(_ outcome: OutputService.SaveOutcome, source: CGDirectDisplayID?) {
+        if let changes = outcome.updatePreferences { updateConfig?(changes) }
+        if getConfig?().showCompletionToast ?? true {
+            ToastHUD.show(L10n.tr("已保存", "Saved"), kind: .success, sourceDisplayID: source)
+        }
     }
 
     public var count: Int { windows.count }
@@ -119,10 +130,6 @@ public final class PinManager: ObservableObject {
         let pin = windows.remove(at: index)
         let id = UUID()
         let config = getConfig?() ?? AirSnipConfig()
-        guard config.pinHistoryLimit != 0 || isUpdatingHistoryLimit || !historyActions.isEmpty else {
-            pin.retire(alreadyClosing: alreadyClosing)
-            return
-        }
         pendingTransfers[id] = ClosedPinHistory.Transfer(pin.snapshot(), ledger: history.ledger)
         pin.retire(alreadyClosing: alreadyClosing)
         performHistoryAction { [weak self] in
@@ -152,9 +159,9 @@ public final class PinManager: ObservableObject {
         }
     }
 
-    func updateHistoryLimit(to limit: Int, savingConfig: @escaping (Int) throws -> Void, completion: @escaping (Int) -> Void) {
+    func updateHistoryLimit(to limit: Int, completion: @escaping (Int) -> Void) {
         isUpdatingHistoryLimit = true
-        history.updateLimit(to: limit, savingConfig: savingConfig) { [weak self] applied in
+        history.updateLimit(to: limit) { [weak self] applied in
             completion(applied)
             self?.isUpdatingHistoryLimit = false
             self?.submitHistoryActions()
@@ -271,20 +278,31 @@ public final class PinManager: ObservableObject {
     func stopAdmission() { isQuitting = true }
 
     func saveOpenPinsOnQuit(completion: @escaping () -> Void) {
+        let attempt = QuitAttempt()
+        prepareQuit(attempt, ready: { true }) { saved in
+            self.finishQuit(saved)
+            completion()
+        }
+    }
+
+    func prepareQuit(_ attempt: QuitAttempt, ready: @escaping @MainActor () -> Bool, completion: @escaping @MainActor (Bool) -> Void) {
         stopAdmission()
         quitFailed = false
         performHistoryAction {
+            guard attempt.active else { return }
             let config = self.getConfig?() ?? AirSnipConfig()
             let resolveRoot = self.historyRootURL
-            self.history.prepareQuit(count: self.count, root: { resolveRoot(config) }, date: self.historyCloseTime(),
-                                     snapshot: { index in self.windows.indices.contains(index) ? self.windows[index].snapshot() : nil }) { saved in
-                self.quitFailed = !saved
-                if saved {
-                    while let pin = self.windows.popLast() { pin.retire() }
-                } else { self.isQuitting = false }
-                completion()
-            }
+            self.history.prepareQuit(count: self.count, attempt: attempt, preparedForCommit: ready, root: { resolveRoot(config) },
+                                     date: self.historyCloseTime(), snapshot: { index in
+                self.windows.indices.contains(index) ? self.windows[index].snapshot() : nil
+            }, completion: completion)
         }
+    }
+
+    func finishQuit(_ saved: Bool) {
+        quitFailed = !saved
+        if saved { while let pin = windows.popLast() { pin.retire() } }
+        else { isQuitting = false }
     }
 
     public func restoreAllClickThrough() {
@@ -783,16 +801,10 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func savePin(forceDialog: Bool = false) {
+        guard let manager, let config = manager.getConfig?() else { return }
         let source = window.screen?.captureID
-        guard let config = manager?.getConfig?(),
-              let saved = OutputService.saveImage(
-                  for: cgImage, backingScale: backingScale, config: config, forceDialog: forceDialog
-              ) else { return }
-        if let updatePreferences = saved.updatePreferences {
-            manager?.updateConfig?(updatePreferences)
-        }
-        if manager?.getConfig?().showCompletionToast ?? config.showCompletionToast {
-            ToastHUD.show(L10n.tr("已保存", "Saved"), kind: .success, sourceDisplayID: source)
+        manager.saves.save(image: cgImage, scale: backingScale, config: config, forceDialog: forceDialog) { [weak manager] result in
+            if case .saved(let outcome) = result { manager?.didSave(outcome, source: source) }
         }
     }
 

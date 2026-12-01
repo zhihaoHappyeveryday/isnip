@@ -136,12 +136,13 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     private struct Manifest: Codable {
         let records: [Record]
+        var effectiveLimit: Int?
         // Register files before writing. Publishing a saved record takes its files off this list.
         // Retired records and unfinished writes stay listed until their files are removed.
         let cleanupCandidates: Set<PinFiles>
 
         private enum CodingKeys: String, CodingKey {
-            case records
+            case records, effectiveLimit
             case cleanupCandidates = "filesToRemove"
         }
     }
@@ -248,6 +249,7 @@ final class ClosedPinHistory: @unchecked Sendable {
     private let writeQueue = DispatchQueue(label: "io.zzusec.airsnip.closed-pin-write", qos: .utility)
     private let readImage: (URL) -> CGImage?
     private let manifestURL: URL?
+    private var unreadableManifest = false
     private var limit: Int
     private let offerLock = NSLock()
     private var eligibleIDs: Set<UUID> = []
@@ -281,13 +283,14 @@ final class ClosedPinHistory: @unchecked Sendable {
     }
 
     init(configURL: URL?, limit: Int = AirSnipConfig.defaultPinHistoryLimit,
-         readImage: @escaping (URL) -> CGImage? = ClosedPinHistory.readImageFile) {
+         beforeLoad: @escaping () -> Void = {}, readImage: @escaping (URL) -> CGImage? = ClosedPinHistory.readImageFile) {
         privateRoot = (configURL?.deletingPathExtension() ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
             .appendingPathExtension("pin-assets")
         self.readImage = readImage
         manifestURL = configURL.map(Self.manifestURL(for:))
         self.limit = limit
         queue.async {
+            beforeLoad()
             self.load(configURL: configURL)
         }
     }
@@ -296,8 +299,12 @@ final class ClosedPinHistory: @unchecked Sendable {
         let legacyRegistryURL = configURL?.deletingPathExtension().appendingPathExtension("pin-history-sessions.json")
         // unlink removes only this directory entry: never follow links or recurse into a directory.
         if let legacyRegistryURL { _ = unlink(legacyRegistryURL.path) }
-        guard let manifestURL, let data = try? Data(contentsOf: manifestURL),
-              let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return }
+        guard let manifestURL else { return }
+        let manifest: Manifest
+        do { manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
+        catch { unreadableManifest = true; report(.saveLimit); return }
+        if let authoritative = manifest.effectiveLimit { limit = max(0, authoritative) }
         entries = manifest.records.filter { $0.files.dayDirectory.isFileURL }.map { record in
             let files = record.files.isHistoryRootAvailable ? record.files.capturingIDs(legacy: true) : record.files
             return .stored(Record(files: files, displayState: record.displayState, target: record.target))
@@ -333,33 +340,26 @@ final class ClosedPinHistory: @unchecked Sendable {
         }
     }
 
-    func updateLimit(to requested: Int, savingConfig: @escaping (Int) throws -> Void, completion: @escaping @MainActor (Int) -> Void) {
+    func readEffectiveLimit(_ receive: @escaping @MainActor (Int) -> Void) {
+        queue.async { let effective = self.limit; Self.onMain { receive(effective) } }
+    }
+
+    func updateLimit(to requested: Int, completion: @escaping @MainActor (Int) -> Void) {
         queue.async {
-            self.saveLimitChange(requested, save: savingConfig)
+            self.saveLimitChange(requested)
             let applied = self.limit
             Self.onMain { completion(applied) }
         }
     }
 
-    private func saveLimitChange(_ requested: Int, save: (Int) throws -> Void) {
-        let previous = limit
-        // Retry a previously interrupted trim before allowing older history to become eligible.
-        if requested > previous, !enforceLimit() {
-            try? save(previous)
-            return
-        }
-        do {
-            // Startup also enforces the saved limit if a reduction is interrupted.
-            try save(requested)
-        } catch {
+    private func saveLimitChange(_ requested: Int) {
+        let keep = Array(entries.suffix(max(0, requested)))
+        let retired = entries.dropLast(keep.count).compactMap { $0.storedRecord?.files }
+        guard saveAndApply(keep, cleanupCandidates: cleanupCandidates.union(retired), newLimit: requested) else {
             report(.saveLimit)
             return
         }
-        limit = requested
-        if requested < previous, !enforceLimit() {
-            limit = previous
-            try? save(previous)
-        }
+        cleanUnusedFiles()
     }
 
     private func enforceLimit() -> Bool {
@@ -486,7 +486,9 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     /// Prepare only the suffix which would survive a successful quit. Until the single
     /// manifest commit, neither the existing history nor the visible windows change.
-    func prepareQuit(count: Int, root: @escaping () -> URL, date: Date,
+    var beforeQuitCommit: @MainActor (@escaping () -> Void) -> Void = { $0() }
+
+    func prepareQuit(count: Int, attempt: QuitAttempt = QuitAttempt(), preparedForCommit: @escaping @MainActor () -> Bool = { true }, root: @escaping () -> URL, date: Date,
                      snapshot: @escaping @MainActor (Int) -> PinSnapshot?,
                      completion: @escaping @MainActor (Bool) -> Void) {
         queue.async {
@@ -498,7 +500,7 @@ final class ClosedPinHistory: @unchecked Sendable {
                     guard previous.allSatisfy({ $0.storedRecord != nil }) else {
                         Self.onMain { completion(false) }; return
                     }
-                    self.prepareWindow(at: count - keep, count: count, root: root, date: date,
+                    self.prepareWindow(at: count - keep, count: count, attempt: attempt, ready: preparedForCommit, root: root, date: date,
                                        previous: previous, prepared: [], snapshot: snapshot, completion: completion)
                 }
             }
@@ -506,21 +508,31 @@ final class ClosedPinHistory: @unchecked Sendable {
         }
     }
 
-    private func prepareWindow(at index: Int, count: Int, root: @escaping () -> URL, date: Date, previous: [Entry], prepared: [Record],
+    private func prepareWindow(at index: Int, count: Int, attempt: QuitAttempt, ready: @escaping @MainActor () -> Bool, root: @escaping () -> URL, date: Date, previous: [Entry], prepared: [Record],
                                snapshot: @escaping @MainActor (Int) -> PinSnapshot?,
                                completion: @escaping @MainActor (Bool) -> Void) {
         func abort() {
             for record in prepared { _ = Self.removeFiles(record.files) }
             Self.onMain { completion(false) }
         }
+        guard attempt.active else { abort(); return }
         if index == count {
             let proposed = previous + prepared.map { Entry.stored($0) }
             let keep = Set(previous.map { $0.id })
             let retired = entries.filter { !keep.contains($0.id) }.compactMap { $0.storedRecord?.files }
-            guard saveAndApply(proposed, cleanupCandidates: cleanupCandidates.union(retired).union(retiredFiles)) else { abort(); return }
-            retiredFiles.removeAll()
-            cleanUnusedFiles()
-            Self.onMain { completion(true) }
+            Self.onMain {
+                guard attempt.active, ready() else { self.queue.async { abort() }; return }
+                self.beforeQuitCommit {
+                    self.queue.async {
+                        guard attempt.admit(), self.saveAndApply(proposed, cleanupCandidates: self.cleanupCandidates.union(retired).union(self.retiredFiles)) else {
+                            abort(); return
+                        }
+                        self.retiredFiles.removeAll()
+                        self.cleanUnusedFiles()
+                        Self.onMain { completion(true) }
+                    }
+                }
+            }
             return
         }
         Self.onMain {
@@ -533,7 +545,7 @@ final class ClosedPinHistory: @unchecked Sendable {
                     let record = self.store(entry)
                     self.queue.async {
                         guard let record else { abort(); return }
-                        self.prepareWindow(at: index + 1, count: count, root: root, date: date, previous: previous,
+                        self.prepareWindow(at: index + 1, count: count, attempt: attempt, ready: ready, root: root, date: date, previous: previous,
                                            prepared: prepared + [record], snapshot: snapshot, completion: completion)
                     }
                 }
@@ -707,10 +719,11 @@ final class ClosedPinHistory: @unchecked Sendable {
         }
     }
 
-    private func saveAndApply(_ next: [Entry], cleanupCandidates nextCleanupCandidates: Set<PinFiles>) -> Bool {
+    private func saveAndApply(_ next: [Entry], cleanupCandidates nextCleanupCandidates: Set<PinFiles>, newLimit: Int? = nil) -> Bool {
+        guard !unreadableManifest else { return false }
         if let manifestURL {
             guard canCommitManifest() else { return false }
-            let manifest = Manifest(records: next.compactMap(\.storedRecord), cleanupCandidates: nextCleanupCandidates)
+            let manifest = Manifest(records: next.compactMap(\.storedRecord), effectiveLimit: newLimit ?? limit, cleanupCandidates: nextCleanupCandidates)
             do {
                 try FileManager.default.createDirectory(at: manifestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
@@ -718,6 +731,7 @@ final class ClosedPinHistory: @unchecked Sendable {
                 return false
             }
         }
+        if let newLimit { limit = newLimit }
         entries = next
         cleanupCandidates = nextCleanupCandidates
         return true

@@ -144,6 +144,179 @@ final class PinHistoryPerformanceTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedLimitCommitNeverWritesCopyButFailedCopyCannotUndoHistoryOrVetoQuit() async throws {
+        try await withHistory([48]) { app, board in
+            let manifest = ClosedPinHistory.manifestURL(for: app.configURL)
+            let original = try Data(contentsOf: manifest)
+            let oldLimit = app.config.pinHistoryLimit
+            var writes = 0
+            app.preferences.write = { _, _ in writes += 1; throw CocoaError(.fileWriteNoPermission) }
+            app.pinManager.history.canCommitManifest = { false }
+            await withCheckedContinuation { done in app.updateConfig({ $0.pinHistoryLimit = 0 }) { done.resume() } }
+            XCTAssertEqual(try Data(contentsOf: manifest), original)
+            XCTAssertEqual(writes, 0); XCTAssertEqual(app.config.pinHistoryLimit, oldLimit)
+            app.pinManager.history.canCommitManifest = { true }
+            await withCheckedContinuation { done in app.updateConfig({ $0.pinHistoryLimit = 0 }) { done.resume() } }
+            XCTAssertEqual(writes, 1); XCTAssertEqual(app.config.pinHistoryLimit, 0)
+            XCTAssertEqual(AirSnipConfig.load(from: app.configURL).pinHistoryLimit, oldLimit)
+            let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+            let replied = expectation(description: "Only the config copy failed")
+            delegate.quitReply = { _, ok in XCTAssertTrue(ok); replied.fulfill() }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await fulfillment(of: [replied], timeout: 3)
+            let reopened = AirSnipAppController(configURL: app.configURL, pinPasteboard: board)
+            await withCheckedContinuation { done in reopened.triggerPinOrRestore { done.resume() } }
+            XCTAssertEqual(reopened.config.pinHistoryLimit, 0)
+            XCTAssertTrue(reopened.pinManager.windows.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testRestartWaitsForOriginalAndPreparedCopiesAndHonorsEachFailureBoundary() async throws {
+        for fault in ["start", "manifest", "signal", "none"] {
+            try await withHistory([]) { app, _ in
+                let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+                delegate.restartArguments = ["--request-accessibility"]
+                var starts = 0, signals = 0, stops = 0
+                delegate.startWaiter = { args in
+                    starts += 1
+                    XCTAssertEqual(args, ["--request-accessibility"])
+                    if fault == "start" { throw CocoaError(.executableNotLoadable) }
+                    return RestartWaiter(grant: { signals += 1; return fault != "signal" }, stop: { stops += 1 })
+                }
+                try self.openPin(width: 48, in: app)
+                let ready = self.expectation(description: "Preparing history"), proceed = DispatchSemaphore(value: 0)
+                app.pinManager.history.beforeWrite = { ready.fulfill(); _ = proceed.wait(timeout: .now() + 3) }
+                app.pinManager.history.canCommitManifest = { fault != "manifest" }
+                var complete: OutputService.OriginalReply?
+                app.saves.writeOriginal = { _, _, _, _, _, _, _, _, original in complete = original }
+                app.updateConfig { $0.askBeforeSave = false }
+                let pin = try XCTUnwrap(app.pinManager.windows.first)
+                pin.savePin()
+                let replied = self.expectation(description: "One reply")
+                delegate.quitReply = { _, accepted in
+                    XCTAssertEqual(accepted, ["signal", "none"].contains(fault))
+                    replied.fulfill()
+                }
+                XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+                XCTAssertEqual(starts, 0)
+                complete?(.success(app.configURL.deletingLastPathComponent().appendingPathComponent("image.png")))
+                await self.fulfillment(of: [ready], timeout: 3)
+                XCTAssertEqual(starts, 0); XCTAssertEqual(app.pinManager.count, 1)
+                proceed.signal()
+                await self.fulfillment(of: [replied], timeout: 4)
+                XCTAssertEqual(starts, 1)
+                XCTAssertEqual(signals, ["signal", "none"].contains(fault) ? 1 : 0)
+                XCTAssertEqual(stops, fault == "manifest" ? 1 : 0)
+                XCTAssertEqual(app.pinManager.count, ["signal", "none"].contains(fault) ? 0 : 1)
+            }
+        }
+    }
+
+    @MainActor
+    func testFirstCloseWaitsForManifestAndUnreadableManifestIsNotReplaced() async throws {
+        try await withHistory([]) { app, board in
+            let configURL = app.configURL
+            let manifest = ClosedPinHistory.manifestURL(for: configURL)
+            for effective in [20, 0] {
+                var config = app.config
+                config.pinHistoryLimit = effective == 0 ? 20 : 0
+                try config.save(to: configURL)
+                let data = try JSONSerialization.data(withJSONObject: ["effectiveLimit": effective, "records": [], "filesToRemove": []])
+                try data.write(to: manifest)
+                let gate = DispatchSemaphore(value: 0)
+                let cold = AirSnipAppController(configURL: configURL, pinPasteboard: board, pinHistoryCloseTime: Date.init,
+                                               beforeHistoryLoad: { _ = gate.wait(timeout: .now() + 3) })
+                try self.openPin(width: 48, in: cold)
+                cold.pinManager.closeAll()
+                XCTAssertEqual(cold.pinManager.count, 0)
+                gate.signal()
+                await withCheckedContinuation { done in cold.triggerPinOrRestore { done.resume() } }
+                XCTAssertEqual(cold.pinManager.count, effective == 0 ? 0 : 1)
+                XCTAssertEqual(cold.config.pinHistoryLimit, effective)
+                await withCheckedContinuation { done in cold.flushPreferences { done.resume() } }
+                self.hidePins(in: cold)
+                await withCheckedContinuation { done in cold.pinManager.finishHistoryWrites { done.resume() } }
+            }
+            let corrupt = Data([0x7b, 0, 1])
+            try corrupt.write(to: manifest)
+            let cold = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+            await withCheckedContinuation { done in cold.updateConfig({ $0.pinHistoryLimit = 7 }) { done.resume() } }
+            XCTAssertEqual(try Data(contentsOf: manifest), corrupt)
+            XCTAssertNotEqual(cold.config.pinHistoryLimit, 7)
+        }
+    }
+
+    @MainActor
+    func testLatePreferenceCallbackCannotGrantOrReplyTwiceAfterQuitDeadline() async throws {
+        try await withHistory([]) { app, _ in
+            let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+            delegate.restartArguments = []
+            let prepared = expectation(description: "History committed")
+            var expire: (() -> Void)?
+            delegate.quitClock = { delay, action in
+                if delay < 1 { expire = action; prepared.fulfill() }
+                return {}
+            }
+            let release = DispatchSemaphore(value: 0)
+            app.preferences.write = { _, _ in _ = release.wait(timeout: .now() + 4) }
+            app.updateConfig { $0.showCompletionToast.toggle() }
+            var grants = 0, replies = 0
+            delegate.startWaiter = { _ in RestartWaiter(grant: { grants += 1; return true }, stop: { XCTFail() }) }
+            let done = expectation(description: "Approved once")
+            delegate.quitReply = { _, ok in XCTAssertTrue(ok); replies += 1; if replies == 1 { done.fulfill() } }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await fulfillment(of: [prepared], timeout: 3)
+            expire?()
+            await fulfillment(of: [done], timeout: 3)
+            release.signal()
+            await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
+            XCTAssertEqual(grants, 1)
+            XCTAssertEqual(replies, 1)
+        }
+    }
+
+    @MainActor
+    func testLateQuitPreparationCannotCommitOrReleaseWaiterForNextAttempt() async throws {
+        try await withHistory([]) { app, _ in
+            try self.openPin(width: 64, in: app)
+            let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+            let clock = FeedbackTestClock()
+            delegate.quitClock = clock.schedule
+            var continuations: [() -> Void] = []
+            let first = self.expectation(description: "Prepared, not committed")
+            let next = self.expectation(description: "Next preparation")
+            app.pinManager.history.beforeQuitCommit = { resume in
+                continuations.append(resume)
+                if continuations.count == 1 { first.fulfill() } else { next.fulfill() }
+            }
+            var released = 0, stopped = 0, started = 0
+            delegate.startWaiter = { _ in
+                started += 1
+                return RestartWaiter(grant: { released += 1; return true }, stop: { stopped += 1 })
+            }
+            delegate.restartArguments = []
+            let replied = self.expectation(description: "Current attempt committed")
+            var replies: [Bool] = []
+            delegate.quitReply = { _, value in replies.append(value); if value { replied.fulfill() } }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await self.fulfillment(of: [first], timeout: 3)
+            XCTAssertEqual(started, 1)
+            clock.advance(to: 30)
+            XCTAssertEqual(replies, [false]); XCTAssertEqual(stopped, 1)
+            XCTAssertEqual(app.pinManager.count, 1)
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await self.fulfillment(of: [next], timeout: 3)
+            continuations.forEach { $0() }
+            await self.fulfillment(of: [replied], timeout: 3)
+            XCTAssertEqual(replies, [false, true])
+            XCTAssertEqual(started, 1, "An ordinary quit does not resume a cancelled restart")
+            XCTAssertEqual(released, 0)
+            XCTAssertEqual(app.pinManager.count, 0)
+        }
+    }
+
+    @MainActor
     func testQuitCancelsBothProcessGroupsBeforeBlockedHistoryAndRepliesExactlyOnce() async throws {
         for shouldSave in [false, true] {
             try await withHistory([]) { app, _ in

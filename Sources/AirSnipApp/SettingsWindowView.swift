@@ -1446,7 +1446,7 @@ private struct EditorDefaultsPane: View {
                             set: { v in app.updateConfig { $0.defaultLineWidth = v.rounded() } }
                         ),
                         in: 1...20,
-                        step: 1
+                        step: 1, onEnd: { app.flushPreferences() }
                     )
                     .frame(width: 210)
 
@@ -1468,7 +1468,7 @@ private struct EditorDefaultsPane: View {
                             set: { v in app.updateConfig { $0.defaultBlurRadius = (v / 2.0).rounded() * 2.0 } }
                         ),
                         in: 4...48,
-                        step: 2
+                        step: 2, onEnd: { app.flushPreferences() }
                     )
                     .frame(width: 210)
 
@@ -1490,7 +1490,7 @@ private struct EditorDefaultsPane: View {
                             set: { v in app.updateConfig { $0.defaultFontSize = (v / 2.0).rounded() * 2.0 } }
                         ),
                         in: 12...72,
-                        step: 2
+                        step: 2, onEnd: { app.flushPreferences() }
                     )
                     .frame(width: 210)
 

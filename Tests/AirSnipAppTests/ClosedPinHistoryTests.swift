@@ -64,7 +64,7 @@ final class ClosedPinHistoryTests: XCTestCase {
         history.remember([try makeSnapshot(width: 32)], historyRoot: historyRoot)
         await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
         let applied = await withCheckedContinuation { done in
-            history.updateLimit(to: 0, savingConfig: { _ in }) { done.resume(returning: $0) }
+            history.updateLimit(to: 0) { done.resume(returning: $0) }
         }
         XCTAssertEqual(applied, 0)
         let saved = await withCheckedContinuation { done in
@@ -280,7 +280,7 @@ final class ClosedPinHistoryTests: XCTestCase {
         let paths = ["png", "txt"].map { day.appendingPathComponent(name).appendingPathExtension($0) }
         for path in paths { try replacement.write(to: path, options: .atomic) }
         await withCheckedContinuation { done in
-            history.updateLimit(to: 0, savingConfig: { _ in }) { value in XCTAssertEqual(value, 0); done.resume() }
+            history.updateLimit(to: 0) { value in XCTAssertEqual(value, 0); done.resume() }
         }
         for path in paths { XCTAssertEqual(try Data(contentsOf: path), replacement) }
     }

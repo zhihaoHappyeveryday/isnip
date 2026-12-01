@@ -7,12 +7,12 @@ import ImageIO
 package final class ResourceWorkspace: @unchecked Sendable {
     package enum Ownership { case lockedMarker, processLifetime }
 
-    struct ProcessOwner: Codable, Equatable {
+    package struct ProcessOwner: Codable, Equatable {
         let pid: pid_t
         let seconds: UInt64
         let microseconds: UInt64
 
-        static func identify(_ pid: pid_t) -> Self? {
+        package static func identify(_ pid: pid_t) -> Self? {
             guard pid > 0 else { return nil }
             var info = proc_bsdinfo()
             let size = Int32(MemoryLayout.size(ofValue: info))
@@ -20,7 +20,7 @@ package final class ResourceWorkspace: @unchecked Sendable {
             return Self(pid: pid, seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
         }
 
-        var isGone: Bool {
+        package var isGone: Bool {
             if let current = Self.identify(pid) { return current != self }
             // Inaccessible is not the same as dead.
             return pid > 0 && kill(pid, 0) == -1 && errno == ESRCH
@@ -34,6 +34,8 @@ package final class ResourceWorkspace: @unchecked Sendable {
         let device: Int32
         let inode: UInt64
         var processOwner: ProcessOwner? = nil
+        var volumeUUID: String?
+        var relativeDirectory: String?
         var directory: URL { root.appendingPathComponent(prefix + id.uuidString, isDirectory: true) }
     }
     private static var defaultRegistry: URL {
@@ -61,6 +63,14 @@ package final class ResourceWorkspace: @unchecked Sendable {
             var st = stat()
             guard lstat(dir.path, &st) == 0 else { throw CocoaError(.fileWriteUnknown) }
             var registration = Registration(root: root, prefix: prefix, id: id, device: st.st_dev, inode: st.st_ino)
+            if let volume = Self.volume(at: dir) {
+                registration.volumeUUID = volume.id
+                let parts = dir.standardizedFileURL.pathComponents
+                let base = volume.root.standardizedFileURL.pathComponents
+                if parts.starts(with: base) {
+                    registration.relativeDirectory = parts.dropFirst(base.count).joined(separator: "/")
+                }
+            }
             switch ownership {
             case .lockedMarker:
                 fd = open(dir.appendingPathComponent(".isnip-owner").path, O_RDWR | O_CLOEXEC | O_EXCL | O_CREAT | O_NOFOLLOW, 0o600)
@@ -81,9 +91,16 @@ package final class ResourceWorkspace: @unchecked Sendable {
         }
     }
 
+    private static func volume(at url: URL) -> (id: String, root: URL)? {
+        guard let resource = try? url.resourceValues(forKeys: [.volumeUUIDStringKey, .volumeURLKey]),
+              let id = resource.volumeUUIDString, let root = resource.volume else { return nil }
+        return (id, root)
+    }
+
     deinit {
         var st = stat()
-        if lstat(url.path, &st) == 0, st.st_dev == identity.device, st.st_ino == identity.inode,
+        if lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, st.st_uid == geteuid(), st.st_ino == identity.inode,
+           identity.volumeUUID.map({ Self.volume(at: url)?.id == $0 }) ?? (st.st_dev == identity.device),
            (try? FileManager.default.removeItem(at: url)) != nil {
             try? FileManager.default.removeItem(at: record)
         }
@@ -91,15 +108,23 @@ package final class ResourceWorkspace: @unchecked Sendable {
     }
 
     package static func cleanOrphans() { cleanOrphans(in: defaultRegistry) }
-    static func cleanOrphans(in registry: URL) {
+    static func cleanOrphans(in registry: URL, volume: (URL) -> (id: String, root: URL)? = volume(at:),
+                             mounts: () -> [URL] = { FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil) ?? [] }) {
         let fm = FileManager.default
         for record in (try? fm.contentsOfDirectory(at: registry, includingPropertiesForKeys: nil)) ?? [] {
             guard let data = try? Data(contentsOf: record), let entry = try? JSONDecoder().decode(Registration.self, from: data),
                   record.lastPathComponent == entry.id.uuidString + ".json", !entry.prefix.contains("/"), entry.root.isFileURL else { continue }
-            let dir = entry.directory
+            var dir = entry.directory
+            if let uuid = entry.volumeUUID, volume(dir)?.id != uuid {
+                guard let relative = entry.relativeDirectory, !relative.hasPrefix("/"),
+                      !relative.split(separator: "/").contains(".."),
+                      let mount = mounts().first(where: { volume($0)?.id == uuid }) else { continue }
+                dir = mount.appendingPathComponent(relative)
+                guard dir.lastPathComponent == entry.directory.lastPathComponent, volume(dir)?.id == uuid else { continue }
+            }
             var st = stat()
             guard lstat(dir.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, st.st_uid == geteuid(),
-                  st.st_dev == entry.device, st.st_ino == entry.inode else { continue }
+                  st.st_ino == entry.inode, entry.volumeUUID != nil || st.st_dev == entry.device else { continue }
             var marker: Int32 = -1
             defer { if marker >= 0 { close(marker) } }
             if let owner = entry.processOwner {

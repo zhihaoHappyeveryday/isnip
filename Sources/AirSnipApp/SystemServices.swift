@@ -94,22 +94,8 @@ public enum ScreenCaptureService {
     }
 
     public static func relaunchApplication(extraArguments: [String] = []) {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let bundlePath = Bundle.main.bundleURL.path
-        let script = """
-        pid="$1"; app="$2"; shift 2
-        while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
-        if [ "$#" -gt 0 ]; then
-          exec /usr/bin/open -n "$app" --args "$@"
-        else
-          exec /usr/bin/open -n "$app"
-        fi
-        """
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = ["-c", script, "relaunch", "\(pid)", bundlePath] + extraArguments
-        try? proc.run()
-        NSApp.terminate(nil)
+        guard let delegate = NSApp.delegate as? AirSnipAppDelegate else { return }
+        delegate.requestRestart(arguments: extraArguments)
     }
 
     public static func showPermissionGuidanceAlert(error _: Error? = nil) {
@@ -319,19 +305,45 @@ enum PermissionReset {
     static let requestAccessibilityArgument = "--request-accessibility"
 
     func resetAndRelaunch(
-        reset: @MainActor (String) -> Bool = PermissionReset.resetPermission,
-        relaunch: @MainActor ([String]) -> Void = ScreenCaptureService.relaunchApplication
-    ) {
-        let screenRecordingReset = self == .screenRecordingAndAccessibility && reset("ScreenCapture")
-        let accessibilityReset = reset("Accessibility")
-        if screenRecordingReset {
-            relaunch([Self.requestScreenCaptureArgument])
-        } else if accessibilityReset {
-            relaunch([Self.requestAccessibilityArgument])
+        reset: @escaping @MainActor (String, @escaping @MainActor (Bool) -> Void) -> Void = { permission, reply in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let success = resetPermission(permission)
+                DispatchQueue.main.async { reply(success) }
+            }
+        },
+        relaunch: @escaping @MainActor ([String]) -> Void = ScreenCaptureService.relaunchApplication,
+        reportFailure: @escaping @MainActor () -> Void = {
+            ToastHUD.show(L10n.tr("权限重置失败，可重试", "Could not reset permissions. Try again."), kind: .warning)
         }
+    ) {
+        func accessibility(afterScreenReset screen: Bool) {
+            reset("Accessibility") { success in
+                if screen { relaunch([Self.requestScreenCaptureArgument]) }
+                else if success { relaunch([Self.requestAccessibilityArgument]) }
+                else { reportFailure() }
+            }
+        }
+        if self == .screenRecordingAndAccessibility { reset("ScreenCapture", accessibility) }
+        else { accessibility(afterScreenReset: false) }
     }
 
-    private static func resetPermission(_ permission: String) -> Bool {
+    nonisolated static func waitForReset(running: () -> Bool, status: () -> Int32, terminate: () -> Void, kill: () -> Void,
+                                         reap: () -> Void, now: () -> TimeInterval, pause: () -> Void) -> Bool {
+        let end = now() + 5
+        while running() && now() < end { pause() }
+        if running() {
+            terminate()
+            let grace = now() + 0.1
+            while running() && now() < grace { pause() }
+            if running() { kill() }
+            reap()
+            return false
+        }
+        reap()
+        return status() == 0
+    }
+
+    nonisolated private static func resetPermission(_ permission: String) -> Bool {
         guard let bundleID = Bundle.main.bundleIdentifier else {
             NSLog("Could not reset iSnip %@ permission: missing bundle identifier", permission)
             return false
@@ -345,12 +357,9 @@ enum PermissionReset {
             NSLog("Could not reset iSnip %@ permission: %@", permission, error.localizedDescription)
             return false
         }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            NSLog("Could not reset iSnip %@ permission (tccutil status %d)", permission, process.terminationStatus)
-            return false
-        }
-        return true
+        return waitForReset(running: { process.isRunning }, status: { process.terminationStatus },
+                            terminate: process.terminate, kill: { Darwin.kill(process.processIdentifier, SIGKILL) },
+                            reap: process.waitUntilExit, now: { ProcessInfo.processInfo.systemUptime }, pause: { usleep(20000) })
     }
 }
 
@@ -407,11 +416,16 @@ public enum AccessibilityService {
 }
 
 final class SaveCommitPermit: @unchecked Sendable {
-    @TaskLocal static var current: SaveCommitPermit?
     private let lock = NSLock()
     private var valid = true
     func isCurrent() -> Bool { lock.withLock { valid } }
-    func invalidate() { lock.withLock { valid = false } }
+    @MainActor var previousChoice: OutputService.SavePanelSelection?
+    @MainActor var onInvalidate: (() -> Void)?
+    @MainActor func invalidate() {
+        lock.withLock { valid = false }
+        onInvalidate?()
+        onInvalidate = nil
+    }
 }
 
 @MainActor
@@ -425,10 +439,13 @@ public enum OutputService {
         case saved(SaveOutcome), cancelled, failed
     }
 
-    typealias ImageWriter = @MainActor (CGImage, URL, ExportImageFormat, Double, Bool, PngCompressionQualityPreset,
-                                        (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?) throws -> Void
+    typealias OriginalReply = @MainActor (Result<URL, Error>) -> Void
+    typealias OptimizationReply = @MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void
+    typealias ImageWriter = @MainActor (CGImage, SaveTarget, ExportImageFormat, Double, Bool, PngCompressionQualityPreset,
+                                        SaveCommitPermit, OptimizationReply?, @escaping OriginalReply) -> Void
 
     struct SavePanelSelection {
+        let evidence: SaveTarget?
         let url: URL
         let format: ExportImageFormat
         let smartPngCompression: Bool
@@ -751,102 +768,25 @@ public enum OutputService {
         return candidate
     }
 
-    static func writeEncodedImage(
-        _ cgImage: CGImage,
-        to url: URL,
-        format: ExportImageFormat,
-        scale: Double,
-        smartCompress: Bool,
-        quality: PngCompressionQualityPreset,
-        onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?
-    ) throws {
-        let effectiveScale = ImageEncoder.effectiveScale(scale)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if format == .png {
-            try writePNG(.image(cgImage, scale: effectiveScale), to: url, smartCompress: smartCompress,
-                         quality: quality, onFinalCompressed: onFinalCompressed)
-        } else {
-            let encoded = try ImageEncoder.encode(cgImage, format: format, scale: effectiveScale)
-            try encoded.write(to: url, options: .atomic)
-        }
+    static func writeEncodedImage(_ image: CGImage, target: SaveTarget, format: ExportImageFormat, scale: Double,
+                                  smartCompress: Bool, quality: PngCompressionQualityPreset, permit: SaveCommitPermit,
+                                  onFinalCompressed: OptimizationReply?, original: @escaping OriginalReply) {
+        let source: PNGSource = format == .png ? .image(image, scale: scale) : .formatted(image, format, scale: scale)
+        writePNG(source, target: target, smartCompress: format == .png && smartCompress, quality: quality,
+                 permit: permit, onFinalCompressed: onFinalCompressed, original: original)
     }
 
-    static func writePNG(_ source: PNGSource, to url: URL, smartCompress: Bool, quality: PngCompressionQualityPreset,
-                         delivery: PNGFileDelivery = .shared,
-                         onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?) throws {
-        // Preserve the existing synchronous save contract while the short filesystem commit runs
-        // off the UI thread. The run loop remains responsive to cancellation and modal callbacks.
-        let loop = CFRunLoopGetCurrent()
-        var result: Result<Void, Error>?
-        delivery.save(source, to: url, optimize: smartCompress,
-                                    quality: quality, isCurrent: SaveCommitPermit.current?.isCurrent ?? { true }) { value in
-            CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { result = value; CFRunLoopStop(loop) }
-            CFRunLoopWakeUp(loop)
+    nonisolated static func writePNG(_ source: PNGSource, target: SaveTarget, smartCompress: Bool, quality: PngCompressionQualityPreset,
+                         permit: SaveCommitPermit, delivery: PNGFileDelivery = .shared,
+                         onFinalCompressed: OptimizationReply?, original: @escaping OriginalReply) {
+        // The original callback precedes optional optimization even in a termination modal loop.
+        var deliveredURL: URL?
+        delivery.save(source, target: target, optimize: smartCompress, quality: quality, isCurrent: permit.isCurrent) { result in
+            deliveredURL = try? result.get()
+            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { original(result) } }
         } finished: { outcome in
-            if let onFinalCompressed { DispatchQueue.main.async { onFinalCompressed(url, outcome) } }
-        }
-        while result == nil { CFRunLoopRunInMode(.defaultMode, 60, true) }
-        try result!.get()
-    }
-
-    static func saveImage(
-        for cgImage: CGImage,
-        backingScale: Double? = nil,
-        config: AirSnipConfig,
-        forceDialog: Bool = false,
-        chooseDestination: ChooseSaveDestination = chooseSaveDestination,
-        onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)? = nil
-    ) -> SaveOutcome? {
-        if case .saved(let outcome) = attemptSave(for: cgImage, backingScale: backingScale, config: config,
-            forceDialog: forceDialog, chooseDestination: chooseDestination, onFinalCompressed: onFinalCompressed) {
-            return outcome
-        }
-        return nil
-    }
-
-    static func attemptSave(
-        for cgImage: CGImage, backingScale: Double?, config: AirSnipConfig, forceDialog: Bool,
-        chooseDestination: ChooseSaveDestination, isCurrent: () -> Bool = { true },
-        write: ImageWriter = writeEncodedImage, reportFailure: @MainActor (AirSnipConfig, Error) -> Void = showSaveFailure,
-        onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)? = nil
-    ) -> SaveResult {
-        guard isCurrent() else { return .cancelled }
-        let resolvedScale = ImageEncoder.effectiveScale(backingScale ?? Double(NSScreen.main?.backingScaleFactor ?? 2.0))
-        if !forceDialog && !config.askBeforeSave {
-            let dir = defaultSaveDirectoryURL(for: config)
-            let baseName = config.nameStyle.formatBaseName()
-            let fmt: ExportImageFormat = (config.lastSaveFormat == .webp && (cgImage.width > 16384 || cgImage.height > 16384))
-                ? .png
-                : config.lastSaveFormat
-            let dest = uniqueSaveDestinationURL(directory: dir, baseName: baseName, ext: fmt.fileExtension)
-            do {
-                try write(cgImage, dest, fmt, resolvedScale, config.smartPngCompression, config.pngCompressionQuality, onFinalCompressed)
-                guard isCurrent() else { return .cancelled }
-                return .saved(SaveOutcome(url: dest, updatePreferences: nil))
-            } catch {
-                // Directory unavailable or read-only -> fall back to Save As panel so screenshot is never lost
-            }
-        }
-        guard isCurrent(), let selection = chooseDestination(config), isCurrent() else { return .cancelled }
-        var url = selection.url
-        if url.pathExtension.lowercased() != selection.format.fileExtension {
-            url = url.deletingPathExtension().appendingPathExtension(selection.format.fileExtension)
-        }
-
-        do {
-            try write(cgImage, url, selection.format, resolvedScale, selection.smartPngCompression, selection.quality, onFinalCompressed)
-            guard isCurrent() else { return .cancelled }
-            let directory = url.deletingLastPathComponent().path
-            return .saved(SaveOutcome(url: url, updatePreferences: {
-                $0.lastSaveFormat = selection.format
-                $0.smartPngCompression = selection.smartPngCompression
-                $0.pngCompressionQuality = selection.quality
-                $0.lastSaveDirectory = directory
-            }))
-        } catch {
-            guard isCurrent() else { return .cancelled }
-            reportFailure(config, error)
-            return isCurrent() ? .failed : .cancelled
+            guard let url = deliveredURL, let onFinalCompressed else { return }
+            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { onFinalCompressed(url, outcome) } }
         }
     }
 
@@ -858,27 +798,41 @@ public enum OutputService {
         alert.runModal()
     }
 
-    static func chooseSaveDestination(config: AirSnipConfig) -> SavePanelSelection? {
+    private(set) static weak var visibleSavePanel: NSSavePanel?
+
+    nonisolated static func configuredDirectory(for config: AirSnipConfig) -> URL {
+        if let folder = config.lastSaveDirectory, !folder.isEmpty {
+            return URL(fileURLWithPath: (folder as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        if let system = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location"), !system.isEmpty {
+            return URL(fileURLWithPath: (system as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        return FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+    }
+
+    static func chooseSaveDestination(config: AirSnipConfig, previous: SavePanelSelection?) -> SavePanelSelection? {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
         panel.title = L10n.tr("保存截图", "Save Screenshot")
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
 
-        var chosenFormat = config.lastSaveFormat
-        var chosenSmartCompress = config.smartPngCompression
-        var chosenQuality = config.pngCompressionQuality
+        var chosenFormat = previous?.format ?? config.lastSaveFormat
+        var chosenSmartCompress = previous?.smartPngCompression ?? config.smartPngCompression
+        var chosenQuality = previous?.quality ?? config.pngCompressionQuality
 
         let baseName = config.nameStyle.formatBaseName()
-        panel.nameFieldStringValue = "\(baseName).\(chosenFormat.fileExtension)"
+        panel.nameFieldStringValue = previous?.url.lastPathComponent ?? "\(baseName).\(chosenFormat.fileExtension)"
 
-        let defaultDir = defaultSaveDirectoryURL(for: config)
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: defaultDir.path, isDirectory: &isDir), isDir.boolValue {
-            panel.directoryURL = defaultDir
-        } else {
-            panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        let evidence = PanelEvidence()
+        panel.delegate = evidence
+        panel.allowsOtherFileTypes = false
+        panel.allowedContentTypes = [chosenFormat.contentType]
+        panel.directoryURL = previous?.url.deletingLastPathComponent() ?? configuredDirectory(for: config)
+        func observeCandidate() {
+            evidence.observe(evidence.candidate(directory: panel.directoryURL, filename: panel.nameFieldStringValue, format: chosenFormat), format: chosenFormat)
         }
+        observeCandidate()
 
         let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 386, height: 72))
 
@@ -950,9 +904,7 @@ public enum OutputService {
                 let idx = max(0, min(ExportImageFormat.allCases.count - 1, sender.indexOfSelectedItem))
                 let fmt = ExportImageFormat.allCases[idx]
                 onFormatChange(fmt)
-                let current = (panel.nameFieldStringValue as NSString).deletingPathExtension
-                let stem = current.isEmpty ? "isnip" : current
-                panel.nameFieldStringValue = "\(stem).\(fmt.fileExtension)"
+                panel.allowedContentTypes = [fmt.contentType]
             }
 
             @objc func compressToggled(_ sender: NSSwitch) {
@@ -971,6 +923,7 @@ public enum OutputService {
             qualityPopup: qualityPopup,
             onFormatChange: { newFmt in
                 chosenFormat = newFmt
+                observeCandidate()
                 syncAccessoryStates()
             },
             onCompressToggle: { enabled in
@@ -995,13 +948,19 @@ public enum OutputService {
         accessory.addSubview(qualityPopup)
         panel.accessoryView = accessory
 
+        // Native panels can edit the name in a separate view service. Sample its public
+        // fields in common modes; filesystem probes never run in the delegate.
+        let timer = Timer(timeInterval: 0.075, repeats: true) { _ in MainActor.assumeIsolated { observeCandidate() } }
+        RunLoop.main.add(timer, forMode: .common)
+        visibleSavePanel = panel
+        defer { timer.invalidate(); if visibleSavePanel === panel { visibleSavePanel = nil } }
         let response = panel.runModal()
         _ = helper // keep alive during modal loop
         guard response == .OK, let url = panel.url else {
             return nil
         }
         return SavePanelSelection(
-            url: url, format: chosenFormat, smartPngCompression: chosenSmartCompress, quality: chosenQuality
+            evidence: evidence.authorized(url, format: chosenFormat), url: url, format: chosenFormat, smartPngCompression: chosenSmartCompress, quality: chosenQuality
         )
     }
 }

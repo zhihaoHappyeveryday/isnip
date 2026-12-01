@@ -42,6 +42,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
     private let selectionTranslation = SelectionTranslationController()
     private var selectionSourceApplication: NSRunningApplication?
+    var saves: SaveOperations { pinManager.saves }
+    let preferences = PreferenceWrites()
+    private var requestedLimit: (value: Int, id: UUID)?
     public let configURL: URL
 
     private static let singleInstanceActivateNotification = Notification.Name("io.zzusec.airsnip.activateSettings")
@@ -50,7 +53,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         self.init(configURL: configURL, pinPasteboard: pinPasteboard, pinHistoryCloseTime: Date.init)
     }
 
-    init(configURL: URL, pinPasteboard: NSPasteboard, pinHistoryCloseTime: @escaping () -> Date) {
+    init(configURL: URL, pinPasteboard: NSPasteboard, pinHistoryCloseTime: @escaping () -> Date, beforeHistoryLoad: @escaping () -> Void = {}) {
         self.configURL = configURL
         lastPinnedClipboardCopyURL = configURL.deletingPathExtension().appendingPathExtension("pinned-clipboard-copy.json")
         if let data = try? Data(contentsOf: lastPinnedClipboardCopyURL) {
@@ -61,7 +64,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             pasteboard: pinPasteboard,
             historyConfigURL: configURL,
             historyCloseTime: pinHistoryCloseTime,
-            historyLimit: loadedConfig.pinHistoryLimit,
+            historyLimit: loadedConfig.pinHistoryLimit, beforeLoad: beforeHistoryLoad,
             historyRootURL: OutputService.pinHistoryRootURL(for:)
         )
         L10n.current = loadedConfig.language
@@ -74,6 +77,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         self.ocrBubbleManager.closeAfterCopy = loadedConfig.ocr.closeAfterCopy
         self.settingsController = SettingsWindowController(appController: self)
 
+        pinManager.history.readEffectiveLimit { [weak self] limit in
+            guard let self else { return }
+            var next = self.config
+            next.pinHistoryLimit = limit
+            self.applyConfig(next)
+        }
         pinManager.getConfig = { [weak self] in
             self?.config ?? AirSnipConfig()
         }
@@ -140,7 +149,10 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     public func bootstrap() {
-        DispatchQueue.global(qos: .utility).async { ResourceWorkspace.cleanOrphans() }
+        pinManager.cleanMountedWorkspaces = {
+            DispatchQueue.global(qos: .utility).async { ResourceWorkspace.cleanOrphans() }
+        }
+        pinManager.cleanMountedWorkspaces?()
         setupStatusBarItem()
         hotkeyRegistrationErrors = hotkeyManager.apply(hotkeys: config.hotkeys)
         if #available(macOS 15.0, *) {
@@ -207,34 +219,35 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
     }
 
-    public func updateConfig(_ mutate: @escaping (inout AirSnipConfig) -> Void, completion: @escaping () -> Void = {}) {
-        pinManager.performHistoryAction { [weak self] in
-            guard let self else {
-                completion()
-                return
+    public func updateConfig(_ mutate: @escaping (inout AirSnipConfig) -> Void, completion: (() -> Void)? = nil) {
+        var next = config
+        let priorRequest = requestedLimit?.value ?? config.pinHistoryLimit
+        next.pinHistoryLimit = priorRequest
+        mutate(&next)
+        let requested = next.pinHistoryLimit
+        next.pinHistoryLimit = config.pinHistoryLimit
+        applyConfig(next)
+        guard requested != priorRequest else {
+            if let completion { flushPreferences(completion) }
+            return
+        }
+        let requestID = UUID()
+        requestedLimit = (requested, requestID)
+        pinManager.performHistoryAction {
+            self.pinManager.updateHistoryLimit(to: requested) { applied in
+                if self.requestedLimit?.id == requestID { self.requestedLimit = nil }
+                var latest = self.config
+                latest.pinHistoryLimit = applied
+                self.applyConfig(latest)
+                if let completion { self.flushPreferences(completion) }
             }
-            var next = self.config
-            mutate(&next)
-            guard next.pinHistoryLimit != self.config.pinHistoryLimit else {
-                self.applyConfig(next, save: true)
-                completion()
-                return
-            }
-            let requested = next
-            self.pinManager.updateHistoryLimit(to: requested.pinHistoryLimit, savingConfig: { [configURL = self.configURL] limit in
-                var saved = requested
-                saved.pinHistoryLimit = limit
-                try saved.save(to: configURL)
-            }, completion: { [weak self] limit in
-                var applied = requested
-                applied.pinHistoryLimit = limit
-                self?.applyConfig(applied, save: false)
-                completion()
-            })
         }
     }
 
-    private func applyConfig(_ next: AirSnipConfig, save: Bool) {
+    func flushPreferences(_ completion: (() -> Void)? = nil) { preferences.flush(completion) }
+
+    private func applyConfig(_ next: AirSnipConfig) {
+        guard next != config else { return }
         let oldHotkeys = config.hotkeys
         let oldLang = config.language
         let oldSelectionButton = config.translation.showSelectionButton
@@ -243,9 +256,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         L10n.current = config.language
         ocrBubbleManager.showCompletionToast = config.showCompletionToast
         ocrBubbleManager.closeAfterCopy = config.ocr.closeAfterCopy
-        if save {
-            try? config.save(to: configURL)
-        }
+        preferences.modified(config, at: configURL)
         if config.language != oldLang {
             ocrBubbleManager.appLanguage = config.language
             selectionTranslation.refreshLanguage()
@@ -435,6 +446,15 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        for id in saves.failedIDs(excluding: activeCaptureSession?.savePermit) {
+            for (title, selector) in [(L10n.tr("重新选择保存位置…", "Retry Save As…", in: l), #selector(retryFile(_:))),
+                                      (L10n.tr("放弃这次保存", "Discard Failed Save", in: l), #selector(discardFile(_:)))] {
+                let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+                item.target = self
+                item.representedObject = id
+                menu.addItem(item)
+            }
+        }
         let quitItem = NSMenuItem(title: L10n.tr("退出", "Quit iSnip", in: l), action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.image = menuIcon("power")
         quitItem.target = self
@@ -465,6 +485,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     @objc private func menuRestoreClickThrough() { pinManager.restoreAllClickThrough() }
     @objc private func menuCloseAllPins() { pinManager.closeAll() }
     @objc private func menuSettings() { openSettings() }
+    @objc private func retryFile(_ item: NSMenuItem) { if let id = item.representedObject as? UUID { saves.retry(id) } }
+    @objc private func discardFile(_ item: NSMenuItem) { if let id = item.representedObject as? UUID { saves.abandon(id) } }
+
     @objc private func menuQuit() { NSApp.terminate(nil) }
 
     private func makeMenuBarTemplateIcon() -> NSImage {
@@ -522,7 +545,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     func beginQuit() {
         pinManager.stopAdmission()
         cancelSnapshotAttempt()
-        activeCaptureSession?.cancelSession()
+        // Keep precisely the editor whose authorized original could still fail or be retried.
+        // A never-confirmed panel (including one nested in the native modal loop) is not an original.
+        switch saves.state(of: activeCaptureSession?.savePermit) {
+        case .inFlight, .failed: break
+        case .choosing, nil: activeCaptureSession?.cancelSession()
+        }
         activeLongshotSession?.stopAndCleanup()
         activeLongshotSession = nil
         ocrBubbleManager.dismiss()
@@ -552,7 +580,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     public func triggerSelectionTranslation(from application: NSRunningApplication? = nil) {
-        guard !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil, translationAvailable() else { return }
+        guard !saves.blocksNewEditor, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil, translationAvailable() else { return }
         do {
             guard let app = application ?? NSWorkspace.shared.frontmostApplication else {
                 throw SelectedTextService.SelectionError.noSelection
@@ -576,7 +604,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     public func triggerOCRTranslation(fromMenu: Bool = false) {
-        guard !isCapturingSnapshots, activeCaptureSession == nil || activeCaptureSession?.phase == .editing, translationAvailable() else { return }
+        guard !saves.blocksNewEditor, !isCapturingSnapshots, activeCaptureSession == nil || activeCaptureSession?.phase == .editing, translationAvailable() else { return }
         startScreenCaptureOverlay(mode: .directOCRCapture, fromMenu: fromMenu, translateOCR: true)
     }
 
@@ -590,7 +618,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     func startScreenCaptureOverlay(mode: CaptureSessionCoordinator.SessionMode, fromMenu: Bool = false, translateOCR: Bool = false) {
-        guard !pinManager.isQuitting, activeLongshotSession == nil, !isCapturingSnapshots else { return }
+        guard !saves.blocksNewEditor, !pinManager.isQuitting, activeLongshotSession == nil, !isCapturingSnapshots else { return }
 
         if let existing = activeCaptureSession {
             guard existing.phase == .editing else { return }
@@ -675,7 +703,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     public func triggerPinOrRestore(from pasteboard: NSPasteboard? = nil, completion: @escaping () -> Void = {}) {
-        guard !isCapturingSnapshots, activeCaptureSession == nil, !pinManager.isQuitting else {
+        guard !saves.blocksNewEditor, !isCapturingSnapshots, activeCaptureSession == nil, !pinManager.isQuitting else {
             completion()
             return
         }
@@ -691,7 +719,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         if wantsClipboard { pendingClipboardReaders += 1 }
         pinManager.restoreLastClosedPin(config: config, canAcceptRestore: { [weak self] in
             guard let self else { return false }
-            return !self.isCapturingSnapshots && self.activeCaptureSession == nil
+            return !self.saves.blocksNewEditor && !self.pinManager.isQuitting && !self.isCapturingSnapshots && self.activeCaptureSession == nil
         }, handleClipboard: { [weak self] in
             guard let self, wantsClipboard, revision != self.lastPinnedClipboardCopy else { return false }
             // Queued requests carry only the revision. If the board changed while the sole
@@ -748,20 +776,18 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     func startPinAnnotation(pin: PinWindowController) {
-        guard !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        guard !saves.blocksNewEditor, !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
         let coordinator = makeSessionCoordinator(mode: .pinAnnotation(pin))
         activeCaptureSession = coordinator
         coordinator.startPinAnnotation()
     }
 
     func startStandaloneAnnotateSession(image: CGImage, scale: Double, screen: NSScreen) {
-        guard !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        guard !saves.blocksNewEditor, !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
         let coordinator = makeSessionCoordinator(mode: .standaloneImageEdit(image, scale, screen))
         activeCaptureSession = coordinator
         coordinator.startStandaloneImageEdit(cgImage: image, backingScale: scale, screen: screen)
     }
-
-    var selectSaveDestination = OutputService.chooseSaveDestination
 
     func makeSessionCoordinator(
         mode: CaptureSessionCoordinator.SessionMode,
@@ -776,25 +802,23 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         coordinator.getShowCompletionToast = { [weak self] in
             self?.config.showCompletionToast ?? true
         }
+        coordinator.endPreferenceGesture = { [weak self] in self?.flushPreferences() }
         coordinator.onUpdatePreferences = { [weak self] change in
             self?.updateConfig(change)
         }
         coordinator.onCompleteCopy = { [weak self, weak coordinator] cgImg, scale in
             self?.copyCapturedImage(cgImg, scale: scale, source: coordinator?.outputDisplayID)
         }
-        coordinator.onSaveImage = { [weak self, weak coordinator] image, scale, forceDialog, sessionConfig in
-            guard let self, let coordinator, case .saving(let attempt) = coordinator.phase else { return .cancelled }
-            let owner = self.activeCaptureSession
-            guard owner == nil || owner === coordinator else { return .cancelled }
+        coordinator.saveImage = { [weak self, weak coordinator] image, scale, forceDialog, sessionConfig, permit, complete in
+            guard let self, let coordinator, self.activeCaptureSession == nil || self.activeCaptureSession === coordinator else {
+                complete(.cancelled); return
+            }
             var saveConfig = sessionConfig
             saveConfig.lastSaveDirectory = self.config.lastSaveDirectory
-            return OutputService.attemptSave(for: image, backingScale: scale, config: saveConfig, forceDialog: forceDialog,
-                chooseDestination: chooseSaveDestination ?? self.selectSaveDestination, isCurrent: {
-                    coordinator.phase == .saving(attempt) && self.activeCaptureSession === owner
-                },
-                write: self.writeImage, reportFailure: self.reportSaveFailure)
+            self.saves.save(image: image, scale: scale, config: saveConfig, forceDialog: forceDialog, permit: permit,
+                            choose: chooseSaveDestination, completion: complete)
         }
-        coordinator.didSave = { [weak self, weak coordinator] outcome in self?.didSave(outcome, source: coordinator?.outputDisplayID) }
+        coordinator.didSave = { [weak self, weak coordinator] outcome in self?.pinManager.didSave(outcome, source: coordinator?.outputDisplayID) }
         coordinator.reservePin = { [weak self] cgImg, scale, origin in
             guard let self else { return nil }
             return self.pinManager.reservePin(
@@ -840,25 +864,13 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     var longshotSaveIO = LongshotSavePNG.IO()
-    var writeImage: OutputService.ImageWriter = OutputService.writeEncodedImage
-    var reportSaveFailure = OutputService.showSaveFailure
-
-    private func didSave(_ saved: OutputService.SaveOutcome, source: CGDirectDisplayID?) {
-        if let updatePreferences = saved.updatePreferences {
-            updateConfig(updatePreferences)
-        }
-        if config.showCompletionToast {
-            ToastHUD.show(L10n.tr("已保存", "Saved"), kind: .success, sourceDisplayID: source)
-        }
-    }
-
     func makeLongshotSession(
         screen: NSScreen,
         viewportTopDown: ASRect,
         initialCrop: PixelBufferRGBA,
         targetWindow: WindowSnapCandidate?,
         forceAutoScroll: Bool,
-        chooseSaveDestination: @escaping OutputService.ChooseSaveDestination = OutputService.chooseSaveDestination
+        chooseSaveDestination: OutputService.ChooseSaveDestination? = nil
     ) -> LongshotSessionController {
         let ls = LongshotSessionController(
             screen: screen,
@@ -884,13 +896,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             // Unwind the control-panel / hotkey action before entering a nested modal run loop.
             // Publication is already complete; only this operation's image and file cross the turn.
             let saveConfig = self.config
-            RunLoop.main.perform(inModes: [.common]) {
-                MainActor.assumeIsolated {
-                    if case .saved(let outcome) = original.save(config: saveConfig, forceDialog: forceDialog, chooseDestination: chooseSaveDestination,
-                        reportFailure: self.reportSaveFailure) {
-                        self.didSave(outcome, source: source)
-                    }
-                }
+            self.saves.save(image: cgImg, scale: scale, config: saveConfig, forceDialog: forceDialog, deferred: true,
+                            choose: chooseSaveDestination, write: original.write) { result in
+                if case .saved(let outcome) = result { self.pinManager.didSave(outcome, source: source) }
             }
         }
         ls.onFinishEdit = { [weak self, weak ls] cgImg, scale, scr in
@@ -925,7 +933,20 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
     private var supervisor = HelperSupervisor.shared
     var quitReply: (NSApplication, Bool) -> Void = { $0.reply(toApplicationShouldTerminate: $1) }
     private var controller: AirSnipAppController?
-    private var isSavingOnQuit = false
+    private var currentQuit: QuitAttempt?
+    var restartArguments: [String]?
+    var startWaiter: ([String]) throws -> RestartWaiter = RestartWaiter.start
+    var quitClock: FeedbackScheduler = { delay, action in
+        let timer = Timer(timeInterval: delay, repeats: false) { _ in MainActor.assumeIsolated(action) }
+        RunLoop.main.add(timer, forMode: .common)
+        return { timer.invalidate() }
+    }
+
+    @MainActor func requestRestart(arguments: [String]) {
+        guard currentQuit == nil else { return }
+        restartArguments = arguments
+        NSApp.terminate(nil)
+    }
 
     public override init() {
         super.init()
@@ -960,27 +981,57 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let controller else { return .terminateNow }
-        guard !isSavingOnQuit else { return .terminateLater }
-        isSavingOnQuit = true
+        guard currentQuit == nil else { return .terminateLater }
+        let attempt = QuitAttempt()
+        currentQuit = attempt
+        let arguments = restartArguments
+        restartArguments = nil
+        var waiter: RestartWaiter?
+        var cancelDeadline: (@MainActor () -> Void)?
         let helperDeadline = DispatchTime.now() + .milliseconds(500)
         supervisor.beginQuit()
-        controller.beginQuit()
         var presentation: ToastHUD.Presentation?
         let progress = scheduleQuitTimer(after: 1) {
-            presentation = ToastHUD.show(L10n.tr("正在保存贴图历史", "Saving pin history", in: controller.config.language),
-                                         kind: .information, duration: .infinity)
+            presentation = ToastHUD.show(L10n.tr("正在保存", "Saving", in: controller.config.language), kind: .information, duration: .infinity)
         }
-        controller.pinManager.saveOpenPinsOnQuit { [self] in
+        func finish(_ saved: Bool) {
+            guard currentQuit === attempt, attempt.active else { return }
+            attempt.cancel()
+            if !saved { currentQuit = nil }
+            cancelDeadline?()
             progress.invalidate()
             if let presentation { ToastHUD.dismiss(presentation) }
-            if controller.pinManager.quitFailed {
-                isSavingOnQuit = false
-                supervisor.cancelQuit()
-                ToastHUD.show(L10n.tr("贴图历史未能安全保存，已取消退出", "Quit cancelled: pin history could not be saved."),
-                              kind: .warning)
-                quitReply(sender, false)
-            } else {
+            if saved {
+                if let waiter, !waiter.grant() {
+                    ToastHUD.show(L10n.tr("请手动重新打开应用", "Please reopen the app manually."), kind: .warning)
+                }
+                controller.pinManager.finishQuit(true)
                 supervisor.settleQuit(by: helperDeadline) { [quitReply] in quitReply(sender, true) }
+            } else {
+                waiter?.stop()
+                controller.saves.cancelQuit()
+                controller.pinManager.finishQuit(false)
+                supervisor.cancelQuit()
+                ToastHUD.show(L10n.tr("文件或贴图历史尚未保全，已取消退出", "Quit cancelled: a file or pin history is not yet safe."), kind: .warning)
+                quitReply(sender, false)
+            }
+        }
+        cancelDeadline = quitClock(10) { finish(false) }
+        controller.beginQuit()
+        controller.flushPreferences()
+        controller.saves.beginQuit { success in
+            guard attempt.active else { return }
+            guard success else { finish(false); return }
+            controller.pinManager.prepareQuit(attempt, ready: {
+                guard let arguments else { return true }
+                do { waiter = try self.startWaiter(arguments); return true } catch { return false }
+            }) { saved in
+                guard attempt.active else { return }
+                guard saved else { finish(false); return }
+                cancelDeadline?()
+                // A stuck preference copy cannot veto an already preserved original/history.
+                cancelDeadline = self.quitClock(0.25) { finish(true) }
+                controller.flushPreferences { finish(true) }
             }
         }
         return .terminateLater
@@ -1001,6 +1052,9 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
 @main
 public enum AirSnipMain {
     public static func main() {
+        if CommandLine.arguments.dropFirst().first == RestartWaiter.argument {
+            exit(RestartWaiter.runChild(Array(CommandLine.arguments.dropFirst(2))) ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--window-capture-self-test") {
             let ok = MainActor.assumeIsolated { SmokeTestRunner.runWindowCaptureChecks() }
             exit(ok ? 0 : 1)

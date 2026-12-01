@@ -296,14 +296,17 @@ final class TextAnnotationTests: XCTestCase {
             let url = directory.appendingPathComponent("thin.png")
             let output: CGImage
             if save {
-                session.onSaveImage = { image, dpiScale, _, config in
+                let operations = SaveOperations()
+                let saved = expectation(description: "Original delivered")
+                session.saveImage = { image, dpiScale, _, config, permit, complete in
                     XCTAssertEqual(dpiScale, scale)
-                    return OutputService.attemptSave(for: image, backingScale: dpiScale, config: config, forceDialog: true,
-                        chooseDestination: { _ in .init(url: url, format: .png, smartPngCompression: false, quality: .balanced) },
+                    operations.save(image: image, scale: dpiScale, config: config, forceDialog: true, permit: permit,
+                        choose: { _ in .init(url: url, format: .png, smartPngCompression: false, quality: .balanced) },
                         write: isolatedPNGWriter(registry: directory.appendingPathComponent("registry")),
-                        reportFailure: { _, error in XCTFail(String(describing: error)) })
+                        report: { _, error in XCTFail(String(describing: error)) }) { result in complete(result); saved.fulfill() }
                 }
                 try window.clickToolbar(.save)
+                wait(for: [saved], timeout: 5)
                 output = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url))?.cgImage)
             } else {
                 session.onCompleteCopy = { output, dpiScale in

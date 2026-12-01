@@ -145,7 +145,9 @@ final class PinDisplayTests: XCTestCase {
             checkGeometry()
             pin.copyToClipboard()
             let copied = try XCTUnwrap(OutputService.readImageFromClipboard(from: board)).cgImage
+            manager.saves.writeOriginal = isolatedPNGWriter(registry: root.appendingPathComponent("owners"))
             pin.savePin()
+            waitForSave(manager.saves)
             let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
                 .first { $0.pathExtension == "webp" })
             let source = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))
@@ -409,6 +411,9 @@ final class PinDisplayTests: XCTestCase {
                     }
                 }
                 manager.closeAll()
+                let processed = expectation(description: "Authority queue processed close at limit zero")
+                manager.finishHistoryWrites { processed.fulfill() }
+                wait(for: [processed], timeout: 3)
                 XCTAssertEqual(manager.history.ledger.bytes, 0)
             }
         }
@@ -440,7 +445,7 @@ final class PinDisplayTests: XCTestCase {
         XCTAssertEqual(manager.count, 0)
         release.signal()
         await withCheckedContinuation { done in manager.finishHistoryWrites { done.resume() } }
-        await withCheckedContinuation { done in manager.updateHistoryLimit(to: 0, savingConfig: { _ in }) { _ in done.resume() } }
+        await withCheckedContinuation { done in manager.updateHistoryLimit(to: 0) { _ in done.resume() } }
         XCTAssertEqual(manager.history.ledger.bytes, 0)
     }
 
@@ -515,7 +520,9 @@ final class PinDisplayTests: XCTestCase {
 
         pin.copyToClipboard()
         let copied = try XCTUnwrap(OutputService.readImageFromClipboard(from: manager.pasteboard)).cgImage
+        manager.saves.writeOriginal = isolatedPNGWriter(registry: directory.appendingPathComponent("owners"))
         pin.savePin()
+        waitForSave(manager.saves)
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         let savedURL = try XCTUnwrap(files.first { $0.pathExtension == "png" })
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(savedURL as CFURL, nil))

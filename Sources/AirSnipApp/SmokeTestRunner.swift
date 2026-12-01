@@ -1313,6 +1313,26 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
+    private static func smokeSave(for image: CGImage, backingScale: Double? = nil, config: AirSnipConfig) -> OutputService.SaveOutcome? {
+        let saves = SaveOperations()
+        var outcome: OutputService.SaveOutcome?
+        waitForPinOperation { done in
+            saves.save(image: image, scale: backingScale ?? 1, config: config, forceDialog: false,
+                       choose: { _ in nil }, write: OutputService.writeEncodedImage, report: { _, _ in }) { result in
+                if case .saved(let saved) = result { outcome = saved }
+                done()
+            }
+        }
+        return outcome
+    }
+
+    @MainActor
+    private static func waitForFileAndPreferences(_ app: AirSnipAppController) {
+        precondition(waitForPinHistoryWork { !app.saves.busy })
+        waitForPinOperation { app.flushPreferences($0) }
+    }
+
+    @MainActor
     private static func waitForPinOperation(_ start: (@escaping () -> Void) -> Void) {
         var completed = false
         start { completed = true }
@@ -1452,9 +1472,11 @@ public enum SmokeTestRunner {
         }
         try files.removeItem(at: current)
         try files.moveItem(at: disconnectedCurrent, to: current)
+        var workspaceCleanupDispatched = false
+        app.pinManager.cleanMountedWorkspaces = { workspaceCleanupDispatched = true }
         let workspace = NSWorkspace.shared
         workspace.notificationCenter.post(name: NSWorkspace.didMountNotification, object: workspace)
-        guard waitForPinHistoryWork({ (try? files.contentsOfDirectory(atPath: currentDay.path)) == ["notes.txt"] }) else {
+        guard waitForPinHistoryWork({ workspaceCleanupDispatched && (try? files.contentsOfDirectory(atPath: currentDay.path)) == ["notes.txt"] }) else {
             fputs("FAIL: Mounting an old history volume should finish deferred cleanup even when history is disabled\n", stderr)
             return false
         }
@@ -1603,6 +1625,7 @@ public enum SmokeTestRunner {
         app.updateConfig { $0.pinHistoryDirectory = customDirectory.path }
 
         waitForPinOperation(pins.finishHistoryWrites)
+        waitForFileAndPreferences(app)
         // Rebuild the app after saving without going through the normal quit callback.
         app.settingsController = nil
         app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
@@ -1835,52 +1858,42 @@ public enum SmokeTestRunner {
         }
         let root = OutputService.pinHistoryRootURL(for: app.config)
         let manifest = ClosedPinHistory.manifestURL(for: configURL)
-        let files = FileManager.default
 
-        func reopenWithTrimBlocked(limit: Int) throws {
-            // The setting was saved before interruption, but the history was not trimmed.
-            var savedConfig = app.config
-            savedConfig.pinHistoryLimit = limit
-            try savedConfig.save(to: configURL)
-            try files.setAttributes([.immutable: true], ofItemAtPath: manifest.path)
+        func reopen(copy: Int, legacy: Bool = false) throws {
+            waitForFileAndPreferences(app)
+            var stale = app.config
+            stale.pinHistoryLimit = copy
+            try stale.save(to: configURL)
+            if legacy {
+                var object = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any] ?? [:]
+                object.removeValue(forKey: "effectiveLimit")
+                try JSONSerialization.data(withJSONObject: object).write(to: manifest, options: .atomic)
+            }
             app.settingsController = nil
             app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-            waitForPinOperation(app.pinManager.finishHistoryWrites)
-            try files.setAttributes([.immutable: false], ofItemAtPath: manifest.path)
         }
-
-        guard openFixturePin(image: image, width: 48, app: app) != nil,
-              openFixturePin(image: image, width: 64, app: app) != nil else { return false }
+        guard openFixturePin(image: image, width: 48, app: app) != nil else { return false }
         app.pinManager.closeAll()
         waitForPinOperation(app.pinManager.finishHistoryWrites)
-        try reopenWithTrimBlocked(limit: 1)
-        guard app.config.pinHistoryLimit == 1, pinHistoryPNGCount(at: root) == 2 else {
-            fputs("FAIL: Could not reopen with a saved limit and blocked history trim\n", stderr)
-            return false
-        }
+        try reopen(copy: 0)
+        guard openFixturePin(image: image, width: 64, app: app) != nil else { return false }
+        app.pinManager.closeAll() // The stale zero must not drop the first pin.
         triggerPinAndWait(app)
+        guard app.config.pinHistoryLimit == 2, app.pinManager.windows.last?.cgImage.width == 64 else { return false }
+        app.pinManager.closeAll()
+        waitForPinOperation(app.pinManager.finishHistoryWrites)
+        try reopen(copy: 1, legacy: true)
         triggerPinAndWait(app)
-        guard app.pinManager.count == 1, app.pinManager.windows.last?.cgImage.width == 64,
-              pinHistoryPNGCount(at: root) == 0 else {
-            fputs("FAIL: F3 should enforce the saved limit when storage is writable again\n", stderr)
-            return false
-        }
-
-        updateConfigAndWait(app) { $0.pinHistoryLimit = 2 }
+        guard app.config.pinHistoryLimit == 1, app.pinManager.windows.last?.cgImage.width == 64 else { return false }
+        updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
+        app.pinManager.closeAll()
+        waitForPinOperation(app.pinManager.finishHistoryWrites)
+        try reopen(copy: 20)
         guard openFixturePin(image: image, width: 80, app: app) != nil else { return false }
         app.pinManager.closeAll()
-        waitForPinOperation(app.pinManager.finishHistoryWrites)
-        try reopenWithTrimBlocked(limit: 0)
-        guard app.config.pinHistoryLimit == 0, pinHistoryPNGCount(at: root) == 2 else {
-            fputs("FAIL: Could not reopen with history disabled and blocked history trim\n", stderr)
-            return false
-        }
-        waitForPinOperation(app.pinManager.saveOpenPinsOnQuit)
-        guard pinHistoryPNGCount(at: root) == 0 else {
-            fputs("FAIL: Quitting should retry a blocked history clear when storage is writable again\n", stderr)
-            return false
-        }
-        print("[pins] PASS: 启动时无法裁剪历史，恢复可写后按 F3 和正常退出会执行已保存的上限")
+        triggerPinAndWait(app)
+        guard app.config.pinHistoryLimit == 0, app.pinManager.count == 0, pinHistoryPNGCount(at: root) == 0 else { return false }
+        print("[pins] PASS: 重开按清单限额恢复首个关闭的贴图，旧清单沿用配置限额")
         return true
     }
 
@@ -1889,7 +1902,7 @@ public enum SmokeTestRunner {
         let files = FileManager.default
         let history = ClosedPinHistory(configURL: nil, limit: 2)
         defer {
-            waitForPinOperation { done in history.updateLimit(to: 0, savingConfig: { _ in }, completion: { _ in done() }) }
+            waitForPinOperation { done in history.updateLimit(to: 0, completion: { _ in done() }) }
             waitForPinOperation { history.finishPendingWrites(completion: $0) }
         }
         let workingRoot = directory.appendingPathComponent("write-history", isDirectory: true)
@@ -1992,19 +2005,6 @@ public enum SmokeTestRunner {
         }
 
         do {
-            try disableHistoryWithWriteBlocked(at: app.configURL)
-        } catch {
-            fputs("FAIL: Could not simulate a settings write failure while disabling pin history: \(error)\n", stderr)
-            return false
-        }
-        guard app.config.pinHistoryLimit == 10, AirSnipConfig.load(from: app.configURL).pinHistoryLimit == 10,
-              pinHistoryPNGCount(at: directory) == 5 else {
-            fputs("FAIL: A failed settings save should keep the previous limit and leave saved pins intact\n", stderr)
-            return false
-        }
-        print("[pins] PASS: 设置保存失败时保留原上限和贴图历史")
-
-        do {
             let manifest = ClosedPinHistory.manifestURL(for: app.configURL)
             try disableHistoryWithWriteBlocked(at: manifest)
         } catch {
@@ -2017,6 +2017,19 @@ public enum SmokeTestRunner {
             return false
         }
         print("[pins] PASS: 清空写入失败时保留原上限和历史，可再次停用")
+
+        do {
+            try disableHistoryWithWriteBlocked(at: app.configURL)
+        } catch {
+            fputs("FAIL: Could not simulate a settings write failure while disabling pin history: \(error)\n", stderr)
+            return false
+        }
+        guard app.config.pinHistoryLimit == 0, AirSnipConfig.load(from: app.configURL).pinHistoryLimit == 10,
+              pinHistoryPNGCount(at: directory) == 0 else {
+            fputs("FAIL: A failed config copy must not roll back a committed limit\n", stderr)
+            return false
+        }
+        print("[pins] PASS: 配置副本失败不撤销已提交的历史限额")
 
         updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
         triggerPinAndWait(app, from: pasteboard)
@@ -2101,6 +2114,7 @@ public enum SmokeTestRunner {
             $0.pinBorder = false
         }
         pressKey(kVK_ANSI_2, "2")
+        waitForFileAndPreferences(app)
         let savedConfig = AirSnipConfig.load(from: configURL)
         guard app.config.pinHistoryLimit == 5, app.config.lastTool == .arrow,
               app.config.pinHistoryDirectory == directory.path, savedConfig.pinHistoryDirectory == directory.path,
@@ -2120,6 +2134,7 @@ public enum SmokeTestRunner {
             $0.lastSaveDirectory = quickSaveDirectory.path
         }
         pressKey(kVK_ANSI_S, "s", modifiers: .command)
+        waitForFileAndPreferences(app)
         guard !editor.isVisible, pin.window.isVisible,
               (try? FileManager.default.contentsOfDirectory(atPath: quickSaveDirectory.path))?.contains(where: { $0.hasSuffix(".png") }) == true else {
             fputs("FAIL: Quick save from an older session should use the current save directory\n", stderr)
@@ -2139,9 +2154,10 @@ public enum SmokeTestRunner {
                 $0.pinHistoryLimit = 15
                 $0.pinHistoryDirectory = quickSaveDirectory.path
             }
-            return OutputService.SavePanelSelection(url: saveAsURL, format: .jpeg, smartPngCompression: false, quality: .compact)
+            return OutputService.SavePanelSelection(evidence: SaveTarget.inspect(saveAsURL), url: saveAsURL, format: .jpeg, smartPngCompression: false, quality: .compact)
         })
         saveAs.finishWithSave(image: image, scale: 1, forceDialog: true)
+        waitForFileAndPreferences(app)
         let savedAfterSaveAs = AirSnipConfig.load(from: configURL)
         guard FileManager.default.fileExists(atPath: saveAsURL.path),
               savedAfterSaveAs.lastSaveDirectory == directory.path, savedAfterSaveAs.lastSaveFormat == .jpeg,
@@ -2702,11 +2718,11 @@ public enum SmokeTestRunner {
                 defaultCfg.lastSaveDirectory = tempDir.path
                 var saveCfg = defaultCfg
                 saveCfg.smartPngCompression = false
-                guard let quickSaved1 = OutputService.saveImage(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
+                guard let quickSaved1 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
                       FileManager.default.fileExists(atPath: quickSaved1.path),
                       let saved1Img = NSImage(contentsOf: quickSaved1),
                       abs(Double(saved1Img.size.width) - Double(baseW) / snap.backingScale) < 0.5,
-                      let quickSaved2 = OutputService.saveImage(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
+                      let quickSaved2 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
                       FileManager.default.fileExists(atPath: quickSaved2.path),
                       quickSaved1 != quickSaved2 else {
                     return false
@@ -2830,7 +2846,7 @@ public enum SmokeTestRunner {
                 var smartSaveImmediateCfg = defaultCfg
                 smartSaveImmediateCfg.smartPngCompression = true
                 var smartSaveImmediateOK = false
-                if let immURL = OutputService.saveImage(for: baked, config: smartSaveImmediateCfg)?.url,
+                if let immURL = smokeSave(for: baked, config: smartSaveImmediateCfg)?.url,
                    let immData = try? Data(contentsOf: immURL),
                    immData.count > 64 {
                     smartSaveImmediateOK = true
@@ -3260,6 +3276,7 @@ public enum SmokeTestRunner {
         }
 
         func preferencesMatch(in app: AirSnipAppController, also matches: (AirSnipConfig) -> Bool) -> Bool {
+            waitForFileAndPreferences(app)
             let saved = AirSnipConfig.load(from: app.configURL)
             let nextCapture = app.makeSessionCoordinator(mode: .normalCapture)
             return [app.config, saved, nextCapture.config].allSatisfy { config in
@@ -3270,6 +3287,7 @@ public enum SmokeTestRunner {
 
         let quickSave = startOlderSession("quick-save")
         quickSave.session.finishWithSave(image: image, scale: snapshot.backingScale)
+        waitForFileAndPreferences(quickSave.app)
         let quickImages = try? FileManager.default.contentsOfDirectory(at: quickSave.exportDirectory, includingPropertiesForKeys: nil)
         guard quickImages?.count == 1, quickImages?.first?.pathExtension == "png",
               preferencesMatch(in: quickSave.app, also: { $0.lastSaveDirectory == quickSave.exportDirectory.path }) else {
@@ -3287,11 +3305,19 @@ public enum SmokeTestRunner {
             return false
         }
         let folder = saveAs.exportDirectory.appendingPathComponent("chosen", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        saveAs.app.saves.reportFailure = { _, _ in }
+        let mismatched = folder.appendingPathComponent("screenshot.png")
         selection = OutputService.SavePanelSelection(
-            url: folder.appendingPathComponent("screenshot.png"), format: .jpeg, smartPngCompression: true, quality: .compact
+            evidence: SaveTarget.inspect(mismatched), url: folder.appendingPathComponent("screenshot.png"), format: .jpeg, smartPngCompression: true, quality: .compact
         )
         saveAs.session.finishWithSave(image: image, scale: snapshot.backingScale, forceDialog: true)
         let jpegURL = folder.appendingPathComponent("screenshot.jpg")
+        guard !saveAsFinished, !FileManager.default.fileExists(atPath: mismatched.path),
+              !FileManager.default.fileExists(atPath: jpegURL.path) else { return false }
+        selection = .init(evidence: SaveTarget.inspect(jpegURL), url: jpegURL, format: .jpeg, smartPngCompression: true, quality: .compact)
+        saveAs.session.finishWithSave(image: image, scale: snapshot.backingScale, forceDialog: true)
+        waitForFileAndPreferences(saveAs.app)
         guard saveAsFinished, NSImage(contentsOf: jpegURL) != nil,
               preferencesMatch(in: saveAs.app, also: {
                   $0.lastSaveDirectory == folder.path && $0.lastSaveFormat == .jpeg

@@ -2,8 +2,7 @@ import AirSnipCore
 import AppKit
 
 /// An original belongs to one page-save operation, including a quick-save retry in Save As.
-@MainActor
-final class LongshotSavePNG {
+final class LongshotSavePNG: @unchecked Sendable {
     struct IO {
         var resolveQuantizer = { PngSmartCompressor.resolveHelperBinary(named: "pngquant") }
         var writeClipboard: (NSPasteboard, NSPasteboardWriting) -> Bool = { $0.writeObjects([$1]) }
@@ -47,7 +46,7 @@ final class LongshotSavePNG {
         return (url, stamp)
     }
 
-    func publish(config: AirSnipConfig, to board: NSPasteboard) {
+    @MainActor func publish(config: AirSnipConfig, to board: NSPasteboard) {
         autoreleasepool {
             OutputService.copyImageToClipboard(image, backingScale: scale, config: config, to: board, encodePNG: { _, _ in
                 let (url, stamp) = try self.preparedFile()
@@ -58,32 +57,28 @@ final class LongshotSavePNG {
         }
     }
 
-    func save(config: AirSnipConfig, forceDialog: Bool, chooseDestination: OutputService.ChooseSaveDestination,
-              reportFailure: @MainActor (AirSnipConfig, Error) -> Void) -> OutputService.SaveResult {
-        OutputService.attemptSave(for: image, backingScale: scale, config: config, forceDialog: forceDialog,
-            chooseDestination: { settings in
-                let selection = chooseDestination(settings)
-                if selection?.format != .png { self.original = .unavailable }
-                return selection
-            }, write: { _, destination, format, _, smart, quality, completion in
-                try self.write(to: destination, format: format, smartCompress: smart, quality: quality, onFinalCompressed: completion)
-            }, reportFailure: { settings, error in
-                self.original = .unavailable
-                reportFailure(settings, error)
-            })
-    }
-
-    private func write(to destination: URL, format: ExportImageFormat, smartCompress: Bool,
-                       quality: PngCompressionQualityPreset,
-                       onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?) throws {
+    @MainActor func write(_ cgImage: CGImage, target: SaveTarget, format: ExportImageFormat, scale: Double, smartCompress: Bool,
+               quality: PngCompressionQualityPreset, permit: SaveCommitPermit,
+               onFinalCompressed: OutputService.OptimizationReply?, original: @escaping OutputService.OriginalReply) {
         if format == .png {
-            let (url, stamp) = try preparedFile()
-            try OutputService.writePNG(.encoded(url, width: image.width, height: image.height, stride: image.bytesPerRow,
-                                                scale: scale, original: stamp), to: destination, smartCompress: smartCompress,
-                                       quality: quality, delivery: files.delivery, onFinalCompressed: onFinalCompressed)
+            // publish has already returned on the main thread. Only one authorized
+            // write may inspect or prepare this private source at a time.
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    guard permit.isCurrent() else { throw CancellationError() }
+                    let (url, stamp) = try self.preparedFile()
+                    let source = PNGSource.encoded(url, width: self.image.width, height: self.image.height, stride: self.image.bytesPerRow,
+                                                   scale: scale, original: stamp)
+                    OutputService.writePNG(source, target: target, smartCompress: smartCompress,
+                                           quality: quality, permit: permit, delivery: self.files.delivery,
+                                           onFinalCompressed: onFinalCompressed, original: original)
+                } catch {
+                    RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { original(.failure(error)) } }
+                }
+            }
         } else {
-            try OutputService.writeEncodedImage(image, to: destination, format: format, scale: scale, smartCompress: smartCompress,
-                                                quality: quality, onFinalCompressed: onFinalCompressed)
+            OutputService.writePNG(.formatted(image, format, scale: scale), target: target, smartCompress: false,
+                                   quality: quality, permit: permit, delivery: files.delivery, onFinalCompressed: nil, original: original)
         }
     }
 }

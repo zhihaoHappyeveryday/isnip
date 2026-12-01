@@ -71,7 +71,7 @@ final class PNGFileDeliveryTests: XCTestCase {
                 return name == "oxipng" ? oxi : (mode == "missing" ? nil : quant)
             }
             let done = expectation(description: mode)
-            delivery.save(.encoded(src, width: 64, height: 64, stride: 256, scale: 2), to: target, optimize: true, quality: .balanced,
+            delivery.save(.encoded(src, width: 64, height: 64, stride: 256, scale: 2), target: SaveTarget.inspect(target)!, optimize: true, quality: .balanced,
                           original: { result in
                 if case .failure(let error) = result { XCTFail("original: \(error)"); done.fulfill() }
             }, finished: { outcome in
@@ -105,22 +105,28 @@ final class PNGFileDeliveryTests: XCTestCase {
             if mode == "rename fallback" {
                 try original.write(to: target)
                 XCTAssertEqual(chmod(target.path, 0o640), 0)
-                delivery.replace = { _, _ in throw CocoaError(.fileWriteUnknown) } }
+            }
             let ready = expectation(description: mode), done = expectation(description: "settled")
             let release = DispatchSemaphore(value: 0)
-            delivery.beforeFinalCommit = { ready.fulfill(); _ = release.wait(timeout: .now() + 4) }
+            delivery.beforeFinalCommit = {
+                if mode == "rename fallback" {
+                    delivery.renameEntry = { _, _, _, _, _ in errno = EIO; return -1 }
+                }
+                ready.fulfill()
+                _ = release.wait(timeout: .now() + 4)
+            }
             let source = PNGSource.encoded(input, width: 64, height: 64, stride: 256, scale: 2)
-            delivery.save(source, to: target, optimize: true, quality: .compact, original: { result in
+            delivery.save(source, target: SaveTarget.inspect(target)!, optimize: true, quality: .compact, original: { result in
                 if case .failure(let error) = result { XCTFail("\(error)") }
             }, finished: { result in
-                XCTAssertEqual(result, mode == "rename fallback" ? .replaced(bytes: compact.count) : .keptOriginal)
+                XCTAssertEqual(result, .keptOriginal)
                 done.fulfill()
             })
             wait(for: [ready], timeout: 4)
             switch mode {
             case "new version":
                 let saved = expectation(description: "newer save does not wait for old job")
-                delivery.save(source, to: alias.appendingPathComponent("result.png"), optimize: false, quality: .compact,
+                delivery.save(source, target: SaveTarget.inspect(alias.appendingPathComponent("result.png"))!, optimize: false, quality: .compact,
                               original: { result in if case .failure(let e) = result { XCTFail("\(e)") }; saved.fulfill() })
                 wait(for: [saved], timeout: 2)
             case "external rename": try original.write(to: target, options: .atomic)
@@ -139,6 +145,142 @@ final class PNGFileDeliveryTests: XCTestCase {
                 XCTAssertEqual(try Data(contentsOf: target), mode == "in place" ? Data([42]) : original)
             } else { XCTAssertFalse(FileManager.default.fileExists(atPath: target.path)) }
         }
+    }
+
+    func testQuickCollisionCannotInvalidateOptimizationForEitherKernelSpelling() throws {
+        for (name, alternative) in [("Frame.png", "frame.png"), ("café.png", "cafe\u{301}.png")] {
+            let source = root.appendingPathComponent("input.png")
+            let small = root.appendingPathComponent("small.png")
+            try png(noise: true).write(to: source)
+            try png(noise: false).write(to: small)
+            let target = root.appendingPathComponent(name)
+            let alternate = root.appendingPathComponent(alternative)
+            let delivery = PNGFileDelivery(supervisor: HelperSupervisor(), workspace: {
+                try ResourceWorkspace(root: $0, prefix: $1, registry: self.root.appendingPathComponent("owners"))
+            })
+            let helper = try script("oxi", "/bin/cp '\(small.path)' \"$6\"")
+            delivery.helper = { $0 == "oxipng" ? helper : nil }
+            let gate = DispatchSemaphore(value: 0)
+            let optimizing = expectation(description: "Original committed"), optimized = expectation(description: "Optimization committed")
+            delivery.beforeFinalCommit = { optimizing.fulfill(); _ = gate.wait(timeout: .now() + 4) }
+            let input = PNGSource.encoded(source, width: 64, height: 64, stride: 256, scale: 2)
+            delivery.save(input, target: .quick(target), optimize: true, quality: .balanced, original: { _ in }, finished: { result in
+                if case .keptOriginal = result { XCTFail("A guessed name is not a reservation") }
+                optimized.fulfill()
+            })
+            wait(for: [optimizing], timeout: 4)
+            let sameEntry = FileFingerprint(at: alternate) == FileFingerprint(at: target)
+            let delivered = expectation(description: "Another quick save finished")
+            delivery.save(input, target: .quick(alternate), optimize: false, quality: .balanced) { result in
+                let expected = sameEntry ? alternate.deletingPathExtension().lastPathComponent + "-2.png" : alternative
+                XCTAssertEqual(try? result.get().lastPathComponent, expected)
+                delivered.fulfill()
+            }
+            wait(for: [delivered], timeout: 3)
+            gate.signal()
+            wait(for: [optimized], timeout: 5)
+            XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: small))
+        }
+    }
+
+    func testConfirmedNewFileNeverReplacesLateArrivalAndQuickSaveReturnsWinningName() throws {
+        let first = root.appendingPathComponent("shot.png")
+        let selection = try XCTUnwrap(SaveTarget.inspect(first))
+        let other = Data([13, 29])
+        try other.write(to: first)
+        let source = root.appendingPathComponent("source.png")
+        let bytes = try png(noise: false)
+        try bytes.write(to: source)
+        let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: self.root.appendingPathComponent("owners")) })
+        let png = PNGSource.encoded(source, width: 64, height: 64, stride: 256, scale: 2)
+        let rejected = expectation(description: "No overwrite after selection")
+        delivery.save(png, target: selection, optimize: false, quality: .balanced) { result in
+            if case .success = result { XCTFail("late arrival overwritten") }
+            rejected.fulfill()
+        }
+        wait(for: [rejected], timeout: 3)
+        let saved = expectation(description: "Quick save reports actual destination")
+        delivery.save(png, target: .quick(first), optimize: false, quality: .balanced) { result in
+            XCTAssertEqual(try? result.get().lastPathComponent, "shot-2.png")
+            saved.fulfill()
+        }
+        wait(for: [saved], timeout: 3)
+        XCTAssertEqual(try Data(contentsOf: first), other)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("shot-2.png")), bytes)
+    }
+
+    func testThreeFormatsShareExclusiveNumberingIncludingLinksAndDirectories() throws {
+        let image = try XCTUnwrap(CGImageSourceCreateWithData(try png(noise: false) as CFData, nil)
+            .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })
+        let dest = root.appendingPathComponent("same.png")
+        try FileManager.default.createSymbolicLink(atPath: dest.path, withDestinationPath: "missing")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("same-2.png"), withIntermediateDirectories: false)
+        XCTAssertNil(SaveTarget.inspect(dest))
+        let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: self.root.appendingPathComponent("owners")) })
+        let done = expectation(description: "Three originals"), lock = NSLock()
+        done.expectedFulfillmentCount = 3
+        var urls: [URL] = []
+        for format in ExportImageFormat.allCases {
+            delivery.save(.formatted(image, format, scale: 1), target: .quick(dest), optimize: false, quality: .balanced) { result in
+                if case .success(let url) = result { lock.withLock { urls.append(url) } } else { XCTFail("Exclusive delivery failed") }
+                done.fulfill()
+            }
+        }
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(Set(urls.map(\.lastPathComponent)), ["same-3.png", "same-4.png", "same-5.png"])
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: dest.path), "missing")
+    }
+
+    func testVerifiedReplacementAndCrossVolumeRetryPreservePermissionsAndDoNotDowngradeFailures() throws {
+        let input = root.appendingPathComponent("in.png"), target = root.appendingPathComponent("out.png")
+        let bytes = try png(noise: false)
+        try bytes.write(to: input)
+        let src = PNGSource.encoded(input, width: 64, height: 64, stride: 256, scale: 2)
+        for code in [ENOTSUP, EIO, EXDEV] {
+            let previous = Data([9, 8])
+            try previous.write(to: target)
+            XCTAssertEqual(chmod(target.path, 0o640), 0)
+            let policy = try XCTUnwrap(SaveTarget.inspect(target))
+            let delivery = PNGFileDelivery(workspace: { try ResourceWorkspace(root: $0, prefix: $1, registry: self.root.appendingPathComponent("owners")) })
+            var calls = 0
+            delivery.renameEntry = { a, n, b, m, flags in
+                calls += 1
+                if calls == 1 { errno = code; return -1 }
+                return renameatx_np(a, n, b, m, flags)
+            }
+            let done = expectation(description: "Only EXDEV may retry")
+            delivery.save(src, target: policy, optimize: false, quality: .balanced) { result in
+                XCTAssertEqual((try? result.get()) != nil, code == EXDEV)
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 3)
+            XCTAssertEqual(calls, code == EXDEV ? 2 : 1)
+            XCTAssertEqual(FileFingerprint(at: target)?.permissions, 0o640)
+            XCTAssertEqual(try Data(contentsOf: target), code == EXDEV ? bytes : previous)
+        }
+    }
+
+    func testOrphanCleanupFollowsRecordedVolumeRatherThanReusedMountPath() throws {
+        let old = root.appendingPathComponent("old")
+        let mounted = root.appendingPathComponent("new")
+        let registry = root.appendingPathComponent("registry")
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        let id = UUID(), name = "temp-" + id.uuidString
+        let dir = old.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        try Data().write(to: dir.appendingPathComponent(".isnip-owner"))
+        var info = stat(); XCTAssertEqual(lstat(dir.path, &info), 0)
+        let record = ResourceWorkspace.Registration(root: old, prefix: "temp-", id: id, device: -1, inode: info.st_ino,
+                                                   volumeUUID: "mine", relativeDirectory: name)
+        try FileManager.default.createDirectory(at: registry, withIntermediateDirectories: true)
+        try JSONEncoder().encode(record).write(to: registry.appendingPathComponent(id.uuidString + ".json"))
+        try FileManager.default.moveItem(at: old, to: mounted)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        ResourceWorkspace.cleanOrphans(in: registry, volume: { url in
+            url.path.hasPrefix(mounted.path) ? ("mine", mounted) : ("other", old)
+        }, mounts: { [old, mounted] })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: mounted.appendingPathComponent(name).path))
     }
 
     func testRasterValidationChecksPaletteIndicesAfterUnfiltering() throws {
@@ -258,14 +400,14 @@ extension PNGFileDeliveryTests {
             return false
         }
         let retired = expectation(description: "Old copy cannot replace new original")
-        delivery.save(original, to: target, optimize: false, quality: .balanced, original: { result in
+        delivery.save(original, target: SaveTarget.inspect(target)!, optimize: false, quality: .balanced, original: { result in
             if case .success = result { XCTFail("Stale version was delivered") }
             retired.fulfill()
         })
         wait(for: [copying], timeout: 4)
         func deliver(_ source: PNGSource) {
             let saved = expectation(description: "Atomic original delivered")
-            delivery.save(source, to: target, optimize: false, quality: .balanced, original: { result in
+            delivery.save(source, target: SaveTarget.inspect(target)!, optimize: false, quality: .balanced, original: { result in
                 if case .failure(let error) = result { XCTFail("Delivery failed: \(error)") }
                 saved.fulfill()
             })
