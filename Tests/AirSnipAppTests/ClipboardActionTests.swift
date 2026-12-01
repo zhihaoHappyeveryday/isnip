@@ -43,8 +43,8 @@ final class ClipboardActionTests: XCTestCase {
         let panels = NSApp.windows.filter { $0.identifier?.rawValue == "iSnip.toast" && $0.isVisible }
         XCTAssertEqual(panels.count, title == nil ? 0 : 1, file: file, line: line)
         if let title {
-            let labels = panels.first?.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
-            XCTAssertTrue(labels?.contains(title) == true, "Expected \(title); found \(labels ?? [])", file: file, line: line)
+            let labels = toastTextFields(in: panels.first?.contentView).map(\.stringValue)
+            XCTAssertTrue(labels.contains(title), "Expected \(title); found \(labels)", file: file, line: line)
         }
     }
 
@@ -66,7 +66,7 @@ final class ClipboardActionTests: XCTestCase {
             let snapshot = CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: CGRect(x: 0, y: 0, width: 720, height: 520),
                                                   frameTopDown: bounds, cgImage: try XCTUnwrap(buffer.makeCGImage()),
                                                   rawBuffer: buffer, backingScale: 1, windowsLocalTopDown: [])
-            for (index, action) in ["Done", "Enter", "Cmd-C", "Double click"].enumerated() {
+            for (index, action) in ["Done", "Enter", "Cmd-C", "Ctrl-C", "Double click"].enumerated() {
                 let show = index.isMultiple(of: 2)
                 app.updateConfig { $0.showCompletionToast = show }
                 clearToast()
@@ -93,7 +93,9 @@ final class ClipboardActionTests: XCTestCase {
                 }
                 switch action {
                 case "Enter": canvas.keyDown(with: try key(kVK_Return, text: "\r", window: window))
-                case "Cmd-C": canvas.keyDown(with: try key(kVK_ANSI_C, text: "c", modifiers: .command, window: window))
+                case "Cmd-C", "Ctrl-C":
+                    let modifier: NSEvent.ModifierFlags = action == "Cmd-C" ? .command : .control
+                    canvas.keyDown(with: try key(kVK_ANSI_C, text: "c", modifiers: modifier, window: window))
                 default:
                     let point = action == "Done" ? NSPoint(x: button.midX, y: button.midY) : NSPoint(x: 220, y: 200)
                     for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {

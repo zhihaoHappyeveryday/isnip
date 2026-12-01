@@ -615,9 +615,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         window.alphaValue = on ? min(opacity, 0.82) : opacity
         if on {
             ToastHUD.show(
-                L10n.tr("已开启穿透", "Click-through enabled"),
+                L10n.tr("贴图穿透已开启", "Click-through enabled"),
                 kind: .information,
-                detail: L10n.tr("可从菜单栏恢复贴图交互", "Restore pin interaction from the menu bar"),
                 symbol: "cursorarrow"
             )
         }

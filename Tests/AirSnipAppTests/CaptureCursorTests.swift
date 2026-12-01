@@ -577,6 +577,275 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertEqual(reopened.string, "42")
     }
 
+    func testBareCImmediatelyCopiesHEXAndKeepsOnlyTheMagnifierFeedback() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        ToastHUD.dismiss(ToastHUD.show("Reset test feedback", kind: .information))
+        let point = NSPoint(x: 115, y: 105)
+        let snapshot = try fixture.colorSnapshot()
+
+        for showCompletionToast in [false, true] {
+            fixture.controller.updateConfig { $0.showCompletionToast = showCompletionToast }
+            let (session, overlay) = try fixture.start(at: point, snapshot: snapshot)
+            defer { if session.hasVisibleWindows { session.cancelSession() } }
+            let clock = FeedbackTestClock()
+            session.scheduleColorCopyConfirmation = clock.schedule
+            var exits = 0
+            session.onSessionEnded = {
+                XCTAssertFalse(overlay.window.isVisible)
+                XCTAssertFalse(overlay.window.isKeyWindow)
+                exits += 1
+            }
+            let previousChange = fixture.board.changeCount
+            let before = try overlay.canvasPixels()
+
+            try overlay.key(kVK_ANSI_C, characters: "c")
+
+            XCTAssertEqual(fixture.board.string(forType: .string), "#3A7BFF")
+            XCTAssertEqual(fixture.board.changeCount, previousChange + 1)
+            XCTAssertTrue(session.hasVisibleWindows)
+            XCTAssertFalse(ToastHUD.isShowing)
+            try assertOnlyKeycapChanged(from: before, in: overlay)
+            XCTAssertEqual(clock.pendingDeadlines, [0.5])
+
+            clock.advance(to: 0.49)
+            XCTAssertTrue(session.hasVisibleWindows)
+            XCTAssertEqual(exits, 0)
+            clock.advance(to: 0.5)
+            XCTAssertFalse(session.hasVisibleWindows)
+            XCTAssertEqual(exits, 1)
+            XCTAssertEqual(fixture.board.changeCount, previousChange + 1)
+
+            let (reopened, freshOverlay) = try fixture.start(at: point, snapshot: snapshot)
+            defer { if reopened.hasVisibleWindows { reopened.cancelSession() } }
+            XCTAssertTrue(try freshOverlay.canvasPixels() == before, "A new loupe should draw the original C keycap")
+        }
+    }
+
+    func testBareCRestartsTheDeadlineWithANewSampleButIgnoresAutoRepeatAndPointerMovement() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, overlay) = try fixture.start(snapshot: fixture.colorSnapshot())
+        let clock = FeedbackTestClock()
+        session.scheduleColorCopyConfirmation = clock.schedule
+        var exits = 0
+        session.onSessionEnded = { exits += 1 }
+        let previousChange = fixture.board.changeCount
+
+        try overlay.key(kVK_ANSI_C, characters: "c")
+        XCTAssertEqual(fixture.board.string(forType: .string), "#3A7BFF")
+        clock.advance(to: 0.125)
+        try overlay.move(to: NSPoint(x: 130.375, y: 120.375)) // rounds to pixel (261, 241) at 2x
+        try overlay.key(kVK_ANSI_C, characters: "c", isARepeat: true)
+        try overlay.key(kVK_ANSI_C, characters: "c", flags: .shift, isARepeat: true)
+        XCTAssertEqual(clock.pendingDeadlines, [0.5])
+        XCTAssertEqual(fixture.board.changeCount, previousChange + 1)
+        XCTAssertEqual(fixture.board.string(forType: .string), "#3A7BFF")
+
+        clock.advance(to: 0.375)
+        try overlay.key(kVK_ANSI_C, characters: "c")
+        XCTAssertEqual(fixture.board.string(forType: .string), "#E1336D")
+        XCTAssertEqual(fixture.board.changeCount, previousChange + 2)
+        XCTAssertEqual(clock.pendingDeadlines, [0.875])
+        clock.advance(to: 0.5, deliveringCancelled: true)
+        XCTAssertEqual(exits, 0)
+        XCTAssertTrue(session.hasVisibleWindows)
+        clock.advance(to: 0.875)
+        XCTAssertEqual(exits, 1)
+        XCTAssertFalse(session.hasVisibleWindows)
+        XCTAssertEqual(fixture.board.changeCount, previousChange + 2)
+    }
+
+    func testShiftCCopiesRGBWithTheExistingToastAndWindowPickerHEXExitsSilently() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let snapshot = try fixture.colorSnapshot()
+
+        for (windowPicker, showCompletionToast) in [(false, true), (false, false), (true, true)] {
+            fixture.controller.updateConfig { $0.showCompletionToast = showCompletionToast }
+            ToastHUD.dismiss(ToastHUD.show("Reset test feedback", kind: .information))
+            defer { ToastHUD.dismiss(ToastHUD.show("Reset test feedback", kind: .information)) }
+            let point = windowPicker ? NSPoint(x: fixture.frame.width, y: fixture.frame.height) : NSPoint(x: 115, y: 105)
+            let (session, overlay) = try fixture.start(windowPicker ? .directWindowCapture : .normalCapture,
+                                                       at: point, snapshot: snapshot)
+            let clock = FeedbackTestClock()
+            session.scheduleColorCopyConfirmation = clock.schedule
+            var exits = 0
+            session.onSessionEnded = { exits += 1 }
+            let previousChange = fixture.board.changeCount
+
+            try overlay.key(kVK_ANSI_C, characters: "c", flags: windowPicker ? [] : .shift)
+
+            XCTAssertEqual(fixture.board.string(forType: .string), windowPicker ? "#0B1621" : "58, 123, 255")
+            XCTAssertEqual(fixture.board.changeCount, previousChange + 1)
+            XCTAssertFalse(session.hasVisibleWindows)
+            XCTAssertEqual(exits, 1)
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+            let labels = toastTextFields(in: visibleToastWindow?.contentView).map(\.stringValue)
+            XCTAssertEqual(labels, !windowPicker && showCompletionToast ? [L10n.tr("已复制 58, 123, 255", "Copied 58, 123, 255")] : [])
+        }
+    }
+
+    func testFailedHEXWriteExitsWithoutConfirmationOrRetry() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.showCompletionToast = true }
+        ToastHUD.dismiss(ToastHUD.show("Reset test feedback", kind: .information))
+        let (session, overlay) = try fixture.start(snapshot: fixture.colorSnapshot())
+        let clock = FeedbackTestClock()
+        session.scheduleColorCopyConfirmation = clock.schedule
+        var attempted: [String] = []
+        session.writeColorToClipboard = { attempted.append($0); return false }
+        var exits = 0
+        session.onSessionEnded = { exits += 1 }
+        let previousChange = fixture.board.changeCount
+
+        try overlay.key(kVK_ANSI_C, characters: "c")
+        XCTAssertEqual(attempted, ["#3A7BFF"])
+        XCTAssertFalse(session.hasVisibleWindows)
+        XCTAssertFalse(ToastHUD.isShowing)
+        XCTAssertEqual(exits, 1)
+        XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+        clock.advance(to: 1, deliveringCancelled: true)
+        XCTAssertEqual(attempted, ["#3A7BFF"])
+        XCTAssertEqual(fixture.board.changeCount, previousChange)
+        XCTAssertEqual(exits, 1)
+    }
+
+    func testASelectionOrRecaptureRetiresThePendingColorCopy() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        defer { ToastHUD.dismiss(ToastHUD.show("Reset test feedback", kind: .information)) }
+        let snapshot = try fixture.colorSnapshot()
+
+        for recapturing in [false, true] {
+            let (session, overlay) = try fixture.start(snapshot: snapshot)
+            defer { if session.hasVisibleWindows { session.cancelSession() } }
+            let clock = FeedbackTestClock()
+            session.scheduleColorCopyConfirmation = clock.schedule
+            var exits = 0
+            session.onSessionEnded = { exits += 1 }
+            try overlay.key(kVK_ANSI_C, characters: "c")
+            XCTAssertEqual(clock.pendingDeadlines, [0.5])
+
+            if recapturing {
+                try overlay.key(kVK_F1, flags: .shift)
+                let labels = toastTextFields(in: visibleToastWindow?.contentView).map(\.stringValue)
+                XCTAssertEqual(labels, [L10n.tr("已重新抓屏", "Recaptured")])
+                let pixels = try overlay.canvasPixels()
+                XCTAssertFalse(try keycapContainsCheckmark(in: pixels, of: overlay))
+            } else {
+                try overlay.down(at: NSPoint(x: 115, y: 105))
+            }
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+            clock.advance(to: 0.5, deliveringCancelled: true)
+            XCTAssertEqual(exits, 0)
+            XCTAssertTrue(session.hasVisibleWindows)
+            if !recapturing {
+                let end = NSPoint(x: 420, y: 305)
+                try overlay.drag(to: end)
+                try overlay.up(at: end)
+                XCTAssertFalse(try overlay.button(ToolbarSlot.copy.key).isEmpty)
+            }
+        }
+    }
+
+    func testWindowSnapCompletingDuringColorConfirmationKeepsTheSelectionOpen() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.windowSnap = true }
+        let point = NSPoint(x: 150, y: 120)
+        let (session, overlay) = try fixture.start(at: point, candidates: [pickerCandidate()])
+        let clock = FeedbackTestClock()
+        session.scheduleColorCopyConfirmation = clock.schedule
+        let captures = AsyncStream<CGImage>.makeStream()
+        defer { captures.continuation.finish() }
+        session.hasWindowCapturePermission = { true }
+        session.captureIsolatedWindow = { _, _ in
+            var iterator = captures.stream.makeAsyncIterator()
+            return await iterator.next()
+        }
+
+        try overlay.click(at: point)
+        XCTAssertTrue(overlay.canvas.isCapturingIsolatedWindow)
+        try overlay.key(kVK_ANSI_C, characters: "c")
+        XCTAssertEqual(fixture.board.string(forType: .string), "#FFFFFF")
+        XCTAssertEqual(clock.pendingDeadlines, [0.5])
+
+        captures.continuation.yield(try fixture.image(width: 180, height: 120))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while overlay.canvas.isCapturingIsolatedWindow, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(overlay.canvas.isCapturingIsolatedWindow)
+        XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+        clock.advance(to: 0.5, deliveringCancelled: true)
+        XCTAssertTrue(session.hasVisibleWindows)
+        XCTAssertFalse(try overlay.button(ToolbarSlot.copy.key).isEmpty)
+    }
+
+    func testEscAndExternalCancelRetireThePendingColorCopyBeforeReplacingTheSession() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let snapshot = try fixture.colorSnapshot()
+
+        for viaEsc in [true, false] {
+            let clock = FeedbackTestClock()
+            let (first, original) = try fixture.start(snapshot: snapshot)
+            first.scheduleColorCopyConfirmation = clock.schedule
+            var originalExits = 0
+            first.onSessionEnded = { originalExits += 1 }
+            try original.key(kVK_ANSI_C, characters: "c")
+            if viaEsc { try original.key(kVK_Escape) } else { first.cancelSession() }
+            XCTAssertEqual(originalExits, 1)
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+
+            clock.advance(to: 0.25)
+            let (second, replacement) = try fixture.start(snapshot: snapshot)
+            second.scheduleColorCopyConfirmation = clock.schedule
+            var replacementExits = 0
+            second.onSessionEnded = { replacementExits += 1 }
+            try replacement.key(kVK_ANSI_C, characters: "c")
+            clock.advance(to: 0.5, deliveringCancelled: true)
+            XCTAssertEqual(originalExits, 1)
+            XCTAssertEqual(replacementExits, 0)
+            XCTAssertTrue(second.hasVisibleWindows)
+            XCTAssertTrue(try keycapContainsCheckmark(in: replacement.canvasPixels(), of: replacement))
+            clock.advance(to: 0.75)
+            XCTAssertEqual(replacementExits, 1)
+            XCTAssertFalse(second.hasVisibleWindows)
+        }
+    }
+
+    func testCancelledSaveRestoresTheCanvasWithoutThePendingColorCopy() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, overlay) = try fixture.start(snapshot: fixture.colorSnapshot())
+        let clock = FeedbackTestClock()
+        session.scheduleColorCopyConfirmation = clock.schedule
+        var exits = 0
+        session.onSessionEnded = { exits += 1 }
+        let normalKeycap = try overlay.canvasPixels()
+        try overlay.key(kVK_ANSI_C, characters: "c")
+        try assertOnlyKeycapChanged(from: normalKeycap, in: overlay)
+
+        var saveRequests = 0
+        session.onSaveImage = { _, _, forceDialog, _ in
+            saveRequests += 1
+            XCTAssertTrue(forceDialog)
+            XCTAssertFalse(overlay.window.isVisible)
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+            clock.advance(to: 1, deliveringCancelled: true)
+            return false
+        }
+        session.finishWithSave(image: fixture.snapshotImage, scale: 1, forceDialog: true)
+
+        XCTAssertEqual(saveRequests, 1)
+        XCTAssertEqual(exits, 0)
+        XCTAssertTrue(session.hasVisibleWindows)
+        XCTAssertTrue(try overlay.canvasPixels() == normalKeycap)
+    }
+
     func testSaveCancellationRestoresOnlyTheCurrentCanvasAfterDialog() throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
@@ -756,13 +1025,24 @@ final class CaptureCursorTests: XCTestCase {
         statusItem.menu = menu
 
         let captureReached = expectation(description: "Production screenshot action reached its first window")
-        let probe = StatusMenuProbe(app: app, menu: menu, onCapture: { captureReached.fulfill() })
+        var selectedMenu: StatusMenuProbe?
+        for _ in 0..<3 {
+            let attempt = StatusMenuProbe(app: app, menu: menu, onCapture: { captureReached.fulfill() })
+            attempt.observe()
+            NSCursor.iBeam.set()
+            attempt.log("before status button click")
+            button.performClick(nil)
+            attempt.log("status button returned")
+            // AppKit can dismiss the status menu without forwarding the synthetic selection.
+            // Retry only an unselected menu; any delivered action must satisfy the checks below.
+            if attempt.stages != ["didBeginTracking", "didEndTracking"] {
+                selectedMenu = attempt
+                break
+            }
+            attempt.cleanup()
+        }
+        let probe = try XCTUnwrap(selectedMenu, "AppKit did not select the capture item")
         defer { probe.cleanup() }
-        probe.observe()
-        NSCursor.iBeam.set()
-        probe.log("before status button click")
-        button.performClick(nil)
-        probe.log("status button returned")
 
         // Let the actual menu action's MainActor task run. Any in-process
         // permission guidance is dismissed without granting or changing access.
@@ -771,6 +1051,39 @@ final class CaptureCursorTests: XCTestCase {
         let actionTime = try XCTUnwrap(probe.actionTime)
         let captureTime = try XCTUnwrap(probe.captureTime, "Expected the real capture entry to reach a window")
         XCTAssertGreaterThan(captureTime - actionTime, 0.1, "Capture must not start synchronously inside menu tracking")
+    }
+
+    private func assertOnlyKeycapChanged(from before: PixelBufferRGBA, in overlay: CursorOverlay) throws {
+        let after = try overlay.canvasPixels()
+        let cap = keycapPixels(in: after, of: overlay)
+        let outside = [
+            PixelRect(x: 0, y: 0, width: after.width, height: cap.y),
+            PixelRect(x: 0, y: cap.maxY, width: after.width, height: after.height - cap.maxY),
+            PixelRect(x: 0, y: cap.y, width: cap.x, height: cap.height),
+            PixelRect(x: cap.maxX, y: cap.y, width: after.width - cap.maxX, height: cap.height)
+        ]
+        for rect in outside {
+            XCTAssertTrue(before.cropped(to: rect) == after.cropped(to: rect), "Only the C keycap may change")
+        }
+        XCTAssertFalse(try keycapContainsCheckmark(in: before, of: overlay))
+        XCTAssertTrue(try keycapContainsCheckmark(in: after, of: overlay))
+    }
+
+    private func keycapPixels(in buffer: PixelBufferRGBA, of overlay: CursorOverlay) -> PixelRect {
+        // Keycap at the fixture's (115, 105) cursor, including 1 pt for the antialiased edge.
+        let cap = CGRect(x: 242.5, y: 258, width: 20, height: 16)
+        let scale = CGFloat(buffer.width) / overlay.canvas.bounds.width
+        let rect = cap.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+        return PixelRect(x: Int(rect.minX), y: Int(rect.minY), width: Int(rect.width), height: Int(rect.height))
+    }
+
+    private func keycapContainsCheckmark(in buffer: PixelBufferRGBA, of overlay: CursorOverlay) throws -> Bool {
+        let cap = try XCTUnwrap(buffer.cropped(to: keycapPixels(in: buffer, of: overlay)))
+        return stride(from: 0, to: cap.rgba.count, by: 4).contains { offset in
+            let red = Int(cap.rgba[offset])
+            let green = Int(cap.rgba[offset + 1])
+            return green > 210 && green - red > 35 && cap.rgba[offset + 2] > 160
+        }
     }
 
     private func pickerCandidate(id: UInt32 = 1) -> WindowSnapCandidate {
@@ -965,14 +1278,35 @@ private final class CursorFixture {
         )
     }
 
+    func colorSnapshot() throws -> CapturedScreenSnapshot {
+        let width = Int(2 * frame.width)
+        let height = Int(2 * frame.height)
+        var rgba = [UInt8](repeating: 255, count: width * height * 4)
+        for (x, y, pixel) in [
+            (230, 210, [58, 123, 255, 255]), // (115, 105) pt
+            (261, 241, [225, 51, 109, 255]),  // (130.5, 120.5) pt
+            (width - 1, height - 1, [11, 22, 33, 255])
+        ] {
+            let offset = (y * width + x) * 4
+            rgba.replaceSubrange(offset..<(offset + 4), with: pixel.map(UInt8.init))
+        }
+        let buffer = PixelBufferRGBA(width: width, height: height, rgba: rgba)
+        return CapturedScreenSnapshot(
+            screen: screen, frameInGlobalAppKit: frame,
+            frameTopDown: ASRect(x: 0, y: 0, width: frame.width, height: frame.height),
+            cgImage: try XCTUnwrap(buffer.makeCGImage()), rawBuffer: buffer, backingScale: 2, windowsLocalTopDown: []
+        )
+    }
+
     func start(
         _ mode: CaptureSessionCoordinator.SessionMode = .normalCapture,
         at point: NSPoint = NSPoint(x: 115, y: 105),
-        candidates: [WindowSnapCandidate] = []
+        candidates: [WindowSnapCandidate] = [],
+        snapshot: CapturedScreenSnapshot? = nil
     ) throws -> (CaptureSessionCoordinator, CursorOverlay) {
         probe.location = frame.screenPoint(point)
         let session = makeSession(mode)
-        let snapshot = try snapshot(candidates: candidates)
+        let snapshot = try snapshot ?? self.snapshot(candidates: candidates)
         probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots([snapshot]) }
         XCTAssertTrue(app.isActive)
         return (session, try overlay(in: session))
@@ -1077,18 +1411,22 @@ private struct CursorOverlay {
         canvas.flagsChanged(with: try keyEvent(kVK_Command, type: .flagsChanged, flags: flags))
     }
 
-    func key(_ code: Int, type: NSEvent.EventType = .keyDown, characters: String = "") throws {
-        let event = try keyEvent(code, type: type, characters: characters)
+    func key(
+        _ code: Int, type: NSEvent.EventType = .keyDown, characters: String = "", flags: NSEvent.ModifierFlags = [],
+        isARepeat: Bool = false
+    ) throws {
+        let event = try keyEvent(code, type: type, characters: characters, flags: flags, isARepeat: isARepeat)
         if type == .keyDown { canvas.keyDown(with: event) } else { canvas.keyUp(with: event) }
     }
 
     func keyEvent(
-        _ code: Int, type: NSEvent.EventType = .keyDown, characters: String = "", flags: NSEvent.ModifierFlags = []
+        _ code: Int, type: NSEvent.EventType = .keyDown, characters: String = "", flags: NSEvent.ModifierFlags = [],
+        isARepeat: Bool = false
     ) throws -> NSEvent {
         try XCTUnwrap(NSEvent.keyEvent(
             with: type, location: window.convertPoint(fromScreen: probe.location), modifierFlags: flags,
             timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters,
-            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: UInt16(code)
+            charactersIgnoringModifiers: characters, isARepeat: isARepeat, keyCode: UInt16(code)
         ))
     }
 
@@ -1199,7 +1537,7 @@ private final class StatusMenuProbe {
     private let onCapture: () -> Void
     private let started = ProcessInfo.processInfo.systemUptime
     private var observers: [NSObjectProtocol] = []
-    private var keys: [DispatchWorkItem] = []
+    private var navigationTimer: Timer?
     private var trackingTimeout: Timer?
     private var capturePoll: Timer?
     private weak var permissionWindow: NSWindow?
@@ -1240,7 +1578,7 @@ private final class StatusMenuProbe {
     }
 
     func cleanup() {
-        keys.forEach { $0.cancel() }
+        navigationTimer?.invalidate()
         trackingTimeout?.invalidate()
         capturePoll?.invalidate()
         observers.forEach(NotificationCenter.default.removeObserver)
@@ -1254,25 +1592,32 @@ private final class StatusMenuProbe {
         switch stage {
         case "didBeginTracking":
             // Select the only item from the real native menu, not via a global shortcut.
-            for (delay, key) in [(60, kVK_DownArrow), (120, kVK_Return)] {
-                let input = DispatchWorkItem {
-                    CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: true)?.postToPid(getpid())
-                }
-                keys.append(input)
-                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(delay), execute: input)
+            let navigation = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.navigateMenu() }
             }
-            let timeout = Timer(timeInterval: 0.8, repeats: false) { [weak self] _ in
+            navigationTimer = navigation
+            RunLoop.main.add(navigation, forMode: .eventTracking)
+            let timeout = Timer(timeInterval: 1.5, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.menu.cancelTrackingWithoutAnimation() }
             }
             trackingTimeout = timeout
             RunLoop.main.add(timeout, forMode: .eventTracking)
         case "didEndTracking":
-            keys.forEach { $0.cancel() }
+            navigationTimer?.invalidate()
             trackingTimeout?.invalidate()
         case "didSendAction":
             actionTime = ProcessInfo.processInfo.systemUptime
         default:
             break
+        }
+    }
+
+    private func navigateMenu() {
+        guard let capture = menu.items.first else { return }
+        let key = menu.highlightedItem === capture ? kVK_Return : kVK_DownArrow
+        if key == kVK_Return { navigationTimer?.invalidate() }
+        for keyDown in [true, false] {
+            CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: keyDown)?.postToPid(getpid())
         }
     }
 

@@ -123,6 +123,8 @@ final class PinDisplayTests: XCTestCase {
     @MainActor
     func testBrowsingHintWaitsForTheCurrentToastAndDismissesAfterTheImageMoves() throws {
         _ = NSApplication.shared
+        let clock = FeedbackTestClock()
+        clock.installForToastDismissal(in: self)
         let screen = try XCTUnwrap(NSScreen.main)
         var config = AirSnipConfig()
         config.pinHistoryLimit = 0
@@ -140,36 +142,34 @@ final class PinDisplayTests: XCTestCase {
             let size = pin.window.frame.size
             pin.adjustZoom(delta: 1, anchorInWindow: NSPoint(x: size.width / 2, y: size.height))
         }
-        func visibleToast() -> NSWindow? {
-            NSApp.windows.first { $0.identifier?.rawValue == "iSnip.toast" && $0.isVisible }
-        }
-
         let status = ToastHUD.show("Recognizing Text", kind: .information, duration: .infinity)
         defer { ToastHUD.dismiss(status) }
-        let statusWindow = try XCTUnwrap(visibleToast())
+        let statusWindow = try XCTUnwrap(visibleToastWindow)
         zoomInAtTop()
-        XCTAssertTrue(visibleToast() === statusWindow)
+        XCTAssertTrue(visibleToastWindow === statusWindow)
 
         ToastHUD.dismiss(status)
         zoomInAtTop()
-        let hint = try XCTUnwrap(visibleToast())
+        let hint = try XCTUnwrap(visibleToastWindow)
         XCTAssertEqual(hint.frame.maxY, screen.visibleFrame.maxY - 22, accuracy: 1)
-        let labels = hint.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
-        XCTAssertTrue(labels?.contains(L10n.tr("按住 ⇧ Shift 并滚动滚轮", "Hold ⇧ Shift and scroll")) == true)
+        let labels = toastTextFields(in: hint.contentView).map(\.stringValue)
+        XCTAssertTrue(labels.contains(L10n.tr("按住 ⇧ Shift 并滚动滚轮", "Hold ⇧ Shift and scroll")))
+        XCTAssertEqual(clock.pendingDeadlines, [15])
 
         try scrollPin(pin, by: 24, modifiers: .maskShift)
-        XCTAssertTrue(visibleToast() === hint)
+        XCTAssertTrue(visibleToastWindow === hint)
         let origin = pin.projectedImageFrame.origin
         try scrollPin(pin, by: -24, modifiers: [.maskShift, .maskCommand])
         XCTAssertLessThan(pin.opacity, 1)
         XCTAssertEqual(pin.projectedImageFrame.origin, origin)
-        XCTAssertTrue(visibleToast() === hint)
+        XCTAssertTrue(visibleToastWindow === hint)
 
         try scrollPin(pin, by: -24, modifiers: .maskShift)
         XCTAssertGreaterThan(pin.projectedImageFrame.minY, origin.y)
-        XCTAssertNil(visibleToast())
+        XCTAssertNil(visibleToastWindow)
+        XCTAssertTrue(clock.pendingDeadlines.isEmpty)
         zoomInAtTop()
-        XCTAssertNil(visibleToast())
+        XCTAssertNil(visibleToastWindow)
     }
 
     @MainActor

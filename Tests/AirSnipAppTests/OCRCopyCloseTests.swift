@@ -30,6 +30,8 @@ final class OCRCopyCloseTests: XCTestCase {
     @MainActor
     func testSlowAutomaticCopyShowsProgressUntilRecognitionFinishes() async throws {
         _ = NSApplication.shared
+        let clock = FeedbackTestClock()
+        clock.installForToastDismissal(in: self)
         let recognition = AsyncStream<Void>.makeStream()
         var copiedText: String?
         let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
@@ -54,6 +56,7 @@ final class OCRCopyCloseTests: XCTestCase {
         XCTAssertNil(toast(titled: "Recognizing Text"))
         try await waitUntil { self.toast(titled: "Recognizing Text") != nil }
         XCTAssertNotNil(toast(titled: "Recognizing Text"))
+        XCTAssertTrue(clock.pendingDeadlines.isEmpty, "Recognition progress stays up until its owner closes it")
         XCTAssertNil(newPanel(since: existing))
 
         manager.closeAfterCopy = false
@@ -248,10 +251,9 @@ final class OCRCopyCloseTests: XCTestCase {
 
     @MainActor
     private func toast(titled title: String) -> NSWindow? {
-        NSApp.windows.first { window in
-            window.isVisible && window.identifier?.rawValue == "iSnip.toast"
-                && window.contentView?.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == title } == true
-        }
+        guard let toast = visibleToastWindow,
+              toastTextFields(in: toast.contentView).contains(where: { $0.stringValue == title }) else { return nil }
+        return toast
     }
 
     @MainActor

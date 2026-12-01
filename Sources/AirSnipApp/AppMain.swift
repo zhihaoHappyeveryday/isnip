@@ -692,6 +692,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     ) -> CaptureSessionCoordinator {
         let coordinator = CaptureSessionCoordinator(config: config, mode: mode)
 
+        coordinator.writeColorToClipboard = { [pasteboard = pinManager.pasteboard] in
+            OutputService.copyStringToClipboard($0, to: pasteboard)
+        }
         coordinator.getShowCompletionToast = { [weak self] in
             self?.config.showCompletionToast ?? true
         }

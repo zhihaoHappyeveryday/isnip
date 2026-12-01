@@ -160,9 +160,16 @@ public final class CaptureSessionCoordinator: NSObject {
         }
     }
 
+    private struct ColorCopyConfirmation {
+        let id: UUID
+        let canvas: OverlayCanvasView
+        let cancel: @MainActor () -> Void
+    }
+
     private var screenControllers: [OverlayScreenController] = []
     private var trackingMenus: Set<ObjectIdentifier> = []
     private var isPresentingSaveDialog = false
+    private var colorCopyConfirmation: ColorCopyConfirmation?
     fileprivate var spacePressed = false
     private(set) var config: AirSnipConfig
     fileprivate let presentation: OverlayPresentation
@@ -178,6 +185,8 @@ public final class CaptureSessionCoordinator: NSObject {
     public var onSessionEnded: (() -> Void)?
     var hasWindowCapturePermission = ScreenCaptureService.hasScreenCapturePermission
     var captureIsolatedWindow = ScreenCaptureService.captureSingleWindow(windowID:fallbackScale:)
+    var writeColorToClipboard: (String) -> Bool = { OutputService.copyStringToClipboard($0) }
+    var scheduleColorCopyConfirmation: FeedbackScheduler = scheduleFeedback
 
     fileprivate var showsCompletionToast: Bool {
         getShowCompletionToast?() ?? config.showCompletionToast
@@ -242,6 +251,7 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     private func presentOverlays(_ controllers: [OverlayScreenController]) {
+        clearColorCopyConfirmation()
         if screenControllers.isEmpty {
             let notifications = NotificationCenter.default
             notifications.addObserver(self, selector: #selector(appDidBecomeActive(_:)), name: NSApplication.didBecomeActiveNotification, object: NSApp)
@@ -310,6 +320,26 @@ public final class CaptureSessionCoordinator: NSObject {
 
     fileprivate func endDrags() {
         for controller in screenControllers { controller.canvasView.endDrag() }
+    }
+
+    fileprivate func confirmColorCopy(on canvas: OverlayCanvasView) {
+        clearColorCopyConfirmation()
+        let id = UUID()
+        canvas.showsColorCopyConfirmation = true
+        let cancel = scheduleColorCopyConfirmation(0.5) { [weak self] in
+            guard let self, let current = self.colorCopyConfirmation, current.id == id else { return }
+            self.clearColorCopyConfirmation()
+            guard self.screenControllers.contains(where: { $0.canvasView === current.canvas && $0.panel.isVisible }) else { return }
+            self.cancelSession()
+        }
+        colorCopyConfirmation = ColorCopyConfirmation(id: id, canvas: canvas, cancel: cancel)
+    }
+
+    fileprivate func clearColorCopyConfirmation() {
+        guard let current = colorCopyConfirmation else { return }
+        colorCopyConfirmation = nil
+        current.cancel()
+        current.canvas.showsColorCopyConfirmation = false
     }
 
     public func startWithSnapshots(_ snapshots: [CapturedScreenSnapshot]) {
@@ -489,6 +519,7 @@ public final class CaptureSessionCoordinator: NSObject {
         }
 
         // Hide overlay level temporarily so NSSavePanel appears cleanly above
+        clearColorCopyConfirmation()
         isPresentingSaveDialog = true
         spacePressed = false
         endDrags()
@@ -554,6 +585,7 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     private func closeAllWindows() {
+        clearColorCopyConfirmation()
         let closing = screenControllers
         screenControllers.removeAll()
         NotificationCenter.default.removeObserver(self)
@@ -690,13 +722,21 @@ final class OverlayCanvasView: NSView {
     }
 
     private var windowCandidates: [WindowSnapCandidate] { screenSnapshot?.windowsLocalTopDown ?? [] }
-    private var selection: ASRect?
+    private var selection: ASRect? {
+        didSet {
+            // A window snap can finish after C was pressed but before its confirmation expires.
+            if oldValue == nil, selection != nil { coordinator?.clearColorCopyConfirmation() }
+        }
+    }
     private var selectionLocked: Bool
     private var windowPickerMode: Bool
     private var windowDepthIndex: Int = 0
     private var hoveredWindowCandidate: WindowSnapCandidate?
     private(set) var isCapturingIsolatedWindow: Bool = false
     private var cursorPoint: ASPoint = ASPoint(200, 200)
+    fileprivate var showsColorCopyConfirmation = false {
+        didSet { if showsColorCopyConfirmation != oldValue { needsDisplay = true } }
+    }
 
     private let document = AnnotationDocument()
     private var activeTool: AnnotationTool? = nil
@@ -1573,10 +1613,21 @@ final class OverlayCanvasView: NSView {
         )
     }
 
+    private func magnifierPixel(at point: ASPoint, in snapshot: CapturedScreenSnapshot) -> (x: Int, y: Int) {
+        let x = max(0, min(snapshot.rawBuffer.width - 1, Int((point.x * snapshot.backingScale).rounded())))
+        let y = max(0, min(snapshot.rawBuffer.height - 1, Int((point.y * snapshot.backingScale).rounded())))
+        return (x, y)
+    }
+
+    private static let colorCopyCheckmark = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [
+                NSColor(cgColor: RGBAColor(hex: 0xB4F8CB).cgColor) ?? .white
+            ])))
+
     private func drawMagnifierHUD(in ctx: CGContext, at point: ASPoint) {
         guard let snapshot = screenSnapshot else { return }
-        let pxX = max(0, min(snapshot.rawBuffer.width - 1, Int((point.x * snapshot.backingScale).rounded())))
-        let pxY = max(0, min(snapshot.rawBuffer.height - 1, Int((point.y * snapshot.backingScale).rounded())))
+        let (pxX, pxY) = magnifierPixel(at: point, in: snapshot)
         let centerColor = snapshot.rawBuffer.pixel(x: pxX, y: pxY)
 
         let gridCells = 11
@@ -1675,16 +1726,26 @@ final class OverlayCanvasView: NSView {
         let capRect = CGRect(x: cardRect.maxX - pad - 18, y: infoY + 0.5, width: 18, height: 14)
         let capPath = CGPath(roundedRect: capRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
         ctx.addPath(capPath)
-        ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12))
+        let fill = showsColorCopyConfirmation
+            ? RGBAColor(hex: 0x244938).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)
+        ctx.setFillColor(fill)
         ctx.fillPath()
         ctx.addPath(capPath)
-        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22))
+        let stroke = showsColorCopyConfirmation
+            ? RGBAColor(hex: 0x579875).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22)
+        ctx.setStrokeColor(stroke)
         ctx.setLineWidth(0.6)
         ctx.strokePath()
-        drawMagnifierLabel(
-            "C", at: CGPoint(x: capRect.minX + 5.5, y: capRect.minY + 1.5),
-            font: keycapFont, color: CGColor(gray: 0.88, alpha: 1), in: ctx
-        )
+        if showsColorCopyConfirmation, let mark = Self.colorCopyCheckmark {
+            let markRect = CGRect(x: capRect.midX - mark.size.width / 2, y: capRect.midY - mark.size.height / 2,
+                                  width: mark.size.width, height: mark.size.height)
+            mark.draw(in: markRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        } else {
+            drawMagnifierLabel(
+                "C", at: CGPoint(x: capRect.minX + 5.5, y: capRect.minY + 1.5),
+                font: keycapFont, color: CGColor(gray: 0.88, alpha: 1), in: ctx
+            )
+        }
 
         let secondLine: String
         if let sel = selection, sel.width >= 2 && sel.height >= 2 {
@@ -3346,6 +3407,7 @@ final class OverlayCanvasView: NSView {
 
         // 3. Unselected mode: create selection (or double-click for full screen CAP-7)
         guard let sel = selection else {
+            coordinator?.clearColorCopyConfirmation()
             if let owner = ownerController {
                 coordinator?.clearSelectionOnOtherScreens(except: owner)
             }
@@ -3840,6 +3902,7 @@ final class OverlayCanvasView: NSView {
         if kc == kVK_Space {
             if selection == nil {
                 if !event.isARepeat, coordinator?.canToggleWindowPickerWithSpace == true {
+                    coordinator?.clearColorCopyConfirmation()
                     windowPickerMode.toggle()
                     windowDepthIndex = 0
                     hoveredWindowCandidate = resolveHoveredWindowCandidate(at: cursorPoint)
@@ -3898,16 +3961,21 @@ final class OverlayCanvasView: NSView {
         }
 
         // Unselected magnifier color copy: `C` -> HEX, `Shift+C` -> RGB
-        if selection == nil && !cmdOrCtrl && kc == kVK_ANSI_C, let snapshot = screenSnapshot {
-            let pxX = max(0, min(snapshot.rawBuffer.width - 1, Int((cursorPoint.x * snapshot.backingScale).rounded())))
-            let pxY = max(0, min(snapshot.rawBuffer.height - 1, Int((cursorPoint.y * snapshot.backingScale).rounded())))
-            let col = snapshot.rawBuffer.pixel(x: pxX, y: pxY)
-            let copied = shift ? col.rgbString : col.hexString
-            OutputService.copyStringToClipboard(copied)
-            if coordinator?.showsCompletionToast ?? true {
+        if selection == nil && !cmdOrCtrl && kc == kVK_ANSI_C, let snapshot = screenSnapshot, let coordinator {
+            // Shift can change while the same physical C press is repeating.
+            guard !event.isARepeat else { return }
+            let (x, y) = magnifierPixel(at: cursorPoint, in: snapshot)
+            let color = snapshot.rawBuffer.pixel(x: x, y: y)
+            let copied = shift ? color.rgbString : color.hexString
+            let didCopy = coordinator.writeColorToClipboard(copied)
+            if didCopy, !shift, !windowPickerMode, window?.isVisible == true {
+                coordinator.confirmColorCopy(on: self)
+                return
+            }
+            if didCopy, shift, coordinator.showsCompletionToast {
                 ToastHUD.show(L10n.tr("已复制 \(copied)", "Copied \(copied)"), kind: .success, above: window)
             }
-            coordinator?.cancelSession()
+            coordinator.cancelSession()
             return
         }
 
@@ -4304,6 +4372,7 @@ final class OverlayCanvasView: NSView {
     // MARK: - Recapture Self UI (Shift+F1, CAP-8 / ADR 0031)
 
     private func triggerRecaptureSelfUI() {
+        coordinator?.clearColorCopyConfirmation()
         commitInlineEditorsIfNeeded()
         guard let bitmapRep = bitmapImageRepForCachingDisplay(in: bounds) else { return }
         cacheDisplay(in: bounds, to: bitmapRep)

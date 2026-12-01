@@ -22,16 +22,40 @@ enum ToastHUD {
         let kind: Kind
         let detail: String?
         let countText: String?
+        let symbol: String
+
+        var defaultDuration: TimeInterval {
+            if detail != nil || kind == .warning { return 3 }
+            return kind == .success ? 1 : 1.5
+        }
     }
 
-    struct Presentation: Equatable {
+    private struct SurfaceStyle: Equatable {
+        let dark: Bool
+        let reduceTransparency: Bool
+    }
+
+    private struct ActiveToast {
+        let content: Content
+        let style: SurfaceStyle
+        let panel: NSPanel
+        let card: CardView
+        var presentation: Presentation
+        var isFadingOut = false
+    }
+
+    struct Presentation: Equatable, Sendable {
         private let id = UUID()
     }
 
     static var getTheme: () -> ThemeSetting = { .follow }
+    static var scheduleDismissal: FeedbackScheduler = scheduleFeedback
 
-    private static var active: (content: Content, dark: Bool, panel: NSPanel, presentation: Presentation)?
-    private static var dismissTask: Task<Void, Never>?
+    private static var active: ActiveToast?
+    private static var cancelDismissal: (@MainActor () -> Void)?
+    private static let entranceDuration: TimeInterval = 0.14
+    private static let exitDuration: TimeInterval = 0.15
+    private static let scaleInKey = "toastScaleIn"
 
     static var isShowing: Bool { active != nil }
 
@@ -46,11 +70,13 @@ enum ToastHUD {
         above window: NSWindow? = nil
     ) -> Presentation {
         let presentation = Presentation()
-        let content = Content(title: title, kind: kind, detail: detail, countText: countText)
-        let lifetime = duration ?? (kind == .warning || detail != nil ? 3 : 1.5)
+        let content = Content(title: title, kind: kind, detail: detail == "" ? nil : detail,
+                              countText: countText, symbol: symbol ?? kind.symbol)
+        let lifetime = duration ?? content.defaultDuration
         let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first
         let screenFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let maxWidth = min(screenFrame.width - 48, 520)
+        let maxWidth = max(1, floor(screenFrame.width - 48))
+        let backingScale = screen?.backingScaleFactor ?? 1
         let visibleLevel = NSApp.windows.lazy
             .filter { $0 !== active?.panel && $0.isVisible && $0.screen == screen }
             .map { $0.level.rawValue }
@@ -60,57 +86,65 @@ enum ToastHUD {
         ))
         let theme = getTheme()
         let dark = theme == .dark || (theme == .follow && NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+        let style = SurfaceStyle(dark: dark, reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
 
-        dismissTask?.cancel()
-        if let active, active.content == content, active.dark == dark, active.panel.frame.width <= maxWidth {
-            let panel = active.panel
-            Self.active?.presentation = presentation
-            position(panel, on: screenFrame)
-            panel.level = level
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0
-                panel.animator().alphaValue = 1
+        cancelDismissal?()
+        cancelDismissal = nil
+        if var current = active, current.content == content, current.style == style,
+           current.panel.frame.width == min(maxWidth, current.card.preferredWidth) {
+            let wasFadingOut = current.isFadingOut
+            current.presentation = presentation
+            current.isFadingOut = false
+            active = current // Retire the previous presentation before stopping its animation.
+            current.card.updateBackingScale(backingScale)
+            position(current.panel, on: screenFrame)
+            current.panel.level = level
+            if wasFadingOut {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    current.panel.animator().alphaValue = 1
+                }
             }
-            scheduleDismissal(of: presentation, panel: panel, after: lifetime)
-            return presentation
+        } else {
+            if let old = active {
+                active = nil
+                old.panel.orderOut(nil)
+            }
+            let card = CardView(content, maxWidth: maxWidth, style: style, backingScale: backingScale)
+            let panel = ToastPanel(
+                contentRect: card.frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.identifier = NSUserInterfaceItemIdentifier("iSnip.toast")
+            panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            panel.hidesOnDeactivate = false
+            panel.animationBehavior = .none
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.level = level
+            panel.ignoresMouseEvents = true
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            panel.contentView = card
+            position(panel, on: screenFrame)
+            active = ActiveToast(content: content, style: style, panel: panel, card: card, presentation: presentation)
+            animateEntrance(panel, card: card)
         }
 
-        active?.panel.orderOut(nil)
-        let card = makeCard(content, symbol: symbol ?? kind.symbol, maxWidth: maxWidth, dark: dark)
-        let panel = NSPanel(
-            contentRect: card.frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.identifier = NSUserInterfaceItemIdentifier("iSnip.toast")
-        panel.hidesOnDeactivate = false
-        panel.animationBehavior = .none
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = level
-        panel.ignoresMouseEvents = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = card
-        position(panel, on: screenFrame)
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.16
-            panel.animator().alphaValue = 1
+        if lifetime.isFinite {
+            cancelDismissal = scheduleDismissal(lifetime) { beginFadeOut(of: presentation) }
         }
-        active = (content, dark, panel, presentation)
-        scheduleDismissal(of: presentation, panel: panel, after: lifetime)
         return presentation
     }
 
     static func dismiss(_ presentation: Presentation) {
         guard let active, active.presentation == presentation else { return }
-        dismissTask?.cancel()
-        dismissTask = nil
-        active.panel.orderOut(nil)
         Self.active = nil
+        cancelDismissal?()
+        cancelDismissal = nil
+        active.panel.orderOut(nil)
     }
 
     private static func position(_ panel: NSPanel, on screen: NSRect) {
@@ -123,96 +157,179 @@ enum ToastHUD {
         }
     }
 
-    private static func scheduleDismissal(of presentation: Presentation, panel: NSPanel, after duration: TimeInterval) {
-        guard duration.isFinite else { return }
-        dismissTask = Task {
-            try? await Task.sleep(for: .seconds(duration))
-            guard !Task.isCancelled else { return }
-            await NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.18
-                panel.animator().alphaValue = 0
-            }
-            guard !Task.isCancelled else { return }
-            dismiss(presentation)
+    private static func animateEntrance(_ panel: NSPanel, card: NSView) {
+        let timing = CAMediaTimingFunction(name: .easeOut)
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        if let layer = card.layer {
+            let startScale: CGFloat = 0.97
+            // AppKit can anchor a view's backing layer at a corner. Scale around
+            // the card center regardless of that anchor, without moving the panel.
+            let centerX = layer.bounds.width * (0.5 - layer.anchorPoint.x)
+            let centerY = layer.bounds.height * (0.5 - layer.anchorPoint.y)
+            let start = CGAffineTransform(a: startScale, b: 0, c: 0, d: startScale,
+                                          tx: centerX * (1 - startScale), ty: centerY * (1 - startScale))
+            let scale = CABasicAnimation(keyPath: "transform")
+            scale.fromValue = NSValue(caTransform3D: CATransform3DMakeAffineTransform(start))
+            scale.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+            scale.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil)
+            scale.duration = entranceDuration
+            scale.timingFunction = timing
+            layer.add(scale, forKey: scaleInKey)
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = entranceDuration
+            context.timingFunction = timing
+            panel.animator().alphaValue = 1
         }
     }
 
-    private static func makeCard(_ content: Content, symbol: String, maxWidth: CGFloat, dark: Bool) -> NSView {
-        let ink = color(dark ? 0xF2F5F9 : 0x19232E)
-        let detailInk = color(dark ? 0xB7C4D2 : 0x556372)
-        let (accent, wash) = accentColors(for: content.kind, dark: dark)
-        let guided = content.detail != nil
-        let title = label(content.title, font: .systemFont(ofSize: guided ? 18 : 16, weight: .semibold), ink: ink)
-        let detail = content.detail.map { label($0, font: .systemFont(ofSize: 14), ink: detailInk) }
-        let count = content.countText.map {
-            label($0, font: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold), ink: accent)
-        }
-        let inset: CGFloat = 14
-        let verticalInset: CGFloat = guided ? 12 : 8
-        let iconSide: CGFloat = guided ? 38 : 26
-        let iconGap: CGFloat = guided ? 12 : 9
-        let textX = inset + iconSide + iconGap
-        let detailGap: CGFloat = guided ? 4 : 0
-        let badgeWidth = count.map { ceil($0.fittingSize.width) + 10 } ?? 0
-        let badgeSpace = badgeWidth > 0 ? badgeWidth + 8 : 0
-        let naturalWidth = textX + ceil(title.fittingSize.width) + badgeSpace + inset
-        let width = min(maxWidth, guided ? 322 : naturalWidth)
-        let textWidth = width - textX - inset
-        let titleWidth = textWidth - badgeSpace
-        let titleHeight = height(of: title, width: titleWidth)
-        let detailHeight = detail.map { height(of: $0, width: textWidth) } ?? 0
-        let textHeight = titleHeight + detailGap + detailHeight
-        let height = max(guided ? 77 : 47, max(iconSide, textHeight) + 2 * verticalInset)
-        let radius: CGFloat = guided ? 15 : 12
+    private static func beginFadeOut(of presentation: Presentation) {
+        guard let current = active, current.presentation == presentation, !current.isFadingOut else { return }
+        cancelDismissal = nil
+        active?.isFadingOut = true
+        current.card.layer?.removeAnimation(forKey: scaleInKey)
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = exitDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            current.panel.animator().alphaValue = 0
+        }, completionHandler: {
+            Task { @MainActor in dismiss(presentation) }
+        })
+    }
 
-        let card = roundedView(
-            frame: NSRect(x: 0, y: 0, width: width, height: height),
-            radius: radius,
-            fill: color(dark ? 0x222B37 : 0xFFFDFA)
-        )
-        card.layer?.borderWidth = 1
-        card.layer?.borderColor = color(dark ? 0x465261 : 0xECEFF3).cgColor
+    private final class CardView: NSView {
+        let preferredWidth: CGFloat
+        private let surface: NSView
+        private let innerEdge: NSView?
 
-        let icon = roundedView(
-            frame: NSRect(x: inset, y: round((height - iconSide) / 2), width: iconSide, height: iconSide),
-            radius: guided ? 10 : iconSide / 2,
-            fill: wash
-        )
-        let config = NSImage.SymbolConfiguration(pointSize: guided ? 19 : 14, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [accent]))
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            ?? NSImage(systemSymbolName: content.kind.symbol, accessibilityDescription: nil)
-        if let image = image?.withSymbolConfiguration(config) {
-            let imageView = NSImageView(image: image)
-            imageView.frame = icon.bounds.insetBy(dx: guided ? 7 : 4, dy: guided ? 7 : 4)
-            imageView.imageScaling = .scaleProportionallyDown
-            icon.addSubview(imageView)
-        }
-        card.addSubview(icon)
+        init(_ content: Content, maxWidth: CGFloat, style: SurfaceStyle, backingScale: CGFloat) {
+            let dark = style.dark
+            let guided = content.detail != nil
+            let title = label(content.title, font: .systemFont(ofSize: guided ? 15 : 14, weight: .semibold),
+                              ink: color(dark ? 0xF3F7FB : 0x18242E))
+            let detail = content.detail.map {
+                label($0, font: .systemFont(ofSize: 12.5), ink: color(dark ? 0xE6EDF5 : 0x273541))
+            }
+            let badgeColors = accentColors(for: .warning, dark: dark)
+            let count = content.countText.map {
+                let label = NSTextField(labelWithString: $0)
+                label.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+                label.textColor = badgeColors.ink
+                label.alignment = .center
+                return label
+            }
 
-        let titleY = round((height + textHeight) / 2 - titleHeight)
-        title.frame = NSRect(x: textX, y: titleY, width: titleWidth, height: titleHeight)
-        card.addSubview(title)
-        if let detail {
-            detail.frame = NSRect(x: textX, y: titleY - detailGap - detailHeight, width: textWidth, height: detailHeight)
-            card.addSubview(detail)
-        }
-        if let count {
-            let badgeHeight: CGFloat = 20
-            let badge = roundedView(
-                frame: NSRect(x: width - inset - badgeWidth,
-                              y: round(title.frame.maxY - badgeHeight),
-                              width: badgeWidth, height: badgeHeight),
-                radius: badgeHeight / 2,
+            let leftInset: CGFloat = guided ? 11 : 9
+            let rightInset: CGFloat = guided || count != nil ? 12 : 13
+            let verticalInset: CGFloat = guided ? 11 : 8
+            let iconSide: CGFloat = guided ? 32 : 21
+            let iconGap: CGFloat = guided ? 10 : 7
+            // A wrapping NSTextField reserves two points inside each horizontal edge.
+            let fieldInset: CGFloat = 2
+            let textX = leftInset + iconSide + iconGap - fieldInset
+            let textRightInset = rightInset - fieldInset
+            let badgeHeight: CGFloat = count == nil ? 0 : 18
+            let badgeWidth = count.map { max(36, ceil($0.fittingSize.width) + 12) } ?? 0
+            let badgeSpace = count == nil ? 0 : badgeWidth + 8
+            let naturalTextWidth = max(ceil(title.fittingSize.width) + badgeSpace, ceil(detail?.fittingSize.width ?? 0))
+            let naturalWidth = textX + naturalTextWidth + textRightInset
+            preferredWidth = guided ? min(380, max(260, naturalWidth)) : naturalWidth
+
+            // Fix the width first. The guide can use the whole column below the badge.
+            let width = min(maxWidth, preferredWidth)
+            let textWidth = max(1, width - textX - textRightInset)
+            let titleWidth = max(1, textWidth - badgeSpace)
+            let titleHeight = height(of: title, width: titleWidth)
+            let titleRowHeight = max(titleHeight, badgeHeight)
+            let detailGap: CGFloat = guided ? 3 : 0
+            let detailHeight = detail.map { height(of: $0, width: textWidth) } ?? 0
+            let textHeight = titleRowHeight + detailGap + detailHeight
+            let height = max(guided ? 60 : 37, max(iconSide, textHeight) + 2 * verticalInset)
+            let radius: CGFloat = guided ? 14 : height / 2
+            let frame = NSRect(x: 0, y: 0, width: width, height: height)
+
+            surface = roundedView(frame: frame, radius: radius, fill: .clear)
+            innerEdge = dark ? roundedView(frame: .zero, radius: 0, fill: .clear) : nil
+            super.init(frame: frame)
+            wantsLayer = true
+            surface.layer?.masksToBounds = true
+            addSubview(surface)
+
+            if !style.reduceTransparency {
+                let frost = NSVisualEffectView(frame: bounds)
+                frost.material = .popover
+                frost.blendingMode = .behindWindow
+                frost.state = .active
+                surface.addSubview(frost)
+            }
+            let tint = NSView(frame: bounds)
+            tint.wantsLayer = true
+            tint.layer?.backgroundColor = color(dark ? 0x1E2937 : 0xFFFCF6)
+                .withAlphaComponent(style.reduceTransparency ? 1 : (dark ? 0.94 : 0.92)).cgColor
+            surface.addSubview(tint)
+
+            surface.layer?.borderColor = (dark ? NSColor.black.withAlphaComponent(0.40)
+                : color(0x515E6C).withAlphaComponent(0.28)).cgColor
+            if let innerEdge {
+                innerEdge.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+                surface.addSubview(innerEdge)
+            }
+            updateBackingScale(backingScale)
+
+            let (accent, wash) = accentColors(for: content.kind, dark: dark)
+            let icon = roundedView(
+                frame: NSRect(x: leftInset, y: (height - iconSide) / 2, width: iconSide, height: iconSide),
+                radius: guided ? 9 : iconSide / 2,
                 fill: wash
             )
-            let countHeight = ceil(count.fittingSize.height)
-            count.frame = NSRect(x: 0, y: round((badgeHeight - countHeight) / 2), width: badgeWidth, height: countHeight)
-            count.alignment = .center
-            badge.addSubview(count)
-            card.addSubview(badge)
+            let config = NSImage.SymbolConfiguration(pointSize: guided ? 17 : 12, weight: .semibold)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [accent]))
+            let image = NSImage(systemSymbolName: content.symbol, accessibilityDescription: nil)
+                ?? NSImage(systemSymbolName: content.kind.symbol, accessibilityDescription: nil)
+            if let image = image?.withSymbolConfiguration(config) {
+                let imageView = NSImageView(image: image)
+                imageView.frame = icon.bounds
+                imageView.imageScaling = .scaleProportionallyDown
+                icon.addSubview(imageView)
+            }
+            surface.addSubview(icon)
+
+            let titleTop = height - floor((height - textHeight) / 2)
+            title.frame = NSRect(x: textX, y: titleTop - titleHeight, width: titleWidth, height: titleHeight)
+            surface.addSubview(title)
+            if let detail {
+                let detailY = titleTop - titleRowHeight - detailGap - detailHeight
+                detail.frame = NSRect(x: textX, y: detailY, width: textWidth, height: detailHeight)
+                surface.addSubview(detail)
+            }
+            if let count {
+                let badge = roundedView(
+                    frame: NSRect(x: width - rightInset - badgeWidth, y: titleTop - badgeHeight,
+                                  width: badgeWidth, height: badgeHeight),
+                    radius: badgeHeight / 2,
+                    fill: badgeColors.wash
+                )
+                let labelHeight = ceil(count.fittingSize.height)
+                count.frame = NSRect(x: 0, y: (badgeHeight - labelHeight) / 2, width: badgeWidth, height: labelHeight)
+                badge.addSubview(count)
+                surface.addSubview(badge)
+            }
         }
-        return card
+
+        required init?(coder: NSCoder) { nil }
+
+        func updateBackingScale(_ scale: CGFloat) {
+            let pixel = 1 / scale
+            let outerWidth = innerEdge == nil ? 0.5 : pixel
+            guard let layer = surface.layer, layer.borderWidth != outerWidth else { return }
+            layer.borderWidth = outerWidth
+            if let innerEdge {
+                innerEdge.frame = bounds.insetBy(dx: pixel, dy: pixel)
+                innerEdge.layer?.cornerRadius = max(0, layer.cornerRadius - pixel)
+                innerEdge.layer?.borderWidth = pixel
+            }
+        }
     }
 
     private static func label(_ text: String, font: NSFont, ink: NSColor) -> NSTextField {
@@ -220,6 +337,7 @@ enum ToastHUD {
         label.font = font
         label.textColor = ink
         label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
         return label
     }
 
@@ -240,11 +358,11 @@ enum ToastHUD {
     private static func accentColors(for kind: Kind, dark: Bool) -> (ink: NSColor, wash: NSColor) {
         switch kind {
         case .success:
-            (color(dark ? 0x88E2B2 : 0x216749), color(dark ? 0x243E34 : 0xE5F4EC))
+            (color(dark ? 0xA5E9C0 : 0x215B43), color(dark ? 0x284535 : 0xE1F1E6))
         case .information:
-            (color(dark ? 0xADD0EF : 0x315D7A), color(dark ? 0x2E4359 : 0xE7EFF5))
+            (color(dark ? 0xBED2E3 : 0x3B566D), color(dark ? 0x2B4052 : 0xE7EEF4))
         case .warning:
-            (color(dark ? 0xFFCB98 : 0x86451A), color(dark ? 0x453428 : 0xF9E9D4))
+            (color(dark ? 0xFFE8D0 : 0x4D2813), color(dark ? 0x412F25 : 0xF8EAD5))
         }
     }
 
@@ -256,4 +374,9 @@ enum ToastHUD {
             alpha: 1
         )
     }
+}
+
+private final class ToastPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 }
