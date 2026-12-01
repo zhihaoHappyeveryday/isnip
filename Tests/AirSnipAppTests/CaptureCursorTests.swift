@@ -1,0 +1,1310 @@
+import AppKit
+import AirSnipCore
+import Carbon
+import ObjectiveC
+import XCTest
+@testable import AirSnipApp
+
+@MainActor
+final class CaptureCursorTests: XCTestCase {
+    func testStationaryStartResolvesAllScreenCaptureModes() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let frame = fixture.frame
+        let hit = NSPoint(x: 130, y: 120)
+        let miss = NSPoint(x: 430, y: 240)
+        let candidate = pickerCandidate()
+
+        for seed in [NSCursor.arrow, .iBeam] {
+            for (mode, point, expected): (CaptureSessionCoordinator.SessionMode, NSPoint, NSCursor) in [
+                (.normalCapture, hit, .crosshair),
+                (.directWindowCapture, hit, .pointingHand),
+                (.directWindowCapture, miss, .crosshair),
+                (.directLongshotCapture, hit, .crosshair)
+            ] {
+                let snapshot = try fixture.snapshot(candidates: [candidate])
+                fixture.probe.location = frame.screenPoint(point)
+                let session = fixture.makeSession(mode)
+                defer { session.cancelSession() }
+                try fixture.probe.withoutAutomaticPointerCallbacks {
+                    seed.set()
+                    session.startWithSnapshots([snapshot])
+                    let overlay = try fixture.overlay(in: session)
+                    XCTAssertTrue(overlay.window.isVisible)
+                    XCTAssertTrue(overlay.window.isKeyWindow)
+                    XCTAssertTrue(NSApp.isActive)
+                    XCTAssertEqual(NSCursor.current, expected, "Stationary start: \(mode) at \(point)")
+                }
+            }
+        }
+    }
+
+    func testStationaryStartResolvesLockedStandaloneAndBothPinPresentations() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let image = try fixture.image(width: 220, height: 150)
+        let screen = fixture.screen
+
+        for seed in [NSCursor.arrow, .iBeam] {
+            let standalone = fixture.makeSession(.standaloneImageEdit(image, 1, screen))
+            fixture.probe.location = screen.frame.center
+            try checkLockedStart(standalone, seed: seed, fixture: fixture) {
+                standalone.startStandaloneImageEdit(cgImage: image, backingScale: 1, screen: screen)
+            }
+
+            for coversDesktop in [false, true] {
+                fixture.controller.updateConfig { $0.pinAnnotationCoversDesktop = coversDesktop }
+                let pins = fixture.controller.pinManager
+                XCTAssertTrue(pins.createPin(cgImage: image, backingScale: 1,
+                                             preferredScreenOriginAppKit: fixture.frame.origin,
+                                             config: fixture.controller.config))
+                let pin = try XCTUnwrap(pins.windows.last)
+                let pinFrame = pin.window.frame
+                fixture.probe.location = pinFrame.center
+                let session = fixture.makeSession(.pinAnnotation(pin))
+                try checkLockedStart(session, seed: seed, fixture: fixture) {
+                    session.startPinAnnotation()
+                } inspect: { overlay in
+                    XCTAssertFalse(pin.window.isVisible)
+                    if coversDesktop {
+                        XCTAssertEqual(overlay.window.frame, screen.frame)
+                    } else {
+                        XCTAssertTrue(overlay.window.frame.contains(pinFrame))
+                        XCTAssertNotEqual(overlay.window.frame, screen.frame)
+                        let gutter = NSPoint(x: overlay.window.frame.minX + 3, y: pinFrame.midY)
+                        XCTAssertFalse(pinFrame.contains(gutter))
+                        fixture.probe.location = gutter
+                        NSCursor.iBeam.set()
+                        let checkpoint = fixture.probe.writes.count
+                        session.refocus()
+                        XCTAssertFalse(fixture.probe.writes.dropFirst(checkpoint).contains(.crosshair))
+                    }
+                }
+                XCTAssertEqual(pin.window.frame, pinFrame)
+                XCTAssertTrue(pin.window.isVisible)
+            }
+        }
+    }
+
+    func testTrackingAreasAndRefocusRouteToTheCanvasUnderTheCurrentPointer() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        let leftPoint = NSPoint(x: 90, y: 110)
+        let rightPoint = NSPoint(x: 140, y: 130)
+        XCTAssertTrue(left.window.isKeyWindow)
+
+        for overlay in [left, right] {
+            let expected: [NSTrackingArea.Options] = [
+                [.mouseMoved, .activeAlways, .inVisibleRect],
+                [.cursorUpdate, .activeInActiveApp, .inVisibleRect]
+            ]
+            for _ in 0..<2 {
+                overlay.canvas.updateTrackingAreas()
+                let areas = overlay.canvas.trackingAreas
+                XCTAssertEqual(Set(areas.map(\.options.rawValue)), Set(expected.map(\.rawValue)))
+                XCTAssertEqual(areas.count, expected.count)
+                XCTAssertTrue(areas.allSatisfy { $0.owner === overlay.canvas })
+            }
+        }
+
+        // No movement event is sent. A cursorUpdate with no tracking area
+        // must work even though the pointer's panel isn't key.
+        try right.cursorUpdate(at: rightPoint)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        XCTAssertFalse(right.window.isKeyWindow)
+
+        fixture.probe.withoutAutomaticPointerCallbacks {
+            NSCursor.iBeam.set()
+            session.refocus()
+            XCTAssertTrue(right.window.isKeyWindow)
+            XCTAssertEqual(NSCursor.current, .pointingHand)
+
+            NSCursor.arrow.set()
+            session.refocus()
+            XCTAssertEqual(NSCursor.current, .pointingHand, "Already-key refocus must still refresh")
+
+            let menu = NSMenu()
+            do {
+                let notifications = NotificationCenter.default
+                notifications.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+                defer { notifications.post(name: NSMenu.didEndTrackingNotification, object: menu) }
+                NSCursor.iBeam.set()
+                let checkpoint = fixture.probe.writes.count
+                session.refocus()
+                XCTAssertFalse(fixture.probe.writes.dropFirst(checkpoint).contains(.pointingHand))
+            }
+
+            // A key notification is a reason to refresh, not an ownership claim.
+            NSCursor.iBeam.set()
+            left.window.makeKey()
+            XCTAssertTrue(left.window.isKeyWindow)
+            XCTAssertEqual(NSCursor.current, .pointingHand)
+
+            left.placePointer(at: leftPoint)
+            session.refocus()
+            XCTAssertEqual(NSCursor.current, .crosshair)
+
+            fixture.probe.location = NSPoint(x: fixture.frame.maxX + 30, y: fixture.frame.midY)
+            NSCursor.iBeam.set()
+            let checkpoint = fixture.probe.writes.count
+            session.refocus()
+            XCTAssertFalse(fixture.probe.writes.dropFirst(checkpoint).contains(.crosshair))
+            XCTAssertFalse(fixture.probe.writes.dropFirst(checkpoint).contains(.pointingHand))
+        }
+    }
+
+    func testInactiveHoverStillTracksAndActivationRefreshesWithoutMovingAgain() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let inside = NSPoint(x: 135, y: 125)
+        let (_, other, overlay) = try makeTwoOverlays(fixture)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        XCTAssertTrue(other.window.isKeyWindow)
+
+        // Control the WindowServer's state at the NSApplication boundary so
+        // key-before-active can be delivered in the same stack in every run.
+        fixture.probe.appActive = false
+        NSCursor.iBeam.set()
+        let checkpoint = fixture.probe.writes.count
+        try overlay.move(to: inside)
+        try overlay.cursorUpdate(at: inside)
+        XCTAssertEqual(fixture.probe.writes.count, checkpoint)
+        let renderedBeforeActivation = try overlay.canvasPixels()
+        let scale = Double(renderedBeforeActivation.width) / overlay.canvas.bounds.width
+        XCTAssertGreaterThan(renderedBeforeActivation.pixel(x: Int(110 * scale), y: Int(110 * scale)).r, 240,
+                             "Window preview should already be visible")
+        let farEdge = Int((overlay.canvas.bounds.maxX - 8) * scale)
+        XCTAssertLessThan(renderedBeforeActivation.pixel(x: farEdge, y: Int(105 * scale)).r, 200,
+                          "Outside the preview should already be dimmed")
+
+        // Let the actual AppKit key transition start while active, then model
+        // key-before-active just as the panel returns from AppKit's callback.
+        let keyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: overlay.window, queue: nil
+        ) { _ in
+            MainActor.assumeIsolated { fixture.probe.appActive = false }
+        }
+        defer { NotificationCenter.default.removeObserver(keyObserver) }
+        fixture.probe.appActive = nil
+        fixture.probe.withoutAutomaticPointerCallbacks { overlay.window.makeKey() }
+        XCTAssertEqual(fixture.probe.appActive, false, "AppKit must deliver a real key transition")
+        XCTAssertFalse(fixture.probe.writes.dropFirst(checkpoint).contains(.pointingHand))
+
+        fixture.probe.appActive = true
+        fixture.probe.withoutAutomaticPointerCallbacks {
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            XCTAssertEqual(NSCursor.current, .pointingHand)
+        }
+    }
+
+    func testFastRegionDragLocksImmediatelyAndResolvesEachReleasePosition() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let bounds = CGRect(x: 95, y: 130, width: 315, height: 130)
+        let scenarios: [(point: NSPoint, expected: NSCursor?)] = [
+            (NSPoint(x: 30, y: 310), .crosshair),
+            (NSPoint(x: bounds.maxX, y: bounds.maxY), nil),
+            (bounds.center, .openHand)
+        ]
+        for (point, expected) in scenarios {
+            let (session, overlay) = try fixture.start(at: bounds.origin)
+            defer { session.cancelSession() }
+            NSCursor.iBeam.set()
+            try overlay.down(at: bounds.origin)
+            XCTAssertEqual(NSCursor.current, .crosshair)
+            NSCursor.arrow.set()
+            try overlay.drag(to: NSPoint(x: bounds.maxX, y: bounds.maxY))
+            XCTAssertEqual(NSCursor.current, .crosshair)
+            try overlay.up(at: point)
+            if let expected {
+                XCTAssertEqual(NSCursor.current, expected)
+            } else {
+                assertResizeCursor(NSCursor.current)
+            }
+        }
+
+        let (_, tiny) = try fixture.start(at: bounds.origin)
+        try tiny.down(at: bounds.origin)
+        try tiny.drag(to: NSPoint(x: bounds.minX + 3, y: bounds.minY + 2))
+        try tiny.up(at: bounds.origin)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        _ = try tiny.renderCanvas()
+        XCTAssertNil(tiny.canvas.toolbarItemRect(id: "tool.rect"))
+    }
+
+    func testDirectWindowClickAndSubthresholdDragUseTheCurrentDepthAndRefreshOnCapture() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let point = NSPoint(x: 308, y: 120)
+        let front = pickerCandidate(id: 24)
+        let back = pickerCandidate(id: 25)
+        let (session, overlay) = try fixture.start(.directWindowCapture, at: point, candidates: [front, back])
+        let image = try fixture.image(width: Int(back.rect.width), height: Int(back.rect.height))
+        let requested = expectation(description: "Window picker requested capture")
+        session.hasWindowCapturePermission = { true }
+        session.captureIsolatedWindow = { id, _ in
+            XCTAssertEqual(id, back.windowID, "Tab-selected window depth must survive the click")
+            requested.fulfill()
+            return image
+        }
+
+        try overlay.key(kVK_Tab)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        try overlay.down(at: point)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        let insideThreshold = NSPoint(x: point.x + 4, y: point.y)
+        XCTAssertFalse(back.rect.contains(ASPoint(insideThreshold)))
+        try overlay.drag(to: insideThreshold)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        try overlay.up(at: insideThreshold)
+        XCTAssertEqual(NSCursor.current, .crosshair, "Hover after mouse-up is outside the preview")
+        XCTAssertTrue(overlay.canvas.isCapturingIsolatedWindow, "The 4-point drag still clicks the previewed window")
+        overlay.placePointer(at: NSPoint(x: back.rect.midX, y: back.rect.midY))
+        NSCursor.iBeam.set()
+        let didRefresh = expectation(description: "Isolated capture refreshes while the pointer is still")
+        fixture.probe.onSet = { [weak probe = fixture.probe] cursor in
+            if cursor == .crosshair {
+                probe?.onSet = nil
+                didRefresh.fulfill()
+            }
+        }
+        await fulfillment(of: [requested, didRefresh], timeout: 3, enforceOrder: true)
+        fixture.probe.onSet = nil
+        XCTAssertEqual(NSCursor.current, .crosshair, "A locked window selection does not use the window-picker hand")
+    }
+
+    func testDirectWindowDragPastThresholdStaysCrosshairAndDoesNotClickCandidate() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let start = NSPoint(x: 125, y: 115)
+        let end = NSPoint(x: 220, y: 160)
+        let candidate = pickerCandidate()
+        let (session, overlay) = try fixture.start(.directWindowCapture, at: start, candidates: [candidate])
+        session.hasWindowCapturePermission = {
+            XCTFail("A drag must not take the isolated-window click path")
+            return false
+        }
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        try overlay.down(at: start)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        try overlay.drag(to: end)
+        try overlay.cursorUpdate(at: start)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        try overlay.up(at: NSPoint(x: 280, y: 95))
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        XCTAssertTrue(session.hasVisibleWindows)
+    }
+
+    func testSelectionMovingAndResizingKeepTheirDragCursorsThroughOtherHoverTargets() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let selection = CGRect(x: 95, y: 105, width: 320, height: 170)
+        let (movingSession, overlay) = try fixture.start()
+        try overlay.select(selection)
+        let toolbar = try overlay.button("tool.rect").center
+        try overlay.cursorUpdate(at: selection.center)
+        XCTAssertEqual(NSCursor.current, .openHand)
+        try assertDrag(.closedHand, on: overlay, from: selection.center, through: toolbar)
+        try overlay.up(at: NSPoint(x: 30, y: 40))
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        movingSession.cancelSession()
+
+        // Do not use the geometry that was changed by the previous drag.
+        let (_, resize) = try fixture.start()
+        try resize.select(selection)
+        let right = NSPoint(x: selection.maxX, y: selection.midY)
+        let top = NSPoint(x: selection.midX, y: selection.minY)
+        try resize.cursorUpdate(at: right)
+        let horizontal = NSCursor.current
+        assertResizeCursor(horizontal)
+        try resize.cursorUpdate(at: top)
+        let vertical = NSCursor.current
+        assertResizeCursor(vertical)
+        XCTAssertNotEqual(horizontal.image.tiffRepresentation, vertical.image.tiffRepresentation)
+
+        let resizeToolbar = try resize.button("tool.rect").center
+        try assertDrag(horizontal, on: resize, from: right,
+                       through: NSPoint(x: right.x + 30, y: resizeToolbar.y), cursorUpdateAt: resizeToolbar)
+        try resize.up(at: top)
+        XCTAssertEqual(NSCursor.current, vertical)
+
+        // With a tool selected, Space is the existing way to move the selection.
+        try resize.key(kVK_ANSI_1)
+        resize.placePointer(at: selection.center)
+        try resize.key(kVK_Space)
+        XCTAssertEqual(NSCursor.current, .openHand)
+        try resize.down(at: selection.center)
+        XCTAssertEqual(NSCursor.current, .closedHand)
+        try resize.key(kVK_Space, type: .keyUp)
+        XCTAssertEqual(NSCursor.current, .closedHand)
+        try resize.drag(to: NSPoint(x: selection.midX + 20, y: selection.midY + 20))
+        XCTAssertEqual(NSCursor.current, .closedHand)
+        try resize.up(at: NSPoint(x: 30, y: 40))
+        XCTAssertEqual(NSCursor.current, .crosshair)
+    }
+
+    func testAnnotationDrawingMovingResizingAndCornerRadiusLockAndRespectHoverPriority() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.defaultFillEnabled = true }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 95, y: 105, width: 340, height: 165))
+        let left = NSPoint(x: 95, y: 155)
+        try overlay.cursorUpdate(at: left)
+        let selectionEdge = NSCursor.current
+        assertResizeCursor(selectionEdge)
+
+        try overlay.key(kVK_ANSI_1)
+        let start = NSPoint(x: 255, y: 240)
+        try assertDrag(.crosshair, on: overlay, from: start, through: left,
+                       cursorUpdateAt: try overlay.button("tool.rect").center)
+        try overlay.up(at: left)
+        let objectDiagonal = NSCursor.current
+        assertResizeCursor(objectDiagonal)
+        XCTAssertNotEqual(objectDiagonal.image.tiffRepresentation, selectionEdge.image.tiffRepresentation,
+                          "The object's diagonal handle wins over the underlying selection's horizontal edge")
+
+        let corner = NSPoint(x: 245, y: 165)
+        try overlay.cursorUpdate(at: corner)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        let blank = NSPoint(x: 490, y: 70)
+        try assertDrag(.pointingHand, on: overlay, from: corner, through: NSPoint(x: 235, y: 183), cursorUpdateAt: blank)
+        try overlay.up(at: blank)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+
+        let toolbar = try overlay.button("tool.rect").center
+        try assertDrag(objectDiagonal, on: overlay, from: left, through: NSPoint(x: 112, y: 160), cursorUpdateAt: toolbar)
+        try overlay.up(at: blank)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+
+        let border = NSPoint(x: 152, y: 160)
+        try overlay.cursorUpdate(at: border)
+        XCTAssertEqual(NSCursor.current, .openHand)
+        try assertDrag(.closedHand, on: overlay, from: border, through: NSPoint(x: 164, y: 170), cursorUpdateAt: toolbar)
+        try overlay.up(at: blank)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+
+        let objectCenter = NSPoint(x: 197, y: 210)
+        try overlay.cursorUpdate(at: objectCenter)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        for flags: NSEvent.ModifierFlags in [.control, .command] {
+            overlay.placePointer(at: objectCenter)
+            try overlay.flagsChanged(flags)
+            XCTAssertEqual(NSCursor.current, .openHand)
+            try assertDrag(.closedHand, on: overlay, from: objectCenter, through: objectCenter,
+                           cursorUpdateAt: toolbar, flags: flags)
+            try overlay.up(at: blank)
+            XCTAssertEqual(NSCursor.current, .crosshair)
+        }
+        try overlay.key(kVK_ANSI_1)
+        try overlay.cursorUpdate(at: objectCenter)
+        XCTAssertEqual(NSCursor.current, .openHand)
+        try overlay.down(at: objectCenter)
+        XCTAssertEqual(NSCursor.current, .closedHand)
+        try overlay.up(at: objectCenter)
+        XCTAssertEqual(NSCursor.current, .openHand)
+    }
+
+    func testCurveControlKeepsPointingHandAsItPassesASelectionEdge() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 95, y: 100, width: 340, height: 180))
+        try overlay.key(kVK_ANSI_2)
+        try overlay.stroke(from: NSPoint(x: 120, y: 120), to: NSPoint(x: 360, y: 240))
+        let control = NSPoint(x: 200, y: 160) // first third of the straight arrow
+        try overlay.cursorUpdate(at: control)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        try assertDrag(.pointingHand, on: overlay, from: control, through: NSPoint(x: 205, y: 155),
+                       cursorUpdateAt: NSPoint(x: 95, y: 100))
+        try overlay.up(at: NSPoint(x: 490, y: 85))
+        XCTAssertEqual(NSCursor.current, .crosshair)
+    }
+
+    func testColorPickerAndToolbarDragMappingsAndDragOutCancellation() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 95, y: 95, width: 340, height: 125))
+        let textButton = try overlay.button("tool.text")
+        let buttonGap = NSPoint(x: textButton.midX, y: textButton.minY - 2)
+        try overlay.cursorUpdate(at: textButton.center)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        try overlay.cursorUpdate(at: buttonGap)
+        XCTAssertEqual(NSCursor.current, .crosshair, "Toolbar background isn't a button")
+        let outside = NSPoint(x: 430, y: 65)
+        try assertDrag(.pointingHand, on: overlay, from: textButton.center, through: outside)
+        try overlay.up(at: outside)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        try overlay.cursorUpdate(at: NSPoint(x: 185, y: 145))
+        XCTAssertEqual(NSCursor.current, .openHand, "Dragging out cancelled the text tool press")
+
+        try overlay.key(kVK_ANSI_1)
+        let swatch = try overlay.button("swatch.1")
+        try overlay.click(at: swatch.center, count: 2)
+        _ = try overlay.renderCanvas()
+        // The default-sized picker opens below this fixture's swatch row.
+        // These points fall inside the visible gradient, hue track and first swatch.
+        let pickerLeft = max(8, min(overlay.canvas.bounds.maxX - 228, (swatch.midX - 110).rounded()))
+        let pickerTop = (swatch.midY + 14 + 8).rounded()
+        let sv = NSPoint(x: pickerLeft + 67, y: pickerTop + 60)
+        let hue = NSPoint(x: pickerLeft + 152, y: pickerTop + 130)
+        let quickColor = NSPoint(x: pickerLeft + 23, y: pickerTop + 156)
+        try overlay.cursorUpdate(at: quickColor)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        for control in [sv, hue] {
+            try overlay.cursorUpdate(at: control)
+            XCTAssertEqual(NSCursor.current, .crosshair)
+            let oldColor = session.config.swatchColors[1]
+            try assertDrag(.crosshair, on: overlay, from: control, through: NSPoint(x: control.x, y: outside.y),
+                           cursorUpdateAt: textButton.center)
+            XCTAssertNotEqual(session.config.swatchColors[1], oldColor, "The drag must also adjust the swatch")
+            try overlay.up(at: quickColor)
+            XCTAssertEqual(NSCursor.current, .pointingHand)
+        }
+    }
+
+    func testCrossCanvasDragOwnsCursorUntilReleasedOnTheOtherCanvas() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (_, left, right) = try makeTwoOverlays(fixture)
+        let selection = CGRect(x: 30, y: 75, width: 190, height: 120)
+        try left.select(selection)
+        let rightPoint = NSPoint(x: 110, y: 120)
+        try right.cursorUpdate(at: rightPoint)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        try left.down(at: selection.center)
+        XCTAssertEqual(NSCursor.current, .closedHand)
+
+        let crossing = left.localPoint(right.screenPoint(rightPoint))
+        try left.drag(to: crossing)
+        XCTAssertEqual(NSCursor.current, .closedHand)
+        try right.move(to: rightPoint)
+        XCTAssertEqual(NSCursor.current, .closedHand)
+        try right.cursorUpdate(at: rightPoint)
+        XCTAssertEqual(NSCursor.current, .closedHand)
+        try left.flagsChanged(.command)
+        XCTAssertEqual(NSCursor.current, .closedHand)
+        try left.up(at: crossing)
+        XCTAssertEqual(NSCursor.current, .pointingHand, "Release resolves the destination, not the window that caught the drag")
+        _ = try left.renderCanvas()
+        _ = try right.renderCanvas()
+        XCTAssertNotNil(left.canvas.toolbarItemRect(id: "tool.rect"))
+        XCTAssertNil(right.canvas.toolbarItemRect(id: "tool.rect"))
+    }
+
+    func testSpaceReleasedOnAnotherCanvasOrDuringDeactivationDoesNotStayLatched() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        let selection = CGRect(x: 30, y: 75, width: 190, height: 120)
+        try left.select(selection)
+        try left.key(kVK_ANSI_1)
+        try left.cursorUpdate(at: selection.center)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        try left.key(kVK_Space)
+        XCTAssertEqual(NSCursor.current, .openHand)
+
+        right.placePointer(at: NSPoint(x: 145, y: 125))
+        session.refocus()
+        XCTAssertTrue(right.window.isKeyWindow)
+        try right.key(kVK_Space, type: .keyUp)
+        try left.cursorUpdate(at: selection.center)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+
+        session.refocus()
+        try left.key(kVK_Space)
+        XCTAssertEqual(NSCursor.current, .openHand)
+        fixture.probe.appActive = false
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        fixture.probe.appActive = true
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+    }
+
+    func testTextAndNumberEditorsKeepNativeCursorAndResumeCanvasOnCommitOrCancel() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, overlay) = try fixture.start()
+        let selection = CGRect(x: 95, y: 100, width: 340, height: 200)
+        try overlay.select(selection)
+        try overlay.key(kVK_ANSI_3)
+        let placement = NSPoint(x: selection.minX + 1, y: selection.midY)
+        try overlay.cursorUpdate(at: placement)
+        XCTAssertEqual(NSCursor.current, .iBeam, "Text placement takes precedence over the would-be selection edge")
+        let textPoint = NSPoint(x: 175, y: 160)
+        try overlay.down(at: textPoint)
+        let text = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
+        text.insertText("Editable", replacementRange: text.selectedRange())
+        let insideText = overlay.canvas.convert(text.bounds.center, from: text)
+        try assertNativeEditorOwnsCursor(overlay, at: insideText, session: session, editor: text)
+
+        let toolbar = try overlay.button("tool.text").center
+        try overlay.cursorUpdate(at: toolbar)
+        XCTAssertEqual(NSCursor.current, .pointingHand, "While editing, a point routed to the toolbar still belongs to the canvas")
+        overlay.placePointer(at: insideText)
+        NSCursor.arrow.set()
+        let cancellation = try overlay.keyEvent(kVK_Escape, characters: "\u{1b}")
+        text.keyDown(with: cancellation)
+        XCTAssertFalse(overlay.window.firstResponder === text)
+        XCTAssertEqual(NSCursor.current, .iBeam, "Escape should restore the placement hint immediately")
+
+        try overlay.down(at: textPoint)
+        let committedText = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
+        committedText.insertText("Saved", replacementRange: committedText.selectedRange())
+        let committedPoint = overlay.canvas.convert(committedText.bounds.center, from: committedText)
+        try overlay.rightDown(at: committedPoint)
+        XCTAssertFalse(overlay.window.firstResponder === committedText)
+        XCTAssertEqual(NSCursor.current, .iBeam)
+
+        try overlay.key(kVK_ANSI_7)
+        let number = NSPoint(x: 275, y: 210)
+        try overlay.down(at: number)
+        XCTAssertEqual(NSCursor.current, .crosshair, "Placing a badge is a draw, not field editing")
+        try overlay.up(at: number)
+        try overlay.down(at: number, count: 2)
+        let fieldEditor = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
+        XCTAssertTrue(fieldEditor.isFieldEditor)
+        fieldEditor.insertText("42", replacementRange: NSRange(location: 0, length: fieldEditor.string.utf16.count))
+        try assertNativeEditorOwnsCursor(overlay, at: number, session: session, editor: fieldEditor)
+        let enter = try overlay.keyEvent(kVK_Return, characters: "\r")
+        fieldEditor.keyDown(with: enter)
+        XCTAssertFalse(overlay.window.firstResponder === fieldEditor)
+        XCTAssertNotEqual(NSCursor.current, .iBeam)
+        try overlay.down(at: number, count: 2)
+        let reopened = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
+        XCTAssertEqual(reopened.string, "42")
+    }
+
+    func testSaveCancellationRestoresOnlyTheCurrentCanvasAfterDialog() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.askBeforeSave = true }
+        let selection = CGRect(x: 95, y: 105, width: 320, height: 150)
+        let (session, overlay) = try fixture.start()
+        try overlay.select(selection)
+        let saveButton = try overlay.button(ToolbarSlot.save.key).center
+        let center = selection.center
+        var saveAttempts = 0
+        session.onSaveImage = { [weak session] _, _, forceDialog, _ in
+            saveAttempts += 1
+            XCTAssertTrue(forceDialog)
+            XCTAssertEqual(session?.hasVisibleWindows, false)
+            overlay.placePointer(at: center)
+            NSCursor.iBeam.set()
+            let checkpoint = fixture.probe.writes.count
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            session?.refocus()
+            XCTAssertEqual(fixture.probe.writes.count, checkpoint)
+            return false
+        }
+        try fixture.probe.withoutAutomaticPointerCallbacks {
+            try overlay.click(at: saveButton)
+            XCTAssertEqual(saveAttempts, 1)
+            XCTAssertTrue(overlay.window.isVisible)
+            XCTAssertTrue(overlay.window.isKeyWindow)
+            XCTAssertEqual(NSCursor.current, .openHand)
+        }
+    }
+
+    func testToolbarCursorUsesTheLayoutAfterChangingTools() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        let selection = CGRect(x: 90, y: fixture.frame.height - 235, width: 340, height: 177)
+        try overlay.select(selection)
+        let original = try overlay.button("tool.rect").center
+        XCTAssertGreaterThan(original.y, selection.maxY)
+        try overlay.click(at: original)
+        XCTAssertEqual(NSCursor.current, .crosshair, "The old button moved away on mouseUp")
+        let new = try overlay.button("tool.rect").center
+        XCTAssertLessThan(new.y, selection.minY)
+    }
+
+    func testFinishCancelAndLongshotLeaveTheCursorToAppKit() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let selection = CGRect(x: 85, y: 95, width: 240, height: 140)
+        for mode: CaptureSessionCoordinator.SessionMode in [.normalCapture, .directLongshotCapture, .directOCRCapture] {
+            let (session, overlay) = try fixture.start(mode)
+            var exits = 0
+            var handoffs = 0
+            session.onSessionEnded = { exits += 1 }
+            session.onStartLongshot = { [weak session] _, rect, crop, _, forceAutoScroll in
+                XCTAssertTrue(forceAutoScroll)
+                XCTAssertEqual(rect.cgRect, selection)
+                XCTAssertEqual(crop.width, Int(selection.width))
+                XCTAssertEqual(session?.hasVisibleWindows, false)
+                handoffs += 1
+            }
+            session.onStartOCR = { [weak session] image, _ in
+                XCTAssertEqual(image.width, Int(selection.width))
+                XCTAssertEqual(session?.hasVisibleWindows, false)
+                handoffs += 1
+            }
+
+            try overlay.down(at: selection.origin)
+            let end = NSPoint(x: selection.maxX, y: selection.maxY)
+            try overlay.drag(to: end)
+            NSCursor.iBeam.set()
+            var checkpoint = fixture.probe.writes.count
+            try overlay.up(at: end)
+            if !session.isDirectLongshotCapture && !session.isDirectOCRCapture {
+                let revision = fixture.board.changeCount
+                checkpoint = fixture.probe.writes.count
+                try overlay.key(kVK_Return, characters: "\r")
+                XCTAssertGreaterThan(fixture.board.changeCount, revision)
+            } else {
+                XCTAssertEqual(handoffs, 1)
+            }
+            XCTAssertEqual(fixture.probe.writes.count, checkpoint)
+            XCTAssertEqual(exits, 1)
+            XCTAssertFalse(session.hasVisibleWindows)
+        }
+
+        let (session, overlay) = try fixture.start()
+        NSCursor.iBeam.set()
+        let checkpoint = fixture.probe.writes.count
+        try overlay.key(kVK_Escape, characters: "\u{1b}")
+        XCTAssertFalse(session.hasVisibleWindows)
+        XCTAssertEqual(fixture.probe.writes.count, checkpoint)
+    }
+
+    func testLateCallbacksAndIsolatedCaptureCannotWriteIntoAReplacementSession() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let point = NSPoint(x: 150, y: 120)
+        let (old, oldOverlay) = try fixture.start(.directWindowCapture, at: point, candidates: [pickerCandidate()])
+        var exits = 0
+        old.onSessionEnded = { exits += 1 }
+        let requested = expectation(description: "Isolated capture started")
+        var response: CheckedContinuation<CGImage?, Never>?
+        old.hasWindowCapturePermission = { true }
+        old.captureIsolatedWindow = { _, _ in
+            await withCheckedContinuation {
+                response = $0
+                requested.fulfill()
+            }
+        }
+        try oldOverlay.click(at: point)
+        await fulfillment(of: [requested], timeout: 3)
+        defer { response?.resume(returning: nil) }
+
+        old.cancelSession()
+        let (current, _) = try fixture.start(at: point)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        let checkpoint = fixture.probe.writes.count
+        try oldOverlay.cursorUpdate(at: point)
+        try oldOverlay.move(to: point)
+        try oldOverlay.up(at: point)
+        try oldOverlay.key(kVK_Escape, characters: "\u{1b}")
+        XCTAssertEqual(exits, 1)
+        XCTAssertEqual(fixture.probe.writes.count, checkpoint)
+
+        let pending = try XCTUnwrap(response)
+        response = nil
+        pending.resume(returning: fixture.snapshotImage)
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        while oldOverlay.canvas.isCapturingIsolatedWindow && ProcessInfo.processInfo.systemUptime < deadline {
+            await Task.yield()
+        }
+        XCTAssertFalse(oldOverlay.canvas.isCapturingIsolatedWindow)
+        XCTAssertFalse(old.hasVisibleWindows)
+        XCTAssertTrue(current.hasVisibleWindows)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        XCTAssertFalse(fixture.probe.writes.dropFirst(checkpoint).contains(.pointingHand))
+    }
+
+    func testStatusMenuEndsTrackingBeforeCaptureStarts() async throws {
+        let app = NSApplication.shared
+        try XCTSkipUnless(!NSScreen.screens.isEmpty, "Requires a GUI session")
+        try XCTSkipUnless(CGPreflightPostEventAccess(), "Requires permission to send test input to the test process")
+        let previousPolicy = app.activationPolicy()
+        let wasActive = app.isActive
+        let previousCursor = NSCursor.current
+        let previousLanguage = L10n.current
+        let previousTheme = ToastHUD.getTheme
+        let pasteboard = NSPasteboard.withUniqueName()
+        let config = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            .appendingPathComponent("config.json")
+        let controller = AirSnipAppController(configURL: config, pinPasteboard: pasteboard)
+        defer {
+            controller.settingsController = nil
+            pasteboard.releaseGlobally()
+            try? FileManager.default.removeItem(at: config.deletingLastPathComponent())
+            L10n.current = previousLanguage
+            ToastHUD.getTheme = previousTheme
+            if !wasActive && app.isActive { app.deactivate() }
+            app.setActivationPolicy(previousPolicy)
+            previousCursor.set()
+        }
+
+        XCTAssertTrue(app.setActivationPolicy(.accessory))
+        let menu = NSMenu(title: "Capture cursor test")
+        controller.menuNeedsUpdate(menu)
+        let capture = try XCTUnwrap(menu.items.first { $0.action.map(NSStringFromSelector) == "menuCapture" })
+        XCTAssertTrue(capture.target === controller)
+        // Only expose the production Capture Area item; never offer Quit or settings.
+        menu.removeAllItems()
+        menu.addItem(capture)
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(statusItem) }
+        let button = try XCTUnwrap(statusItem.button)
+        button.title = "+"
+        statusItem.menu = menu
+
+        let captureReached = expectation(description: "Production screenshot action reached its first window")
+        let probe = StatusMenuProbe(app: app, menu: menu, onCapture: { captureReached.fulfill() })
+        defer { probe.cleanup() }
+        probe.observe()
+        NSCursor.iBeam.set()
+        probe.log("before status button click")
+        button.performClick(nil)
+        probe.log("status button returned")
+
+        // Let the actual menu action's MainActor task run. Any in-process
+        // permission guidance is dismissed without granting or changing access.
+        await fulfillment(of: [captureReached], timeout: 4)
+        XCTAssertEqual(probe.stages, ["didBeginTracking", "didEndTracking", "willSendAction", "didSendAction"])
+        let actionTime = try XCTUnwrap(probe.actionTime)
+        let captureTime = try XCTUnwrap(probe.captureTime, "Expected the real capture entry to reach a window")
+        XCTAssertGreaterThan(captureTime - actionTime, 0.1, "Capture must not start synchronously inside menu tracking")
+    }
+
+    private func pickerCandidate(id: UInt32 = 1) -> WindowSnapCandidate {
+        WindowSnapCandidate(windowID: id, rect: ASRect(x: 65, y: 65, width: 245, height: 165), isMaximizedLike: false)
+    }
+
+    private func makeTwoOverlays(_ fixture: CursorFixture) throws -> (CaptureSessionCoordinator, CursorOverlay, CursorOverlay) {
+        let frame = fixture.frame
+        let half = floor(frame.width / 2)
+        let left = CGRect(x: frame.minX, y: frame.minY, width: half, height: frame.height)
+        let right = CGRect(x: left.maxX, y: frame.minY, width: frame.width - half, height: frame.height)
+        let session = fixture.makeSession(.directWindowCapture)
+        let snapshots = try [fixture.snapshot(in: left), fixture.snapshot(in: right, candidates: [pickerCandidate()])]
+        fixture.probe.location = left.screenPoint(NSPoint(x: 90, y: 110))
+        fixture.probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots(snapshots) }
+        return (session, try fixture.overlay(in: session, frame: left), try fixture.overlay(in: session, frame: right))
+    }
+
+    private func checkLockedStart(
+        _ session: CaptureSessionCoordinator,
+        seed: NSCursor,
+        fixture: CursorFixture,
+        start: () -> Void,
+        inspect: (CursorOverlay) throws -> Void = { _ in }
+    ) throws {
+        defer { session.cancelSession() }
+        try fixture.probe.withoutAutomaticPointerCallbacks {
+            seed.set()
+            start()
+            let overlay = try fixture.overlay(in: session)
+            XCTAssertTrue(overlay.window.isVisible)
+            XCTAssertTrue(overlay.window.isKeyWindow)
+            XCTAssertTrue(NSApp.isActive)
+            XCTAssertTrue(session.allPanelsZeroAnimationAndExactFrame)
+            XCTAssertEqual(NSCursor.current, .crosshair)
+            let center = overlay.localPoint(fixture.probe.location)
+            try overlay.down(at: center)
+            XCTAssertEqual(NSCursor.current, .crosshair, "Blank space in a locked image should not start moving it")
+            try overlay.up(at: center)
+            try inspect(overlay)
+        }
+    }
+
+    private func assertResizeCursor(_ cursor: NSCursor, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(cursor.image.size, CGSize(width: 20, height: 20), file: file, line: line)
+        XCTAssertEqual(cursor.hotSpot, NSPoint(x: 10, y: 10), file: file, line: line)
+        XCTAssertNotEqual(cursor, .crosshair, file: file, line: line)
+    }
+
+    private func assertDrag(
+        _ cursor: NSCursor,
+        on overlay: CursorOverlay,
+        from start: NSPoint,
+        through end: NSPoint,
+        cursorUpdateAt: NSPoint? = nil,
+        flags: NSEvent.ModifierFlags = [],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        NSCursor.iBeam.set()
+        try overlay.down(at: start, flags: flags)
+        XCTAssertEqual(NSCursor.current, cursor, "mouseDown", file: file, line: line)
+        NSCursor.arrow.set()
+        try overlay.drag(to: end)
+        XCTAssertEqual(NSCursor.current, cursor, "mouseDragged", file: file, line: line)
+        try overlay.cursorUpdate(at: cursorUpdateAt ?? end)
+        XCTAssertEqual(NSCursor.current, cursor, "cursorUpdate", file: file, line: line)
+        try overlay.flagsChanged(.command)
+        XCTAssertEqual(NSCursor.current, cursor, "flagsChanged", file: file, line: line)
+        try overlay.key(kVK_Space)
+        XCTAssertEqual(NSCursor.current, cursor, "Space down", file: file, line: line)
+        try overlay.key(kVK_Space, type: .keyUp)
+        XCTAssertEqual(NSCursor.current, cursor, "Space up", file: file, line: line)
+    }
+
+    private func assertNativeEditorOwnsCursor(
+        _ overlay: CursorOverlay, at point: NSPoint, session: CaptureSessionCoordinator, editor: NSTextView,
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        // A seeded I-beam alone could hide an erroneous canvas I-beam write.
+        // Check that AppKit callbacks don't invoke any cursor-set path here.
+        NSCursor.iBeam.set()
+        let checkpoint = overlay.probe.writes.count
+        try overlay.up(at: point)
+        try overlay.cursorUpdate(at: point)
+        try overlay.flagsChanged(.command)
+        session.refocus()
+        XCTAssertFalse(overlay.probe.writes.dropFirst(checkpoint).contains(.crosshair), file: file, line: line)
+        XCTAssertFalse(overlay.probe.writes.dropFirst(checkpoint).contains(.iBeam), file: file, line: line)
+        XCTAssertEqual(NSCursor.current, .iBeam, file: file, line: line)
+        XCTAssertTrue(overlay.window.firstResponder === editor, file: file, line: line)
+    }
+}
+
+private extension CGRect {
+    var center: NSPoint { NSPoint(x: midX, y: midY) }
+
+    func screenPoint(_ flippedPoint: NSPoint) -> NSPoint {
+        NSPoint(x: minX + flippedPoint.x, y: maxY - flippedPoint.y)
+    }
+}
+
+@MainActor
+private final class CursorFixture {
+    let app: NSApplication
+    let screen: NSScreen
+    let frame: NSRect
+    let controller: AirSnipAppController
+    let board: NSPasteboard
+    let probe: CursorSystemProbe
+    let snapshotImage: CGImage
+    private let buffer: PixelBufferRGBA
+    private let directory: URL
+    private let previousPolicy: NSApplication.ActivationPolicy
+    private let wasActive: Bool
+    private let previousCursor: NSCursor
+    private let previousLanguage: AppLanguage
+    private let previousTheme: () -> ThemeSetting
+    private var sessions: [CaptureSessionCoordinator] = []
+
+    init() throws {
+        app = NSApplication.shared
+        try XCTSkipUnless(!NSScreen.screens.isEmpty, "Requires a GUI session")
+        screen = try XCTUnwrap(NSScreen.main)
+        let visible = screen.visibleFrame
+        let width = min(780, visible.width - 20)
+        let height = min(620, visible.height - 20)
+        try XCTSkipUnless(width >= 640 && height >= 540, "Requires a display large enough for the overlay fixtures")
+        frame = CGRect(x: visible.minX + 10, y: visible.maxY - height - 10, width: floor(width), height: floor(height))
+        previousPolicy = app.activationPolicy()
+        wasActive = app.isActive
+        previousCursor = NSCursor.current
+        previousLanguage = L10n.current
+        previousTheme = ToastHUD.getTheme
+        buffer = PixelBufferRGBA(width: Int(frame.width), height: Int(frame.height),
+                                 rgba: [UInt8](repeating: 255, count: Int(frame.width * frame.height) * 4))
+        snapshotImage = try XCTUnwrap(buffer.makeCGImage())
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("capture-cursor-\(UUID().uuidString)", isDirectory: true)
+        directory = dir
+        var keepDirectory = false
+        defer { if !keepDirectory { try? FileManager.default.removeItem(at: dir) } }
+
+        let configURL = dir.appendingPathComponent("config.json")
+        var config = AirSnipConfig()
+        config.pinHistoryLimit = 0
+        config.pinHistoryDirectory = dir.appendingPathComponent("pins").path
+        config.lastSaveDirectory = dir.path
+        config.showCompletionToast = false
+        config.confirmCancel = false
+        config.compressClipboardPng = false
+        try config.save(to: configURL)
+
+        let cursorProbe = CursorSystemProbe(location: frame.center)
+        try cursorProbe.install()
+        probe = cursorProbe
+        board = NSPasteboard.withUniqueName()
+        controller = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+        XCTAssertTrue(app.setActivationPolicy(.accessory))
+        keepDirectory = true
+    }
+
+    func cleanup() {
+        for session in sessions.reversed() where session.hasVisibleWindows {
+            session.cancelSession()
+        }
+        sessions.removeAll()
+        controller.pinManager.closeAll()
+        controller.settingsController = nil
+        board.releaseGlobally()
+        probe.restore()
+        L10n.current = previousLanguage
+        ToastHUD.getTheme = previousTheme
+        if !wasActive && app.isActive { app.deactivate() }
+        app.setActivationPolicy(previousPolicy)
+        previousCursor.set()
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    func makeSession(_ mode: CaptureSessionCoordinator.SessionMode) -> CaptureSessionCoordinator {
+        let session = controller.makeSessionCoordinator(mode: mode)
+        sessions.append(session)
+        return session
+    }
+
+    func snapshot(in bounds: CGRect? = nil, candidates: [WindowSnapCandidate] = []) throws -> CapturedScreenSnapshot {
+        let bounds = bounds ?? frame
+        return CapturedScreenSnapshot(
+            screen: screen, frameInGlobalAppKit: bounds,
+            frameTopDown: ASRect(x: 0, y: 0, width: bounds.width, height: bounds.height),
+            cgImage: snapshotImage, rawBuffer: buffer, backingScale: 1,
+            windowsLocalTopDown: candidates
+        )
+    }
+
+    func start(
+        _ mode: CaptureSessionCoordinator.SessionMode = .normalCapture,
+        at point: NSPoint = NSPoint(x: 115, y: 105),
+        candidates: [WindowSnapCandidate] = []
+    ) throws -> (CaptureSessionCoordinator, CursorOverlay) {
+        probe.location = frame.screenPoint(point)
+        let session = makeSession(mode)
+        let snapshot = try snapshot(candidates: candidates)
+        probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots([snapshot]) }
+        XCTAssertTrue(app.isActive)
+        return (session, try overlay(in: session))
+    }
+
+    func overlay(in session: CaptureSessionCoordinator, frame: NSRect? = nil) throws -> CursorOverlay {
+        let window = try XCTUnwrap(app.windows.first {
+            session.activeWindowNumbers.contains($0.windowNumber) && (frame == nil || frame == $0.frame)
+        })
+        return CursorOverlay(window: window, canvas: try XCTUnwrap(window.contentView as? OverlayCanvasView), probe: probe)
+    }
+
+    func image(width: Int, height: Int) throws -> CGImage {
+        let pixels = PixelBufferRGBA(width: width, height: height, rgba: [UInt8](repeating: 255, count: width * height * 4))
+        return try XCTUnwrap(pixels.makeCGImage())
+    }
+}
+
+@MainActor
+private struct CursorOverlay {
+    let window: NSWindow
+    let canvas: OverlayCanvasView
+    let probe: CursorSystemProbe
+
+    func placePointer(at point: NSPoint) {
+        probe.location = screenPoint(point)
+    }
+
+    func screenPoint(_ point: NSPoint) -> NSPoint {
+        window.convertPoint(toScreen: canvas.convert(point, to: nil))
+    }
+
+    func localPoint(_ point: NSPoint) -> NSPoint {
+        canvas.convert(window.convertPoint(fromScreen: point), from: nil)
+    }
+
+    // Deliver directly rather than relying on OS dispatch of an XCTest
+    // synthetic click to a nonactivating panel.
+    func down(at point: NSPoint, count: Int = 1, flags: NSEvent.ModifierFlags = []) throws {
+        canvas.mouseDown(with: try mouseEvent(.leftMouseDown, at: point, count: count, flags: flags))
+    }
+
+    func drag(to point: NSPoint) throws {
+        canvas.mouseDragged(with: try mouseEvent(.leftMouseDragged, at: point))
+    }
+
+    func up(at point: NSPoint, count: Int = 1) throws {
+        canvas.mouseUp(with: try mouseEvent(.leftMouseUp, at: point, count: count))
+    }
+
+    func move(to point: NSPoint) throws {
+        canvas.mouseMoved(with: try mouseEvent(.mouseMoved, at: point))
+    }
+
+    func rightDown(at point: NSPoint) throws {
+        canvas.rightMouseDown(with: try mouseEvent(.rightMouseDown, at: point))
+    }
+
+    func click(at point: NSPoint, count: Int = 1) throws {
+        try down(at: point, count: count)
+        try up(at: point, count: count)
+    }
+
+    func stroke(from start: NSPoint, to end: NSPoint) throws {
+        try down(at: start)
+        try drag(to: end)
+        try up(at: end)
+    }
+
+    func select(_ rect: NSRect) throws {
+        try stroke(from: rect.origin, to: NSPoint(x: rect.maxX, y: rect.maxY))
+    }
+
+    func button(_ id: String) throws -> NSRect {
+        _ = try renderCanvas()
+        return try XCTUnwrap(canvas.toolbarItemRect(id: id), "Missing toolbar button \(id)")
+    }
+
+    func canvasPixels() throws -> PixelBufferRGBA {
+        let rep = try renderCanvas()
+        return try XCTUnwrap(PixelBufferRGBA(cgImage: XCTUnwrap(rep.cgImage)))
+    }
+
+    func renderCanvas() throws -> NSBitmapImageRep {
+        let rep = try XCTUnwrap(canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds))
+        canvas.cacheDisplay(in: canvas.bounds, to: rep)
+        return rep
+    }
+
+    func cursorUpdate(at point: NSPoint) throws {
+        placePointer(at: point)
+        let event = try XCTUnwrap(NSEvent.enterExitEvent(
+            with: .cursorUpdate, location: canvas.convert(point, to: nil), modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            trackingNumber: 0, userData: nil
+        ))
+        XCTAssertNil(event.trackingArea)
+        canvas.cursorUpdate(with: event)
+    }
+
+    func flagsChanged(_ flags: NSEvent.ModifierFlags) throws {
+        canvas.flagsChanged(with: try keyEvent(kVK_Command, type: .flagsChanged, flags: flags))
+    }
+
+    func key(_ code: Int, type: NSEvent.EventType = .keyDown, characters: String = "") throws {
+        let event = try keyEvent(code, type: type, characters: characters)
+        if type == .keyDown { canvas.keyDown(with: event) } else { canvas.keyUp(with: event) }
+    }
+
+    func keyEvent(
+        _ code: Int, type: NSEvent.EventType = .keyDown, characters: String = "", flags: NSEvent.ModifierFlags = []
+    ) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: type, location: window.convertPoint(fromScreen: probe.location), modifierFlags: flags,
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters,
+            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: UInt16(code)
+        ))
+    }
+
+    private func mouseEvent(
+        _ type: NSEvent.EventType, at point: NSPoint, count: Int = 1, flags: NSEvent.ModifierFlags = []
+    ) throws -> NSEvent {
+        placePointer(at: point)
+        return try XCTUnwrap(NSEvent.mouseEvent(
+            with: type, location: canvas.convert(point, to: nil), modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: count, pressure: type == .leftMouseUp ? 0 : 1
+        ))
+    }
+}
+
+// Substitute only system inputs, not the canvas resolver. AppKit is free to
+// deliver its normal callbacks except while testing synchronous lifecycle writes.
+@MainActor
+final class CursorSystemProbe {
+    var location: NSPoint
+    var appActive: Bool?
+    var onSet: ((NSCursor) -> Void)?
+    private(set) var writes: [NSCursor] = []
+    private var restores: [() -> Void] = []
+    private var ignoreAutomaticPointerCallbacks = false
+
+    init(location: NSPoint) { self.location = location }
+
+    func install() throws {
+        let isActive = try XCTUnwrap(class_getInstanceMethod(NSApplication.self, NSSelectorFromString("isActive")))
+        let setCursor = try XCTUnwrap(class_getInstanceMethod(NSCursor.self, #selector(NSCursor.set)))
+        let callbacks = try [#selector(NSResponder.cursorUpdate(with:)), #selector(NSResponder.mouseMoved(with:))].map {
+            try XCTUnwrap(class_getInstanceMethod(OverlayCanvasView.self, $0))
+        }
+
+        try installPointerLocation()
+        typealias ActivationGetter = @convention(c) (NSApplication, Selector) -> Bool
+        let originalIsActive = unsafeBitCast(method_getImplementation(isActive), to: ActivationGetter.self)
+        let activeSelector = method_getName(isActive)
+        let active: @convention(block) (NSApplication) -> Bool = { [unowned self] app in
+            self.appActive ?? originalIsActive(app, activeSelector)
+        }
+        replace(isActive, with: imp_implementationWithBlock(active))
+
+        typealias CursorSetter = @convention(c) (NSCursor, Selector) -> Void
+        let originalSet = unsafeBitCast(method_getImplementation(setCursor), to: CursorSetter.self)
+        let set: @convention(block) (NSCursor) -> Void = { [weak self] cursor in
+            originalSet(cursor, #selector(NSCursor.set))
+            self?.writes.append(cursor)
+            self?.onSet?(cursor)
+        }
+        replace(setCursor, with: imp_implementationWithBlock(set))
+
+        for callback in callbacks {
+            typealias Handler = @convention(c) (NSView, Selector, NSEvent) -> Void
+            let original = unsafeBitCast(method_getImplementation(callback), to: Handler.self)
+            let selector = method_getName(callback)
+            let handler: @convention(block) (NSView, NSEvent) -> Void = { [weak self] view, event in
+                if self?.ignoreAutomaticPointerCallbacks != true { original(view, selector, event) }
+            }
+            replace(callback, with: imp_implementationWithBlock(handler))
+        }
+    }
+
+    func installPointerLocation() throws {
+        let getter = try XCTUnwrap(class_getClassMethod(NSEvent.self, #selector(getter: NSEvent.mouseLocation)))
+        let position: @convention(block) (AnyObject) -> NSPoint = { [unowned self] _ in self.location }
+        replace(getter, with: imp_implementationWithBlock(position))
+    }
+
+    func withoutAutomaticPointerCallbacks<T>(_ body: () throws -> T) rethrows -> T {
+        let previous = ignoreAutomaticPointerCallbacks
+        ignoreAutomaticPointerCallbacks = true
+        defer { ignoreAutomaticPointerCallbacks = previous }
+        return try body()
+    }
+
+    func restore() {
+        for restore in restores.reversed() { restore() }
+        restores.removeAll()
+        onSet = nil
+    }
+
+    private func replace(_ method: Method, with replacement: IMP) {
+        let original = method_setImplementation(method, replacement)
+        restores.append {
+            method_setImplementation(method, original)
+            imp_removeBlock(replacement)
+        }
+    }
+}
+
+@MainActor
+private func cursorName(_ cursor: NSCursor) -> String {
+    if cursor == .arrow { return "arrow" }
+    if cursor == .iBeam { return "iBeam" }
+    if cursor == .crosshair { return "crosshair" }
+    if cursor == .pointingHand { return "pointingHand" }
+    let size = cursor.image.size
+    return "custom(\(Int(size.width))x\(Int(size.height)))"
+}
+
+@MainActor
+private final class StatusMenuProbe {
+    let app: NSApplication
+    let menu: NSMenu
+    private let existingWindows: Set<ObjectIdentifier>
+    private let onCapture: () -> Void
+    private let started = ProcessInfo.processInfo.systemUptime
+    private var observers: [NSObjectProtocol] = []
+    private var keys: [DispatchWorkItem] = []
+    private var trackingTimeout: Timer?
+    private var capturePoll: Timer?
+    private weak var permissionWindow: NSWindow?
+    private(set) var stages: [String] = []
+    private(set) var actionTime: TimeInterval?
+    private(set) var captureTime: TimeInterval?
+
+    init(app: NSApplication, menu: NSMenu, onCapture: @escaping () -> Void) {
+        self.app = app
+        self.menu = menu
+        self.onCapture = onCapture
+        existingWindows = Set(app.windows.map(ObjectIdentifier.init))
+    }
+
+    func observe() {
+        let notifications: [(Notification.Name, String)] = [
+            (NSMenu.didBeginTrackingNotification, "didBeginTracking"),
+            (NSMenu.didEndTrackingNotification, "didEndTracking"),
+            (NSMenu.willSendActionNotification, "willSendAction"),
+            (NSMenu.didSendActionNotification, "didSendAction")
+        ]
+        observers = notifications.map { name, label in
+            NotificationCenter.default.addObserver(forName: name, object: menu, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.recordMenu(label) }
+            }
+        }
+        let poll = Timer(timeInterval: 0.01, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.observeCaptureWindow() }
+        }
+        capturePoll = poll
+        RunLoop.main.add(poll, forMode: .default)
+        RunLoop.main.add(poll, forMode: .modalPanel)
+    }
+
+    func log(_ label: String) {
+        let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
+        print("[CaptureCursor C] +\(Int(elapsed)) ms \(label): cursor=\(cursorName(NSCursor.current))")
+    }
+
+    func cleanup() {
+        keys.forEach { $0.cancel() }
+        trackingTimeout?.invalidate()
+        capturePoll?.invalidate()
+        observers.forEach(NotificationCenter.default.removeObserver)
+        permissionWindow?.orderOut(nil)
+        dismissOverlays()
+    }
+
+    private func recordMenu(_ stage: String) {
+        stages.append(stage)
+        log(stage)
+        switch stage {
+        case "didBeginTracking":
+            // Select the only item from the real native menu, not via a global shortcut.
+            for (delay, key) in [(60, kVK_DownArrow), (120, kVK_Return)] {
+                let input = DispatchWorkItem {
+                    CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: true)?.postToPid(getpid())
+                }
+                keys.append(input)
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(delay), execute: input)
+            }
+            let timeout = Timer(timeInterval: 0.8, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.menu.cancelTrackingWithoutAnimation() }
+            }
+            trackingTimeout = timeout
+            RunLoop.main.add(timeout, forMode: .eventTracking)
+        case "didEndTracking":
+            keys.forEach { $0.cancel() }
+            trackingTimeout?.invalidate()
+        case "didSendAction":
+            actionTime = ProcessInfo.processInfo.systemUptime
+        default:
+            break
+        }
+    }
+
+    private var newOverlays: [NSWindow] {
+        app.windows.filter {
+            !existingWindows.contains(ObjectIdentifier($0)) && $0.isVisible && $0.contentView is OverlayCanvasView
+        }
+    }
+
+    private func dismissOverlays() {
+        // A right click on a fresh overlay cancels the session, without publishing.
+        if let window = newOverlays.first, let canvas = window.contentView as? OverlayCanvasView,
+           let event = NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [],
+                                          timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                          eventNumber: 0, clickCount: 1, pressure: 1) {
+            canvas.rightMouseDown(with: event)
+        }
+    }
+
+    private func observeCaptureWindow() {
+        guard actionTime != nil, captureTime == nil else { return }
+        if let modal = app.modalWindow, !existingWindows.contains(ObjectIdentifier(modal)) {
+            captureTime = ProcessInfo.processInfo.systemUptime
+            permissionWindow = modal
+            log("capture reached permission guidance; cancelling without changing permission")
+            app.stopModal(withCode: .cancel)
+            onCapture()
+        } else if !newOverlays.isEmpty {
+            captureTime = ProcessInfo.processInfo.systemUptime
+            log("capture overlay visible after menu tracking")
+            dismissOverlays()
+            onCapture()
+        }
+    }
+}

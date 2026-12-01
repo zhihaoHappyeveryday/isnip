@@ -5,8 +5,17 @@ import CoreText
 import AirSnipCore
 
 private final class OverlayPanel: NSPanel {
+    var onBecomeKey: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func becomeKey() {
+        // AppKit can reset the cursor after posting didBecomeKey.
+        super.becomeKey()
+        onBecomeKey?()
+    }
+
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         frameRect
     }
@@ -108,7 +117,7 @@ fileprivate enum OverlayCanvasSource {
 }
 
 @MainActor
-public final class CaptureSessionCoordinator {
+public final class CaptureSessionCoordinator: NSObject {
     public enum SessionMode {
         case normalCapture
         case directWindowCapture
@@ -152,6 +161,9 @@ public final class CaptureSessionCoordinator {
     }
 
     private var screenControllers: [OverlayScreenController] = []
+    private var trackingMenus: Set<ObjectIdentifier> = []
+    private var isPresentingSaveDialog = false
+    fileprivate var spacePressed = false
     private(set) var config: AirSnipConfig
     fileprivate let presentation: OverlayPresentation
     public let mode: SessionMode
@@ -164,6 +176,8 @@ public final class CaptureSessionCoordinator {
     var getShowCompletionToast: (() -> Bool)?
     var onUpdatePreferences: ((@escaping (inout AirSnipConfig) -> Void) -> Void)?
     public var onSessionEnded: (() -> Void)?
+    var hasWindowCapturePermission = ScreenCaptureService.hasScreenCapturePermission
+    var captureIsolatedWindow = ScreenCaptureService.captureSingleWindow(windowID:fallbackScale:)
 
     fileprivate var showsCompletionToast: Bool {
         getShowCompletionToast?() ?? config.showCompletionToast
@@ -182,6 +196,7 @@ public final class CaptureSessionCoordinator {
         } else {
             presentation = .fullscreen
         }
+        super.init()
     }
 
     public var activeWindowNumbers: Set<Int> {
@@ -221,7 +236,80 @@ public final class CaptureSessionCoordinator {
     }
 
     public func refocus() {
-        screenControllers.first?.focusWindow()
+        let target = overlay(at: NSEvent.mouseLocation)?.controller ?? screenControllers.first { $0.panel.isVisible }
+        target?.focusWindow()
+        refreshCursor()
+    }
+
+    private func presentOverlays(_ controllers: [OverlayScreenController]) {
+        if screenControllers.isEmpty {
+            let notifications = NotificationCenter.default
+            notifications.addObserver(self, selector: #selector(appDidBecomeActive(_:)), name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            notifications.addObserver(self, selector: #selector(appDidResignActive(_:)), name: NSApplication.didResignActiveNotification, object: NSApp)
+            notifications.addObserver(self, selector: #selector(menuTrackingChanged(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
+            notifications.addObserver(self, selector: #selector(menuTrackingChanged(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
+        }
+        screenControllers.append(contentsOf: controllers)
+        for controller in controllers { controller.show() }
+        refocus()
+    }
+
+    @objc private func appDidBecomeActive(_ notification: Notification) {
+        refreshCursor()
+    }
+
+    @objc private func appDidResignActive(_ notification: Notification) {
+        // The key-up may be delivered to a different application.
+        spacePressed = false
+    }
+
+    @objc private func menuTrackingChanged(_ notification: Notification) {
+        guard let menu = notification.object as? NSMenu else { return }
+        let id = ObjectIdentifier(menu)
+        if notification.name == NSMenu.didBeginTrackingNotification {
+            trackingMenus.insert(id)
+            spacePressed = false
+        } else {
+            trackingMenus.remove(id)
+        }
+    }
+
+    private func overlay(at screenPoint: NSPoint) -> (controller: OverlayScreenController, point: ASPoint)? {
+        for controller in screenControllers.reversed() where controller.panel.isVisible {
+            let point = controller.canvasView.convert(controller.panel.convertPoint(fromScreen: screenPoint), from: nil)
+            if controller.canvasView.visibleRect.contains(point) { return (controller, ASPoint(point)) }
+        }
+        return nil
+    }
+
+    fileprivate func refreshCursor(
+        from source: OverlayCanvasView? = nil,
+        at screenPoint: NSPoint? = nil,
+        flags: NSEvent.ModifierFlags? = nil
+    ) {
+        guard NSApp.isActive, !isPresentingSaveDialog, NSApp.modalWindow == nil, trackingMenus.isEmpty,
+              RunLoop.current.currentMode != .eventTracking else { return }
+        if let source, !screenControllers.contains(where: { $0.canvasView === source && $0.panel.isVisible }) { return }
+        guard let (target, pointer) = overlay(at: NSEvent.mouseLocation),
+              target.panel.attachedSheet == nil, target.canvasView.ownsCursor(at: pointer) else { return }
+        // For a mouse-up, use its release location only if the current pointer
+        // is still on that canvas. A queued event must not claim another window.
+        var point = pointer
+        if let screenPoint {
+            guard let release = overlay(at: screenPoint), release.controller === target else { return }
+            point = release.point
+        }
+
+        // AppKit keeps delivering drag events to the originating window even
+        // when the pointer is over another display's overlay.
+        let lockedCursor = screenControllers.lazy.filter { $0.panel.isVisible }.compactMap { $0.canvasView.dragCursor }.first
+        if lockedCursor == nil { target.canvasView.trackPointer(at: point) }
+        let cursor = lockedCursor ?? target.canvasView.hoverCursor(at: point, flags: flags ?? NSEvent.modifierFlags)
+        cursor.set()
+    }
+
+    fileprivate func endDrags() {
+        for controller in screenControllers { controller.canvasView.endDrag() }
     }
 
     public func startWithSnapshots(_ snapshots: [CapturedScreenSnapshot]) {
@@ -230,18 +318,7 @@ public final class CaptureSessionCoordinator {
             return
         }
 
-        let mouseGlobal = NSEvent.mouseLocation
-        var targetController: OverlayScreenController?
-
-        for snap in snapshots {
-            let ctrl = OverlayScreenController(snapshot: snap, coordinator: self)
-            screenControllers.append(ctrl)
-            ctrl.show()
-            if snap.frameInGlobalAppKit.contains(mouseGlobal) {
-                targetController = ctrl
-            }
-        }
-        (targetController ?? screenControllers.first)?.focusWindow()
+        presentOverlays(snapshots.map { OverlayScreenController(snapshot: $0, coordinator: self) })
     }
 
     public func startPinAnnotation() {
@@ -282,8 +359,7 @@ public final class CaptureSessionCoordinator {
         )
 
         pin.hide()
-        screenControllers.append(ctrl)
-        ctrl.focusWindow()
+        presentOverlays([ctrl])
     }
 
     private func windowedPinAnnotationFrame(_ pinFrame: CGRect, visible: CGRect, toolbarScale: CGFloat) -> CGRect {
@@ -373,9 +449,7 @@ public final class CaptureSessionCoordinator {
                 pixelScale: effectivePixelScale
             )
         }
-        screenControllers.append(ctrl)
-        ctrl.show()
-        ctrl.focusWindow()
+        presentOverlays([ctrl])
     }
 
     func clearSelectionOnOtherScreens(except active: OverlayScreenController) {
@@ -415,19 +489,22 @@ public final class CaptureSessionCoordinator {
         }
 
         // Hide overlay level temporarily so NSSavePanel appears cleanly above
+        isPresentingSaveDialog = true
+        spacePressed = false
+        endDrags()
         for c in screenControllers {
             c.panel.orderOut(nil)
         }
         let saved = onSaveImage?(image, scale, true, config) ?? false
+        isPresentingSaveDialog = false
         if saved {
             if let pin = pinBeingAnnotated { applyAnnotation(image, to: pin) }
             closeAllWindows()
             onSessionEnded?()
         } else {
             // User cancelled save dialog -> restore overlay so work is not lost!
-            for c in screenControllers {
-                c.panel.makeKeyAndOrderFront(nil)
-            }
+            for c in screenControllers { c.show() }
+            refocus()
         }
     }
 
@@ -477,10 +554,16 @@ public final class CaptureSessionCoordinator {
     }
 
     private func closeAllWindows() {
-        for c in screenControllers {
+        let closing = screenControllers
+        screenControllers.removeAll()
+        NotificationCenter.default.removeObserver(self)
+        trackingMenus.removeAll()
+        spacePressed = false
+        for c in closing {
+            c.canvasView.ownerController = nil
+            c.canvasView.endDrag()
             c.panel.orderOut(nil)
         }
-        screenControllers.removeAll()
     }
 }
 
@@ -544,6 +627,10 @@ final class OverlayScreenController {
             coordinator: coordinator
         )
         p.contentView = view
+        p.onBecomeKey = { [weak coordinator, weak view] in
+            guard let view else { return }
+            coordinator?.refreshCursor(from: view)
+        }
         self.panel = p
         self.canvasView = view
         view.ownerController = self
@@ -551,12 +638,13 @@ final class OverlayScreenController {
 
     func show() {
         panel.orderFrontRegardless()
+        canvasView.displayCursorHitRegions()
     }
 
     func focusWindow() {
         panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(canvasView)
+        if !canvasView.hasInlineEditor { panel.makeFirstResponder(canvasView) }
     }
 
     func clearSelection() {
@@ -639,7 +727,7 @@ final class OverlayCanvasView: NSView {
     }
 
     private var dragOp: DragOperation = .none
-    private var spacePressed: Bool = false
+    private var spacePressed: Bool { coordinator?.spacePressed == true }
 
     // Toolbar hit regions (recomputed each draw)
     struct ToolbarHitItem {
@@ -695,6 +783,7 @@ final class OverlayCanvasView: NSView {
 
     private var activeNumberField: NSTextField?
     private var editingNumberObjectID: UUID?
+    fileprivate var hasInlineEditor: Bool { textEdit != nil || activeNumberField != nil }
 
     // Double-Esc cancel guard (ADR 0027)
     private var lastCancelAttemptTime: TimeInterval = 0
@@ -776,13 +865,18 @@ final class OverlayCanvasView: NSView {
 
         super.init(frame: NSRect(origin: .zero, size: frameInGlobalAppKit.size))
 
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseMoved, .activeAlways, .inVisibleRect, .cursorUpdate],
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
-        )
-        addTrackingArea(area)
+        ))
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.cursorUpdate, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -800,14 +894,51 @@ final class OverlayCanvasView: NSView {
         return hit
     }
 
+    fileprivate func ownsCursor(at point: ASPoint) -> Bool {
+        let location = point.cgPoint
+        if isWindowedPinAnnotation, selection?.contains(point) != true,
+           !mainToolbarRect.contains(location), !secondRowRect.contains(location),
+           colorPicker?.panelRect.contains(location) != true {
+            // The margin around the pin image and its controls is transparent
+            // and lets mouse input pass through to whatever is underneath.
+            return false
+        }
+        // Use the same hit routing as mouse input, including toolbar buttons
+        // that overlap the inline text view. The shared field editor can also
+        // be installed outside the number field's own view hierarchy.
+        guard hitTest(convert(location, to: superview)) === self else { return false }
+        if let editor = activeNumberField?.currentEditor(),
+           editor.visibleRect.contains(editor.convert(location, from: self)) { return false }
+        return true
+    }
+
+    fileprivate func endDrag() {
+        dragOp = .none
+        if pressedItemID != nil {
+            pressedItemID = nil
+            needsDisplay = true
+        }
+    }
+
+    fileprivate func displayCursorHitRegions() {
+        // Toolbar and color-picker hit regions are produced by the draw pass.
+        // Finish it at interaction boundaries that can change their layout.
+        guard selection != nil, let window, window.isVisible else { return }
+        window.displayIfNeeded()
+        // Layer-backed AppKit views can defer draw(_:) even after the window's display pass.
+        layer?.displayIfNeeded()
+    }
+
     func resetSelectionState() {
         guard !selectionLocked else { return }
         commitInlineEditorsIfNeeded()
         foregroundImage = nil
         selection = nil
+        hoveredWindowCandidate = resolveHoveredWindowCandidate(at: cursorPoint)
         activeTool = nil
         pressedItemID = nil
         hoveredResizeHandle = nil
+        toolbarHitItems.removeAll()
         document.clearAll()
         colorPicker = nil
         needsDisplay = true
@@ -2982,30 +3113,30 @@ final class OverlayCanvasView: NSView {
         return nil
     }
 
-    override func mouseMoved(with event: NSEvent) {
-        let pt = ASPoint(convert(event.locationInWindow, from: nil))
-        guard let sel = selection else {
-            if hoveredResizeHandle != nil { hoveredResizeHandle = nil }
-            let prevFrontID = WindowSnapResolver.resolveCandidate(
-                at: cursorPoint,
-                candidatesFrontToBack: windowCandidates,
-                allowMaximizedSnap: true
-            )?.windowID
-            let nextFrontID = WindowSnapResolver.resolveCandidate(
-                at: pt,
-                candidatesFrontToBack: windowCandidates,
-                allowMaximizedSnap: true
-            )?.windowID
-            if prevFrontID != nextFrontID {
+    fileprivate func trackPointer(at pt: ASPoint) {
+        guard pt != cursorPoint else { return }
+        if selection == nil {
+            func frontWindowID(at point: ASPoint) -> UInt32? {
+                WindowSnapResolver.resolveCandidate(
+                    at: point, candidatesFrontToBack: windowCandidates, allowMaximizedSnap: true
+                )?.windowID
+            }
+            if frontWindowID(at: cursorPoint) != frontWindowID(at: pt) {
                 windowDepthIndex = 0
             }
-            cursorPoint = pt
             hoveredWindowCandidate = resolveHoveredWindowCandidate(at: pt)
-            updateCursor(at: pt, flags: event.modifierFlags)
+            hoveredResizeHandle = nil
             needsDisplay = true
-            return
         }
         cursorPoint = pt
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard ownerController != nil else { return }
+        let pt = ASPoint(convert(event.locationInWindow, from: nil))
+        trackPointer(at: pt)
+        defer { coordinator?.refreshCursor(from: self, flags: event.modifierFlags) }
+        guard let sel = selection else { return }
 
         // Toolbar hover & 400ms tooltip (EDT-10)
         var shouldRedraw = false
@@ -3066,7 +3197,6 @@ final class OverlayCanvasView: NSView {
         if shouldRedraw {
             needsDisplay = true
         }
-        updateCursor(at: pt, flags: event.modifierFlags)
     }
 
     private func resolveHoveredWindowCandidate(at pt: ASPoint) -> WindowSnapCandidate? {
@@ -3087,77 +3217,75 @@ final class OverlayCanvasView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        updateCursor(at: ASPoint(convert(event.locationInWindow, from: nil)), flags: event.modifierFlags)
+        coordinator?.refreshCursor(from: self, flags: event.modifierFlags)
     }
 
-    private func updateCursor(at pt: ASPoint, flags: NSEvent.ModifierFlags) {
-        if toolbarHitItems.contains(where: { $0.rect.contains(pt.cgPoint) }) {
-            NSCursor.pointingHand.set()
-            return
+    private func refreshCursor(for event: NSEvent) {
+        guard let window else { return }
+        coordinator?.refreshCursor(from: self, at: window.convertPoint(toScreen: event.locationInWindow), flags: event.modifierFlags)
+    }
+
+    fileprivate var dragCursor: NSCursor? {
+        switch dragOp {
+        case .none:
+            return nil
+        case .creatingSelection, .drawingNewAnnotation, .adjustingColorSV, .adjustingColorHue:
+            return .crosshair
+        case .movingSelection, .movingObject:
+            return .closedHand
+        case .resizingSelection(let handle, _), .resizingObject(_, let handle, _, _, _):
+            return DirectionalResizeCursor.cursor(for: handle)
+        case .adjustingCornerRadius, .adjustingCurveControl, .pressingToolbarItem:
+            return .pointingHand
+        }
+    }
+
+    fileprivate func hoverCursor(at pt: ASPoint, flags: NSEvent.ModifierFlags) -> NSCursor {
+        if selection != nil, toolbarHitItems.contains(where: { $0.rect.contains(pt.cgPoint) }) {
+            return .pointingHand
         }
         if let picker = colorPicker, picker.panelRect.contains(pt.cgPoint) {
-            if picker.quickRects.contains(where: { $0.0.contains(pt.cgPoint) }) {
-                NSCursor.pointingHand.set()
-            } else {
-                NSCursor.crosshair.set()
-            }
-            return
+            return picker.quickRects.contains(where: { $0.0.contains(pt.cgPoint) }) ? .pointingHand : .crosshair
         }
         guard let sel = selection else {
-            if windowPickerMode && hoveredWindowCandidate != nil {
-                NSCursor.pointingHand.set()
-            } else {
-                NSCursor.crosshair.set()
-            }
-            return
+            return windowPickerMode && hoveredWindowCandidate != nil ? .pointingHand : .crosshair
         }
         if spacePressed {
-            NSCursor.openHand.set()
-            return
+            return .openHand
         }
         if textEdit == nil, let selObj = document.selectedObject {
             for h in selObj.resizeHandles where pt.distance(to: h.position(in: selObj.boundingBox)) <= 8.0 {
-                DirectionalResizeCursor.cursor(for: h).set()
-                return
+                return DirectionalResizeCursor.cursor(for: h)
             }
             if let cp = selObj.cornerHandlePoint, pt.distance(to: cp) <= 8.0 {
-                NSCursor.pointingHand.set()
-                return
+                return .pointingHand
             }
             if let curve = selObj.curveControlPoints,
                (pt.distance(to: curve.c1) <= 8.0 || pt.distance(to: curve.c2) <= 8.0) {
-                NSCursor.pointingHand.set()
-                return
+                return .pointingHand
             }
             if selObj.hitTestFrameBorder(pt) {
-                NSCursor.openHand.set()
-                return
+                return .openHand
             }
         }
         if (flags.contains(.control) || flags.contains(.command)), document.hitTopmostObject(at: pt) != nil {
-            NSCursor.openHand.set()
-            return
+            return .openHand
         }
         if !selectionLocked, let h = hitSelectionResizeHandle(at: pt, in: sel) {
-            DirectionalResizeCursor.cursor(for: h).set()
-            return
+            return DirectionalResizeCursor.cursor(for: h)
         }
-        if activeTool == nil, sel.contains(pt) {
-            if document.hitTopmostObject(at: pt) != nil || !selectionLocked {
-                NSCursor.openHand.set()
-                return
-            }
+        if activeTool == nil, sel.contains(pt), !selectionLocked || document.hitTopmostObject(at: pt) != nil {
+            return .openHand
         }
-        if canPlaceText(at: pt, in: sel) {
-            NSCursor.iBeam.set()
-        } else {
-            NSCursor.crosshair.set()
-        }
+        return canPlaceText(at: pt, in: sel) ? .iBeam : .crosshair
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard ownerController != nil else { return }
         tooltipTask?.cancel()
         activeTooltip = nil
+        coordinator?.endDrags()
+        defer { coordinator?.refreshCursor(from: self) }
 
         let pt = ASPoint(convert(event.locationInWindow, from: nil))
         let editedTextID = textEdit?.object.id
@@ -3268,7 +3396,6 @@ final class OverlayCanvasView: NSView {
             }
             // 4c. 8 object resize handles
             for h in selObj.resizeHandles where pt.distance(to: h.position(in: selObj.boundingBox)) <= 8.0 {
-                DirectionalResizeCursor.cursor(for: h).set()
                 dragOp = .resizingObject(
                     id: selObj.id,
                     handle: h,
@@ -3282,7 +3409,6 @@ final class OverlayCanvasView: NSView {
 
         // 5. Selection 8 resize knots + 4 border edges
         if !selectionLocked, let h = hitSelectionResizeHandle(at: pt, in: sel) {
-            DirectionalResizeCursor.cursor(for: h).set()
             dragOp = .resizingSelection(handle: h, initialRect: sel)
             needsDisplay = true
             return
@@ -3290,7 +3416,6 @@ final class OverlayCanvasView: NSView {
 
         // 6. Space + drag -> move whole selection
         if spacePressed && !selectionLocked {
-            NSCursor.closedHand.set()
             dragOp = .movingSelection(startMouse: pt, initialRect: sel)
             return
         }
@@ -3332,7 +3457,6 @@ final class OverlayCanvasView: NSView {
                 } else {
                     document.selectedID = nil
                     if !selectionLocked {
-                        NSCursor.closedHand.set()
                         dragOp = .movingSelection(startMouse: pt, initialRect: sel)
                     }
                 }
@@ -3383,6 +3507,8 @@ final class OverlayCanvasView: NSView {
             max(0, min(Double(bounds.height), rawPt.y))
         )
         cursorPoint = clampedPt
+        if case .none = dragOp { return }
+        defer { coordinator?.refreshCursor(from: self, flags: event.modifierFlags) }
         let shift = event.modifierFlags.contains(.shift)
 
         switch dragOp {
@@ -3527,35 +3653,45 @@ final class OverlayCanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard ownerController != nil else { return }
         let pt = ASPoint(convert(event.locationInWindow, from: nil))
-        switch dragOp {
+        let finishedDrag = dragOp
+        dragOp = .none
+        defer {
+            if selection == nil { hoveredWindowCandidate = resolveHoveredWindowCandidate(at: pt) }
+            displayCursorHitRegions()
+            if case .pressingToolbarItem = finishedDrag {
+                // An action can run a native menu or save dialog. The pointer
+                // may have moved while that nested event loop was in control.
+                coordinator?.refreshCursor(from: self)
+            } else {
+                refreshCursor(for: event)
+            }
+        }
+
+        switch finishedDrag {
         case .pressingToolbarItem(let id):
             let wasActivePress = (pressedItemID == id)
             pressedItemID = nil
-            dragOp = .none
             if wasActivePress, let hit = toolbarHitItems.first(where: { $0.id == id }) {
                 hit.action()
             }
             needsDisplay = true
-            updateCursor(at: pt, flags: event.modifierFlags)
-            return
 
         case .creatingSelection(_, let moved):
             if !moved {
+                let candidate = hoveredWindowCandidate ?? resolveHoveredWindowCandidate(at: pt)
                 if windowPickerMode {
-                    if let cand = hoveredWindowCandidate ?? resolveHoveredWindowCandidate(at: pt) {
+                    if let cand = candidate {
                         let defaultShadow = coordinator?.config.windowCaptureShadow ?? true
                         let includeShadow = event.modifierFlags.contains(.option) ? !defaultShadow : defaultShadow
-                        dragOp = .none
                         captureAndPresentIsolatedWindow(candidate: cand, includeShadow: includeShadow)
                         return
                     }
-                } else if let cand = hoveredWindowCandidate ?? resolveHoveredWindowCandidate(at: pt),
-                          coordinator?.config.windowSnap == true {
+                } else if let cand = candidate, coordinator?.config.windowSnap == true {
                     if coordinator?.canToggleWindowPickerWithSpace == true {
                         let defaultShadow = coordinator?.config.windowCaptureShadow ?? true
                         let includeShadow = event.modifierFlags.contains(.option) ? !defaultShadow : defaultShadow
-                        dragOp = .none
                         captureAndPresentIsolatedWindow(candidate: cand, includeShadow: includeShadow)
                         return
                     }
@@ -3565,12 +3701,10 @@ final class OverlayCanvasView: NSView {
                 selection = nil
             }
             if coordinator?.isDirectOCRCapture == true, let sel = selection, sel.width >= 4, sel.height >= 4 {
-                dragOp = .none
                 triggerOCR()
                 return
             }
             if coordinator?.isDirectLongshotCapture == true, let sel = selection {
-                dragOp = .none
                 if sel.width >= 24 && sel.height >= 24 {
                     triggerLongshot(forceAutoScroll: true)
                     return
@@ -3599,20 +3733,21 @@ final class OverlayCanvasView: NSView {
         default:
             break
         }
-        dragOp = .none
-        updateCursor(at: pt, flags: event.modifierFlags)
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard ownerController != nil else { return }
         if textEdit != nil || activeNumberField != nil {
             // Right-click during text input = finish & keep text (OUT-3)
             commitInlineEditorsIfNeeded()
             needsDisplay = true
+            refreshCursor(for: event)
             return
         }
         if colorPicker != nil {
             colorPicker = nil
             needsDisplay = true
+            refreshCursor(for: event)
             return
         }
         attemptCancel()
@@ -3680,10 +3815,11 @@ final class OverlayCanvasView: NSView {
     // MARK: - Keyboard Shortcuts
 
     override func flagsChanged(with event: NSEvent) {
-        updateCursor(at: cursorPoint, flags: event.modifierFlags)
+        coordinator?.refreshCursor(from: self, flags: event.modifierFlags)
     }
 
     override func keyDown(with event: NSEvent) {
+        guard ownerController != nil else { return }
         if textEdit != nil || activeNumberField != nil {
             if Int(event.keyCode) == kVK_Escape, textEdit?.editor.textView.hasMarkedText() != true {
                 cancelInlineEditors()
@@ -3696,6 +3832,10 @@ final class OverlayCanvasView: NSView {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let cmdOrCtrl = flags.contains(.command) || flags.contains(.control)
         let shift = flags.contains(.shift)
+        defer {
+            displayCursorHitRegions()
+            coordinator?.refreshCursor(from: self, flags: flags)
+        }
 
         if kc == kVK_Space {
             if selection == nil {
@@ -3703,13 +3843,11 @@ final class OverlayCanvasView: NSView {
                     windowPickerMode.toggle()
                     windowDepthIndex = 0
                     hoveredWindowCandidate = resolveHoveredWindowCandidate(at: cursorPoint)
-                    updateCursor(at: cursorPoint, flags: event.modifierFlags)
                     needsDisplay = true
                 }
                 return
             }
-            spacePressed = true
-            NSCursor.openHand.set()
+            coordinator?.spacePressed = true
             return
         }
 
@@ -3722,7 +3860,6 @@ final class OverlayCanvasView: NSView {
             if hits.count > 1 {
                 windowDepthIndex += shift ? -1 : 1
                 hoveredWindowCandidate = resolveHoveredWindowCandidate(at: cursorPoint)
-                updateCursor(at: cursorPoint, flags: event.modifierFlags)
                 needsDisplay = true
             }
             return
@@ -3814,7 +3951,6 @@ final class OverlayCanvasView: NSView {
                 activeTool = nil
                 windowPickerMode = true
                 hoveredWindowCandidate = resolveHoveredWindowCandidate(at: cursorPoint)
-                updateCursor(at: cursorPoint, flags: event.modifierFlags)
                 needsDisplay = true
             }
         case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow:
@@ -3842,9 +3978,9 @@ final class OverlayCanvasView: NSView {
     }
 
     override func keyUp(with event: NSEvent) {
-        if Int(event.keyCode) == kVK_Space {
-            spacePressed = false
-            updateCursor(at: cursorPoint, flags: event.modifierFlags)
+        if ownerController != nil, Int(event.keyCode) == kVK_Space {
+            coordinator?.spacePressed = false
+            coordinator?.refreshCursor(from: self, flags: event.modifierFlags)
         }
     }
 
@@ -4069,6 +4205,7 @@ final class OverlayCanvasView: NSView {
             font: font, color: object.style.color.nsColor
         )
         editor.onCancel = { [weak self] in self?.cancelInlineEditors() }
+        coordinator?.spacePressed = false
         textEdit = TextEdit(editor: editor, object: object, isNew: isNew)
         document.selectedID = existingObject?.id
         addSubview(editor)
@@ -4093,15 +4230,17 @@ final class OverlayCanvasView: NSView {
         tf.font = .monospacedDigitSystemFont(ofSize: 13, weight: .bold)
         tf.target = self
         tf.action = #selector(onCommitNumberField(_:))
+        coordinator?.spacePressed = false
+        activeNumberField = tf
         addSubview(tf)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeFirstResponder(tf)
-        activeNumberField = tf
     }
 
     @objc private func onCommitNumberField(_ sender: NSTextField) {
         commitInlineEditorsIfNeeded()
         needsDisplay = true
+        coordinator?.refreshCursor(from: self)
     }
 
     private func commitInlineEditorsIfNeeded() {
@@ -4159,6 +4298,7 @@ final class OverlayCanvasView: NSView {
         activeNumberField = nil
         editingNumberObjectID = nil
         window?.makeFirstResponder(self)
+        coordinator?.refreshCursor(from: self)
     }
 
     // MARK: - Recapture Self UI (Shift+F1, CAP-8 / ADR 0031)
@@ -4193,12 +4333,13 @@ final class OverlayCanvasView: NSView {
     }
 
     private func captureAndPresentIsolatedWindow(candidate: WindowSnapCandidate, includeShadow: Bool) {
-        guard !isCapturingIsolatedWindow, let snapshot = screenSnapshot else { return }
-        guard ScreenCaptureService.hasScreenCapturePermission() else {
-            coordinator?.cancelSession()
+        guard !isCapturingIsolatedWindow, let snapshot = screenSnapshot, let coordinator else { return }
+        guard coordinator.hasWindowCapturePermission() else {
+            coordinator.cancelSession()
             return
         }
         isCapturingIsolatedWindow = true
+        let capture = coordinator.captureIsolatedWindow
         let fallbackScale = snapshot.backingScale
         let screenW = Double(bounds.width)
         let screenH = Double(bounds.height)
@@ -4207,8 +4348,10 @@ final class OverlayCanvasView: NSView {
             guard let self else { return }
             defer { self.isCapturingIsolatedWindow = false }
 
-            guard let capturedCG = await ScreenCaptureService.captureSingleWindow(windowID: candidate.windowID, fallbackScale: fallbackScale) else {
-                guard ScreenCaptureService.hasScreenCapturePermission() else {
+            let captured = await capture(candidate.windowID, fallbackScale)
+            guard self.ownerController != nil else { return }
+            guard let capturedCG = captured else {
+                guard self.coordinator?.hasWindowCapturePermission() == true else {
                     self.coordinator?.cancelSession()
                     return
                 }
@@ -4263,6 +4406,8 @@ final class OverlayCanvasView: NSView {
             self.selection = displayRect
             self.selectionLocked = true
             self.needsDisplay = true
+            self.displayCursorHitRegions()
+            self.coordinator?.refreshCursor(from: self)
         }
     }
 

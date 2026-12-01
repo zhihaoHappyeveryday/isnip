@@ -34,8 +34,20 @@ final class TextAnnotationTests: XCTestCase {
         try screenshot.clickToolbar(.tool(.text))
 
         let start = NSPoint(x: 280, y: 163)
-        try screenshot.hover(at: start)
-        XCTAssertEqual(NSCursor.current, NSCursor.iBeam)
+        do {
+            // A synthetic event does not move WindowServer's pointer. Match
+            // its reported location while checking the real canvas callback.
+            let previous = NSCursor.current
+            let location = screenshot.window.convertPoint(toScreen: screenshot.canvas.convert(start, to: nil))
+            let probe = CursorSystemProbe(location: location)
+            defer {
+                probe.restore()
+                previous.set()
+            }
+            try probe.installPointerLocation()
+            try screenshot.hover(at: start)
+            XCTAssertEqual(NSCursor.current, .iBeam)
+        }
         try screenshot.click(at: start)
         let text = try screenshot.textView()
         XCTAssertEqual(screenshot.caretRect(in: text).midY, start.y, accuracy: 1 / screenshot.scale)
