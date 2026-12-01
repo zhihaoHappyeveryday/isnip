@@ -237,6 +237,78 @@ final class OCRCopyCloseTests: XCTestCase {
         XCTAssertTrue(panel.isVisible)
     }
 
+    @available(macOS 15, *)
+    @MainActor
+    func testTranslationCopyFailurePreservesResultForASecondAttempt() async throws {
+        _ = NSApplication.shared
+        var attempts: [String] = []
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in XCTFail(); throw CancellationError() },
+                                      writeText: { attempts.append($0); return attempts.count == 2 })
+        var config = AirSnipConfig()
+        config.language = .en
+        config.translation.targetLanguage = "en"
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        manager.presentSelectedText("Hello world", anchorScreenPoint: nil, config: config)
+        defer { manager.dismiss() }
+        try await waitUntil { manager.translatedText == "Hello world" }
+        let panel = try XCTUnwrap(newPanel(since: existing))
+        for success in [false, true] {
+            manager.copyTranslation()
+            XCTAssertEqual(manager.copiedTranslationFeedback, success)
+            XCTAssertEqual(manager.translatedText, "Hello world")
+            XCTAssertTrue(panel.isVisible)
+        }
+        XCTAssertEqual(attempts, ["Hello world", "Hello world"])
+    }
+
+    @MainActor
+    func testBarcodeButtonOnlyChecksAfterARealWrite() async throws {
+        _ = NSApplication.shared
+        // Enable the in-process AppKit accessibility tree, not system-wide VoiceOver or AX access.
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        NSApp.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApp.accessibilitySetValue(previous, forAttribute: enhanced) }
+        var writes: [String] = []
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            OCRRecognitionResult(rawText: "text", paragraphText: "text", barcodes: ["1234"])
+        }, writeText: { writes.append($0); return writes.count == 2 })
+        defer { manager.dismiss() }
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        var config = AirSnipConfig()
+        config.language = .en
+        config.ocr.autoCopy = false
+        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        try await waitForRecognition(manager)
+        let panel = try XCTUnwrap(newPanel(since: existing))
+        func copyButton() -> NSObject? {
+            func find(_ element: NSObject) -> NSObject? {
+                func field(_ name: String) -> Any? {
+                    element.responds(to: NSSelectorFromString(name)) ? element.value(forKey: name) : nil
+                }
+                let identifier = field("accessibilityIdentifier") as? String
+                if identifier == "barcode.copy.0" { return element }
+                let children = field("accessibilityChildren") as? [NSObject] ?? []
+                for child in children {
+                    if let match = find(child) { return match }
+                }
+                return nil
+            }
+            return find(panel)
+        }
+        try await waitUntil { copyButton() != nil }
+        for expected in ["Copy", "Copied"] {
+            let button = try XCTUnwrap(copyButton())
+            XCTAssertTrue((button as AnyObject).accessibilityPerformPress?() ?? false)
+            try await waitUntil { copyButton()?.value(forKey: "accessibilityLabel") as? String == expected && !writes.isEmpty }
+            XCTAssertEqual(copyButton()?.value(forKey: "accessibilityLabel") as? String, expected)
+            XCTAssertEqual(manager.barcodes, ["1234"])
+            XCTAssertTrue(panel.isVisible)
+            XCTAssertNotNil(toast(titled: expected == "Copied" ? "Copied" : "Could not copy. Try again."))
+        }
+        XCTAssertEqual(writes, ["1234", "1234"])
+    }
+
     private func image() throws -> CGImage {
         try XCTUnwrap(PixelBufferRGBA(width: 4, height: 4, rgba: [UInt8](repeating: 255, count: 64)).makeCGImage())
     }

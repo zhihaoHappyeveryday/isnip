@@ -1,7 +1,73 @@
 import AppKit
 import Carbon
+import ServiceManagement
 import SwiftUI
 import AirSnipCore
+
+@MainActor
+final class ShortcutRecorder: ObservableObject {
+    typealias EventHandler = (NSEvent) -> NSEvent?
+    @Published private(set) var slot: String?
+    private var generation: UUID?
+    private var monitor: Any?
+    private let install: (@escaping EventHandler) -> Any?
+    private let remove: (Any) -> Void
+
+    init(install: @escaping (@escaping EventHandler) -> Any? = {
+        NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseDown], handler: $0)
+    }, remove: @escaping (Any) -> Void = NSEvent.removeMonitor) {
+        self.install = install
+        self.remove = remove
+    }
+
+    func start(_ slot: String, onUpdate: @escaping (HotkeyBinding) -> Void) {
+        stop()
+        let id = UUID()
+        generation = id
+        self.slot = slot
+        monitor = install { [weak self] event in
+            guard let self, self.slot == slot, generation == id else { return event }
+            let binding: HotkeyBinding
+            if event.type == .otherMouseDown, let button = MouseExtraButton(rawValue: event.buttonNumber) {
+                binding = HotkeyBinding(keyCode: nil, modifiers: [], mouseButton: button)
+            } else if event.type == .keyDown {
+                if Int(event.keyCode) == kVK_Escape { stop(); return nil }
+                let modifiers = HotkeyModifiers.fromNSEventFlags(event.modifierFlags.intersection(.deviceIndependentFlagsMask))
+                binding = HotkeyBinding(keyCode: Int(event.keyCode), modifiers: modifiers, mouseButton: nil)
+            } else {
+                return event
+            }
+            stop()
+            onUpdate(binding)
+            return nil
+        }
+        if monitor == nil { stop() }
+    }
+
+    func stop() {
+        guard generation != nil else { return }
+        generation = nil
+        if let monitor { remove(monitor) }
+        monitor = nil
+        slot = nil
+    }
+}
+
+final class SettingsWindow: NSWindow {
+    var recorder = ShortcutRecorder()
+    override func resignKey() {
+        recorder.stop()
+        super.resignKey()
+    }
+    override func orderOut(_ sender: Any?) {
+        recorder.stop()
+        super.orderOut(sender)
+    }
+    override func close() {
+        recorder.stop()
+        super.close()
+    }
+}
 
 @MainActor
 public final class SettingsWindowController {
@@ -21,7 +87,7 @@ public final class SettingsWindowController {
             return
         }
 
-        let win = NSWindow(
+        let win = SettingsWindow(
             contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -41,7 +107,8 @@ public final class SettingsWindowController {
         win.center()
         win.isReleasedWhenClosed = false
         applyTheme(appController.config.theme, to: win)
-        win.contentView = NSHostingView(rootView: SettingsRootView(app: appController))
+        let root = SettingsRootView(app: appController, recorder: win.recorder)
+        win.contentView = NSHostingView(rootView: root)
         self.window = win
         win.orderFrontRegardless()
         win.makeKeyAndOrderFront(nil)
@@ -180,13 +247,18 @@ public struct SettingsRootView: View {
     @StateObject private var updateState = SettingsUpdateState()
     @State private var selectedTab: SettingsTab
     @State private var searchQuery: String
-    @State private var recordingSlot: String?
+    @StateObject private var recorder: ShortcutRecorder
 
     public init(
         app: AirSnipAppController,
         initialTab: SettingsTab = .general,
         initialSearchQuery: String = ""
     ) {
+        self.init(app: app, initialTab: initialTab, initialSearchQuery: initialSearchQuery, recorder: ShortcutRecorder())
+    }
+
+    init(app: AirSnipAppController, initialTab: SettingsTab = .general, initialSearchQuery: String = "", recorder: ShortcutRecorder) {
+        _recorder = StateObject(wrappedValue: recorder)
         self.app = app
         self._selectedTab = State(initialValue: initialTab)
         self._searchQuery = State(initialValue: initialSearchQuery)
@@ -274,7 +346,6 @@ public struct SettingsRootView: View {
                             app: app,
                             query: trimmedSearch,
                             updateState: updateState,
-                            recordingSlot: $recordingSlot,
                             onSelectTab: { tab in
                                 searchQuery = ""
                                 selectedTab = tab
@@ -289,7 +360,7 @@ public struct SettingsRootView: View {
                         case .toolbar:
                             ToolbarSettingsPane(app: app)
                         case .hotkeys:
-                            HotkeysSettingsPane(app: app, recordingSlot: $recordingSlot)
+                            HotkeysSettingsPane(app: app)
                         case .editor:
                             EditorDefaultsPane(app: app)
                         case .ocr:
@@ -305,6 +376,10 @@ public struct SettingsRootView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .environmentObject(recorder)
+        .onChange(of: selectedTab) { recorder.stop() }
+        .onChange(of: trimmedSearch) { recorder.stop() }
+        .onDisappear { recorder.stop() }
         .environment(\.appLanguage, lang)
         .frame(minWidth: 760, idealWidth: 880, maxWidth: .infinity, minHeight: 500, idealHeight: 640, maxHeight: .infinity)
         .background(p.canvasBg)
@@ -435,6 +510,46 @@ private struct SettingsSearchField: View {
 
 // MARK: - 1. General (通用 / General)
 
+private struct LoginItemRow: View {
+    @Environment(\.appLanguage) private var lang
+    @StateObject private var login = LoginItemSettings()
+
+    private var detail: String {
+        switch login.status {
+        case .enabled: return L10n.tr("已开启", "Enabled", in: lang)
+        case .requiresApproval: return L10n.tr("待用户批准", "Awaiting approval", in: lang)
+        case .notRegistered: return L10n.tr("未开启", "Off", in: lang)
+        default: return L10n.tr("服务不可用", "Service unavailable", in: lang)
+        }
+    }
+
+    var body: some View {
+        MagpieSettingRow(title: L10n.tr("开机自动启动", "Launch at Login", in: lang), subtitle: detail) {
+            HStack {
+                if login.status == .requiresApproval {
+                    MagpieTextAction(L10n.tr("前往系统设置", "Open System Settings", in: lang)) {
+                        SMAppService.openSystemSettingsLoginItems()
+                    }
+                }
+                MagpieBooleanSwitch(isOn: Binding(
+                    get: { login.status == .enabled || login.status == .requiresApproval },
+                    set: { enabled in
+                        if !login.setEnabled(enabled) {
+                            ToastHUD.show(L10n.tr("无法更改登录项", "Could not update login item", in: lang), kind: .warning)
+                        }
+                    }
+                ))
+                .disabled(login.status == .notFound)
+            }
+        }
+        .onAppear { login.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if note.object is SettingsWindow { login.refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in login.refresh() }
+    }
+}
+
 private struct GeneralSettingsPane: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
@@ -446,17 +561,7 @@ private struct GeneralSettingsPane: View {
         let p = MagpiePalette(colorScheme: colorScheme)
 
         MagpieCard {
-            MagpieSettingRow(title: L10n.tr("开机自动启动", "Launch at Login", in: lang)) {
-                MagpieBooleanSwitch(
-                    isOn: Binding(
-                        get: { app.config.autoStart },
-                        set: { val in
-                            _ = LaunchAtLoginManager.setEnabled(val)
-                            app.updateConfig { $0.autoStart = val }
-                        }
-                    )
-                )
-            }
+            LoginItemRow()
 
             MagpieRowDivider()
 
@@ -1095,7 +1200,7 @@ private struct HotkeysSettingsPane: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
-    @Binding var recordingSlot: String?
+    @EnvironmentObject private var recorder: ShortcutRecorder
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
@@ -1131,7 +1236,7 @@ private struct HotkeysSettingsPane: View {
                     )
                 ) {
                     MagpieTextAction(L10n.tr("恢复默认", "Reset Defaults", in: lang)) {
-                        recordingSlot = nil
+                        recorder.stop()
                         app.updateConfig {
                             $0.hotkeys = HotkeyConfig()
                             $0.toolKeys = ToolKeysConfig()
@@ -1146,35 +1251,35 @@ private struct HotkeysSettingsPane: View {
                 )
 
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("开始截图", "Capture Area", in: lang), slotID: "global.screenshot", binding: app.config.hotkeys.screenshot, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("开始截图", "Capture Area", in: lang), slotID: "global.screenshot", binding: app.config.hotkeys.screenshot) { b in
                     app.updateConfig { $0.hotkeys.screenshot = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("独立窗体截图", "Capture Window", in: lang), slotID: "global.windowCapture", binding: app.config.hotkeys.windowCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("独立窗体截图", "Capture Window", in: lang), slotID: "global.windowCapture", binding: app.config.hotkeys.windowCapture) { b in
                     app.updateConfig { $0.hotkeys.windowCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), slotID: "global.longshotCapture", binding: app.config.hotkeys.longshotCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), slotID: "global.longshotCapture", binding: app.config.hotkeys.longshotCapture) { b in
                     app.updateConfig { $0.hotkeys.longshotCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), slotID: "global.ocrCapture", binding: app.config.hotkeys.ocrCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), slotID: "global.ocrCapture", binding: app.config.hotkeys.ocrCapture) { b in
                     app.updateConfig { $0.hotkeys.ocrCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), slotID: "global.translateSelection", binding: app.config.hotkeys.translateSelection, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), slotID: "global.translateSelection", binding: app.config.hotkeys.translateSelection) { b in
                     app.updateConfig { $0.hotkeys.translateSelection = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("截图翻译", "Capture & Translate", in: lang), slotID: "global.translateCapture", binding: app.config.hotkeys.translateCapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("截图翻译", "Capture & Translate", in: lang), slotID: "global.translateCapture", binding: app.config.hotkeys.translateCapture) { b in
                     app.updateConfig { $0.hotkeys.translateCapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("贴图或恢复", "Pin or Restore", in: lang), slotID: "global.pin", binding: app.config.hotkeys.pin, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("贴图或恢复", "Pin or Restore", in: lang), slotID: "global.pin", binding: app.config.hotkeys.pin) { b in
                     app.updateConfig { $0.hotkeys.pin = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("切换贴图边框", "Toggle Pin Borders", in: lang), slotID: "global.pinBorder", binding: app.config.hotkeys.pinBorderToggle, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("切换贴图边框", "Toggle Pin Borders", in: lang), slotID: "global.pinBorder", binding: app.config.hotkeys.pinBorderToggle) { b in
                     app.updateConfig { $0.hotkeys.pinBorderToggle = b }
                 }
 
@@ -1185,15 +1290,15 @@ private struct HotkeysSettingsPane: View {
                 )
 
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("重新抓屏", "Recapture Screen", in: lang), slotID: "ov.recapture", binding: app.config.hotkeys.recapture, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("重新抓屏", "Recapture Screen", in: lang), slotID: "ov.recapture", binding: app.config.hotkeys.recapture) { b in
                     app.updateConfig { $0.hotkeys.recapture = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("进入长截图", "Enter Longshot", in: lang), slotID: "ov.longshot", binding: app.config.hotkeys.longshot, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("进入长截图", "Enter Longshot", in: lang), slotID: "ov.longshot", binding: app.config.hotkeys.longshot) { b in
                     app.updateConfig { $0.hotkeys.longshot = b }
                 }
                 MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("选区 OCR 识字", "Selection OCR", in: lang), slotID: "ov.ocr", binding: app.config.hotkeys.ocr, recordingSlot: $recordingSlot) { b in
+                HotkeyRow(title: L10n.tr("选区 OCR 识字", "Selection OCR", in: lang), slotID: "ov.ocr", binding: app.config.hotkeys.ocr) { b in
                     app.updateConfig { $0.hotkeys.ocr = b }
                 }
 
@@ -1208,8 +1313,7 @@ private struct HotkeysSettingsPane: View {
                     HotkeyRow(
                         title: tool.shortLabel(in: lang),
                         slotID: "tool.\(tool.rawValue)",
-                        binding: app.config.toolKeys.binding(for: tool),
-                        recordingSlot: $recordingSlot
+                        binding: app.config.toolKeys.binding(for: tool)
                     ) { b in
                         app.updateConfig { $0.toolKeys.setBinding(b, for: tool) }
                     }
@@ -1226,13 +1330,12 @@ private struct HotkeyRow: View {
     var subtitle: String? = nil
     let slotID: String
     let binding: HotkeyBinding
-    @Binding var recordingSlot: String?
+    @EnvironmentObject private var recorder: ShortcutRecorder
     let onUpdate: (HotkeyBinding) -> Void
 
-    @State private var eventMonitor: Any?
     @State private var isHovered = false
 
-    private var isRecording: Bool { recordingSlot == slotID }
+    private var isRecording: Bool { recorder.slot == slotID }
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
@@ -1241,9 +1344,9 @@ private struct HotkeyRow: View {
             HStack(spacing: 8) {
                 Button {
                     if isRecording {
-                        stopRecording()
+                        recorder.stop()
                     } else {
-                        startRecording()
+                        recorder.start(slotID, onUpdate: onUpdate)
                     }
                 } label: {
                     Text(isRecording ? L10n.tr("按下快捷键…", "Press shortcut…", in: lang) : binding.displayString(in: lang))
@@ -1269,7 +1372,7 @@ private struct HotkeyRow: View {
 
                 if !binding.isUnbound {
                     Button {
-                        stopRecording()
+                        recorder.stop()
                         onUpdate(.unbound)
                     } label: {
                         Image(systemName: "xmark")
@@ -1286,39 +1389,7 @@ private struct HotkeyRow: View {
             }
         }
         .onDisappear {
-            stopRecording()
-        }
-    }
-
-    private func startRecording() {
-        recordingSlot = slotID
-        if let m = eventMonitor { NSEvent.removeMonitor(m) }
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseDown]) { ev in
-            if ev.type == .otherMouseDown, let mb = MouseExtraButton(rawValue: ev.buttonNumber) {
-                onUpdate(HotkeyBinding(keyCode: nil, modifiers: [], mouseButton: mb))
-                stopRecording()
-                return nil
-            }
-            if ev.type == .keyDown {
-                let kc = Int(ev.keyCode)
-                if kc == kVK_Escape {
-                    stopRecording()
-                    return nil
-                }
-                let mods = HotkeyModifiers.fromNSEventFlags(ev.modifierFlags.intersection(.deviceIndependentFlagsMask))
-                onUpdate(HotkeyBinding(keyCode: kc, modifiers: mods, mouseButton: nil))
-                stopRecording()
-                return nil
-            }
-            return ev
-        }
-    }
-
-    private func stopRecording() {
-        if recordingSlot == slotID { recordingSlot = nil }
-        if let m = eventMonitor {
-            NSEvent.removeMonitor(m)
-            eventMonitor = nil
+            if recorder.slot == slotID { recorder.stop() }
         }
     }
 }
@@ -1353,7 +1424,7 @@ private struct EditorDefaultsPane: View {
         MagpieCard {
             MagpieSettingRow(title: L10n.tr("线宽", "Stroke Width", in: lang)) {
                 HStack(spacing: 14) {
-                    MagpieSlider(
+                    MagpieSlider(L10n.tr("线宽", "Stroke Width", in: lang), unit: "px",
                         value: Binding(
                             get: { app.config.defaultLineWidth },
                             set: { v in app.updateConfig { $0.defaultLineWidth = v.rounded() } }
@@ -1375,7 +1446,7 @@ private struct EditorDefaultsPane: View {
 
             MagpieSettingRow(title: L10n.tr("模糊强度", "Blur Radius", in: lang)) {
                 HStack(spacing: 14) {
-                    MagpieSlider(
+                    MagpieSlider(L10n.tr("模糊强度", "Blur Radius", in: lang), unit: "px",
                         value: Binding(
                             get: { app.config.defaultBlurRadius },
                             set: { v in app.updateConfig { $0.defaultBlurRadius = (v / 2.0).rounded() * 2.0 } }
@@ -1397,7 +1468,7 @@ private struct EditorDefaultsPane: View {
 
             MagpieSettingRow(title: L10n.tr("默认字号", "Default Font Size", in: lang)) {
                 HStack(spacing: 14) {
-                    MagpieSlider(
+                    MagpieSlider(L10n.tr("默认字号", "Default Font Size", in: lang), unit: "pt",
                         value: Binding(
                             get: { app.config.defaultFontSize },
                             set: { v in app.updateConfig { $0.defaultFontSize = (v / 2.0).rounded() * 2.0 } }
@@ -1969,7 +2040,6 @@ private struct SettingsSearchResultsPane: View {
     @ObservedObject var app: AirSnipAppController
     let query: String
     @ObservedObject var updateState: SettingsUpdateState
-    @Binding var recordingSlot: String?
     let onSelectTab: (SettingsTab) -> Void
 
     private struct SearchEntry: Identifiable {
@@ -1989,15 +2059,7 @@ private struct SettingsSearchResultsPane: View {
 
         let allEntries: [SearchEntry] = [
             SearchEntry(id: "gen.autostart", keywords: "通用 general 开机自动启动 登录启动 launch at login autostart") {
-                AnyView(MagpieSettingRow(title: L10n.tr("开机自动启动", "Launch at Login", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
-                    MagpieBooleanSwitch(isOn: Binding(
-                        get: { app.config.autoStart },
-                        set: { val in
-                            _ = LaunchAtLoginManager.setEnabled(val)
-                            app.updateConfig { $0.autoStart = val }
-                        }
-                    ))
-                })
+                AnyView(LoginItemRow())
             },
             SearchEntry(id: "gen.lang", keywords: "通用 general 语言 英文 中文 language english chinese") {
                 AnyView(MagpieSettingRow(title: L10n.tr("语言", "Language", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
@@ -2143,27 +2205,27 @@ private struct SettingsSearchResultsPane: View {
                 })
             },
             SearchEntry(id: "hk.shot", keywords: "快捷键 shortcuts 热键 开始截图 ^A ⌃A screenshot hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("开始截图", "Capture Area", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.screenshot", binding: app.config.hotkeys.screenshot, recordingSlot: $recordingSlot) { b in
+                AnyView(HotkeyRow(title: L10n.tr("开始截图", "Capture Area", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.screenshot", binding: app.config.hotkeys.screenshot) { b in
                     app.updateConfig { $0.hotkeys.screenshot = b }
                 })
             },
             SearchEntry(id: "hk.win", keywords: "快捷键 shortcuts 热键 窗体截图 ^S ⌃S window hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("独立窗体截图", "Capture Window", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.window", binding: app.config.hotkeys.windowCapture, recordingSlot: $recordingSlot) { b in
+                AnyView(HotkeyRow(title: L10n.tr("独立窗体截图", "Capture Window", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.window", binding: app.config.hotkeys.windowCapture) { b in
                     app.updateConfig { $0.hotkeys.windowCapture = b }
                 })
             },
             SearchEntry(id: "hk.ls", keywords: "快捷键 shortcuts 热键 页面长截图 ^D ⌃D longshot hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.ls", binding: app.config.hotkeys.longshotCapture, recordingSlot: $recordingSlot) { b in
+                AnyView(HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.ls", binding: app.config.hotkeys.longshotCapture) { b in
                     app.updateConfig { $0.hotkeys.longshotCapture = b }
                 })
             },
             SearchEntry(id: "hk.ocr", keywords: "快捷键 shortcuts 热键 截图识字 ^F ⌃F ocr hotkey") {
-                AnyView(HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.ocr", binding: app.config.hotkeys.ocrCapture, recordingSlot: $recordingSlot) { b in
+                AnyView(HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.ocr", binding: app.config.hotkeys.ocrCapture) { b in
                     app.updateConfig { $0.hotkeys.ocrCapture = b }
                 })
             },
             SearchEntry(id: "hk.trans", keywords: "快捷键 shortcuts 热键 划词翻译 截图翻译 translate selection Option D S") {
-                AnyView(HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.trans", binding: app.config.hotkeys.translateSelection, recordingSlot: $recordingSlot) { b in
+                AnyView(HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.trans", binding: app.config.hotkeys.translateSelection) { b in
                     app.updateConfig { $0.hotkeys.translateSelection = b }
                 })
             },

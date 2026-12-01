@@ -265,6 +265,32 @@ final class ClipboardActionTests: XCTestCase {
         }
     }
 
+    func testOriginalTextCopyFailureFromMenuCanRetryWithShortcut() throws {
+        try withApp { app, _, _ in
+            let manager = app.pinManager
+            let original = "  sample\n"
+            var attempts: [String] = []
+            manager.writeOriginalText = { attempts.append($0); return attempts.count > 1 }
+            XCTAssertTrue(manager.createPin(cgImage: try XCTUnwrap(pixels(120, 80).makeCGImage()), backingScale: 1,
+                                            preferredScreenOriginAppKit: nil, config: app.config, originalText: original))
+            let pin = try XCTUnwrap(manager.windows.first)
+            let view = try XCTUnwrap(pin.window.contentView)
+            let shortcut = try key(kVK_ANSI_C, text: "c", modifiers: [.command, .shift], window: pin.window)
+            let menu = try XCTUnwrap(view.menu(for: shortcut))
+            menu.performActionForItem(at: try XCTUnwrap(menu.items.firstIndex { $0.title == "Copy Original Text" }))
+            assertToast("Could not copy. Try again.")
+            XCTAssertEqual(pin.originalText, original)
+            view.keyDown(with: shortcut)
+            assertToast("Original Text Copied")
+            XCTAssertTrue(pin.window.isVisible)
+            XCTAssertEqual(attempts, [original, original])
+            clearToast()
+            app.updateConfig { $0.showCompletionToast = false }
+            view.keyDown(with: shortcut)
+            assertToast(nil)
+        }
+    }
+
     func testPinCopyViaMenuAndKeyboardLeavesTheWindowOpen() throws {
         try withApp { app, board, _ in
             let image = try XCTUnwrap(pixels(120, 2500).makeCGImage())

@@ -1683,7 +1683,6 @@ final class CaptureCursorTests: XCTestCase {
     func testStatusMenuEndsTrackingBeforeCaptureStarts() async throws {
         let app = NSApplication.shared
         try XCTSkipUnless(!NSScreen.screens.isEmpty, "Requires a GUI session")
-        try XCTSkipUnless(CGPreflightPostEventAccess(), "Requires permission to send test input to the test process")
         let previousPolicy = app.activationPolicy()
         let wasActive = app.isActive
         let previousCursor = NSCursor.current
@@ -1908,7 +1907,7 @@ private final class CursorFixture {
     private let previousTheme: () -> ThemeSetting
     private var sessions: [CaptureSessionCoordinator] = []
 
-    init() throws {
+    init(configure: (inout AirSnipConfig) -> Void = { _ in }) throws {
         app = NSApplication.shared
         try XCTSkipUnless(!NSScreen.screens.isEmpty, "Requires a GUI session")
         screen = try XCTUnwrap(NSScreen.main)
@@ -1938,6 +1937,7 @@ private final class CursorFixture {
         config.showCompletionToast = false
         config.confirmCancel = false
         config.compressClipboardPng = false
+        configure(&config)
         try config.save(to: configURL)
 
         let cursorProbe = CursorSystemProbe(location: frame.center)
@@ -2340,7 +2340,10 @@ private final class StatusMenuProbe {
         let key = menu.highlightedItem === capture ? kVK_Return : kVK_DownArrow
         if key == kVK_Return { navigationTimer?.invalidate() }
         for keyDown in [true, false] {
-            CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: keyDown)?.postToPid(getpid())
+            if let cgEvent = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: keyDown),
+               let event = NSEvent(cgEvent: cgEvent) {
+                app.postEvent(event, atStart: false)
+            }
         }
     }
 
@@ -2637,9 +2640,8 @@ extension CaptureCursorTests {
     }
 
     func testConfiguredRecaptureOnOptionCIsNotAColorSample() throws {
-        let fixture = try CursorFixture()
+        let fixture = try CursorFixture { $0.hotkeys.recapture = HotkeyBinding(keyCode: kVK_ANSI_C, modifiers: .option) }
         defer { fixture.cleanup() }
-        fixture.controller.updateConfig { $0.hotkeys.recapture = HotkeyBinding(keyCode: kVK_ANSI_C, modifiers: .option) }
         let (session, overlay) = try fixture.start()
         var recaptures = 0
         session.makePixelSource = { image in recaptures += 1; return ImagePixelSource(image) }

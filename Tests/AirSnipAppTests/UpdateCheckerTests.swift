@@ -91,7 +91,9 @@ final class UpdateCheckerTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let app = AirSnipAppController(configURL: directory.appendingPathComponent("config.json"))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let app = AirSnipAppController(configURL: directory.appendingPathComponent("config.json"), pinPasteboard: board)
         let mockCheck = { await self.checkLatest(status: 200, body: self.release(version: "99.0.0")) }
 
         app.updateConfig { $0.autoCheckUpdate = false }

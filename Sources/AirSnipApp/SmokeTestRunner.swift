@@ -555,14 +555,15 @@ public enum SmokeTestRunner {
 
         return withPinRestoreFixture(image: image, configURL: configURL) { _, app, _ in
             let pins = app.pinManager
-            for (example, snapshot) in zip(examples, snapshots) {
+            for example in examples {
                 waitForPinOperation { pins.restoreLastClosedPin(config: app.config, completion: $0) }
+                let expected = NSSize(width: baseSize.width * example.storedScale, height: baseSize.height * example.storedScale)
                 guard let pin = pins.windows.last, pin.zoomScale == example.storedScale,
-                      pin.window.frame.size == snapshot.displayState.frame.size else {
+                      pin.projectedImageFrame.size == expected else {
                     let restored = pins.windows.last
                     let actualScale = String(describing: restored?.zoomScale)
-                    let actualSize = String(describing: restored?.window.frame.size)
-                    fputs("FAIL: Expected restored pin at \(example.storedScale), \(snapshot.displayState.frame.size), got \(actualScale), \(actualSize)\n", stderr)
+                    let actualSize = String(describing: restored?.projectedImageFrame.size)
+                    fputs("FAIL: Expected restored pin at \(example.storedScale), \(expected), got \(actualScale), \(actualSize)\n", stderr)
                     return false
                 }
                 let previousFrame = pin.window.frame
@@ -1475,6 +1476,9 @@ public enum SmokeTestRunner {
             try files.createDirectory(at: oldSession, withIntermediateDirectories: true)
             try files.createDirectory(at: otherDirectory, withIntermediateDirectories: false)
             try files.createDirectory(at: legacyRoot, withIntermediateDirectories: true)
+            for directory in [oldSession, otherDirectory] {
+                try Data("keep".utf8).write(to: directory.appendingPathComponent("notes"))
+            }
             try JSONEncoder().encode([oldSession]).write(to: legacyRegistry)
             try JSONEncoder().encode([
                 "lastSaveDirectory": base.path,
@@ -1500,8 +1504,9 @@ public enum SmokeTestRunner {
             pasteboard.releaseGlobally()
         }
         waitForPinOperation(pins.finishHistoryWrites)
-        guard !files.fileExists(atPath: oldSession.path), files.fileExists(atPath: otherDirectory.path) else {
-            fputs("FAIL: Legacy cleanup should remove only the registered session directories\n", stderr)
+        guard !files.fileExists(atPath: legacyRegistry.path),
+              [oldSession, otherDirectory].allSatisfy({ (try? Data(contentsOf: $0.appendingPathComponent("notes"))) == Data("keep".utf8) }) else {
+            fputs("FAIL: Legacy migration must preserve every session directory and remove only the registry\n", stderr)
             return false
         }
         guard OutputService.pinHistoryRootURL(for: app.config).path == legacyRoot.path else {

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import SwiftUI
 import AirSnipCore
 
@@ -490,6 +491,7 @@ public struct MagpieMenuPicker<Value: Hashable>: View {
             RoundedRectangle(cornerRadius: compact ? 6.5 : 7.5, style: .continuous)
                 .strokeBorder(isHovered ? p.focusBorder.opacity(0.6) : p.cardBorder, lineWidth: 1)
         )
+        .accessibilityHidden(true)
         .overlay(
             NSMenuTriggerOverlay(
                 labels: options.map(\.label),
@@ -514,37 +516,42 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
     let onSelect: (Int) -> Void
 
     func makeNSView(context: Context) -> TriggerNSView {
-        let v = TriggerNSView()
-        v.onHoverChanged = { inside in
-            isHovered = inside
-        }
-        return v
+        let view = TriggerNSView(frame: .zero, pullsDown: false)
+        view.target = view
+        view.action = #selector(TriggerNSView.pick)
+        view.font = .systemFont(ofSize: 12.5)
+        return view
     }
 
-    func updateNSView(_ nsView: TriggerNSView, context: Context) {
-        nsView.labels = labels
-        nsView.selectedIndex = selectedIndex
-        nsView.onSelect = onSelect
-        nsView.setAccessibilityLabel(accessibilityTitle)
-        nsView.onHoverChanged = { inside in
-            isHovered = inside
+    func updateNSView(_ view: TriggerNSView, context: Context) {
+        if view.itemTitles != labels {
+            view.removeAllItems()
+            view.addItems(withTitles: labels)
         }
+        view.selectItem(at: selectedIndex)
+        view.isEnabled = context.environment.isEnabled
+        view.setAccessibilityLabel(accessibilityTitle)
+        view.onSelect = onSelect
+        view.onHoverChanged = { isHovered = $0 }
     }
 
-    final class TriggerNSView: NSView {
-        var labels: [String] = []
-        var selectedIndex: Int = 0
+    final class TriggerNSView: NSPopUpButton {
         var onSelect: ((Int) -> Void)?
         var onHoverChanged: ((Bool) -> Void)?
         private var trackingAreaRef: NSTrackingArea?
 
-        override init(frame frameRect: NSRect) {
-            super.init(frame: frameRect)
-            setAccessibilityRole(.popUpButton)
+        @objc func pick() {
+            guard isEnabled, indexOfSelectedItem >= 0 else { return }
+            onSelect?(indexOfSelectedItem)
         }
 
-        required init?(coder: NSCoder) { nil }
-
+        // SwiftUI paints the pill; AppKit owns its sole focus ring, menu and AX element.
+        override func draw(_ dirtyRect: NSRect) {}
+        override func accessibilityPerformPress() -> Bool {
+            guard isEnabled else { return false }
+            performClick(nil)
+            return true
+        }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func updateTrackingAreas() {
@@ -570,23 +577,7 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
             onHoverChanged?(false)
         }
 
-        override func mouseDown(with event: NSEvent) {
-            let menu = NSMenu()
-            menu.font = NSFont.systemFont(ofSize: 12.5)
-            for (idx, text) in labels.enumerated() {
-                let item = NSMenuItem(title: text, action: #selector(handlePick(_:)), keyEquivalent: "")
-                item.target = self
-                item.tag = idx
-                item.state = (idx == selectedIndex) ? .on : .off
-                menu.addItem(item)
-            }
-            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
-            onHoverChanged?(false)
-        }
 
-        @objc private func handlePick(_ sender: NSMenuItem) {
-            onSelect?(sender.tag)
-        }
     }
 }
 
@@ -633,10 +624,17 @@ public struct MagpieCopyButton: View {
     @Environment(\.appLanguage) private var appLanguage
     let valueToCopy: String
     var customHelpText: String?
+    private let write: (String) -> Bool
+    @State private var reset: Task<Void, Never>?
     @State private var copied = false
     @State private var isHovered = false
 
     public init(value: String, helpText: String? = nil) {
+        self.init(value: value, helpText: helpText) { OutputService.copyStringToClipboard($0) }
+    }
+
+    init(value: String, helpText: String? = nil, write: @escaping (String) -> Bool) {
+        self.write = write
         self.valueToCopy = value
         self.customHelpText = helpText
     }
@@ -646,11 +644,12 @@ public struct MagpieCopyButton: View {
         let tip = customHelpText ?? (appLanguage.isEnglish ? "Copy" : "复制")
         let copiedTip = appLanguage.isEnglish ? "Copied" : "已复制"
         Button {
-            OutputService.copyStringToClipboard(valueToCopy)
-            copied = true
-            Task { @MainActor in
+            reset?.cancel()
+            copied = write(valueToCopy)
+            guard copied else { return }
+            reset = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
-                copied = false
+                if !Task.isCancelled { copied = false }
             }
         } label: {
             Image(systemName: copied ? "checkmark" : "square.on.square")
@@ -665,7 +664,9 @@ public struct MagpieCopyButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .accessibilityLabel(copied ? copiedTip : tip)
         .help(copied ? copiedTip : tip)
+        .onDisappear { reset?.cancel(); copied = false }
     }
 }
 
@@ -818,7 +819,12 @@ public struct MagpieSlider: View {
     let range: ClosedRange<Double>
     var step: Double = 1.0
 
-    public init(value: Binding<Double>, in range: ClosedRange<Double>, step: Double = 1.0) {
+    let title: String
+    let unit: String
+
+    public init(_ title: String = "", unit: String = "", value: Binding<Double>, in range: ClosedRange<Double>, step: Double = 1.0) {
+        self.title = title
+        self.unit = unit
         self._value = value
         self.range = range
         self.step = step
@@ -854,17 +860,85 @@ public struct MagpieSlider: View {
                     .offset(x: thumbX)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { drag in
-                        let clampedX = max(0, min(usable, drag.location.x - thumbSize * 0.5))
-                        let raw = range.lowerBound + Double(clampedX / usable) * span
-                        let stepped = ((raw - range.lowerBound) / step).rounded() * step + range.lowerBound
-                        value = max(range.lowerBound, min(range.upperBound, stepped))
-                    }
-            )
+            .accessibilityHidden(true)
+            .overlay(SliderInput(value: $value, range: range, step: step, title: title, unit: unit))
         }
         .frame(height: 22)
+    }
+}
+
+private struct SliderInput: NSViewRepresentable {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let title: String
+    let unit: String
+
+    func makeNSView(context: Context) -> Input { Input() }
+
+    func updateNSView(_ view: Input, context: Context) {
+        view.minValue = range.lowerBound
+        view.maxValue = range.upperBound
+        view.doubleValue = value
+        view.step = step
+        view.unit = unit
+        view.isEnabled = context.environment.isEnabled
+        view.setAccessibilityLabel(title)
+        view.onChange = { value = $0 }
+    }
+
+    final class Input: NSSlider {
+        var step = 1.0
+        var unit = ""
+        var onChange: ((Double) -> Void)?
+
+        override func draw(_ dirtyRect: NSRect) {}
+        override func accessibilityValueDescription() -> String? {
+            unit.isEmpty ? doubleValue.formatted() : "\(doubleValue.formatted()) \(unit)"
+        }
+
+        private func adjust(to requested: Double) {
+            guard isEnabled else { return }
+            let tick = ((requested - minValue) / step).rounded()
+            let next = min(maxValue, max(minValue, minValue + step * tick))
+            guard next != doubleValue else { return }
+            doubleValue = next
+            onChange?(next)
+            NSAccessibility.post(element: self, notification: .valueChanged)
+        }
+
+        override func accessibilityPerformIncrement() -> Bool {
+            guard isEnabled else { return false }
+            adjust(to: doubleValue + step)
+            return true
+        }
+
+        override func accessibilityPerformDecrement() -> Bool {
+            guard isEnabled else { return false }
+            adjust(to: doubleValue - step)
+            return true
+        }
+
+        override func keyDown(with event: NSEvent) {
+            switch Int(event.keyCode) {
+            case kVK_LeftArrow, kVK_DownArrow: _ = accessibilityPerformDecrement()
+            case kVK_RightArrow, kVK_UpArrow: _ = accessibilityPerformIncrement()
+            default: super.keyDown(with: event)
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard isEnabled else { return }
+            window?.makeFirstResponder(self)
+            mouseDragged(with: event)
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            let thumb = CGFloat(15)
+            let usable = max(1, bounds.width - thumb)
+            let x = convert(event.locationInWindow, from: nil).x
+            let progress = max(0, min(usable, x - thumb / 2)) / usable
+            adjust(to: minValue + progress * (maxValue - minValue))
+        }
     }
 }

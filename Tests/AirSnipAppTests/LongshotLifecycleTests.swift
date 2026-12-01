@@ -174,7 +174,7 @@ final class LongshotLifecycleTests: XCTestCase {
                 try await withCheckedThrowingContinuation { waiting = $0; requested.fulfill() }
             }
             weak let old = session
-            session?.start()
+            session?.start(globalInput: false)
             await fulfillment(of: [requested], timeout: 3)
             session?.stopAndCleanup()
             session = nil
@@ -195,7 +195,7 @@ final class LongshotLifecycleTests: XCTestCase {
                 weak let old = session
                 var deliveries = 0
                 session?.onFinishCopy = { _, _ in deliveries += 1 }
-                session?.start()
+                session?.start(globalInput: false)
                 let loop = try XCTUnwrap(session?.captureLoopTask)
                 await fulfillment(of: [source.waiting], timeout: 6)
                 XCTAssertEqual(source.restores, failedReads == 0 ? 0 : 1)
@@ -221,7 +221,7 @@ final class LongshotLifecycleTests: XCTestCase {
         session.hasRecordingPermission = { true }
         session.uptime = { now }
         session.manualDelay = { waits += 1; now += 0.1 }
-        session.start()
+        session.start(globalInput: false)
         await session.captureLoopTask?.value
         XCTAssertEqual(reads.count, 1)
         now += 30
@@ -258,7 +258,7 @@ final class LongshotLifecycleTests: XCTestCase {
         }
         let accepted = expectation(description: "Confirmed single frame while awaiting AX")
         let preview = session.$thumbnailImage.dropFirst().prefix(1).sink { _ in accepted.fulfill() }
-        session.start()
+        session.start(globalInput: false)
         await fulfillment(of: [accepted], timeout: 3)
         preview.cancel()
         XCTAssertTrue(session.needsAccessibilityAuth)
@@ -295,7 +295,7 @@ final class LongshotLifecycleTests: XCTestCase {
             let session = try automaticSession(source)
             let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
             defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
-            session.start()
+            session.start(globalInput: false)
             let loop = try XCTUnwrap(session.captureLoopTask)
             await fulfillment(of: [source.waiting], timeout: 4)
             let panels = visiblePanels(excluding: existing)
@@ -354,7 +354,7 @@ final class LongshotLifecycleTests: XCTestCase {
         let source = ScriptedSource([page(0)])
         let session = try automaticSession(source)
         defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
-        session.start()
+        session.start(globalInput: false)
         let first = try XCTUnwrap(session.captureLoopTask)
         await fulfillment(of: [source.waiting], timeout: 3)
         session.exportBuffer = { _ in nil }
@@ -406,7 +406,7 @@ final class LongshotLifecycleTests: XCTestCase {
                 let session = try automaticSession(source)
                 defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
                 let previousWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
-                session.start()
+                session.start(globalInput: false)
                 let original = try XCTUnwrap(session.captureLoopTask)
                 await fulfillment(of: [source.waiting], timeout: 3)
                 XCTAssertEqual(session.segmentCount, segments)
@@ -483,7 +483,7 @@ final class LongshotLifecycleTests: XCTestCase {
                 var cancelled = 0
                 session.onCancel = { cancelled += 1 }
                 session.hasRecordingPermission = { true }
-                session.start()
+                session.start(globalInput: false)
                 let loop = try XCTUnwrap(session.captureLoopTask)
                 await fulfillment(of: [started], timeout: 3)
                 session.hasRecordingPermission = { !denied }
@@ -505,7 +505,7 @@ final class LongshotLifecycleTests: XCTestCase {
         defer { session.stopAndCleanup() }
         let accepted = expectation(description: "Live pixels accepted")
         let subscription = session.$thumbnailImage.dropFirst().prefix(1).sink { _ in accepted.fulfill() }
-        session.start()
+        session.start(globalInput: false)
         let loop = try XCTUnwrap(session.captureLoopTask)
         await fulfillment(of: [read.requested], timeout: 3)
         read.resolve(.success(page(0)))
@@ -528,7 +528,7 @@ final class LongshotLifecycleTests: XCTestCase {
         var cancelled = 0
         session.onCancel = { cancelled += 1 }
         session.hasRecordingPermission = { false }
-        session.start()
+        session.start(globalInput: false)
         await session.captureLoopTask?.value
         XCTAssertEqual(cancelled, 1)
         XCTAssertEqual(reader.requestCount, 0)
@@ -583,7 +583,7 @@ final class LongshotLifecycleTests: XCTestCase {
             reader.resolve(.failure(CancellationError()))
         }
         let existingWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
-        session.start()
+        session.start(globalInput: false)
         let panels = visiblePanels(excluding: existingWindows)
         XCTAssertEqual(panels.count, 3)
         XCTAssertTrue(panels.allSatisfy { !$0.isReleasedWhenClosed && $0.contentView != nil })
@@ -602,7 +602,7 @@ final class LongshotLifecycleTests: XCTestCase {
             session.finishAndAnnotate()
             session.finishAndOCR()
             session.cancel()
-            session.start()
+            session.start(globalInput: false)
             session.toggleAutoScroll()
             session.pauseAutoScrolling(customHint: "Late pause")
             session.cycleScrollSpeed()
@@ -675,7 +675,7 @@ final class LongshotLifecycleTests: XCTestCase {
             reader.resolve(.failure(CancellationError()))
         }
         let existingWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
-        session.start()
+        session.start(globalInput: false)
         let panels = visiblePanels(excluding: existingWindows)
         XCTAssertEqual(panels.count, 3)
         let loop = try XCTUnwrap(session.captureLoopTask)
@@ -711,7 +711,7 @@ final class LongshotLifecycleTests: XCTestCase {
             session.stopAndCleanup()
             reader.resolve(.failure(CancellationError()))
         }
-        session.start()
+        session.start(globalInput: false)
         let loop = try XCTUnwrap(session.captureLoopTask)
         await fulfillment(of: [reader.requested], timeout: 5)
         var cancelled = false

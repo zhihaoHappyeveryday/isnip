@@ -178,6 +178,79 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertEqual(config.hotkeyConflicts().count, 1)
     }
 
+    func testSpotlightUnionPreservesBaseAndOnlyDimsTheOutsideOnce() throws {
+        let style = AnnotationStyle(color: ColorPalette.defaultSwatches[1], lineWidth: 2)
+        func glow(_ x: Double, _ end: Double) -> AnnotationObject {
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(x, 2), b: ASPoint(end, 18), cornerRadius: 2))
+        }
+        let bounds = ASRect(x: 0, y: 0, width: 32, height: 20)
+        let base = try XCTUnwrap(CGContext(data: nil, width: 32, height: 20, bitsPerComponent: 8, bytesPerRow: 128,
+                                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        base.setFillColor(CGColor(srgbRed: 1, green: 0.4, blue: 0, alpha: 0.6))
+        base.fill(bounds.cgRect)
+        base.clear(CGRect(x: 12, y: 0, width: 1, height: 20))
+        let image = try XCTUnwrap(base.makeImage())
+        for preview in [true, false] {
+            func render(_ objects: [AnnotationObject]) throws -> PixelBufferRGBA {
+                if preview {
+                    base.clear(bounds.cgRect)
+                    base.draw(image, in: bounds.cgRect)
+                    AnnotationRenderer.drawAnnotations(in: base, objects: objects, source: nil, rawOrigin: ASPoint(0, 0),
+                                                       pixelScale: 1, clipBounds: bounds)
+                    return try XCTUnwrap(PixelBufferRGBA(cgImage: XCTUnwrap(base.makeImage())))
+                }
+                return try XCTUnwrap(PixelBufferRGBA(cgImage: XCTUnwrap(AnnotationRenderer.bakeOutput(
+                    rawSelection: image, objects: objects, selectionOrigin: ASPoint(0, 0), pixelScale: 1))))
+            }
+            func pixel(_ result: PixelBufferRGBA, _ x: Int) -> [UInt8] {
+                let offset = (10 * 32 + x) * 4
+                return Array(result.rgba[offset..<offset + 4])
+            }
+            let plain = try render([])
+            XCTAssertEqual(try render([glow(2, 2)]).rgba, plain.rgba)
+            let a = glow(2, 20)
+            let single = try render([a])
+            XCTAssertNotEqual(pixel(single, 30), pixel(plain, 30))
+            for second in [a, glow(8, 24), glow(8, 16)] {
+                let result = try render([a, second])
+                for x in [5, 10, 12] { XCTAssertEqual(pixel(result, x), pixel(plain, x)) }
+                XCTAssertEqual(pixel(result, 30), pixel(single, 30))
+            }
+            let box = AnnotationObject(style: style, kind: .rect(a: ASPoint(8, 7), b: ASPoint(16, 13), cornerRadius: 0, filled: true))
+            XCTAssertEqual(pixel(try render([a, a, box]), 10), pixel(try render([box]), 10))
+        }
+    }
+
+    func testRowHashesValidateTheWholeBufferBeforeScanning() {
+        let hash = LongshotStitcher.rowHashes
+        guard hash([], 1, 1, nil, nil).isEmpty else { return XCTFail("Missing pixel data must be rejected") }
+        for (width, height) in [(0, 1), (1, -1), (-1, 1), (1, 0), (Int.max, 1), (4, Int.max), (2, 1)] {
+            XCTAssertEqual(hash(Array(repeating: 0, count: 7), width, height, nil, nil), [])
+        }
+        let bytes: [UInt8] = [0, 0, 0, 0, 4, 8, 12, 16, 99]
+        let expected = bytes.withUnsafeBufferPointer { LongshotStitcher.rowHash($0.baseAddress!.advanced(by: 4), count: 4) }
+        XCTAssertEqual(hash(bytes, 2, 1, Int.max, Int.min), [expected])
+        XCTAssertEqual(hash(bytes, 2, 1, nil, nil), hash(Array(bytes.dropLast()), 2, 1, nil, nil))
+    }
+
+    func testMarkerSequenceExhaustionAndLegacyMinimumRendering() throws {
+        let doc = AnnotationDocument()
+        func marker(_ number: Int) -> AnnotationObject {
+            AnnotationObject(style: AnnotationStyle(color: ColorPalette.defaultSwatches[0], lineWidth: 2),
+                             kind: .number(center: ASPoint(40, 40), tip: ASPoint(40, 40), number: number, fontSize: 16))
+        }
+        doc.add(marker(Int.max - 1))
+        guard let last = doc.nextMarkerNumber() else { return XCTFail("Missing final marker") }
+        XCTAssertEqual(last, Int.max)
+        doc.add(marker(last))
+        XCTAssertNil(doc.nextMarkerNumber())
+        XCTAssertEqual(AnnotationKind.badgeRadius(fontSize: 16, number: Int.min),
+                       AnnotationKind.badgeRadius(fontSize: 16, number: Int.max))
+        let base = try XCTUnwrap(PixelBufferRGBA(width: 80, height: 80, rgba: Array(repeating: 255, count: 25600)).makeCGImage())
+        XCTAssertNotNil(AnnotationRenderer.bakeOutput(rawSelection: base, objects: [marker(Int.min)],
+                                                       selectionOrigin: ASPoint(0, 0), pixelScale: 1))
+    }
+
     func testAnnotationDocumentUndoRedoDeleteCurveAndCorner() {
         let doc = AnnotationDocument()
         let style = AnnotationStyle(color: ColorPalette.defaultSwatches[1], lineWidth: 4)

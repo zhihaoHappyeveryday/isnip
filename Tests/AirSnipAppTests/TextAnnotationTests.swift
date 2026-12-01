@@ -6,6 +6,38 @@ import AirSnipCore
 
 final class TextAnnotationTests: XCTestCase {
     @MainActor
+    func testNumberEditorPreservesLargeInputsAndExhaustionDoesNotRecordAnEdit() throws {
+        let shot = try AnnotationWindow()
+        defer { shot.session.cancelSession() }
+        try shot.clickToolbar(.tool(.number))
+        let first = NSPoint(x: 155, y: 165)
+        try shot.click(at: first)
+        var current = "1"
+        for (input, expected) in [("0", "0"), ("10000", "10000"), ("-1", "10000"), ("-0", "10000"),
+                                  (String(Int.max) + "0", "10000"), (String(Int.max - 1), String(Int.max - 1))] {
+            try shot.click(at: first, count: 2)
+            let field = try XCTUnwrap(shot.canvas.subviews.compactMap { $0 as? NSTextField }.first)
+            XCTAssertEqual(field.stringValue, current)
+            field.stringValue = input
+            XCTAssertTrue(field.sendAction(field.action, to: field.target))
+            current = expected
+        }
+        let before = try XCTUnwrap(PixelBufferRGBA(cgImage: shot.preview()))
+        let last = NSPoint(x: 307, y: 253)
+        try shot.click(at: last)
+        try shot.click(at: NSPoint(x: 115, y: 327))
+        let warning = toastTextFields(in: visibleToastWindow?.contentView).map(\.stringValue)
+        XCTAssertTrue(warning.contains(L10n.tr("没有可用的下一号", "No next marker number available")), "Visible feedback: \(warning)")
+        try shot.clickToolbar(.undo)
+        // The successful insertion, not the rejected one, was the last undo step.
+        try shot.click(at: first, count: 2)
+        let field = try XCTUnwrap(shot.canvas.subviews.compactMap { $0 as? NSTextField }.first)
+        XCTAssertEqual(field.stringValue, String(Int.max - 1))
+        XCTAssertTrue(field.sendAction(field.action, to: field.target))
+        XCTAssertEqual(try XCTUnwrap(PixelBufferRGBA(cgImage: shot.preview())), before)
+    }
+
+    @MainActor
     func testClickCentersTheFirstCaretAtBothFontSizes() throws {
         for size in [16.0, 32.0] {
             var config = AirSnipConfig()

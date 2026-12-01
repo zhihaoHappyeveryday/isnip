@@ -3755,7 +3755,10 @@ final class OverlayCanvasView: NSView {
             }
             if tool == .number {
                 // Place badge immediately on mouseDown, drag pulls out arrow tip!
-                let n = document.nextMarkerNumber()
+                guard let n = document.nextMarkerNumber() else {
+                    ToastHUD.show(L10n.tr("没有可用的下一号", "No next marker number available"), kind: .warning, above: window)
+                    return
+                }
                 let obj = AnnotationObject(
                     style: AnnotationStyle(color: currentSwatchColor, lineWidth: currentLineWidth),
                     kind: .number(center: pt, tip: pt, number: n, fontSize: currentNumberFontSize)
@@ -4535,13 +4538,13 @@ final class OverlayCanvasView: NSView {
         }
 
         if let nf = activeNumberField {
-            let val = Int(nf.stringValue.trimmingCharacters(in: .whitespaces))
+            let input = nf.stringValue.trimmingCharacters(in: .whitespaces)
             let id = editingNumberObjectID
             nf.removeFromSuperview()
             activeNumberField = nil
             editingNumberObjectID = nil
             window?.makeFirstResponder(self)
-            if let id, let v = val, v >= 0 {
+            if let id, !input.hasPrefix("-"), let v = Int(input), v >= 0 {
                 document.updateObject(id: id, recordUndo: true) { obj in
                     if case .number(let c, let tip, _, let fs) = obj.kind {
                         obj.kind = .number(center: c, tip: tip, number: v, fontSize: fs)

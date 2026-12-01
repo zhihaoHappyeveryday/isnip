@@ -387,7 +387,10 @@ public enum LongshotStitcher {
         endX: Int? = nil
     ) -> [UInt64] {
         guard width > 0, height > 0 else { return [] }
-        let stride = width * 4
+        let (stride, strideOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !strideOverflow else { return [] }
+        let (required, sizeOverflow) = height.multipliedReportingOverflow(by: stride)
+        guard !sizeOverflow, rgba.count >= required else { return [] }
         let margin = defaultHorizontalMargin(forWidth: width)
         let x0 = max(0, min(width - 1, startX ?? margin))
         let x1 = max(x0 + 1, min(width, endX ?? (width - margin)))

@@ -321,11 +321,21 @@ public final class OCRBubbleManager: ObservableObject {
         return true
     }
 
-    public func copyBarcode(_ payload: String) {
-        OutputService.copyStringToClipboard(payload)
+    @discardableResult
+    public func copyBarcode(_ payload: String) -> Bool {
+        guard writeResult(payload) else { return false }
         if showCompletionToast {
             ToastHUD.show(L10n.tr("已复制", "Copied", in: appLanguage), kind: .success)
         }
+        return true
+    }
+
+    private func writeResult(_ value: String) -> Bool {
+        guard writeText(value) else {
+            ToastHUD.show(L10n.tr("复制失败，可重试", "Could not copy. Try again.", in: appLanguage), kind: .warning)
+            return false
+        }
+        return true
     }
 
     private func clearTranslation() {
@@ -407,7 +417,7 @@ public final class OCRBubbleManager: ObservableObject {
 
     public func copyTranslation() {
         guard !translatedText.isEmpty else { return }
-        OutputService.copyStringToClipboard(translatedText)
+        guard writeResult(translatedText) else { copiedTranslationFeedback = false; return }
         triggerCopiedFeedback(translation: true)
     }
 
@@ -637,7 +647,8 @@ private struct OCRBubbleCardView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer(minLength: 4)
-                            MagpieCopyButton(value: code)
+                            MagpieCopyButton(value: code, write: manager.copyBarcode)
+                                .accessibilityIdentifier("barcode.copy.\(idx)")
                             if let url = webURL(from: code) {
                                 MagpieTextAction(L10n.tr("打开", "Open", in: lang)) {
                                     NSWorkspace.shared.open(url)

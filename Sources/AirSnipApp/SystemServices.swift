@@ -1061,6 +1061,35 @@ public final class GlobalHotkeyManager {
     @discardableResult
     public func apply(hotkeys: HotkeyConfig, lang: AppLanguage = L10n.current) -> [String] {
         unregisterAll()
+        let supportsTranslation: Bool
+        if #available(macOS 15, *) { supportsTranslation = true } else { supportsTranslation = false }
+        let failures = Self.registerBindings(hotkeys, lang: lang, supportsTranslation: supportsTranslation,
+                                             keyboard: registerKeyboard, mouse: { self.boundMouseActions[$1] = $0 })
+        if !boundMouseActions.isEmpty {
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .otherMouseDown) { [weak self] ev in
+                guard let btn = MouseExtraButton(rawValue: ev.buttonNumber) else { return }
+                MainActor.assumeIsolated {
+                    if let act = self?.boundMouseActions[btn] {
+                        self?.onTrigger?(act)
+                    }
+                }
+            }
+        }
+        return failures
+    }
+
+    private func registerKeyboard(_ action: Action, binding: HotkeyBinding) -> Bool {
+        guard let code = binding.keyCode else { return false }
+        let id = EventHotKeyID(signature: Self.globalSignature, id: action.rawValue)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(UInt32(code), binding.modifiers.carbonFlags, id, GetApplicationEventTarget(), 0, &ref)
+        guard status == noErr, let ref else { return false }
+        hotKeyRefs.append(ref)
+        return true
+    }
+
+    static func registerBindings(_ hotkeys: HotkeyConfig, lang: AppLanguage, supportsTranslation: Bool,
+                                 keyboard: (Action, HotkeyBinding) -> Bool, mouse: (Action, MouseExtraButton) -> Void) -> [String] {
         var failures: [String] = []
 
         let items: [(Action, String, HotkeyBinding)] = [
@@ -1074,27 +1103,12 @@ public final class GlobalHotkeyManager {
             (.pinBorderToggle, L10n.tr("贴图边框", "Pin Border", in: lang), hotkeys.pinBorderToggle),
         ]
 
-        let signature = OSType(0x4153_4E50) // 'ASNP'
         for (action, title, binding) in items {
+            if !supportsTranslation && (action == .translateSelection || action == .translateCapture) { continue }
             if binding.isUnbound { continue }
-            if let mb = binding.mouseButton {
-                boundMouseActions[mb] = action
-                continue
-            }
-            guard let kc = binding.keyCode else { continue }
-            let hkID = EventHotKeyID(signature: signature, id: action.rawValue)
-            var ref: EventHotKeyRef?
-            let status = RegisterEventHotKey(
-                UInt32(kc),
-                binding.modifiers.carbonFlags,
-                hkID,
-                GetApplicationEventTarget(),
-                0,
-                &ref
-            )
-            if status == noErr, let ref {
-                hotKeyRefs.append(ref)
-            } else {
+            if let button = binding.mouseButton {
+                mouse(action, button)
+            } else if binding.keyCode != nil, !keyboard(action, binding) {
                 let keyStr = binding.displayString(in: lang)
                 if lang.isEnglish {
                     failures.append("\(title) (\(keyStr)) is already in use")
@@ -1104,16 +1118,6 @@ public final class GlobalHotkeyManager {
             }
         }
 
-        if !boundMouseActions.isEmpty {
-            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .otherMouseDown) { [weak self] ev in
-                guard let btn = MouseExtraButton(rawValue: ev.buttonNumber) else { return }
-                MainActor.assumeIsolated {
-                    if let act = self?.boundMouseActions[btn] {
-                        self?.onTrigger?(act)
-                    }
-                }
-            }
-        }
         return failures
     }
 
@@ -1130,27 +1134,44 @@ public final class GlobalHotkeyManager {
     }
 }
 
-public enum LaunchAtLoginManager {
-    public static var isEnabled: Bool {
-        SMAppService.mainApp.status == .enabled
+final class LoginItemSettings: ObservableObject {
+    @Published private(set) var status = SMAppService.Status.notFound
+    private let read: () -> SMAppService.Status
+    private let register: () throws -> Void
+    private let unregister: () throws -> Void
+
+    init(read: @escaping () -> SMAppService.Status = { SMAppService.mainApp.status },
+         register: @escaping () throws -> Void = { try SMAppService.mainApp.register() },
+         unregister: @escaping () throws -> Void = { try SMAppService.mainApp.unregister() }) {
+        self.read = read
+        self.register = register
+        self.unregister = unregister
     }
 
-    @discardableResult
-    public static func setEnabled(_ enabled: Bool) -> Bool {
+    func refresh() { status = read() }
+
+    func setEnabled(_ enabled: Bool) -> Bool {
+        defer { refresh() }
         do {
-            if enabled {
-                if SMAppService.mainApp.status != .enabled {
-                    try SMAppService.mainApp.register()
-                }
-            } else {
-                if SMAppService.mainApp.status == .enabled {
-                    try SMAppService.mainApp.unregister()
-                }
+            switch (enabled, read()) {
+            case (true, .notRegistered): try register()
+            case (false, .enabled), (false, .requiresApproval): try unregister()
+            case (_, .notFound): return false
+            default: break
             }
             return true
         } catch {
             return false
         }
+    }
+}
+
+public enum LaunchAtLoginManager {
+    public static var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
+
+    @discardableResult
+    public static func setEnabled(_ enabled: Bool) -> Bool {
+        LoginItemSettings().setEnabled(enabled)
     }
 }
 

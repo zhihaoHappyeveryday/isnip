@@ -352,7 +352,7 @@ public enum AnnotationKind: Equatable, Codable, Sendable {
     }
 
     public static func badgeRadius(fontSize: Double, number: Int) -> Double {
-        let digits = max(1, String(abs(number)).count)
+        let digits = String(number.magnitude).count
         let base = fontSize * 0.78
         return digits <= 2 ? base : base + Double(digits - 2) * fontSize * 0.22
     }
@@ -700,14 +700,14 @@ public final class AnnotationDocument {
         redoStack.removeAll()
     }
 
-    public func nextMarkerNumber() -> Int {
+    public func nextMarkerNumber() -> Int? {
         var maxNum = 0
         for obj in objects {
             if case .number(_, _, let n, _) = obj.kind {
                 maxNum = max(maxNum, n)
             }
         }
-        return maxNum + 1
+        return maxNum == Int.max ? nil : maxNum + 1
     }
 
     /// Topmost object hitting `point` (back-to-front in z-order).

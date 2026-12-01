@@ -198,27 +198,26 @@ public enum AnnotationRenderer {
         ctx.clip(to: clipBounds.cgRect)
 
         // 1. Spotlight (Glow): if one or more Glow objects exist, dim selection and punch bright holes
-        let glowObjects = objects.filter {
-            if case .glow = $0.kind { return true }
-            return false
+        let holes = objects.compactMap { object -> CGPath? in
+            guard case .glow(let a, let b, let cornerRadius) = object.kind else { return nil }
+            let rect = ASRect.between(a, b)
+            guard rect.width > 0.5, rect.height > 0.5 else { return nil }
+            let radius = min(cornerRadius, min(rect.width, rect.height) * 0.5)
+            return CGPath(roundedRect: rect.cgRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
         }
-        if !glowObjects.isEmpty {
+        if !holes.isEmpty {
             ctx.saveGState()
-            let maskPath = CGMutablePath()
-            maskPath.addRect(clipBounds.cgRect)
-            for g in glowObjects {
-                if case .glow(let a, let b, let cr) = g.kind {
-                    let rect = ASRect.between(a, b)
-                    if rect.width > 0.5 && rect.height > 0.5 {
-                        let r = min(cr, min(rect.width, rect.height) * 0.5)
-                        maskPath.addPath(CGPath(roundedRect: rect.cgRect, cornerWidth: r, cornerHeight: r, transform: nil))
-                    }
-                }
-            }
-            ctx.addPath(maskPath)
-            ctx.clip(using: .evenOdd)
+            ctx.setBlendMode(.normal)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
             ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.52))
             ctx.fill(clipBounds.cgRect)
+            ctx.setBlendMode(.clear)
+            for path in holes {
+                ctx.addPath(path)
+                ctx.fillPath()
+            }
+            ctx.setBlendMode(.normal)
+            ctx.endTransparencyLayer()
             ctx.restoreGState()
         }
 

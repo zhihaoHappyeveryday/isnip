@@ -4,6 +4,38 @@ import AirSnipCore
 @testable import AirSnipApp
 
 final class ClosedPinHistoryTests: XCTestCase {
+    func testLegacyRegistryMigrationNeverFollowsLinksOrDeletesDirectories() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let session = root.appendingPathComponent("iSnip Pin History").appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: session, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let config = root.appendingPathComponent("config.json")
+        let registry = root.appendingPathComponent("config.pin-history-sessions.json")
+        let notes = session.appendingPathComponent("notes.txt")
+        let contents = Data("keep me".utf8)
+        try contents.write(to: notes)
+        func restart() async {
+            let history = ClosedPinHistory(configURL: config)
+            await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
+        }
+        for data in [try JSONEncoder().encode([session]), Data([0xff])] {
+            try data.write(to: registry)
+            await restart()
+            XCTAssertFalse(files.fileExists(atPath: registry.path))
+            XCTAssertEqual(try Data(contentsOf: notes), contents)
+        }
+        try files.createSymbolicLink(at: registry, withDestinationURL: notes)
+        await restart()
+        XCTAssertFalse(files.fileExists(atPath: registry.path))
+        XCTAssertEqual(try Data(contentsOf: notes), contents)
+        try files.createDirectory(at: registry, withIntermediateDirectories: false)
+        let child = registry.appendingPathComponent("child")
+        try contents.write(to: child)
+        await restart()
+        XCTAssertEqual(try Data(contentsOf: child), contents)
+    }
+
     @MainActor
     func testTimestampedFilesAndLegacyPinsRestoreTogether() async throws {
         let fileManager = FileManager.default

@@ -7,6 +7,7 @@ import AirSnipCore
 public final class PinManager: ObservableObject {
     @Published public private(set) var windows: [PinWindowController] = []
     let pasteboard: NSPasteboard
+    var writeOriginalText: (String) -> Bool
     let history: ClosedPinHistory
     private let historyCloseTime: () -> Date
     private let historyRootURL: (AirSnipConfig) -> URL
@@ -38,6 +39,7 @@ public final class PinManager: ObservableObject {
         historyRootURL: @escaping (AirSnipConfig) -> URL
     ) {
         self.pasteboard = pasteboard
+        writeOriginalText = { OutputService.copyStringToClipboard($0, to: pasteboard) }
         self.historyCloseTime = historyCloseTime
         self.historyRootURL = historyRootURL
         history = ClosedPinHistory(configURL: historyConfigURL, limit: historyLimit, readImage: readHistoryImage)
@@ -75,9 +77,7 @@ public final class PinManager: ObservableObject {
                     config: AirSnipConfig, originalText: String? = nil) -> PinWindowController? {
         guard !isQuitting, canOpenPin(config: config, image: cgImage) else { return nil }
         let scale = ImageEncoder.effectiveScale(backingScale)
-        let pointW = max(32.0, Double(cgImage.width) / scale)
-        let pointH = max(32.0, Double(cgImage.height) / scale)
-        let size = NSSize(width: pointW, height: pointH)
+        let size = cgImage.pinSize(at: scale)
 
         let preferredOrigin = config.pinPosition == .original ? preferredScreenOriginAppKit : nil
         let screen = preferredOrigin.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }
@@ -294,13 +294,19 @@ public final class PinManager: ObservableObject {
     }
 
     public func toggleAllBorders() {
-        let target = !(windows.first?.showBorder ?? true)
+        let target = !(windows.first?.showBorder ?? getConfig?().pinBorder ?? AirSnipConfig().pinBorder)
         for w in windows {
             w.setShowBorder(target)
         }
         updateConfig? { $0.pinBorder = target }
+        let message: String
+        if windows.isEmpty {
+            message = target ? L10n.tr("新贴图将显示边框", "New pins will show borders") : L10n.tr("新贴图将隐藏边框", "New pins will hide borders")
+        } else {
+            message = target ? L10n.tr("边框已开启", "Pin borders shown") : L10n.tr("边框已隐藏", "Pin borders hidden")
+        }
         ToastHUD.show(
-            target ? L10n.tr("边框已开启", "Pin borders shown") : L10n.tr("边框已隐藏", "Pin borders hidden"),
+            message,
             kind: .information,
             symbol: target ? "rectangle" : "rectangle.dashed"
         )
@@ -322,28 +328,31 @@ private struct PinViewport {
     let size: NSSize
     private(set) var imageRect: NSRect
 
-    init(baseSize: NSSize, zoom: CGFloat, fitted: Bool, limit: NSSize) {
-        var imageSize = NSSize(width: baseSize.width * zoom, height: baseSize.height * zoom)
-        if !fitted, zoom != 1 {
-            imageSize = NSSize(width: round(imageSize.width), height: round(imageSize.height))
-        }
-        size = NSSize(width: min(imageSize.width, limit.width), height: min(imageSize.height, limit.height))
-        if fitted { imageSize = size }
-        imageRect = NSRect(x: 0, y: size.height - imageSize.height, width: imageSize.width, height: imageSize.height)
+    init(baseSize: NSSize, zoom: CGFloat, limit: NSSize) {
+        let projected = NSSize(width: baseSize.width * zoom, height: baseSize.height * zoom)
+        size = NSSize(width: min(limit.width, max(32, projected.width)),
+                      height: min(limit.height, max(32, projected.height)))
+        imageRect = NSRect(origin: .zero, size: projected)
+        pan(to: NSPoint(x: 0, y: size.height - projected.height))
     }
 
-    var isClipped: Bool { imageRect.size != size }
+    var isClipped: Bool { imageRect.width > size.width || isClippedVertically }
     var isClippedVertically: Bool { imageRect.height > size.height }
 
     mutating func pan(to origin: NSPoint) {
-        imageRect.origin = NSPoint(
-            x: min(0, max(size.width - imageRect.width, origin.x)),
-            y: min(0, max(size.height - imageRect.height, origin.y))
-        )
+        func offset(_ requested: CGFloat, space: CGFloat) -> CGFloat {
+            space >= 0 ? space / 2 : min(0, max(space, requested))
+        }
+        imageRect.origin = NSPoint(x: offset(origin.x, space: size.width - imageRect.width),
+                                   y: offset(origin.y, space: size.height - imageRect.height))
     }
 }
 
 extension CGImage {
+    fileprivate func pinSize(at scale: CGFloat) -> NSSize {
+        NSSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)
+    }
+
     func drawVisibleRegion(in context: CGContext, projectedTo imageRect: NSRect, clippedTo viewport: NSRect) {
         let visible = viewport.intersection(imageRect)
         guard !visible.isEmpty else { return }
@@ -433,10 +442,12 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         cgImage: CGImage, display: PinDisplayState, manager: PinManager,
         originalText: String?, visibleFrame: NSRect
     ) {
-        let fit = Self.fitScale(for: display.baseSize, in: visibleFrame)
+        let backingScale = ImageEncoder.effectiveScale(display.backingScale)
+        let baseSize = cgImage.pinSize(at: backingScale)
+        let fit = Self.fitScale(for: baseSize, in: visibleFrame)
         let fitted = fit < 1
         let zoom = fitted ? fit : max(Self.minimumZoom, display.zoomScale)
-        var viewport = PinViewport(baseSize: display.baseSize, zoom: zoom, fitted: fitted, limit: visibleFrame.size)
+        var viewport = PinViewport(baseSize: baseSize, zoom: zoom, limit: visibleFrame.size)
         if !fitted, let origin = display.imageOrigin {
             viewport.pan(to: origin)
         }
@@ -445,8 +456,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
             keepPosition: !fitted
         )
         self.cgImage = cgImage
-        self.baseSize = display.baseSize
-        self.backingScale = ImageEncoder.effectiveScale(display.backingScale)
+        self.baseSize = baseSize
+        self.backingScale = backingScale
         self.originalText = originalText
         self.zoomScale = zoom
         self.opacity = display.preferredOpacity
@@ -535,7 +546,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         let oldFrame = window.frame
         let oldImage = viewport.imageRect
         let anchorOnScreen = NSPoint(x: oldFrame.minX + anchor.x, y: oldFrame.minY + anchor.y)
-        var next = PinViewport(baseSize: baseSize, zoom: scale, fitted: fitted, limit: visibleFrame.size)
+        var next = PinViewport(baseSize: baseSize, zoom: scale, limit: visibleFrame.size)
         let origin = NSPoint(
             x: anchorOnScreen.x - next.size.width * anchor.x / viewport.size.width,
             y: anchorOnScreen.y - next.size.height * anchor.y / viewport.size.height
@@ -635,7 +646,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     func finishAnnotation(image: CGImage? = nil, preserveGeometry: Bool = false) {
         guard manager?.windows.contains(where: { $0 === self }) == true else { return }
         if let image {
-            if preserveGeometry {
+            if preserveGeometry, image.width == cgImage.width, image.height == cgImage.height {
                 applyAnnotatedImage(image)
             } else {
                 updateImage(image)
@@ -652,10 +663,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     public func updateImage(_ newImage: CGImage) {
         applyAnnotatedImage(newImage)
-        self.baseSize = NSSize(
-            width: max(32.0, Double(newImage.width) / backingScale),
-            height: max(32.0, Double(newImage.height) / backingScale)
-        )
+        baseSize = newImage.pinSize(at: backingScale)
         showWholeImage(anchor: NSPoint(x: viewport.size.width / 2, y: viewport.size.height / 2))
     }
 
@@ -751,9 +759,12 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     func copyOriginalText() {
-        guard let originalText else { return }
-        OutputService.copyStringToClipboard(originalText, to: manager?.pasteboard ?? .general)
-        if manager?.getConfig?().showCompletionToast ?? true {
+        guard let originalText, let manager else { return }
+        guard manager.writeOriginalText(originalText) else {
+            ToastHUD.show(L10n.tr("复制失败，可重试", "Could not copy. Try again."), kind: .warning)
+            return
+        }
+        if manager.getConfig?().showCompletionToast ?? true {
             ToastHUD.show(L10n.tr("已复制原文", "Original Text Copied"), kind: .success)
         }
     }
@@ -901,7 +912,7 @@ private final class PinCanvasView: NSView {
             return
         }
         let mouse = convert(event.locationInWindow, from: nil)
-        if owner.canDragImageHorizontally, !moveGrip.contains(mouse) {
+        if owner.canDragImageHorizontally, owner.viewport.imageRect.contains(mouse), !moveGrip.contains(mouse) {
             drag = .image(mouse: mouse, origin: owner.viewport.imageRect.origin)
         } else {
             drag = .window(mouse: NSEvent.mouseLocation, origin: window.frame.origin)
@@ -938,6 +949,10 @@ private final class PinCanvasView: NSView {
         if flags.contains(.control) || flags.contains(.command) {
             owner.adjustOpacity(delta: delta)
         } else if flags.contains(.shift) {
+            let point = convert(event.locationInWindow, from: nil)
+            if owner.viewport.imageRect.width < bounds.width || owner.viewport.imageRect.height < bounds.height {
+                guard owner.viewport.imageRect.contains(point) else { return }
+            }
             let distance = event.hasPreciseScrollingDeltas ? delta : delta * 36
             owner.browseVertically(by: distance)
         } else {

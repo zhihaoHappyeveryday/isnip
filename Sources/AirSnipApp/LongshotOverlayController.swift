@@ -189,11 +189,13 @@ public final class LongshotSessionController: ObservableObject {
         self.thumbnailImage = stitchCanvas.makeThumbnail(maxWidth: 160, maxHeight: 420)
     }
 
-    public func start() {
+    public func start() { start(globalInput: true) }
+
+    func start(globalInput: Bool) {
         guard lifecycle == .ready else { return }
         lifecycle = .running
         setupWindows()
-        installKeyMonitors()
+        installKeyMonitors(globalInput: globalInput)
         if autoStartRequested {
             beginAutoScrolling(initialDelayMs: 180)
         } else {
@@ -452,12 +454,12 @@ public final class LongshotSessionController: ObservableObject {
         }
     }
 
-    private func installKeyMonitors() {
+    private func installKeyMonitors(globalInput: Bool) {
         // 1. Register Carbon session hotkeys so `Space`, `Enter`, `Esc`, `⌘S`, `⌘C`, `⌘Z` are reliably intercepted
         //    and consumed even when Chrome/Safari is focused (preventing browser PageDown / link click / Save Page As).
         let batch = HotkeyBatch()
         let carbonSpecs = batch.registrations.map { (id: $0.id, keyCode: $0.keyCode, modifiers: $0.modifiers.carbonFlags) }
-        let hotkeyManager = GlobalHotkeyManager.shared
+        let hotkeyManager = globalInput ? GlobalHotkeyManager.shared : nil
         if let hotkeyManager {
             installedHotkeyManager = hotkeyManager
             Self.hotkeyOwners[ObjectIdentifier(hotkeyManager)] = ObjectIdentifier(self)
@@ -524,15 +526,16 @@ public final class LongshotSessionController: ObservableObject {
             }
         }
 
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+            handleKey(ev, false) ? nil : ev
+        }
+
+        guard globalInput else { return }
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { ev in
             Task { @MainActor in
                 _ = handleKey(ev, true)
             }
         }
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
-            handleKey(ev, false) ? nil : ev
-        }
-
         // 2. Automatically yield auto-scrolling if the user physically touches the trackpad or rolls a mouse wheel
         globalScrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] ev in
             MainActor.assumeIsolated {

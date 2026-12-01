@@ -248,7 +248,6 @@ final class ClosedPinHistory: @unchecked Sendable {
     private let writeQueue = DispatchQueue(label: "io.zzusec.airsnip.closed-pin-write", qos: .utility)
     private let readImage: (URL) -> CGImage?
     private let manifestURL: URL?
-    private var legacySessions: LegacyPinHistorySessions?
     private var limit: Int
     private let offerLock = NSLock()
     private var eligibleIDs: Set<UUID> = []
@@ -295,7 +294,8 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     private func load(configURL: URL?) {
         let legacyRegistryURL = configURL?.deletingPathExtension().appendingPathExtension("pin-history-sessions.json")
-        legacySessions = LegacyPinHistorySessions(registryURL: legacyRegistryURL)
+        // unlink removes only this directory entry: never follow links or recurse into a directory.
+        if let legacyRegistryURL { _ = unlink(legacyRegistryURL.path) }
         guard let manifestURL, let data = try? Data(contentsOf: manifestURL),
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return }
         entries = manifest.records.filter { $0.files.dayDirectory.isFileURL }.map { record in
@@ -616,7 +616,6 @@ final class ClosedPinHistory: @unchecked Sendable {
         case .pending(let close):
             intended = close.target
             payload = close.transfer
-            legacySessions?.cleanUp(in: intended.dayDirectory.deletingLastPathComponent())
         case .stored(let record):
             guard let target = record.target else { return nil }
             // This is a durable private retry, not an F3 open. Reuse its encoded files
@@ -793,57 +792,6 @@ final class ClosedPinHistory: @unchecked Sendable {
             if unlink(path) == 0 { return true }
             guard errno == ENOENT || errno == ENOTDIR else { return false }
             return files.isHistoryRootAvailable
-        }
-    }
-}
-
-private final class LegacyPinHistorySessions {
-    private let registryURL: URL?
-    private var registeredSessionDirectories: Set<URL> = []
-
-    init(registryURL: URL?) {
-        self.registryURL = registryURL
-        if let registryURL, let data = try? Data(contentsOf: registryURL),
-           let paths = try? JSONDecoder().decode(Set<URL>.self, from: data) {
-            registeredSessionDirectories = paths.filter { url in
-                url.isFileURL && UUID(uuidString: url.lastPathComponent) != nil
-                    && url.deletingLastPathComponent().lastPathComponent == AirSnipConfig.defaultPinHistoryDirectoryName
-            }
-            removeSessionDirectories(registeredSessionDirectories)
-        }
-    }
-
-    func cleanUp(in historyRoot: URL) {
-        removeSessionDirectories(registeredSessionDirectories.filter {
-            $0.deletingLastPathComponent() == historyRoot
-        })
-    }
-
-    private func removeSessionDirectories(_ directories: Set<URL>) {
-        let files = FileManager.default
-        let previous = registeredSessionDirectories
-        for sessionDirectory in directories {
-            do {
-                try files.removeItem(at: sessionDirectory)
-                registeredSessionDirectories.remove(sessionDirectory)
-            } catch let error as CocoaError where error.code == .fileNoSuchFile {
-                // An unavailable volume may still contain the session directory when reconnected.
-                if files.fileExists(atPath: sessionDirectory.deletingLastPathComponent().deletingLastPathComponent().path) {
-                    registeredSessionDirectories.remove(sessionDirectory)
-                }
-            } catch {}
-        }
-        if previous != registeredSessionDirectories { try? saveRegistry(registeredSessionDirectories) }
-    }
-
-    private func saveRegistry(_ directories: Set<URL>) throws {
-        guard let registryURL else { return }
-        let files = FileManager.default
-        if directories.isEmpty {
-            if files.fileExists(atPath: registryURL.path) { try files.removeItem(at: registryURL) }
-        } else {
-            try files.createDirectory(at: registryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(directories).write(to: registryURL, options: .atomic)
         }
     }
 }
