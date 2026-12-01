@@ -430,7 +430,8 @@ public enum PngSmartCompressor {
 
     /// Selects the one PNG to publish. The file encoder retains its separate, untimed pipeline.
     package static func clipboardPNG(
-        _ raw: Data, quality: PngCompressionQualityPreset, pngquant: URL? = resolveHelperBinary(named: "pngquant")
+        _ raw: Data, quality: PngCompressionQualityPreset, pngquant: URL? = resolveHelperBinary(named: "pngquant"),
+        validateCandidate: (Data, Data) -> Bool = isCompleteClipboardPNG
     ) -> Data {
         guard let pngquant else { return raw }
         guard let ticket = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture) else { return raw }
@@ -445,14 +446,14 @@ public enum PngSmartCompressor {
                   let info = try? output.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   info.isRegularFile == true, let size = info.fileSize, size > 0, size < raw.count,
                   let candidate = try? Data(contentsOf: output), candidate.count == size,
-                  isCompleteClipboardPNG(candidate, matching: raw), ticket.valid else { return raw }
+                  validateCandidate(candidate, raw), ticket.valid else { return raw }
             return candidate
         } catch {
             return raw
         }
     }
 
-    private static func isCompleteClipboardPNG(_ data: Data, matching raw: Data) -> Bool {
+    package static func isCompleteClipboardPNG(_ data: Data, matching raw: Data) -> Bool {
         // ImageIO alone tolerates incomplete rasters and bad CRCs (including a second IEND).
         guard let compressed = pngImageData(data) else { return false }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
@@ -722,12 +723,15 @@ public enum PngSmartCompressor {
 }
 
 public enum ImageEncoder {
+    package static func effectiveScale(_ scale: Double) -> Double {
+        max(1.0, scale.isFinite ? scale : 2.0)
+    }
+
     /// Computes physical DPI metadata (`72 * scale`, e.g. `144 DPI` / `5669 px/m` on 2x Retina) matching macOS `screencapture`
     /// so macOS Preview, Finder Quick Look, Notes, Browsers, and `NSImage` open screenshots at exact 1:1 physical Retina scale
     /// instead of magnifying 2x (`72 DPI`) with bilinear blur.
     public static func dpiForBackingScale(_ scale: Double) -> Double {
-        let effectiveScale = (scale.isFinite && scale >= 1.0) ? scale : 1.0
-        return 72.0 * effectiveScale
+        72.0 * effectiveScale(scale)
     }
 
     private static func dpiProperties(for format: ExportImageFormat, scale: Double, jpegQuality: Double = 0.92) -> [CFString: Any] {
@@ -820,11 +824,22 @@ public enum ImageEncoder {
         guard let dest = CGImageDestinationCreateWithData(mutableData, utType as CFString, 1, nil) else {
             throw ImageEncodingError.destinationCreationFailed
         }
+        try finalize(image, at: dest, properties: properties)
+        return mutableData as Data
+    }
+
+    package static func writeOriginalPNG(_ image: CGImage, scale: Double, to url: URL) throws {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw ImageEncodingError.destinationCreationFailed
+        }
+        try finalize(image, at: dest, properties: dpiProperties(for: .png, scale: scale))
+    }
+
+    private static func finalize(_ image: CGImage, at dest: CGImageDestination, properties: [CFString: Any]?) throws {
         CGImageDestinationAddImage(dest, image, properties as CFDictionary?)
         guard CGImageDestinationFinalize(dest) else {
             throw ImageEncodingError.finalizeFailed
         }
-        return mutableData as Data
     }
 }
 

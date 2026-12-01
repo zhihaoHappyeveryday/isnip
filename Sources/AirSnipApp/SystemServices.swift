@@ -428,20 +428,28 @@ public enum OutputService {
                              write: { $0.writeObjects([$1]) }, onPublished: onPublished)
     }
 
+    static func allowsClipboardQuantization(width: Int, height: Int) -> Bool {
+        width > 0 && height > 0 && width <= 6_000_000 / height
+    }
+
     static func copyImageToClipboard(
         _ image: CGImage, backingScale: Double, config: AirSnipConfig?, to pasteboard: NSPasteboard,
         encodePNG: (CGImage, Double) throws -> Data,
+        resolveQuantizer: () -> URL? = { PngSmartCompressor.resolveHelperBinary(named: "pngquant") },
+        validateCandidate: (Data, Data) -> Bool = PngSmartCompressor.isCompleteClipboardPNG,
+        prepareItem: (NSPasteboardItem, Data) -> Bool = { $0.setData($1, forType: .png) },
         write: (NSPasteboard, NSPasteboardWriting) -> Bool, onPublished: (() -> Void)?
     ) {
-        let scale = max(1, backingScale.isFinite ? backingScale : 2)
+        let scale = ImageEncoder.effectiveScale(backingScale)
         let object: NSPasteboardWriting
-        if let raw = try? encodePNG(image, scale) {
+        if let raw = try? encodePNG(image, scale), !raw.isEmpty {
             let compress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
-            let png = compress
-                ? PngSmartCompressor.clipboardPNG(raw, quality: config?.pngCompressionQuality ?? .visuallyLossless)
+            let png = compress && allowsClipboardQuantization(width: image.width, height: image.height)
+                ? PngSmartCompressor.clipboardPNG(raw, quality: config?.pngCompressionQuality ?? .visuallyLossless,
+                                                  pngquant: resolveQuantizer(), validateCandidate: validateCandidate)
                 : raw
             let item = NSPasteboardItem()
-            guard item.setData(png, forType: .png) else { return }
+            guard prepareItem(item, png) else { return }
             object = item
         } else {
             let size = NSSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
@@ -697,26 +705,33 @@ public enum OutputService {
         quality: PngCompressionQualityPreset,
         onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?
     ) throws {
-        let effectiveScale = max(1.0, scale.isFinite ? scale : 2.0)
+        let effectiveScale = ImageEncoder.effectiveScale(scale)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if format == .png {
-            // Preserve the existing synchronous save contract while the short filesystem commit runs
-            // off the UI thread. The run loop remains responsive to cancellation and modal callbacks.
-            let loop = CFRunLoopGetCurrent()
-            var result: Result<Void, Error>?
-            PNGFileDelivery.shared.save(.image(cgImage, scale: effectiveScale), to: url, optimize: smartCompress,
-                                        quality: quality, isCurrent: SaveCommitPermit.current?.isCurrent ?? { true }) { value in
-                CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { result = value; CFRunLoopStop(loop) }
-                CFRunLoopWakeUp(loop)
-            } finished: { outcome in
-                if let onFinalCompressed { DispatchQueue.main.async { onFinalCompressed(url, outcome) } }
-            }
-            while result == nil { CFRunLoopRunInMode(.defaultMode, 60, true) }
-            try result!.get()
+            try writePNG(.image(cgImage, scale: effectiveScale), to: url, smartCompress: smartCompress,
+                         quality: quality, onFinalCompressed: onFinalCompressed)
         } else {
             let encoded = try ImageEncoder.encode(cgImage, format: format, scale: effectiveScale)
             try encoded.write(to: url, options: .atomic)
         }
+    }
+
+    static func writePNG(_ source: PNGSource, to url: URL, smartCompress: Bool, quality: PngCompressionQualityPreset,
+                         delivery: PNGFileDelivery = .shared,
+                         onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)?) throws {
+        // Preserve the existing synchronous save contract while the short filesystem commit runs
+        // off the UI thread. The run loop remains responsive to cancellation and modal callbacks.
+        let loop = CFRunLoopGetCurrent()
+        var result: Result<Void, Error>?
+        delivery.save(source, to: url, optimize: smartCompress,
+                                    quality: quality, isCurrent: SaveCommitPermit.current?.isCurrent ?? { true }) { value in
+            CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { result = value; CFRunLoopStop(loop) }
+            CFRunLoopWakeUp(loop)
+        } finished: { outcome in
+            if let onFinalCompressed { DispatchQueue.main.async { onFinalCompressed(url, outcome) } }
+        }
+        while result == nil { CFRunLoopRunInMode(.defaultMode, 60, true) }
+        try result!.get()
     }
 
     static func saveImage(
@@ -741,7 +756,7 @@ public enum OutputService {
         onFinalCompressed: (@MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void)? = nil
     ) -> SaveResult {
         guard isCurrent() else { return .cancelled }
-        let resolvedScale = max(1.0, backingScale ?? Double(NSScreen.main?.backingScaleFactor ?? 2.0))
+        let resolvedScale = ImageEncoder.effectiveScale(backingScale ?? Double(NSScreen.main?.backingScaleFactor ?? 2.0))
         if !forceDialog && !config.askBeforeSave {
             let dir = defaultSaveDirectoryURL(for: config)
             let baseName = config.nameStyle.formatBaseName()

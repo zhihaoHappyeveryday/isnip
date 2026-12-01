@@ -757,7 +757,7 @@ final class CaptureCursorTests: XCTestCase {
             fixture.controller.updateConfig { $0.showCompletionToast = showCompletionToast }
             ToastHUD.dismiss(ToastHUD.show("Reset test feedback", kind: .information))
             defer { ToastHUD.dismiss(ToastHUD.show("Reset test feedback", kind: .information)) }
-            let point = windowPicker ? NSPoint(x: fixture.frame.width, y: fixture.frame.height) : NSPoint(x: 115, y: 105)
+            let point = windowPicker ? NSPoint(x: fixture.frame.width - 0.5, y: fixture.frame.height - 0.5) : NSPoint(x: 115, y: 105)
             let (session, overlay) = try fixture.start(windowPicker ? .directWindowCapture : .normalCapture,
                                                        at: point, snapshot: snapshot)
             let clock = FeedbackTestClock()
@@ -1188,7 +1188,10 @@ final class CaptureCursorTests: XCTestCase {
         try right.click(at: point)
         let first = try XCTUnwrap(session.windowTask)
         await fulfillment(of: [a.requested], timeout: 3)
-        try left.key(kVK_ANSI_C)
+        left.placePointer(at: point)
+        try right.key(kVK_ANSI_C, isARepeat: true)
+        XCTAssertTrue(right.canvas.isCapturingIsolatedWindow)
+        try right.key(kVK_ANSI_C) // The key panel is right; the actual interaction is on the left.
         XCTAssertEqual(clock.pendingDeadlines, [0.5])
         a.deliver(nil)
         await first.value
@@ -2192,6 +2195,18 @@ final class CursorSystemProbe {
         }
     }
 
+    func observeFullInvalidations(of canvas: NSView, _ invalidate: @escaping () -> Void) throws {
+        let selector = #selector(setter: NSView.needsDisplay)
+        let method = try XCTUnwrap(class_getInstanceMethod(NSView.self, selector))
+        typealias Setter = @convention(c) (NSView, Selector, Bool) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Setter.self)
+        let setter: @convention(block) (NSView, Bool) -> Void = { [weak canvas] view, dirty in
+            if dirty, view === canvas { invalidate() }
+            original(view, selector, dirty)
+        }
+        replace(method, with: imp_implementationWithBlock(setter))
+    }
+
     func installPointerLocation() throws {
         let getter = try XCTUnwrap(class_getClassMethod(NSEvent.self, #selector(getter: NSEvent.mouseLocation)))
         let position: @convention(block) (AnyObject) -> NSPoint = { [unowned self] _ in self.location }
@@ -2358,6 +2373,241 @@ private final class StatusMenuProbe {
             log("capture overlay visible after menu tracking")
             dismissOverlays()
             onCapture()
+        }
+    }
+}
+
+extension CaptureCursorTests {
+    func testDelayedMoveRoutesOneSampleToActualScreenAndDrawingDoesNotRescan() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        var samples = 0, scans = 0
+        var location = right.screenPoint(.init(x: 120, y: 100))
+        session.pointerLocation = { samples += 1; return location }
+        session.didScanWindows = { scans += 1 }
+        let writes = fixture.probe.writes.count
+        try left.move(to: .init(x: 10, y: 10))
+        XCTAssertEqual(samples, 1)
+        XCTAssertEqual(scans, 1)
+        XCTAssertEqual(Array(fixture.probe.writes.dropFirst(writes)), [.pointingHand])
+        try left.move(to: .init(x: 11, y: 11))
+        _ = try right.renderCanvas()
+        _ = try left.renderCanvas()
+        XCTAssertEqual(samples, 2)
+        XCTAssertEqual(scans, 1)
+        location = .init(x: fixture.frame.maxX + 20, y: fixture.frame.midY)
+        let before = fixture.probe.writes.count
+        try left.move(to: .init(x: 12, y: 12))
+        XCTAssertEqual(samples, 3)
+        XCTAssertEqual(scans, 1)
+        XCTAssertEqual(fixture.probe.writes.count, before)
+    }
+}
+
+extension CaptureCursorTests {
+    func testInitialLayerAndRedrawExemptionOnlyForPickerWithoutLoupe() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        for (mode, snap): (CaptureSessionCoordinator.SessionMode, Bool) in [
+            (.directWindowCapture, false), (.normalCapture, true), (.normalCapture, false),
+            (.directOCRCapture, true), (.directLongshotCapture, true)
+        ] {
+            fixture.controller.updateConfig { $0.windowSnap = snap }
+            let (session, overlay) = try fixture.start(mode, candidates: [pickerCandidate(id: 1), pickerCandidate(id: 2)])
+            let picker = session.isDirectWindowCapture
+            var scans = 0
+            session.didScanWindows = { scans += 1 }
+            XCTAssertEqual(overlay.canvas.windowLayerLabel, picker ? "1/2 " : "")
+            _ = try overlay.renderCanvas()
+            XCTAssertEqual(scans, 0)
+            var invalidations = 0
+            try fixture.probe.observeFullInvalidations(of: overlay.canvas) { invalidations += 1 }
+            try overlay.move(to: CGPoint(x: 150, y: 140))
+            XCTAssertEqual(scans, picker || snap ? 1 : 0)
+            XCTAssertEqual(invalidations, picker ? 0 : 1)
+            if picker {
+                try overlay.key(kVK_Tab, flags: .shift)
+                XCTAssertEqual(overlay.canvas.windowLayerLabel, "2/2 ")
+                XCTAssertEqual(scans, 1)
+                XCTAssertEqual(invalidations, 1)
+                invalidations = 0
+                try overlay.move(to: CGPoint(x: 400, y: 280))
+                XCTAssertEqual(overlay.canvas.windowLayerLabel, "")
+                XCTAssertEqual(invalidations, 1)
+            }
+            session.cancelSession()
+        }
+    }
+
+    func testPressBindsBeforeActivationAndResolvesDepthAgainstNewStack() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let a = CGPoint(x: 85, y: 110), b = CGPoint(x: 166, y: 110), c = CGPoint(x: 245, y: 110)
+        func window(_ id: UInt32, _ x: Double, _ w: Double) -> WindowSnapCandidate {
+            .init(windowID: id, rect: .init(x: x, y: 60, width: w, height: 180), isMaximizedLike: false)
+        }
+        for (down, expected): (CGPoint, UInt32?) in [(b, 3), (c, 4), (CGPoint(x: 12, y: 20), nil)] {
+            let session = fixture.makeSession(.directWindowCapture)
+            let left = CGRect(x: fixture.frame.minX, y: fixture.frame.minY, width: 300, height: fixture.frame.height)
+            let right = left.offsetBy(dx: 300, dy: 0)
+            let snapshots = try [fixture.snapshot(in: left, candidates: [window(1, 40, 156), window(2, 40, 75),
+                                                                         window(3, 130, 65), window(4, 215, 60)]),
+                                 fixture.snapshot(in: right)]
+            fixture.probe.location = left.screenPoint(a)
+            fixture.probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots(snapshots) }
+            let source = try fixture.overlay(in: session, frame: left)
+            let other = try fixture.overlay(in: session, frame: right)
+            try source.key(kVK_Tab)
+            XCTAssertEqual(source.canvas.windowLayerLabel, "2/2 ")
+            other.window.makeKey()
+            XCTAssertFalse(source.window.isKeyWindow)
+            // Mouse-down is a queued B event. The key callback sees C, never B.
+            session.pointerLocation = { source.screenPoint(c) }
+            var requested: UInt32?
+            session.hasWindowCapturePermission = { true }
+            session.captureIsolatedWindow = { id, _ in requested = id; return fixture.snapshotImage }
+            try source.down(at: down)
+            XCTAssertTrue(source.window.isKeyWindow)
+            let up = CGPoint(x: down.x + 4, y: down.y)
+            try source.drag(to: up)
+            try source.up(at: up)
+            await session.windowTask?.value
+            XCTAssertEqual(requested, expected)
+            session.cancelSession()
+        }
+    }
+
+    func testOutsideOldSelectionClickAndThresholdLatchDoNotUseReleaseHover() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.windowSnap = true }
+        let hit = CGPoint(x: 125, y: 100), miss = CGPoint(x: 350, y: 250)
+        for selected in [false, true] {
+            for gesture in ["click", "miss", "threshold and back"] {
+                let (session, overlay) = try fixture.start(selected ? .normalCapture : .directWindowCapture, candidates: [pickerCandidate(id: 7)])
+                if selected { try overlay.select(CGRect(x: 380, y: 35, width: 120, height: 90)) }
+                var ids: [UInt32] = []
+                session.hasWindowCapturePermission = { true }
+                session.captureIsolatedWindow = { id, _ in ids.append(id); return fixture.snapshotImage }
+                try overlay.move(to: gesture == "miss" ? hit : miss)
+                let down = gesture == "miss" ? miss : hit
+                try overlay.down(at: down)
+                if gesture == "threshold and back" {
+                    try overlay.drag(to: CGPoint(x: down.x + (selected ? 3 : 5), y: down.y))
+                    try overlay.drag(to: down)
+                } else {
+                    try overlay.drag(to: CGPoint(x: down.x + 2, y: down.y))
+                }
+                try overlay.up(at: down)
+                await session.windowTask?.value
+                XCTAssertEqual(ids, gesture == "click" ? [7] : [], "\(gesture), selected=\(selected)")
+                session.cancelSession()
+            }
+        }
+    }
+
+    func testStaleEventKeyRoutesTabSpaceAndColorToActualScreenOrNowhere() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let session = fixture.makeSession(.directWindowCapture)
+        let a = fixture.frame
+        let b = a.offsetBy(dx: -a.width, dy: 0)
+        let color = try fixture.colorSnapshot()
+        let snapshots = try [fixture.snapshot(in: a), CapturedScreenSnapshot(screen: fixture.screen, frameInGlobalAppKit: b,
+            frameTopDown: color.frameTopDown, cgImage: color.cgImage, backingScale: 2,
+            windowsLocalTopDown: [pickerCandidate(id: 5), pickerCandidate(id: 6)])]
+        fixture.probe.location = a.center
+        fixture.probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots(snapshots) }
+        let left = try fixture.overlay(in: session, frame: a), actual = try fixture.overlay(in: session, frame: b)
+        XCTAssertTrue(left.window.isKeyWindow)
+        var reads = 0, scans = 0
+        var location = actual.screenPoint(.init(x: 115, y: 105))
+        session.pointerLocation = { reads += 1; return location }
+        session.didScanWindows = { scans += 1 }
+        try left.key(kVK_Tab)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(scans, 1)
+        XCTAssertEqual(actual.canvas.windowLayerLabel, "2/2 ")
+        try left.key(kVK_Tab, flags: .shift)
+        XCTAssertEqual(actual.canvas.windowLayerLabel, "1/2 ")
+        XCTAssertEqual(scans, 1)
+        try left.key(kVK_Space)
+        let baseline = fixture.board.changeCount
+        let clock = FeedbackTestClock()
+        session.scheduleColorCopyConfirmation = clock.schedule
+        try left.key(kVK_ANSI_C)
+        XCTAssertEqual(fixture.board.string(forType: .string), "#3A7BFF")
+        XCTAssertTrue(session.hasVisibleWindows)
+        XCTAssertEqual(clock.pendingDeadlines, [0.5])
+        location = CGPoint(x: a.maxX + 20, y: a.midY)
+        try left.key(kVK_ANSI_C, flags: .shift)
+        try left.key(kVK_Space)
+        try left.key(kVK_Tab)
+        XCTAssertEqual(fixture.board.changeCount, baseline + 1)
+        XCTAssertEqual(clock.pendingDeadlines, [0.5])
+        location = actual.screenPoint(.init(x: 130.5, y: 120.5))
+        try left.key(kVK_ANSI_C, flags: .shift)
+        XCTAssertEqual(fixture.board.string(forType: .string), "225, 51, 109")
+        XCTAssertFalse(session.hasVisibleWindows)
+    }
+}
+
+extension CaptureCursorTests {
+    func testDirectLongshotUsesPressedWindowNotTheOverlayAtItsCenter() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        fixture.controller.updateConfig { $0.windowSnap = true }
+        let back = pickerCandidate(id: 8)
+        let front = WindowSnapCandidate(windowID: 9, rect: .init(x: 135, y: 95, width: 100, height: 90), isMaximizedLike: false)
+        let (session, overlay) = try fixture.start(.directLongshotCapture, candidates: [front, back])
+        var target: WindowSnapCandidate?
+        session.onStartLongshot = { _, rect, _, window, _ in
+            XCTAssertEqual(rect, back.rect)
+            target = window
+        }
+        try overlay.click(at: .init(x: 82, y: 82))
+        XCTAssertEqual(target?.windowID, 8)
+    }
+
+    func testPickerTabWhilePressedRetiresClickWithoutUnlockingDrag() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let point = NSPoint(x: 120, y: 120)
+        let (session, overlay) = try fixture.start(.directWindowCapture, at: point, candidates: [pickerCandidate(id: 1), pickerCandidate(id: 2)])
+        session.hasWindowCapturePermission = { XCTFail("Retired click"); return false }
+        try overlay.down(at: point)
+        try overlay.key(kVK_Tab)
+        XCTAssertEqual(overlay.canvas.windowLayerLabel, "2/2 ")
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        try overlay.up(at: point)
+        XCTAssertFalse(overlay.canvas.isCapturingIsolatedWindow)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+    }
+
+    func testOldCanvasHoverAndTooltipCannotReappearAfterRoutingToAnotherScreen() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        try left.select(.init(x: 28, y: 65, width: 220, height: 180))
+        let button = try left.button("tool.rect").center
+        let blank = NSPoint(x: 12, y: 24)
+        try left.move(to: blank)
+        let baseline = try left.canvasPixels()
+        for shown in [false, true] {
+            try left.move(to: button)
+            if shown { try await Task.sleep(for: .milliseconds(500)) }
+            XCTAssertFalse(try left.canvasPixels() == baseline)
+            var oldScans = 0
+            session.didScanWindows = { oldScans += 1 }
+            let location = shown ? CGPoint(x: fixture.frame.maxX + 20, y: fixture.frame.midY) : right.screenPoint(blank)
+            session.pointerLocation = { location }
+            try left.move(to: button)
+            let atSwitch = oldScans
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertTrue(try left.canvasPixels() == baseline)
+            XCTAssertEqual(oldScans, atSwitch)
+            session.pointerLocation = { fixture.probe.location }
         }
     }
 }

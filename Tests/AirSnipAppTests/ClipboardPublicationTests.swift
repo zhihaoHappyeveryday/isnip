@@ -190,11 +190,15 @@ extension ClipboardPublicationTests {
             try await checkHelperMatrix(in: URL(fileURLWithPath: path))
             let board = NSPasteboard(name: .init(name))
             OutputService.copyImageToClipboard(try whiteImage(), to: board)
+            let large = NSPasteboard(name: .init(try XCTUnwrap(env["ISNIP_TEST_UNREAD_LARGE"])))
+            OutputService.copyImageToClipboard(try whiteImage(width: 1200, height: 6000), to: large)
             return // No read here: first consumer arrives only after the publisher exits.
         }
 
         let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
+        let large = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); large.releaseGlobally() }
+        let largeBaseline = large.changeCount
         let baseline = board.changeCount
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -213,7 +217,7 @@ extension ClipboardPublicationTests {
         child.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         child.arguments = ["xctest", "-XCTest", "AirSnipAppTests.ClipboardPublicationTests/testIsolatedHelperMatrixAndUnreadPublicationSurvivesExit",
                            Bundle(for: Self.self).bundlePath]
-        child.environment = env.merging(["ISNIP_HELPERS_DIR": dir.path, boardKey: board.name.rawValue]) { _, test in test }
+        child.environment = env.merging(["ISNIP_HELPERS_DIR": dir.path, boardKey: board.name.rawValue, "ISNIP_TEST_UNREAD_LARGE": large.name.rawValue]) { _, test in test }
         let finished = expectation(description: "Isolated helper matrix exited")
         child.terminationHandler = { _ in finished.fulfill() }
         try child.run()
@@ -223,6 +227,8 @@ extension ClipboardPublicationTests {
         }
         child.waitUntilExit()
         XCTAssertEqual(child.terminationStatus, 0)
+        XCTAssertEqual(large.changeCount, largeBaseline + 1)
+        try assertImage(on: large, width: 1200, height: 6000)
         XCTAssertEqual(board.changeCount, baseline + 1)
         XCTAssertEqual(board.data(forType: .png), smallPNG)
         try assertImage(on: board, width: 16, height: 12)
@@ -447,5 +453,105 @@ extension ClipboardPublicationTests {
         OutputService.copyImageToClipboard(image, to: board)
         XCTAssertNotNil(OutputService.readPinFromClipboard(from: board, excluding: consumed))
         XCTAssertNil(board.data(forType: legacyMarker))
+    }
+}
+
+extension ClipboardPublicationTests {
+    @MainActor
+    func testQuantizationAdmissionUsesFinalPixelsBeforeResolvingHelper() throws {
+        for (width, height, admitted) in [(0, 5, false), (1, -1, false), (Int.max, 2, false),
+                                          (1, 5_999_999, true), (1, 6_000_000, true), (1, 6_000_001, false)] {
+            XCTAssertEqual(OutputService.allowsClipboardQuantization(width: width, height: height), admitted)
+        }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let helper = dir.appendingPathComponent("probe")
+        try """
+        #!/bin/sh
+        echo ran >> "$0.calls"
+        while [ "$1" != "--output" ]; do shift; done
+        echo corrupt > "$2"
+        """.write(to: helper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let calls = helper.appendingPathExtension("calls")
+        for (width, height, eligible) in [(2880, 1800, true), (2400, 2500, true), (2401, 2500, false), (1200, 6000, false)] {
+            let image = try whiteImage(width: width, height: height)
+            let raw = try ImageEncoder.encode(image, format: .png, scale: 2)
+            for smart in [false, true] {
+                for clipboard in [false, true] {
+                    var config = AirSnipConfig()
+                    config.smartPngCompression = smart
+                    config.compressClipboardPng = clipboard
+                    var resolutions = 0, validations = 0
+                    try Data().write(to: calls)
+                    let before = board.changeCount
+                    OutputService.copyImageToClipboard(image, backingScale: .nan, config: config, to: board,
+                        encodePNG: { _, scale in XCTAssertEqual(scale, 2); return raw },
+                        resolveQuantizer: { resolutions += 1; return helper },
+                        validateCandidate: { candidate, original in
+                            validations += 1
+                            return PngSmartCompressor.isCompleteClipboardPNG(candidate, matching: original)
+                        },
+                        write: { $0.writeObjects([$1]) }, onPublished: nil)
+                    let expected = eligible && smart && clipboard ? 1 : 0
+                    XCTAssertEqual(resolutions, expected)
+                    XCTAssertEqual(try String(contentsOf: calls), expected == 1 ? "ran\n" : "")
+                    XCTAssertEqual(validations, expected)
+                    XCTAssertEqual(board.changeCount, before + 1)
+                    XCTAssertEqual(board.data(forType: .png), raw)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testUnpreparableClipboardItemLeavesPreviousVersionAlone() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        OutputService.copyStringToClipboard("previous", to: board)
+        let baseline = board.changeCount
+        OutputService.copyImageToClipboard(try whiteImage(), backingScale: .infinity, config: nil, to: board,
+            encodePNG: { try ImageEncoder.encode($0, format: .png, scale: $1) }, resolveQuantizer: { nil },
+            prepareItem: { _, _ in false }, write: { _, _ in XCTFail("unexpected write"); return false },
+            onPublished: { XCTFail("unexpected success") })
+        XCTAssertEqual(board.changeCount, baseline)
+        XCTAssertEqual(board.string(forType: .string), "previous")
+    }
+}
+
+
+extension ClipboardPublicationTests {
+    @MainActor
+    func testPublicationAndFallbackUseSameScaleWithTransparentWideGamutPixels() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 92, height: 60, bitsPerComponent: 8,
+            bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: [0.92, 0.1, 0.5, 0.35])))
+        ctx.fill(CGRect(x: 10, y: 10, width: 50, height: 30))
+        let image = try XCTUnwrap(ctx.makeImage())
+        var config = AirSnipConfig()
+        config.smartPngCompression = false
+        for (input, expected): (Double, Double) in [(1, 1), (2, 2), (1.5, 1.5), (0.25, 1), (.nan, 2), (.infinity, 2), (-.infinity, 2)] {
+            OutputService.copyImageToClipboard(image, backingScale: input, config: config, to: board)
+            let bytes = try XCTUnwrap(board.data(forType: .png))
+            XCTAssertEqual(bytes, try ImageEncoder.encode(image, format: .png, scale: expected))
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(bytes as CFData, nil))
+            let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+            let png = try XCTUnwrap(props[kCGImagePropertyPNGDictionary] as? [CFString: Any])
+            XCTAssertEqual(png[kCGImagePropertyPNGXPixelsPerMeter] as? Int, Int((72 * expected / 0.0254).rounded()))
+            XCTAssertEqual(props[kCGImagePropertyHasAlpha] as? Bool, true)
+            XCTAssertEqual(CGImageSourceCreateImageAtIndex(source, 0, nil)?.colorSpace?.name, CGColorSpace.displayP3)
+            OutputService.copyImageToClipboard(image, backingScale: input, config: config, to: board,
+                encodePNG: { _, _ in throw CocoaError(.coderInvalidValue) },
+                write: { target, object in
+                    XCTAssertEqual((object as? NSImage)?.size, CGSize(width: 92 / expected, height: 60 / expected))
+                    return target.writeObjects([object])
+                }, onPublished: nil)
+        }
     }
 }

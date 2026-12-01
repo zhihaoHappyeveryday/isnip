@@ -804,6 +804,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
     }
 
+    var longshotSaveIO = LongshotSavePNG.IO()
     var writeImage: OutputService.ImageWriter = OutputService.writeEncodedImage
     var reportSaveFailure = OutputService.showSaveFailure
 
@@ -842,11 +843,19 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
         ls.onFinishSave = { [weak self, weak ls] cgImg, scale, forceDialog in
             guard let self, self.takeLongshotSession(ls) else { return }
-            OutputService.copyImageToClipboard(cgImg, backingScale: scale, config: self.config, to: self.pinManager.pasteboard)
-            if case .saved(let outcome) = OutputService.attemptSave(for: cgImg, backingScale: scale, config: self.config,
-                forceDialog: forceDialog, chooseDestination: chooseSaveDestination, write: self.writeImage,
-                reportFailure: self.reportSaveFailure) {
-                self.didSave(outcome)
+            let original = LongshotSavePNG(cgImg, scale: scale, files: self.longshotSaveIO)
+            original.publish(config: self.config, to: self.pinManager.pasteboard)
+            // Unwind the control-panel / hotkey action before entering a nested modal run loop.
+            // Publication is already complete; only this operation's image and file cross the turn.
+            let saveConfig = self.config
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated {
+                    if case .saved(let outcome) = OutputService.attemptSave(for: cgImg, backingScale: scale, config: saveConfig,
+                        forceDialog: forceDialog, chooseDestination: chooseSaveDestination, write: original.write,
+                        reportFailure: self.reportSaveFailure) {
+                        self.didSave(outcome)
+                    }
+                }
             }
         }
         ls.onFinishEdit = { [weak self, weak ls] cgImg, scale, scr in

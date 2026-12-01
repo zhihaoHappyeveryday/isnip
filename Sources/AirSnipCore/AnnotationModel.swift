@@ -140,6 +140,11 @@ public enum WindowSnapResolver {
         allowMaximizedSnap: Bool,
         depthIndex: Int = 0
     ) -> WindowSnapCandidate? {
+        if depthIndex == 0 || !allowMaximizedSnap {
+            guard let front = candidatesFrontToBack.first(where: { $0.rect.contains(point) }),
+                  allowMaximizedSnap || !front.isMaximizedLike else { return nil }
+            return front
+        }
         let hits = candidatesContaining(
             at: point,
             candidatesFrontToBack: candidatesFrontToBack,

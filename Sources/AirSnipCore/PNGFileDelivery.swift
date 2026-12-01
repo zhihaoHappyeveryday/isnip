@@ -13,10 +13,14 @@ private struct DirectoryIdentity: Equatable {
     }
 }
 
+private func cloneRegularFile(_ source: URL, to target: URL) -> Bool {
+    clonefile(source.path, target.path, UInt32(CLONE_NOFOLLOW)) == 0
+}
+
 /// A clone does not read the whole original. The non-clone path checks cancellation between bounded reads.
-private func copyRegularFile(_ source: URL, to target: URL, valid: () -> Bool) throws {
+private func copyRegularFile(_ source: URL, to target: URL, clone: (URL, URL) -> Bool = cloneRegularFile, valid: () -> Bool) throws {
     guard valid(), let identity = FileFingerprint(at: source) else { throw CancellationError() }
-    if clonefile(source.path, target.path, UInt32(CLONE_NOFOLLOW)) == 0 {
+    if clone(source, target) {
         guard valid(), FileFingerprint(at: source) == identity, FileFingerprint(at: target)?.size == identity.size
         else { throw CancellationError() }
         return
@@ -41,22 +45,37 @@ private func copyRegularFile(_ source: URL, to target: URL, valid: () -> Bool) t
 
 package enum PNGSource {
     case image(CGImage, scale: Double)
-    case encoded(URL, width: Int, height: Int, stride: Int, scale: Double)
+    case encoded(URL, width: Int, height: Int, stride: Int, scale: Double, original: FileFingerprint? = nil)
 
     fileprivate var dimensions: (width: Int, height: Int, stride: Int, scale: Double) {
         switch self {
         case .image(let image, let scale): return (image.width, image.height, image.bytesPerRow, scale)
-        case .encoded(_, let width, let height, let stride, let scale): return (width, height, stride, scale)
+        case .encoded(_, let width, let height, let stride, let scale, _): return (width, height, stride, scale)
         }
     }
 
-    fileprivate func prepare(at url: URL, valid: () -> Bool) throws {
+    fileprivate func prepare(at url: URL, clone: (URL, URL) -> Bool, valid: () -> Bool) throws {
         switch self {
         case .image(let image, let scale):
             try ImageEncoder.encode(image, format: .png, scale: scale).write(to: url)
-        case .encoded(let file, let w, let h, _, let scale):
-            guard FileFingerprint(at: file) != nil else { throw CocoaError(.fileReadCorruptFile) }
-            try copyRegularFile(file, to: url, valid: valid)
+        case .encoded(let file, let w, let h, _, let scale, let original):
+            guard let identity = FileFingerprint(at: file), identity.size > 0,
+                  original == nil || identity == original else { throw CocoaError(.fileReadCorruptFile) }
+            // Ask the filesystem for ordinary creation permissions under the current umask,
+            // without ever changing the process-wide umask or the operation's private source.
+            let modeFile = url.deletingLastPathComponent().appendingPathComponent("creation-mode")
+            let fd = open(modeFile.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
+            guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+            var modeInfo = stat()
+            let hasMode = fstat(fd, &modeInfo) == 0
+            close(fd)
+            guard hasMode else { throw CocoaError(.fileWriteUnknown) }
+            try copyRegularFile(file, to: url, clone: clone, valid: valid)
+            guard FileFingerprint(at: file) == identity, chmod(url.path, modeInfo.st_mode & 0o777) == 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            // Only our finalized private encoder output carries its original fingerprint.
+            if original != nil { return }
             let expected = ImageEncoder.dpiForBackingScale(scale)
             guard let info = PNGGeometry(url), info.width == w, info.height == h, abs(info.dpiX - expected) < 0.5,
                   abs(info.dpiY - expected) < 0.5,
@@ -83,6 +102,7 @@ package final class PNGFileDelivery: @unchecked Sendable {
     private var gates: [URL: WeakGate] = [:]
     private let admissions = DispatchQueue(label: "io.zzusec.isnip.png-paths", qos: .userInitiated)
     private let supervisor: HelperSupervisor
+    var cloneOriginal = cloneRegularFile
     var helper: (String) -> URL? = PngSmartCompressor.resolveHelperBinary(named:)
     var replace: (URL, URL) throws -> Void = { target, candidate in
         _ = try FileManager.default.replaceItemAt(target, withItemAt: candidate)
@@ -128,7 +148,7 @@ package final class PNGFileDelivery: @unchecked Sendable {
                 guard let directory = DirectoryIdentity(parent) else { throw CocoaError(.fileWriteNoPermission) }
                 let work = try ResourceWorkspace(root: parent, prefix: ".isnip-prepare-")
                 let prepared = work.url.appendingPathComponent("original.png")
-                try source.prepare(at: prepared) { gate.current(version) && isCurrent() }
+                try source.prepare(at: prepared, clone: self.cloneOriginal) { gate.current(version) && isCurrent() }
                 let identity = try gate.commits.sync {
                     guard gate.current(version), isCurrent(), DirectoryIdentity(parent) == directory, sameParent() else { throw CancellationError() }
                     try self.transfer(prepared, to: target, expected: FileFingerprint(at: target)) { gate.current(version) && isCurrent() && DirectoryIdentity(parent) == directory && sameParent() }

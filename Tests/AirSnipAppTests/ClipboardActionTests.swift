@@ -1,7 +1,9 @@
 import AppKit
 import Carbon
 import XCTest
-import AirSnipCore
+import ImageIO
+import UniformTypeIdentifiers
+@testable import AirSnipCore
 @testable import AirSnipApp
 
 @MainActor
@@ -33,6 +35,12 @@ final class ClipboardActionTests: XCTestCase {
             ToastHUD.getTheme = previousTheme
         }
         try body(app, board, dir)
+    }
+
+    private func finishPendingSave() {
+        let finished = expectation(description: "File save returned")
+        RunLoop.main.perform(inModes: [.common]) { finished.fulfill() }
+        wait(for: [finished], timeout: 10)
     }
 
     private func clearToast() {
@@ -151,6 +159,7 @@ final class ClipboardActionTests: XCTestCase {
                         panels += 1
                         return outcome == "cancelled" ? nil : .init(url: dest, format: .png, smartPngCompression: false, quality: .balanced)
                     }
+                    session.pointerLocation = { NSPoint(x: 100, y: 100) }
                     savingSession = session
                     let buffer = pixels(420, 240)
                     let snapshot = CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: CGRect(x: 0, y: 0, width: 420, height: 240),
@@ -238,7 +247,7 @@ final class ClipboardActionTests: XCTestCase {
                         let session = app.makeLongshotSession(screen: screen, viewportTopDown: .init(x: 0, y: 0, width: 60, height: 90),
                             initialCrop: buffer, targetWindow: nil, forceAutoScroll: false, chooseSaveDestination: choose)
                         app.registerLongshotSession(session)
-                        if action == "copy" { session.finishAndCopy() } else { session.finishAndSave(forceDialog: true) }
+                        if action == "copy" { session.finishAndCopy() } else { session.finishAndSave(forceDialog: true); finishPendingSave() }
                         let png = try XCTUnwrap(board.data(forType: .png))
                         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
                         XCTAssertEqual(bitmap.pixelsWide, 120)
@@ -280,6 +289,337 @@ final class ClipboardActionTests: XCTestCase {
                 XCTAssertEqual(rep.pixelsWide, 120)
                 XCTAssertEqual(rep.pixelsHigh, 2500)
                 assertToast(menuAction ? "Copied" : nil)
+            }
+        }
+    }
+}
+
+extension ClipboardActionTests {
+    func testLongshotPanelUsesThisOperationsFileNotTheClipboardOrAnotherEncoder() throws {
+        try withApp { app, board, dir in
+            let screen = try XCTUnwrap(NSScreen.main)
+            let buffer = pixels(120, 960)
+            var inputs: [URL] = []
+            app.longshotSaveIO.encode = { image, scale, url in
+                inputs.append(url)
+                try ImageEncoder.writeOriginalPNG(image, scale: scale, to: url)
+            }
+            let target = dir.appendingPathComponent("kept.png")
+            let before = board.changeCount
+            var original: Data?
+            let session = app.makeLongshotSession(screen: screen, viewportTopDown: .init(x: 0, y: 0, width: 60, height: 90),
+                initialCrop: buffer, targetWindow: nil, forceAutoScroll: false) { _ in
+                    XCTAssertEqual(inputs.count, 1)
+                    original = inputs.first.flatMap { try? Data(contentsOf: $0) }
+                    XCTAssertNotNil(original)
+                    XCTAssertEqual(board.changeCount, before + 1)
+                    XCTAssertEqual(board.data(forType: .png), original)
+                    OutputService.copyStringToClipboard("external C", to: board)
+                    return .init(url: target, format: .png, smartPngCompression: false, quality: .compact)
+                }
+            app.registerLongshotSession(session)
+            session.finishAndSave(forceDialog: true)
+            finishPendingSave()
+            XCTAssertEqual(inputs.count, 1)
+            XCTAssertEqual(try Data(contentsOf: target), original)
+            XCTAssertEqual(board.string(forType: .string), "external C")
+            XCTAssertFalse(inputs.contains { FileManager.default.fileExists(atPath: $0.path) })
+        }
+    }
+}
+
+extension ClipboardActionTests {
+    /// Drive the actual, identity-guarded page-save callback with an already finalized image.
+    private func pageSave(_ app: AirSnipAppController, _ image: CGImage, scale: Double = 2, forceDialog: Bool = false,
+                          choose: @escaping OutputService.ChooseSaveDestination) throws {
+        let session = app.makeLongshotSession(screen: try XCTUnwrap(NSScreen.main), viewportTopDown: .init(x: 0, y: 0, width: 32, height: 32),
+            initialCrop: pixels(32, 32), targetWindow: nil, forceAutoScroll: false, chooseSaveDestination: choose)
+        app.registerLongshotSession(session)
+        try XCTUnwrap(session.onFinishSave)(image, scale, forceDialog)
+    }
+
+    func testPageSaveFailuresDoNotReencodeOrLetClipboardFailureDecideFileOutcome() throws {
+        try withApp { app, board, dir in
+            let image = try XCTUnwrap(pixels(100, 72).makeCGImage())
+            for fault in ["create", "encode", "unreadable at copy", "removed", "truncated", "empty read", "write board", "write file"] {
+                for format in [ExportImageFormat.png, .jpeg, .webp] {
+                    let target = dir.appendingPathComponent(UUID().uuidString + "." + format.fileExtension)
+                    let file = fault == "write file" ? target.appendingPathComponent("child." + format.fileExtension) : target
+                    if fault == "write file" { try Data([0]).write(to: target) }
+                    let baseline = board.changeCount
+                    var encodes = 0, locations = 0, writes = 0, errors = 0
+                    var staging: URL?
+                    app.longshotSaveIO.workspace = {
+                        locations += 1
+                        if fault == "create" && locations == 1 { throw CocoaError(.fileWriteUnknown) }
+                        return try ResourceWorkspace(root: dir, prefix: "isnip-longshot-png-")
+                    }
+                    app.longshotSaveIO.encode = { image, scale, url in
+                        staging = url
+                        encodes += 1
+                        XCTAssertEqual(scale, 2)
+                        if fault == "encode" { throw CocoaError(.coderInvalidValue) }
+                        try ImageEncoder.writeOriginalPNG(image, scale: scale, to: url)
+                    }
+                    app.longshotSaveIO.read = { url in
+                        if fault == "empty read" { return Data() }
+                        if ["unreadable at copy", "removed", "truncated"].contains(fault) { throw CocoaError(.fileReadUnknown) }
+                        return try Data(contentsOf: url)
+                    }
+                    app.longshotSaveIO.writeClipboard = { target, object in
+                        writes += 1
+                        if ["create", "encode", "unreadable at copy", "removed", "truncated", "empty read"].contains(fault) {
+                            XCTAssertEqual((object as? NSImage)?.size, CGSize(width: 50, height: 36))
+                        }
+                        return fault != "write board" && target.writeObjects([object])
+                    }
+                    app.reportSaveFailure = { _, _ in errors += 1 }
+                    let previousFormat = app.config.lastSaveFormat
+                    try pageSave(app, image, scale: .nan, forceDialog: true) { _ in
+                        XCTAssertEqual(writes, 1)
+                        if fault == "truncated", let staging { try? Data().write(to: staging) }
+                        if fault == "removed", let staging { try? FileManager.default.removeItem(at: staging) }
+                        return .init(url: file, format: format, smartPngCompression: false, quality: .balanced)
+                    }
+                    finishPendingSave()
+                    let failed = fault == "write file" || (format == .png && ["encode", "removed", "truncated"].contains(fault))
+                    XCTAssertEqual(errors, failed ? 1 : 0, fault)
+                    XCTAssertEqual(FileManager.default.fileExists(atPath: file.path), !failed)
+                    XCTAssertEqual(app.config.lastSaveFormat, failed ? previousFormat : format)
+                    XCTAssertEqual(board.changeCount, baseline + 1)
+                    XCTAssertEqual(writes, 1)
+                    XCTAssertEqual(encodes, fault == "create" && format != .png ? 0 : 1)
+                    if let staging { XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path)) }
+                }
+            }
+        }
+    }
+}
+
+extension ClipboardActionTests {
+    func testQuickPNGAndPanelCompressionDecisionsUseIndependentOptionsAndOneOriginal() throws {
+        try withApp { app, board, dir in
+            let tool = try XCTUnwrap(PngSmartCompressor.resolveHelperBinary(named: "pngquant"))
+            let replay = dir.appendingPathComponent("clipboard-helper")
+            try """
+            #!/bin/sh
+            while [ "$1" != "--output" ]; do shift; done
+            exec /bin/cp "$0.png" "$2"
+            """.write(to: replay, atomically: true, encoding: .utf8)
+            let fileTool = dir.appendingPathComponent("file-helper")
+            try "#!/bin/sh\necho \"$@\" > \"$0.args\"\nexit 99\n".write(to: fileTool, atomically: true, encoding: .utf8)
+            for file in [replay, fileTool] { try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path) }
+
+            for (w, h) in [(2880, 1800), (1200, 6000)] {
+                let image = try XCTUnwrap(pixels(w, h).makeCGImage())
+                var candidate: Data?
+                if w == 2880 {
+                    let input = dir.appendingPathComponent("reference-input.png")
+                    try ImageEncoder.writeOriginalPNG(image, scale: 2, to: input)
+                    let process = Process()
+                    process.executableURL = tool
+                    process.arguments = ["--speed", "11", "--output", replay.path + ".png", "--", input.path]
+                    try process.run()
+                    process.waitUntilExit()
+                    XCTAssertEqual(process.terminationStatus, 0)
+                    candidate = try Data(contentsOf: replay.appendingPathExtension("png"))
+                    XCTAssertLessThan(try XCTUnwrap(candidate).count, try Data(contentsOf: input).count)
+                }
+                for (smart, clip, panel) in [(false, false, false), (false, true, false), (true, false, false), (true, true, false)]
+                    + (w == 2880 ? [(true, true, true), (false, false, true)] : []) {
+                    let out = dir.appendingPathComponent(UUID().uuidString)
+                    try FileManager.default.createDirectory(at: out, withIntermediateDirectories: false)
+                    app.updateConfig {
+                        $0.askBeforeSave = false; $0.smartPngCompression = smart; $0.compressClipboardPng = clip
+                        $0.lastSaveFormat = .png; $0.lastSaveDirectory = out.path; $0.showCompletionToast = false
+                    }
+                    let fileSmart = panel ? !smart : smart
+                    let settled = fileSmart ? expectation(description: "File optimizer reached its independent lossless stage") : nil
+                    let delivery = PNGFileDelivery(supervisor: HelperSupervisor())
+                    delivery.helper = { name in
+                        XCTAssertTrue(fileSmart)
+                        if name == "pngquant" { return fileTool }
+                        settled?.fulfill()
+                        return nil
+                    }
+                    app.longshotSaveIO.delivery = delivery
+                    var resolutions = 0, encodes = 0
+                    var original: Data?
+                    app.longshotSaveIO.resolveQuantizer = { resolutions += 1; return replay }
+                    app.longshotSaveIO.encode = { image, scale, url in
+                        encodes += 1
+                        try ImageEncoder.writeOriginalPNG(image, scale: scale, to: url)
+                        original = try Data(contentsOf: url)
+                    }
+                    let before = board.changeCount
+                    try pageSave(app, image, forceDialog: panel) { _ in
+                        XCTAssertTrue(panel)
+                        return .init(url: out.appendingPathComponent("chosen.png"), format: .png,
+                                     smartPngCompression: fileSmart, quality: .compact)
+                    }
+                    XCTAssertEqual(board.changeCount, before + 1)
+                    finishPendingSave()
+                    if let settled {
+                        wait(for: [settled], timeout: 10)
+                        let args = try String(contentsOf: fileTool.appendingPathExtension("args"))
+                        XCTAssertTrue(args.hasPrefix("--speed 1 "))
+                        if panel { XCTAssertTrue(args.contains("--quality 45-75")) }
+                    }
+                    let output = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: out, includingPropertiesForKeys: nil)
+                        .first { $0.pathExtension == "png" })
+                    let quantized = w == 2880 && smart && clip
+                    XCTAssertEqual(resolutions, quantized ? 1 : 0)
+                    XCTAssertEqual(encodes, 1)
+                    XCTAssertEqual(try Data(contentsOf: output), original)
+                    XCTAssertEqual(board.data(forType: .png), quantized ? candidate : original)
+                    XCTAssertEqual(board.changeCount, before + 1)
+                }
+            }
+        }
+    }
+
+    func testActualLongshotFileFormatAndWebPLimitOnBothAxes() throws {
+        try withApp { app, board, dir in
+            let cases: [(Int, Int, ExportImageFormat, ExportImageFormat?)] = [
+                (80, 40, .jpeg, nil), (80, 40, .webp, nil), (80, 40, .png, .jpeg), (80, 40, .jpeg, .png),
+                (80, 40, .png, .webp), (16_384, 2, .webp, nil), (2, 16_384, .webp, nil),
+                (16_385, 2, .webp, nil), (2, 16_385, .webp, nil), (16_385, 2, .png, .webp)
+            ]
+            for (w, h, preferred, explicit) in cases {
+                let out = dir.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: out, withIntermediateDirectories: false)
+                app.updateConfig { $0.askBeforeSave = false; $0.lastSaveDirectory = out.path; $0.lastSaveFormat = preferred }
+                var encodes = 0, errors = 0
+                app.longshotSaveIO.encode = { image, scale, url in
+                    encodes += 1
+                    try ImageEncoder.writeOriginalPNG(image, scale: scale, to: url)
+                }
+                app.reportSaveFailure = { _, error in
+                    errors += 1
+                    guard case ImageEncodingError.webpDimensionsExceeded = error else { return XCTFail("Unexpected error: \(error)") }
+                }
+                let before = board.changeCount
+                try pageSave(app, try XCTUnwrap(pixels(w, h).makeCGImage()), scale: 1.5, forceDialog: explicit != nil) { _ in
+                    guard let explicit else { XCTFail("Quick save failed"); return nil }
+                    return .init(url: out.appendingPathComponent("chosen.wrong"), format: explicit, smartPngCompression: false, quality: .balanced)
+                }
+                finishPendingSave()
+                XCTAssertEqual(before + 1, board.changeCount)
+                XCTAssertEqual(encodes, 1)
+                let files = try FileManager.default.contentsOfDirectory(at: out, includingPropertiesForKeys: nil)
+                if explicit == .webp && max(w, h) > 16_384 {
+                    XCTAssertTrue(files.isEmpty)
+                    XCTAssertEqual(errors, 1)
+                    continue
+                }
+                let format = explicit ?? (max(w, h) > 16_384 ? .png : preferred)
+                XCTAssertEqual(errors, 0)
+                let file = try XCTUnwrap(files.first)
+                XCTAssertEqual(file.pathExtension, format.fileExtension)
+                let source = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))
+                let type: UTType = format == .jpeg ? .jpeg : (format == .png ? .png : .webP)
+                XCTAssertEqual(CGImageSourceGetType(source) as String?, type.identifier)
+                let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+                if format == .webp && max(w, h) == 16_384 {
+                    // ImageIO reports the type but omits dimensions at the VP8L 14-bit limit.
+                    // Read the actual lossless bitstream dimensions, not the filename or VP8X canvas.
+                    let bytes = try Data(contentsOf: file)
+                    let header = try XCTUnwrap(bytes.range(of: Data("VP8L".utf8))).upperBound + 4
+                    XCTAssertEqual(bytes[header], 0x2f)
+                    let bits = bytes[(header + 1)...(header + 4)].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
+                    XCTAssertEqual(Int(bits & 0x3fff) + 1, w)
+                    XCTAssertEqual(Int((bits >> 14) & 0x3fff) + 1, h)
+                    continue
+                }
+                XCTAssertEqual(properties[kCGImagePropertyPixelWidth] as? Int, w)
+                XCTAssertEqual(properties[kCGImagePropertyPixelHeight] as? Int, h)
+                if format != .webp { XCTAssertEqual(properties[kCGImagePropertyDPIWidth] as? Double, 108) }
+            }
+        }
+    }
+}
+
+extension ClipboardActionTests {
+    func testPanelReleasesPublicationAndOldSessionAcrossFallbackCancelAndNestedOutput() throws {
+        try withApp { app, board, dir in
+            let large: CGImage = try {
+                let w = 1800, h = 5000
+                var bytes = [UInt8](repeating: 0, count: w * h * 4)
+                bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
+                return try XCTUnwrap(PixelBufferRGBA(width: w, height: h, rgba: bytes).makeCGImage())
+            }()
+            let small = try XCTUnwrap(pixels(32, 40).makeCGImage())
+            for route in ["explicit", "preference", "fallback", "cancel"] {
+                let expected = dir.appendingPathComponent(UUID().uuidString)
+                let target = dir.appendingPathComponent(UUID().uuidString + ".png")
+                let unavailable = dir.appendingPathComponent("not-a-folder")
+                try Data().write(to: unavailable)
+                app.updateConfig {
+                    $0.askBeforeSave = route == "preference"
+                    $0.lastSaveDirectory = route == "fallback" ? unavailable.path : dir.path
+                    $0.smartPngCompression = false; $0.lastSaveFormat = .png
+                }
+                var stage: URL?, encodes = 0
+                weak var publishedObject: AnyObject?
+                weak var previousSession: LongshotSessionController?
+                var readsReleased = 0
+                app.longshotSaveIO.read = { url in
+                    let data = try Data(contentsOf: url)
+                    let p = UnsafeMutableRawPointer.allocate(byteCount: data.count, alignment: 16)
+                    data.copyBytes(to: p.assumingMemoryBound(to: UInt8.self), count: data.count)
+                    return Data(bytesNoCopy: p, count: data.count, deallocator: .custom { ptr, _ in
+                        ptr.deallocate()
+                        readsReleased += 1
+                    })
+                }
+                app.longshotSaveIO.writeClipboard = { pasteboard, object in
+                    publishedObject = object
+                    // AppKit may itself retain the object passed to writeObjects until a later write.
+                    // Give the real named board its own equal bytes so the weak probes measure
+                    // only the producer's ownership, independently of the pasteboard client cache.
+                    guard let source = object as? NSPasteboardItem, let data = source.data(forType: .png) else { return false }
+                    let boardItem = NSPasteboardItem()
+                    let copy = data.withUnsafeBytes { Data($0) }
+                    return boardItem.setData(copy, forType: .png) && pasteboard.writeObjects([boardItem])
+                }
+                app.longshotSaveIO.encode = { image, scale, url in
+                    encodes += 1; stage = url
+                    try ImageEncoder.writeOriginalPNG(image, scale: scale, to: url)
+                    try FileManager.default.copyItem(at: url, to: expected)
+                }
+                let baseline = board.changeCount
+                let source = route == "explicit" ? large : small
+                let choose: OutputService.ChooseSaveDestination = { _ in
+                    XCTAssertNil(previousSession, "The input action stack must have unwound")
+                    XCTAssertEqual(encodes, 1)
+                    XCTAssertEqual(readsReleased, 1)
+                    XCTAssertNil(publishedObject)
+                    XCTAssertEqual(board.changeCount, baseline + 1)
+                    if route == "explicit" {
+                        XCTAssertGreaterThan(FileFingerprint(at: expected)?.size ?? 0, 20 * 1024 * 1024)
+                        // A second page save must not replace A's private original.
+                        app.longshotSaveIO = LongshotSavePNG.IO()
+                        app.updateConfig { $0.askBeforeSave = false; $0.lastSaveDirectory = dir.path }
+                        do { try self.pageSave(app, small) { _ in XCTFail("B should quick save"); return nil } }
+                        catch { XCTFail("Nested page save: \(error)") }
+                        self.finishPendingSave()
+                    }
+                    OutputService.copyStringToClipboard("C", to: board)
+                    return route == "cancel" ? nil : .init(url: target, format: .png, smartPngCompression: false, quality: .balanced)
+                }
+                autoreleasepool {
+                    let session = app.makeLongshotSession(screen: NSScreen.main!, viewportTopDown: .init(x: 0, y: 0, width: 32, height: 40),
+                        initialCrop: pixels(32, 40), targetWindow: nil, forceAutoScroll: false, chooseSaveDestination: choose)
+                    previousSession = session
+                    app.registerLongshotSession(session)
+                    session.onFinishSave?(source, 2, ["explicit", "cancel"].contains(route))
+                }
+                finishPendingSave()
+                XCTAssertEqual(encodes, 1)
+                XCTAssertEqual(board.string(forType: .string), "C")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(stage).deletingLastPathComponent().path))
+                if route == "cancel" { XCTAssertFalse(FileManager.default.fileExists(atPath: target.path)) }
+                else { XCTAssertTrue(FileManager.default.contentsEqual(atPath: target.path, andPath: expected.path)) }
             }
         }
     }

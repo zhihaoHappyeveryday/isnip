@@ -202,19 +202,71 @@ final class PNGFileDeliveryTests: XCTestCase {
 
     func testStartupCleanerRemovesOnlyRegisteredUnlockedIdentity() throws {
         let registry = root.appendingPathComponent("registry")
-        let live = try ResourceWorkspace(root: root, prefix: "pending-", registry: registry)
-        let privateBackup = root.appendingPathComponent("pending-unregistered")
+        let live = try ResourceWorkspace(root: root, prefix: "isnip-longshot-png-", registry: registry)
+        let privateBackup = root.appendingPathComponent("isnip-longshot-png-unregistered")
         try FileManager.default.createDirectory(at: privateBackup, withIntermediateDirectories: false)
-        let id = UUID(), dir = root.appendingPathComponent("pending-" + id.uuidString)
+        let id = UUID(), dir = root.appendingPathComponent("isnip-longshot-png-" + id.uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         try Data().write(to: dir.appendingPathComponent(".isnip-owner"))
         var st = stat()
         XCTAssertEqual(lstat(dir.path, &st), 0)
-        let record = ResourceWorkspace.Registration(root: root, prefix: "pending-", id: id, device: st.st_dev, inode: st.st_ino)
+        let record = ResourceWorkspace.Registration(root: root, prefix: "isnip-longshot-png-", id: id, device: st.st_dev, inode: st.st_ino)
         try JSONEncoder().encode(record).write(to: registry.appendingPathComponent(id.uuidString + ".json"))
         ResourceWorkspace.cleanOrphans(in: registry)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: live.url.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: privateBackup.path))
+    }
+}
+
+extension PNGFileDeliveryTests {
+    func testPreparedOriginalCopiesOutsideCommitGateWithoutConsumingSourceOrLeakingPrivateMode() throws {
+        let bytes = try png(noise: true), other = try png(noise: false)
+        let src = root.appendingPathComponent("private.png"), target = root.appendingPathComponent("user.png")
+        let ordinary = root.appendingPathComponent("ordinary.png")
+        try bytes.write(to: src)
+        try other.write(to: ordinary)
+        XCTAssertEqual(chmod(src.path, 0o600), 0)
+        let stamp = try XCTUnwrap(FileFingerprint(at: src))
+        let original = PNGSource.encoded(src, width: 64, height: 64, stride: 256, scale: 2, original: stamp)
+        let newer = PNGSource.encoded(ordinary, width: 64, height: 64, stride: 256, scale: 2)
+        let delivery = PNGFileDelivery(supervisor: HelperSupervisor())
+        let copying = expectation(description: "Uncloneable (cross-volume) input"), resume = DispatchSemaphore(value: 0)
+        delivery.cloneOriginal = { source, _ in
+            if source == src {
+                copying.fulfill()
+                XCTAssertEqual(resume.wait(timeout: .now() + 4), .success)
+            }
+            return false
+        }
+        let retired = expectation(description: "Old copy cannot replace new original")
+        delivery.save(original, to: target, optimize: false, quality: .balanced, original: { result in
+            if case .success = result { XCTFail("Stale version was delivered") }
+            retired.fulfill()
+        })
+        wait(for: [copying], timeout: 4)
+        func deliver(_ source: PNGSource) {
+            let saved = expectation(description: "Atomic original delivered")
+            delivery.save(source, to: target, optimize: false, quality: .balanced, original: { result in
+                if case .failure(let error) = result { XCTFail("Delivery failed: \(error)") }
+                saved.fulfill()
+            })
+            wait(for: [saved], timeout: 3)
+        }
+        deliver(newer)
+        XCTAssertEqual(try Data(contentsOf: target), other)
+        resume.signal()
+        wait(for: [retired], timeout: 4)
+        XCTAssertEqual(try Data(contentsOf: target), other)
+        try FileManager.default.removeItem(at: target)
+        delivery.cloneOriginal = { _, _ in false }
+        deliver(original)
+        XCTAssertEqual(FileFingerprint(at: target)?.permissions, FileFingerprint(at: ordinary)?.permissions)
+        XCTAssertEqual(try Data(contentsOf: target), bytes)
+        XCTAssertEqual(chmod(target.path, 0o640), 0)
+        deliver(original)
+        XCTAssertEqual(FileFingerprint(at: target)?.permissions, 0o640)
+        XCTAssertEqual(FileFingerprint(at: src), stamp)
+        XCTAssertEqual(try Data(contentsOf: src), bytes)
     }
 }
