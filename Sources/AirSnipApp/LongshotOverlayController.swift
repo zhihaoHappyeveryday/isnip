@@ -946,7 +946,7 @@ public final class LongshotSessionController: ObservableObject {
                 _ = try owner()
                 if try await matchesStart(nearbyFrame, in: source) {
                     firstFrame = nearbyFrame
-                } else if let remainingOffset = try await match(commit: false) { $0.offsetFromStart(in: nearbyFrame.context) }, remainingOffset != 0 {
+                } else if let remainingOffset = try await match(commit: false, { $0.offsetFromStart(in: nearbyFrame.context) }), remainingOffset != 0 {
                     correction = remainingOffset
                 }
             }

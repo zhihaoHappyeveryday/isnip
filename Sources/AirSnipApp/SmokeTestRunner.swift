@@ -748,7 +748,7 @@ public enum SmokeTestRunner {
               let png = try? ImageEncoder.encode(copied, format: .png, scale: 1) else { return false }
         let pasteboard = NSPasteboard.withUniqueName()
         var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-        app.updateConfig { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
+        updateConfigAndWait(app) { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
         defer {
             updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
             app.pinManager.closeAll()
@@ -793,7 +793,7 @@ public enum SmokeTestRunner {
         guard let historyImage = image.cropping(to: CGRect(x: 0, y: 0, width: 96, height: 48)) else { return false }
         let pasteboard = NSPasteboard.withUniqueName()
         var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-        app.updateConfig { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
+        updateConfigAndWait(app) { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
         defer {
             updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
             app.pinManager.closeAll()
@@ -852,7 +852,7 @@ public enum SmokeTestRunner {
     private static func runUsedClipboardTextAfterRelaunchCheck(image: CGImage, configURL: URL) -> Bool {
         let pasteboard = NSPasteboard.withUniqueName()
         var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-        app.updateConfig {
+        updateConfigAndWait(app) {
             $0.lastSaveDirectory = configURL.deletingLastPathComponent().path
             $0.pinMaxCount = 1
         }
@@ -1030,10 +1030,13 @@ public enum SmokeTestRunner {
             return false
         }
 
+        // Closing retires the live bitmap; compare the restored preview to its size before close.
+        let width = pin.cgImage.width
+        let height = pin.cgImage.height
         pin.closeSelf()
         triggerPinAndWait(app)
         guard let restored = pins.windows.last, restored.window.isVisible,
-              restored.cgImage.width == pin.cgImage.width, restored.cgImage.height == pin.cgImage.height else {
+              restored.cgImage.width == width, restored.cgImage.height == height else {
             fputs("FAIL: A clipped text pin should still restore from history\n", stderr)
             return false
         }
@@ -1110,11 +1113,16 @@ public enum SmokeTestRunner {
             return false
         }
 
-        guard let edited = image.cropping(to: CGRect(x: 0, y: 0, width: 96, height: 64)) else { return false }
         let frame = pin.window.frame
         let editor = CaptureSessionCoordinator(config: app.config, mode: .pinAnnotation(pin))
         editor.startPinAnnotation()
-        guard editor.hasVisibleWindows else { return false }
+        defer { editor.cancelSession() }
+        guard editor.hasVisibleWindows, let edited = editor.renderStandaloneAnnotatedOutputSample(),
+              edited.width == pin.cgImage.width, edited.height == pin.cgImage.height,
+              PixelBufferRGBA(cgImage: edited) != PixelBufferRGBA(cgImage: pin.cgImage) else {
+            fputs("FAIL: Annotation should change the text pin's pixels without resizing the image\n", stderr)
+            return false
+        }
         editor.finishPrimaryAction(image: edited, scale: pin.backingScale)
         guard pin.window.isVisible, pin.window.frame == frame, verifyCopies(of: pin, image: edited) else {
             fputs("FAIL: Windowed annotation should keep the text pin in place and preserve both copy actions\n", stderr)
@@ -1249,7 +1257,7 @@ public enum SmokeTestRunner {
         var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard) { now }
         let directory = configURL.deletingLastPathComponent()
         let root = directory.appendingPathComponent("iSnip Pin History", isDirectory: true)
-        app.updateConfig {
+        updateConfigAndWait(app) {
             $0.lastSaveDirectory = directory.path
             $0.pinMaxCount = 25
         }
@@ -1787,7 +1795,7 @@ public enum SmokeTestRunner {
     private static func runInterruptedPinHistoryWriteCheck(image: CGImage, configURL: URL) throws -> Bool {
         let pasteboard = NSPasteboard.withUniqueName()
         var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-        app.updateConfig { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
+        updateConfigAndWait(app) { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
         defer {
             updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
             app.pinManager.closeAll()
@@ -2174,7 +2182,7 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func verifyMagnifierLabels(on screen: NSScreen, scale: Int) -> Bool {
-        let frame = NSRect(x: 0, y: 0, width: 520, height: 420)
+        let frame = NSRect(origin: screen.frame.origin, size: NSSize(width: 520, height: 420))
         let pixelWidth = Int(frame.width) * scale
         let pixelHeight = Int(frame.height) * scale
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -2192,15 +2200,24 @@ public enum SmokeTestRunner {
             cgImage: image, backingScale: Double(scale), windowsLocalTopDown: []
         )
         let coordinator = CaptureSessionCoordinator(config: AirSnipConfig())
-        let overlay = OverlayScreenController(snapshot: snapshot, coordinator: coordinator)
+        var pointer = NSPoint(x: frame.midX, y: frame.midY)
+        coordinator.pointerLocation = { pointer }
+        coordinator.startWithSnapshots([snapshot])
+        defer { coordinator.cancelSession() }
+        guard let overlay = coordinator.screenControllers.first, overlay.panel.isVisible else {
+            fputs("FAIL: Magnifier fixture did not present a capture overlay\n", stderr)
+            return false
+        }
         let canvas = overlay.canvasView
-        defer { overlay.panel.close() }
 
         bitmap.translateBy(x: 0, y: CGFloat(pixelHeight))
         bitmap.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
         func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint) -> NSEvent {
-            NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil), modifierFlags: [], timestamp: 0,
-                               windowNumber: overlay.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            let windowPoint = canvas.convert(point, to: nil)
+            // Synthetic events do not move the global pointer sampled by the capture session.
+            pointer = overlay.panel.convertPoint(toScreen: windowPoint)
+            return NSEvent.mouseEvent(with: type, location: windowPoint, modifierFlags: [], timestamp: 0,
+                                      windowNumber: overlay.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
         }
 
         func verifyLabels(at cursor: NSPoint, during action: String) -> Bool {
