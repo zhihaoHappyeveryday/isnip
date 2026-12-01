@@ -447,7 +447,10 @@ public final class CaptureSessionCoordinator: NSObject {
             notifications.addObserver(self, selector: #selector(menuTrackingChanged(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
         }
         screenControllers.append(contentsOf: controllers)
-        for controller in controllers { controller.show() }
+        for controller in controllers {
+            if controller.canvasView.hasPointerHover { setHoverTarget(controller.canvasView) }
+            controller.show()
+        }
         refocus()
     }
 
@@ -516,6 +519,10 @@ public final class CaptureSessionCoordinator: NSObject {
     fileprivate func mouseMoved(from source: OverlayCanvasView, flags: NSEvent.ModifierFlags) {
         guard phase == .editing, isVisible(source) else { return }
         applyCursor(to: overlay(at: pointerLocation()), flags: flags)
+    }
+
+    fileprivate func mouseExited(from source: OverlayCanvasView) {
+        if hoverCanvas === source { setHoverTarget(nil) }
     }
 
     fileprivate func refreshCursor(
@@ -1052,16 +1059,20 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         guard !windowHits.isEmpty else { return 0 }
         return (windowDepthIndex % windowHits.count + windowHits.count) % windowHits.count
     }
-    private var hoveredWindowCandidate: WindowSnapCandidate? {
+    private var resolvedWindowCandidate: WindowSnapCandidate? {
         windowHits.isEmpty ? nil : windowHits[effectiveDepth]
     }
+    private var hoveredWindowCandidate: WindowSnapCandidate? {
+        hasPointerHover ? resolvedWindowCandidate : nil
+    }
     var windowLayerLabel: String {
-        windowHits.count > 1 ? "\(effectiveDepth + 1)/\(windowHits.count) " : ""
+        hasPointerHover && windowHits.count > 1 ? "\(effectiveDepth + 1)/\(windowHits.count) " : ""
     }
     private var clickCandidate: WindowSnapCandidate?
     private var clickVersion: UInt64?
     var isCapturingIsolatedWindow: Bool { coordinator?.isCapturing(on: self) == true }
     private var cursorPoint: ASPoint = ASPoint(200, 200)
+    fileprivate private(set) var hasPointerHover = false
     fileprivate var showsColorCopyConfirmation = false {
         didSet { if showsColorCopyConfirmation != oldValue { needsDisplay = true } }
     }
@@ -1220,16 +1231,18 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
         let globalMouse = coordinator.pointerLocation()
         let sf = frameInGlobalAppKit
-        let initX = max(0, min(Double(sf.width), Double(globalMouse.x - sf.minX)))
-        let initY = max(0, min(Double(sf.height), Double(sf.maxY - globalMouse.y)))
+        let localMouse = CGPoint(x: globalMouse.x - sf.minX, y: sf.maxY - globalMouse.y)
+        let initX = max(0, min(Double(sf.width), Double(localMouse.x)))
+        let initY = max(0, min(Double(sf.height), Double(localMouse.y)))
         let initPt = ASPoint(initX, initY)
         self.cursorPoint = initPt
         super.init(frame: NSRect(origin: .zero, size: frameInGlobalAppKit.size))
-        updateWindowHits(at: initPt)
+        hasPointerHover = bounds.contains(localMouse)
+        if hasPointerHover { updateWindowHits(at: initPt) }
 
         addTrackingArea(NSTrackingArea(
             rect: .zero,
-            options: [.mouseMoved, .activeAlways, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         ))
@@ -1824,7 +1837,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 drawDimensionPill(in: ctx, selection: winRect, text: pillLabel)
             }
 
-            if !windowPickerMode {
+            if hasPointerHover && !windowPickerMode {
                 drawMagnifierHUD(in: ctx, at: cursorPoint)
             }
 
@@ -3521,7 +3534,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         windowHits = []
         windowDepthIndex = 0
         clickCandidate = nil
-        updateWindowHits(at: cursorPoint)
+        if hasPointerHover { updateWindowHits(at: cursorPoint) }
         needsDisplay = true
     }
 
@@ -3551,7 +3564,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     fileprivate func trackPointer(at pt: ASPoint) {
         let previous = hoveredWindowCandidate
         let count = windowHits.count, index = effectiveDepth
-        let changedPoint = pt != cursorPoint
+        let changedPoint = !hasPointerHover || pt != cursorPoint
+        hasPointerHover = true
         cursorPoint = pt
         updateWindowHits(at: pt)
         guard let sel = selection else {
@@ -3627,7 +3641,15 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         coordinator?.mouseMoved(from: self, flags: event.modifierFlags)
     }
 
+    override func mouseExited(with event: NSEvent) {
+        coordinator?.mouseExited(from: self)
+    }
+
     fileprivate func clearTransientHover() {
+        let clearPreview = hasPointerHover && drawableSelection == nil && screenSnapshot != nil
+            && (!windowPickerMode || hoveredWindowCandidate != nil)
+        // Retire the presentation, not the cached hit stack or any candidate bound by a press.
+        hasPointerHover = false
         tooltipTask?.cancel()
         tooltipTask = nil
         var dirty = CGRect.null
@@ -3642,7 +3664,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         activeTooltip = nil
         hoveredItemID = nil
         hoveredResizeHandle = nil
-        if !dirty.isNull { setNeedsDisplay(dirty.insetBy(dx: -8, dy: -8)) }
+        if clearPreview { needsDisplay = true }
+        else if !dirty.isNull { setNeedsDisplay(dirty.insetBy(dx: -8, dy: -8)) }
     }
 
     override func cursorUpdate(with event: NSEvent) {
@@ -3943,7 +3966,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private func beginSelection(at point: ASPoint) {
         dragOp = .creatingSelection(origin: point, moved: false)
         updateWindowHits(at: point, forClick: true)
-        clickCandidate = hoveredWindowCandidate
+        clickCandidate = resolvedWindowCandidate
         clickVersion = coordinator?.selectionVersion
     }
 
@@ -4293,6 +4316,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         guard let coordinator else { return }
         if key == .space, selection == nil {
             cursorPoint = point
+            hasPointerHover = true
             coordinator.invalidateSelection()
             windowPickerMode.toggle() // Resolves the new mode, not the old one.
             return

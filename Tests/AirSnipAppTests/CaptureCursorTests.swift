@@ -96,7 +96,7 @@ final class CaptureCursorTests: XCTestCase {
 
         for overlay in [left, right] {
             let expected: [NSTrackingArea.Options] = [
-                [.mouseMoved, .activeAlways, .inVisibleRect],
+                [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                 [.cursorUpdate, .activeInActiveApp, .inVisibleRect]
             ]
             for _ in 0..<2 {
@@ -2307,13 +2307,19 @@ final class CaptureCursorTests: XCTestCase {
         }
     }
 
-    private func makeTwoOverlays(_ fixture: CursorFixture) throws -> (CaptureSessionCoordinator, CursorOverlay, CursorOverlay) {
+    private func makeTwoOverlays(
+        _ fixture: CursorFixture,
+        mode: CaptureSessionCoordinator.SessionMode = .directWindowCapture,
+        leftCandidates: [WindowSnapCandidate] = [],
+        rightCandidates: [WindowSnapCandidate]? = nil
+    ) throws -> (CaptureSessionCoordinator, CursorOverlay, CursorOverlay) {
         let frame = fixture.frame
         let half = floor(frame.width / 2)
         let left = CGRect(x: frame.minX, y: frame.minY, width: half, height: frame.height)
         let right = CGRect(x: left.maxX, y: frame.minY, width: frame.width - half, height: frame.height)
-        let session = fixture.makeSession(.directWindowCapture)
-        let snapshots = try [fixture.snapshot(in: left), fixture.snapshot(in: right, candidates: [pickerCandidate()])]
+        let session = fixture.makeSession(mode)
+        let snapshots = try [fixture.snapshot(in: left, candidates: leftCandidates),
+                             fixture.snapshot(in: right, candidates: rightCandidates ?? [pickerCandidate()])]
         fixture.probe.location = left.screenPoint(NSPoint(x: 90, y: 110))
         fixture.probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots(snapshots) }
         return (session, try fixture.overlay(in: session, frame: left), try fixture.overlay(in: session, frame: right))
@@ -2579,6 +2585,15 @@ private struct CursorOverlay {
 
     func move(to point: NSPoint) throws {
         canvas.mouseMoved(with: try mouseEvent(.mouseMoved, at: point))
+    }
+
+    func exit(at point: NSPoint) throws {
+        let event = try XCTUnwrap(NSEvent.enterExitEvent(
+            with: .mouseExited, location: canvas.convert(point, to: nil), modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            trackingNumber: 0, userData: nil
+        ))
+        canvas.mouseExited(with: event)
     }
 
     func rightDown(at point: NSPoint) throws {
@@ -2921,6 +2936,158 @@ extension CaptureCursorTests {
         XCTAssertEqual(samples, 3)
         XCTAssertEqual(scans, 1)
         XCTAssertEqual(fixture.probe.writes.count, before)
+    }
+
+    func testCrossScreenMoveClearsTheOldWindowHighlightAndMaskWithoutRescanning() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(
+            fixture, leftCandidates: [pickerCandidate(id: 1), pickerCandidate(id: 2)],
+            rightCandidates: [pickerCandidate(id: 3), pickerCandidate(id: 4), pickerCandidate(id: 5)]
+        )
+        XCTAssertNotIdentical(left.window, right.window)
+        XCTAssertTrue(left.window.isVisible && right.window.isVisible)
+        let blank = NSPoint(x: 18, y: 115)
+        let candidate = NSPoint(x: 120, y: 115)
+        try left.move(to: blank)
+        let clearLeft = try left.canvasPixels()
+        let clearRight = try right.canvasPixels()
+
+        var location = left.screenPoint(candidate)
+        var samples = 0, scans = 0
+        session.pointerLocation = { samples += 1; return location }
+        session.didScanWindows = { scans += 1 }
+        try left.move(to: blank) // The queued event's window and coordinates are not authoritative.
+        XCTAssertEqual(samples, 1)
+        XCTAssertEqual(scans, 1)
+        XCTAssertEqual(left.canvas.windowLayerLabel, "1/2 ")
+        try left.key(kVK_Tab)
+        XCTAssertEqual(left.canvas.windowLayerLabel, "2/2 ")
+        let highlighted = try left.canvasPixels()
+        let scale = Double(highlighted.width) / left.canvas.bounds.width
+        let x = highlighted.width - Int(8 * scale), y = Int(115 * scale)
+        XCTAssertLessThan(highlighted.pixel(x: x, y: y).g, clearLeft.pixel(x: x, y: y).g)
+
+        var leftInvalidations = 0
+        try fixture.probe.observeFullInvalidations(of: left.canvas) { leftInvalidations += 1 }
+        samples = 0
+        scans = 0
+        location = right.screenPoint(candidate)
+        try left.move(to: blank)
+        XCTAssertEqual(samples, 1)
+        XCTAssertEqual(scans, 1, "Only the destination may scan")
+        XCTAssertEqual(left.canvas.windowLayerLabel, "")
+        XCTAssertEqual(right.canvas.windowLayerLabel, "1/3 ")
+        XCTAssertEqual(leftInvalidations, 1, "The old backing image must be invalidated")
+        XCTAssertTrue(try left.canvasPixels() == clearLeft, "Neither dimming nor the candidate outline may remain")
+        XCTAssertFalse(try right.canvasPixels() == clearRight, "Only the destination shows its preview")
+        XCTAssertEqual(samples, 1, "Drawing uses the resolved hover result")
+        XCTAssertEqual(scans, 1)
+
+        location = left.screenPoint(NSPoint(x: 125, y: 115))
+        try right.move(to: blank)
+        XCTAssertEqual(samples, 2)
+        XCTAssertEqual(scans, 2)
+        XCTAssertEqual(left.canvas.windowLayerLabel, "2/2 ", "Returning to the same stack keeps its Tab depth")
+        XCTAssertEqual(right.canvas.windowLayerLabel, "")
+        XCTAssertTrue(try right.canvasPixels() == clearRight)
+
+        location = NSPoint(x: fixture.frame.maxX + 20, y: fixture.frame.midY)
+        try left.move(to: candidate)
+        XCTAssertEqual(samples, 3)
+        XCTAssertEqual(scans, 2, "Leaving both canvases has no destination to scan")
+        XCTAssertEqual(left.canvas.windowLayerLabel, "")
+        XCTAssertTrue(try left.canvasPixels() == clearLeft)
+    }
+
+    func testLoupeDisappearsOnCrossingAndOnExitWithoutPointerReads() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture, mode: .normalCapture)
+        let point = NSPoint(x: 90, y: 110)
+        let initiallyHovered = try left.canvasPixels()
+        let clearRight = try right.canvasPixels()
+
+        var location = NSPoint(x: fixture.frame.maxX + 20, y: fixture.frame.midY)
+        var samples = 0, scans = 0
+        session.pointerLocation = { samples += 1; return location }
+        session.didScanWindows = { scans += 1 }
+        try left.move(to: point)
+        let clearLeft = try left.canvasPixels()
+        XCTAssertFalse(clearLeft == initiallyHovered, "The seeded loupe must be removed too")
+        location = left.screenPoint(point)
+        try left.move(to: point)
+        XCTAssertTrue(try left.canvasPixels() == initiallyHovered, "Re-entry at the exact same point restores the loupe")
+
+        location = right.screenPoint(point)
+        try left.move(to: point)
+        XCTAssertTrue(try left.canvasPixels() == clearLeft)
+        let hoveredRight = try right.canvasPixels()
+        XCTAssertFalse(hoveredRight == clearRight)
+        XCTAssertEqual(samples, 3)
+        XCTAssertEqual(scans, 0, "Magnifier-only movement has no candidates to scan")
+
+        try left.exit(at: point)
+        XCTAssertTrue(try right.canvasPixels() == hoveredRight, "A delayed exit from the old window must not clear the new one")
+        try right.exit(at: point) // Leaving the window need not produce another mouseMoved.
+        XCTAssertTrue(try right.canvasPixels() == clearRight)
+        XCTAssertEqual(samples, 3, "An exit already names the canvas and does not route a new move")
+        XCTAssertEqual(scans, 0)
+    }
+
+    func testCrossScreenHoverKeepsTheProtectedDraftEditorAndUndoHistory() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        try left.select(CGRect(x: 20, y: 60, width: 285, height: 280))
+        let selection = try XCTUnwrap(left.canvas.selection)
+
+        func annotationEdgePixels() throws -> PixelBufferRGBA {
+            let pixels = try left.canvasPixels()
+            let scale = Double(pixels.width) / left.canvas.bounds.width
+            // An edge of the drawn rectangle, away from handles, tooltips, and the editor.
+            let edge = PixelRect(x: Int(108 * scale), y: Int(106 * scale),
+                                 width: Int(30 * scale), height: Int(8 * scale))
+            return try XCTUnwrap(pixels.cropped(to: edge))
+        }
+
+        let beforeDrawing = try annotationEdgePixels()
+        try left.click(at: left.button("tool.rect").center)
+        try left.stroke(from: NSPoint(x: 80, y: 110), to: NSPoint(x: 175, y: 185))
+        try left.click(at: left.button("tool.text").center)
+        let withAnnotation = try annotationEdgePixels()
+        XCTAssertFalse(withAnnotation == beforeDrawing)
+        try left.click(at: NSPoint(x: 185, y: 215))
+        let editor = try XCTUnwrap(left.window.firstResponder as? NSTextView)
+        editor.insertText("keep draft", replacementRange: editor.selectedRange())
+        let caret = editor.selectedRange()
+        XCTAssertTrue(session.hasProtectedSource)
+
+        let oldHover = NSPoint(x: 52, y: 92)
+        try left.move(to: oldHover)
+        var samples = 0, scans = 0
+        let destination = right.screenPoint(NSPoint(x: 120, y: 115))
+        session.pointerLocation = { samples += 1; return destination }
+        session.didScanWindows = { scans += 1 }
+        try left.move(to: oldHover)
+        XCTAssertEqual(samples, 1)
+        XCTAssertEqual(scans, 1)
+        XCTAssertTrue(session.hasProtectedSource)
+        XCTAssertEqual(left.canvas.selection, selection)
+        XCTAssertNil(right.canvas.selection)
+        XCTAssertTrue(left.window.isKeyWindow)
+        XCTAssertFalse(right.window.isKeyWindow)
+        XCTAssertTrue(left.window.firstResponder === editor)
+        XCTAssertEqual(editor.string, "keep draft")
+        XCTAssertEqual(editor.selectedRange(), caret)
+        XCTAssertTrue(try annotationEdgePixels() == withAnnotation)
+
+        try left.key(kVK_Escape) // Close only the editor so the canvas can handle undo/redo.
+        try left.key(kVK_ANSI_Z, flags: .command)
+        XCTAssertTrue(try annotationEdgePixels() == beforeDrawing, "The old canvas can still undo its annotation")
+        try left.key(kVK_ANSI_Z, flags: [.command, .shift])
+        XCTAssertTrue(try annotationEdgePixels() == withAnnotation, "The old canvas can still redo its annotation")
+        XCTAssertEqual(left.canvas.selection, selection)
     }
 }
 
