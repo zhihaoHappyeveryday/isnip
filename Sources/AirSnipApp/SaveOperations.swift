@@ -6,16 +6,21 @@ import AppKit
 @MainActor
 final class SaveOperations {
     enum State { case choosing, inFlight, failed }
-    @MainActor private final class Job {
+
+    private enum Route { case quick, saveAs }
+
+    @MainActor
+    private final class Job {
         let id = UUID()
         let permit: SaveCommitPermit
+        let complete: (OutputService.SaveResult) -> Void
         var state: State
         var isReporting = false
-        var start: ((Bool) -> Void)?
-        var complete: (OutputService.SaveResult) -> Void
-        init(_ permit: SaveCommitPermit, quick: Bool, complete: @escaping (OutputService.SaveResult) -> Void) {
+        var start: ((Route) -> Void)?
+
+        init(_ permit: SaveCommitPermit, route: Route, complete: @escaping (OutputService.SaveResult) -> Void) {
             self.permit = permit
-            state = quick ? .inFlight : .choosing
+            state = route == .quick ? .inFlight : .choosing
             self.complete = complete
         }
     }
@@ -43,7 +48,11 @@ final class SaveOperations {
         observer = notify
         notifyQuit()
     }
-    func cancelQuit() { observer = nil; quitting = false }
+    func cancelQuit() {
+        observer = nil
+        quitting = false
+    }
+
     private func notifyQuit() {
         guard let observer else { return }
         let failed = jobs.values.contains { $0.state == .failed }
@@ -61,93 +70,145 @@ final class SaveOperations {
     func retry(_ id: UUID) {
         guard !quitting, let job = jobs[id], job.state == .failed, !job.isReporting else { return }
         job.state = .choosing
-        job.start?(false)
+        job.start?(.saveAs)
     }
-    func abandon(_ id: UUID) { if let job = jobs[id], job.state == .failed { job.permit.invalidate() } }
 
-    func save(image: CGImage, scale: Double, config: AirSnipConfig, forceDialog: Bool,
-              permit: SaveCommitPermit = SaveCommitPermit(), deferred: Bool = false,
-              choose: OutputService.ChooseSaveDestination? = nil, write: OutputService.ImageWriter? = nil,
-              report: ((AirSnipConfig, Error) -> Void)? = nil, optimized: OutputService.OptimizationReply? = nil,
-              completion: @escaping (OutputService.SaveResult) -> Void) {
-        guard !quitting, permit.isCurrent() else { completion(.cancelled); return }
-        let choose = choose ?? chooseDestination, write = write ?? writeOriginal, report = report ?? reportFailure
-        let quick = !forceDialog && !config.askBeforeSave
-        let job = Job(permit, quick: quick, complete: completion)
+    func abandon(_ id: UUID) {
+        if let job = jobs[id], job.state == .failed {
+            job.permit.invalidate()
+        }
+    }
+
+    func save(
+        image: CGImage,
+        scale: Double,
+        config: AirSnipConfig,
+        forceDialog: Bool,
+        permit: SaveCommitPermit = SaveCommitPermit(),
+        deferred: Bool = false,
+        choose: OutputService.ChooseSaveDestination? = nil,
+        write: OutputService.ImageWriter? = nil,
+        report: ((AirSnipConfig, Error) -> Void)? = nil,
+        optimized: OutputService.OptimizationReply? = nil,
+        completion: @escaping (OutputService.SaveResult) -> Void
+    ) {
+        guard !quitting, permit.isCurrent() else {
+            completion(.cancelled)
+            return
+        }
+        let choose = choose ?? chooseDestination
+        let write = write ?? writeOriginal
+        let report = report ?? reportFailure
+        let initialRoute: Route = !forceDialog && !config.askBeforeSave ? .quick : .saveAs
+        let job = Job(permit, route: initialRoute, complete: completion)
         jobs[job.id] = job
-        func finish(_ result: OutputService.SaveResult) {
-            guard self.jobs[job.id] === job else { return }
-            if case .failed = result { job.state = .failed }
-            else { self.jobs.removeValue(forKey: job.id); job.start = nil; permit.onInvalidate = nil }
-            job.complete(result)
-            self.notifyQuit()
+
+        func cancel() {
+            self.finish(.cancelled, for: job)
         }
         permit.onInvalidate = { [weak job] in
             guard let job, job.state != .inFlight else { return }
-            finish(.cancelled)
+            cancel()
         }
-        func failed(_ error: Error) {
+
+        func fail(_ error: Error) {
             // A failure notification may enter a modal loop. Publish the state first.
             job.state = .failed
             job.isReporting = true
             self.notifyQuit()
             if permit.isCurrent() { report(config, error) }
             job.isReporting = false
-            finish(.failed)
+            self.finish(.failed, for: job)
         }
+
         let webPSizeError = ImageEncoder.webPDimensionError(width: image.width, height: image.height)
         let fallsBackToPNG = config.lastSaveFormat == .webp && webPSizeError != nil
         let quickFormat: ExportImageFormat = fallsBackToPNG ? .png : config.lastSaveFormat
         // Keep the lossless behavior of WebP even when the usual PNG settings would quantize colors.
         let quickSmartCompression = config.smartPngCompression && !fallsBackToPNG
         let basename = config.nameStyle.formatBaseName()
-        func begin(in directory: URL) {
-            guard self.jobs[job.id] === job else { return }
-            let quickURL = directory.appendingPathComponent(basename, isDirectory: false).appendingPathExtension(quickFormat.fileExtension)
-            job.start = { [weak job] useQuick in
-                guard let job, self.jobs[job.id] === job, permit.isCurrent() else { finish(.cancelled); return }
-                let selection: OutputService.SavePanelSelection?
-                let target: SaveTarget
-                if useQuick {
-                    selection = nil
-                    target = .quick(quickURL)
-                } else {
-                    guard !self.quitting else { finish(.cancelled); return }
-                    job.state = .choosing
-                    let choice = choose.map { $0(config) } ?? OutputService.chooseSaveDestination(config: config, directory: directory, previous: permit.previousChoice)
-                    guard let picked = choice, permit.isCurrent(), self.jobs[job.id] === job else { finish(.cancelled); return }
-                    permit.previousChoice = picked
-                    if picked.format == .webp, let webPSizeError { failed(webPSizeError); return }
-                    guard let evidence = picked.evidence, evidence.url == picked.url, picked.format.accepts(picked.url) else {
-                        failed(CocoaError(.fileWriteInvalidFileName)); return
-                    }
-                    selection = picked
-                    target = evidence
+
+        func deliverOriginal(
+            to target: SaveTarget,
+            selection: OutputService.SavePanelSelection?,
+            in directory: URL,
+            route: Route
+        ) {
+            job.state = .inFlight
+            let request = OutputService.ImageWriteRequest(
+                image: image,
+                target: target,
+                format: selection?.format ?? quickFormat,
+                scale: scale,
+                smartPngCompression: selection?.smartPngCompression ?? quickSmartCompression,
+                quality: selection?.quality ?? config.pngCompressionQuality,
+                permit: permit
+            )
+            write(request, optimized) { result in
+                guard self.jobs[job.id] === job else { return }
+                guard permit.isCurrent() else {
+                    cancel()
+                    return
                 }
-                job.state = .inFlight
-                write(image, target, selection?.format ?? quickFormat, scale, selection?.smartPngCompression ?? quickSmartCompression,
-                      selection?.quality ?? config.pngCompressionQuality, permit, optimized) { result in
-                    guard self.jobs[job.id] === job else { return }
-                    guard permit.isCurrent() else { finish(.cancelled); return }
-                    switch result {
-                    case .success(let url):
-                        let changes: ((inout AirSnipConfig) -> Void)? = selection.map { selected in
-                            { latest in
-                                if selected.format != config.lastSaveFormat { latest.lastSaveFormat = selected.format }
-                                if selected.smartPngCompression != config.smartPngCompression { latest.smartPngCompression = selected.smartPngCompression }
-                                if selected.quality != config.pngCompressionQuality { latest.pngCompressionQuality = selected.quality }
-                                let folder = url.deletingLastPathComponent().path
-                                if folder != directory.path { latest.lastSaveDirectory = folder }
-                            }
-                        }
-                        finish(.saved(.init(url: url, updatePreferences: changes)))
-                    case .failure(let error):
-                        if useQuick && !self.quitting { job.start?(false) } else { failed(error) }
+                switch result {
+                case .success(let url):
+                    let changes = selection.map {
+                        self.preferenceChanges(for: $0, savedAt: url, initialDirectory: directory, config: config)
+                    }
+                    self.finish(.saved(.init(url: url, updatePreferences: changes)), for: job)
+                case .failure(let error):
+                    if route == .quick && !self.quitting {
+                        job.start?(.saveAs)
+                    } else {
+                        fail(error)
                     }
                 }
             }
-            job.start?(quick)
         }
+
+        func saveAs(in directory: URL) {
+            guard !self.quitting else {
+                cancel()
+                return
+            }
+            job.state = .choosing
+            let choice = choose.map { $0(config) } ?? OutputService.chooseSaveDestination(
+                config: config, directory: directory, previous: permit.previousChoice
+            )
+            guard let picked = choice, permit.isCurrent(), self.jobs[job.id] === job else {
+                cancel()
+                return
+            }
+            permit.previousChoice = picked
+            if picked.format == .webp, let webPSizeError {
+                fail(webPSizeError)
+                return
+            }
+            guard let target = picked.evidence, target.url == picked.url, picked.format.accepts(picked.url) else {
+                fail(CocoaError(.fileWriteInvalidFileName))
+                return
+            }
+            deliverOriginal(to: target, selection: picked, in: directory, route: .saveAs)
+        }
+
+        func begin(in directory: URL) {
+            guard self.jobs[job.id] === job else { return }
+            let quickURL = directory.appendingPathComponent(basename, isDirectory: false).appendingPathExtension(quickFormat.fileExtension)
+            job.start = { [weak job] route in
+                guard let job, self.jobs[job.id] === job, permit.isCurrent() else {
+                    cancel()
+                    return
+                }
+                switch route {
+                case .quick:
+                    deliverOriginal(to: .quick(quickURL), selection: nil, in: directory, route: .quick)
+                case .saveAs:
+                    saveAs(in: directory)
+                }
+            }
+            job.start?(initialRoute)
+        }
+
         let start: @MainActor () -> Void = {
             if let custom = OutputService.customSaveDirectory(for: config) {
                 begin(in: custom)
@@ -159,7 +220,46 @@ final class SaveOperations {
                 }
             }
         }
-        if deferred { RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated(start) } }
-        else { start() }
+        if deferred {
+            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated(start) }
+        } else {
+            start()
+        }
+    }
+
+    private func finish(_ result: OutputService.SaveResult, for job: Job) {
+        guard jobs[job.id] === job else { return }
+        if case .failed = result {
+            job.state = .failed
+        } else {
+            jobs.removeValue(forKey: job.id)
+            job.start = nil
+            job.permit.onInvalidate = nil
+        }
+        job.complete(result)
+        notifyQuit()
+    }
+
+    private func preferenceChanges(
+        for selection: OutputService.SavePanelSelection,
+        savedAt url: URL,
+        initialDirectory: URL,
+        config: AirSnipConfig
+    ) -> (inout AirSnipConfig) -> Void {
+        { latest in
+            if selection.format != config.lastSaveFormat {
+                latest.lastSaveFormat = selection.format
+            }
+            if selection.smartPngCompression != config.smartPngCompression {
+                latest.smartPngCompression = selection.smartPngCompression
+            }
+            if selection.quality != config.pngCompressionQuality {
+                latest.pngCompressionQuality = selection.quality
+            }
+            let folder = url.deletingLastPathComponent().path
+            if folder != initialDirectory.path {
+                latest.lastSaveDirectory = folder
+            }
+        }
     }
 }

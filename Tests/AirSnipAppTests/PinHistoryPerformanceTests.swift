@@ -189,7 +189,7 @@ final class PinHistoryPerformanceTests: XCTestCase {
                 app.pinManager.history.beforeWrite = { ready.fulfill(); _ = proceed.wait(timeout: .now() + 3) }
                 app.pinManager.history.canCommitManifest = { fault != "manifest" }
                 var complete: OutputService.OriginalReply?
-                app.saves.writeOriginal = { _, _, _, _, _, _, _, _, original in complete = original }
+                app.saves.writeOriginal = { _, _, original in complete = original }
                 app.updateConfig { $0.askBeforeSave = false }
                 let pin = try XCTUnwrap(app.pinManager.windows.first)
                 pin.savePin()

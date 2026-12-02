@@ -1,6 +1,6 @@
 import Foundation
 
-/// Capture and matching share a physical slot, even across invalidated logical runs.
+/// Runs one frame read or match at a time. Cancelled runs keep the slot until their work returns.
 @MainActor
 final class LongshotMatchLane {
     var beforeCompute: @Sendable () -> Void = {}

@@ -200,11 +200,11 @@ final class ClipboardActionTests: XCTestCase {
                         savingSession?.refocus()
                         XCTAssertEqual(savingSession?.hasVisibleWindows, false)
                     }
-                    app.saves.writeOriginal = { img, target, format, scale, smart, quality, permit, compressed, complete in
+                    app.saves.writeOriginal = { request, compressed, complete in
                         modalBoundary(deliverTimer: route == "quick")
                         writes += 1
                         if (route == "fallback" && writes == 1) || outcome == "failed" { complete(.failure(CocoaError(.fileWriteUnknown))); return }
-                        writer(img, target, format, scale, smart, quality, permit, compressed, complete)
+                        writer(request, compressed, complete)
                     }
                     app.saves.reportFailure = { _, _ in modalBoundary(deliverTimer: true); errors += 1 }
                     let session = app.makeSessionCoordinator(mode: .normalCapture) { _ in
@@ -346,10 +346,10 @@ final class ClipboardActionTests: XCTestCase {
             let before = board.changeCount
             var finish: ((Result<URL, Error>) -> Void)?
             var writes = 0
-            app.saves.writeOriginal = { _, target, _, _, _, _, _, _, completion in
+            app.saves.writeOriginal = { request, _, completion in
                 writes += 1
                 finish = completion
-                XCTAssertNotNil(target.url)
+                XCTAssertNotNil(request.target.url)
             }
             let session = app.makeSessionCoordinator(mode: .normalCapture)
             let image = try XCTUnwrap(pixels(24, 24).makeCGImage())
@@ -382,9 +382,17 @@ final class ClipboardActionTests: XCTestCase {
                 if status == 0 { commits += 1; committed.fulfill(); _ = release.wait(timeout: .now() + 5) }
                 return status
             }
-            app.saves.writeOriginal = { image, target, _, scale, _, quality, permit, _, reply in
-                OutputService.writePNG(.image(image, scale: scale), target: target, smartCompress: false, quality: quality,
-                                       permit: permit, delivery: delivery, onFinalCompressed: nil, original: reply)
+            app.saves.writeOriginal = { request, _, reply in
+                OutputService.deliverImage(
+                    .image(request.image, scale: request.scale),
+                    target: request.target,
+                    optimizePNG: false,
+                    quality: request.quality,
+                    permit: request.permit,
+                    delivery: delivery,
+                    onFinalCompressed: nil,
+                    original: reply
+                )
             }
             app.updateConfig { $0.askBeforeSave = false; $0.lastSaveFormat = .png }
             OutputService.copyStringToClipboard("kept for F3", to: board)
@@ -599,7 +607,7 @@ final class ClipboardActionTests: XCTestCase {
                 return .init(url: app.configURL.deletingPathExtension().appendingPathExtension("png"),
                              format: .png, smartPngCompression: false, quality: .balanced)
             }
-            app.saves.writeOriginal = { _, _, _, _, _, _, _, _, reply in writes += 1; original = reply }
+            app.saves.writeOriginal = { _, _, reply in writes += 1; original = reply }
             app.saves.reportFailure = { _, _ in }
             pin.savePin(forceDialog: true)
             pin.savePin(forceDialog: true)

@@ -1582,10 +1582,10 @@ final class CaptureCursorTests: XCTestCase {
                 if boundary.hasPrefix("choose") { closeAndReplace() }
                 return boundary == "choose and cancel" ? nil : .init(url: dest, format: .png, smartPngCompression: false, quality: .balanced)
             }
-            app.saves.writeOriginal = { image, target, format, scale, smart, quality, permit, compressed, complete in
+            app.saves.writeOriginal = { request, compressed, complete in
                 writes += 1
                 if boundary == "failed write alert" { complete(.failure(CocoaError(.fileWriteUnknown))); return }
-                writer(image, target, format, scale, smart, quality, permit, compressed) { result in
+                writer(request, compressed) { result in
                     closeAndReplace()
                     complete(result)
                 }
@@ -2089,7 +2089,7 @@ final class CaptureCursorTests: XCTestCase {
                 })
             })
         }
-        var messages: [FirstCapture.Notice] = []
+        var messages: [AirSnipAppController.CaptureNotice] = []
         app.reportCaptureNotice = { messages.append($0) }
         app.triggerCapture()
         let first = try XCTUnwrap(app.snapshotTask)
@@ -2105,7 +2105,7 @@ final class CaptureCursorTests: XCTestCase {
         await Task.yield()
         app.triggerCapture()
         await app.snapshotTask?.value
-        XCTAssertEqual(messages, [.partial, .busy])
+        XCTAssertEqual(messages, [.partial, .failure(.busy)])
         XCTAssertEqual(starts.count, 3)
     }
 
@@ -2170,7 +2170,7 @@ final class CaptureCursorTests: XCTestCase {
         let pipeline = app.firstCapture
         pipeline.schedule = clock.schedule
         pipeline.now = { clock.now }
-        var notices: [FirstCapture.Notice] = []
+        var notices: [AirSnipAppController.CaptureNotice] = []
         app.reportCaptureNotice = { notices.append($0) }
         for cancel in [false, true] {
             let entered = expectation(description: "enumeration began")
@@ -2187,10 +2187,10 @@ final class CaptureCursorTests: XCTestCase {
             } else { clock.advance(to: 5) }
             await attempt.value
             XCTAssertFalse(app.isCapturingSnapshots)
-            XCTAssertEqual(notices, cancel ? [] : [.timeout])
+            XCTAssertEqual(notices, cancel ? [] : [.failure(.timeout)])
             app.triggerCapture()
             await app.snapshotTask?.value
-            XCTAssertEqual(notices.last, .busy)
+            XCTAssertEqual(notices.last, .failure(.busy))
             held?.resume(returning: [:])
             held = nil
             await Task.yield()
@@ -2206,7 +2206,7 @@ final class CaptureCursorTests: XCTestCase {
         let entered = expectation(description: "metadata lookup started off the UI thread")
         let returned = expectation(description: "physical lookup returned")
         let gate = DispatchSemaphore(value: 0)
-        var notices: [FirstCapture.Notice] = []
+        var notices: [AirSnipAppController.CaptureNotice] = []
         app.reportCaptureNotice = { notices.append($0) }
         app.firstCapture.enumerate = { displays in
             defer { returned.fulfill() }
@@ -2222,7 +2222,7 @@ final class CaptureCursorTests: XCTestCase {
         app.cancelSnapshotAttempt()
         app.triggerCapture()
         await app.snapshotTask?.value
-        XCTAssertEqual(notices, [.busy])
+        XCTAssertEqual(notices, [.failure(.busy)])
         gate.signal()
         await fulfillment(of: [returned], timeout: 3)
     }
@@ -2273,9 +2273,9 @@ final class CaptureCursorTests: XCTestCase {
                 }
             }
             waiting[a.id]?.resume(returning: frame(a, id: a.id))
-            let (accepted, partial) = try await capture.value
-            XCTAssertEqual(accepted.compactMap(\.displayID), delivery == .valid ? [a.id, b.id] : [a.id])
-            XCTAssertEqual(partial, delivery != .valid)
+            let outcome = try await capture.value
+            XCTAssertEqual(outcome.snapshots.compactMap(\.displayID), delivery == .valid ? [a.id, b.id] : [a.id])
+            XCTAssertEqual(outcome.isPartial, delivery != .valid)
             XCTAssertTrue(clock.pendingDeadlines.isEmpty, "No timer wait after the last physical reply")
         }
     }

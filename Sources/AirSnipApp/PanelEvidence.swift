@@ -4,7 +4,11 @@ import UniformTypeIdentifiers
 
 extension ExportImageFormat {
     var contentType: UTType {
-        switch self { case .jpeg: return .jpeg; case .png: return .png; case .webp: return .webP }
+        switch self {
+        case .jpeg: return .jpeg
+        case .png: return .png
+        case .webp: return .webP
+        }
     }
     func accepts(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
@@ -13,7 +17,8 @@ extension ExportImageFormat {
 }
 
 /// The adapter configures the same controls and delegate for native and isolated panels.
-@MainActor protocol SavePanelSurface: AnyObject {
+@MainActor
+protocol SavePanelSurface: AnyObject {
     var panelTitle: String { get set }
     var canCreateDirectories: Bool { get set }
     var isExtensionHidden: Bool { get set }
@@ -35,6 +40,7 @@ extension NSSavePanel: SavePanelSurface {
     }
 }
 
+/// Keeps the inspected target at confirmation time and checks it against the final Save As choice.
 @MainActor
 final class PanelEvidence: NSObject, NSOpenSavePanelDelegate {
     typealias Read = (URL, @escaping @MainActor (SaveTarget?) -> Void) -> Void
@@ -50,7 +56,9 @@ final class PanelEvidence: NSObject, NSOpenSavePanelDelegate {
             let result = SaveTarget.inspect(url)
             RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { receive(result) } }
         }
-    }) { self.read = read }
+    }) {
+        self.read = read
+    }
 
     func observe(_ candidate: URL?, format: ExportImageFormat) {
         guard url != candidate || self.format != format else { return }
@@ -81,7 +89,11 @@ final class PanelEvidence: NSObject, NSOpenSavePanelDelegate {
     func panel(_ sender: Any, userEnteredFilename filename: String, confirmed ok: Bool) -> String? {
         if let panel = sender as? any SavePanelSurface {
             let next = candidate(directory: panel.directoryURL, filename: filename, format: format)
-            if ok { confirm(next, format: format) } else { observe(next, format: format) }
+            if ok {
+                confirm(next, format: format)
+            } else {
+                observe(next, format: format)
+            }
         }
         return filename
     }

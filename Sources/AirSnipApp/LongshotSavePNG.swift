@@ -58,10 +58,18 @@ final class LongshotSavePNG: @unchecked Sendable {
         }
     }
 
-    @MainActor func write(_ cgImage: CGImage, target: SaveTarget, format: ExportImageFormat, scale: Double, smartCompress: Bool,
-               quality: PngCompressionQualityPreset, permit: SaveCommitPermit,
-               onFinalCompressed: OutputService.OptimizationReply?, original: @escaping OutputService.OriginalReply) {
-        if format == .png {
+    @MainActor
+    func write(
+        _ request: OutputService.ImageWriteRequest,
+        onFinalCompressed: OutputService.OptimizationReply?,
+        original: @escaping OutputService.OriginalReply
+    ) {
+        let target = request.target
+        let scale = request.scale
+        let quality = request.quality
+        let permit = request.permit
+        if request.format == .png {
+            let optimizePNG = request.smartPngCompression
             // publish has already returned on the main thread. Only one authorized
             // write may inspect or prepare this private source at a time.
             DispatchQueue.global(qos: .userInitiated).async {
@@ -70,16 +78,31 @@ final class LongshotSavePNG: @unchecked Sendable {
                     let (url, stamp) = try self.preparedFile()
                     let source = PNGSource.encoded(url, width: self.image.width, height: self.image.height, stride: self.image.bytesPerRow,
                                                    scale: scale, original: stamp)
-                    OutputService.writePNG(source, target: target, smartCompress: smartCompress,
-                                           quality: quality, permit: permit, delivery: self.files.delivery,
-                                           onFinalCompressed: onFinalCompressed, original: original)
+                    OutputService.deliverImage(
+                        source,
+                        target: target,
+                        optimizePNG: optimizePNG,
+                        quality: quality,
+                        permit: permit,
+                        delivery: self.files.delivery,
+                        onFinalCompressed: onFinalCompressed,
+                        original: original
+                    )
                 } catch {
                     RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { original(.failure(error)) } }
                 }
             }
         } else {
-            OutputService.writePNG(.formatted(image, format, scale: scale), target: target, smartCompress: false,
-                                   quality: quality, permit: permit, delivery: files.delivery, onFinalCompressed: nil, original: original)
+            OutputService.deliverImage(
+                .formatted(image, request.format, scale: scale),
+                target: target,
+                optimizePNG: false,
+                quality: quality,
+                permit: permit,
+                delivery: files.delivery,
+                onFinalCompressed: nil,
+                original: original
+            )
         }
     }
 }

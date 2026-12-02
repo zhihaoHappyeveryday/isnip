@@ -2,12 +2,15 @@ import AirSnipCore
 import Darwin
 import Foundation
 
-/// Admission only serializes the in-memory decision, never a filesystem call.
+/// Guards the quit decision without holding the lock during filesystem work.
 final class QuitAttempt: @unchecked Sendable {
     private let lock = NSLock()
     private var valid = true
     private var admitted = false
-    func cancel() { lock.withLock { valid = false } }
+    func cancel() {
+        lock.withLock { valid = false }
+    }
+
     var active: Bool { lock.withLock { valid } }
     func admit() -> Bool {
         lock.withLock {
@@ -18,6 +21,7 @@ final class QuitAttempt: @unchecked Sendable {
     }
 }
 
+/// Relaunches the app only after the parent approves the restart and exits.
 struct RestartWaiter {
     let grant: () -> Bool
     let stop: () -> Void
@@ -56,7 +60,13 @@ struct RestartWaiter {
             let open = Process()
             open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             open.arguments = ["-n", Bundle.main.bundlePath] + (permitted.isEmpty ? [] : ["--args"] + permitted)
-            do { try open.run(); open.waitUntilExit(); return open.terminationStatus == 0 } catch { return false }
+            do {
+                try open.run()
+                open.waitUntilExit()
+                return open.terminationStatus == 0
+            } catch {
+                return false
+            }
         })
     }
 
@@ -64,7 +74,10 @@ struct RestartWaiter {
                             launch: () -> Bool) -> Bool {
         guard receive() else { return false }
         let end = now() + 20
-        while !gone() { guard now() < end else { return false }; pause() }
+        while !gone() {
+            guard now() < end else { return false }
+            pause()
+        }
         return launch()
     }
 }

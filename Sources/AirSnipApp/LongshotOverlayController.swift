@@ -19,6 +19,7 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
 @MainActor
 public final class LongshotSessionController: ObservableObject {
     typealias FrameReader = @MainActor (_ measuringOffset: Bool) async throws -> LongshotCaptureSource.Frame
+    typealias SourceFactory = @MainActor (NSScreen, ASRect, CGSize, WindowSnapCandidate?, Set<Int>) async throws -> LongshotFrameSource
 
     private typealias ScrollObservation = (result: LongshotStepResult, position: Double?, offset: Int?)
 
@@ -115,8 +116,7 @@ public final class LongshotSessionController: ObservableObject {
     var hasAccessibilityPermission = AccessibilityService.hasPermission
     var requestAccessibility = AccessibilityService.requestPermissionPrompt
     var openAccessibilitySettings = AccessibilityService.openSystemSettings
-    var makeSource: @MainActor (NSScreen, ASRect, CGSize, WindowSnapCandidate?, Set<Int>) async throws -> LongshotFrameSource =
-        LongshotCaptureSource.init
+    var makeSource: SourceFactory = LongshotCaptureSource.init
     var exportBuffer: (LongshotCanvas) -> LongshotOutput? = { $0.makeOutput() }
     var makeExportImage: (LongshotOutput) -> CGImage? = { $0.makeCGImage() }
 
@@ -691,6 +691,15 @@ public final class LongshotSessionController: ObservableObject {
     /// The request runner crosses suspension points. Only a synchronous commit may borrow its owner.
     @MainActor
     private final class CaptureRun {
+        private struct SourceRequest {
+            let makeSource: SourceFactory
+            let screen: NSScreen
+            let viewportTopDown: ASRect
+            let frameSize: CGSize
+            let targetWindow: WindowSnapCandidate?
+            let excludedWindowIDs: Set<Int>
+        }
+
         weak var session: LongshotSessionController?
         let generation: UUID
 
@@ -705,12 +714,16 @@ public final class LongshotSessionController: ObservableObject {
             return session
         }
 
-        private func sourceRequest() throws -> (
-            @MainActor (NSScreen, ASRect, CGSize, WindowSnapCandidate?, Set<Int>) async throws -> LongshotFrameSource,
-            NSScreen, ASRect, CGSize, WindowSnapCandidate?, Set<Int>
-        ) {
-            let s = try owner()
-            return (s.makeSource, s.screen, s.viewportTopDown, s.frameSize, s.targetWindow, s.currentOwnWindowIDs())
+        private func sourceRequest() throws -> SourceRequest {
+            let session = try owner()
+            return SourceRequest(
+                makeSource: session.makeSource,
+                screen: session.screen,
+                viewportTopDown: session.viewportTopDown,
+                frameSize: session.frameSize,
+                targetWindow: session.targetWindow,
+                excludedWindowIDs: session.currentOwnWindowIDs()
+            )
         }
 
         func runCaptureLoop(automatically: Bool, initialDelayMs: UInt64) async {
@@ -774,8 +787,10 @@ public final class LongshotSessionController: ObservableObject {
         private func prepareFrameSource() async throws -> LongshotFrameSource {
             _ = try owner()
             if try !owner().needsSourceRebuild, let existing = try owner().frameSource { return existing }
-            let (makeSource, screen, viewport, size, target, ids) = try sourceRequest()
-            let source = try await makeSource(screen, viewport, size, target, ids)
+            let request = try sourceRequest()
+            let source = try await request.makeSource(
+                request.screen, request.viewportTopDown, request.frameSize, request.targetWindow, request.excludedWindowIDs
+            )
             let current = try owner()
             current.frameSource = source
             current.needsSourceRebuild = false

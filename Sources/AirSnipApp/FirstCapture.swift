@@ -5,7 +5,20 @@ import AppKit
 @MainActor
 final class FirstCapture {
     typealias FrameRead = @MainActor () async -> CapturedScreenSnapshot?
-    enum Notice: Error, Equatable { case partial, busy, timeout }
+
+    struct Outcome {
+        let snapshots: [CapturedScreenSnapshot]
+        let isPartial: Bool
+    }
+
+    enum Failure: Error, Equatable {
+        case busy
+        case timeout
+    }
+
+    private static let captureTimeout: TimeInterval = 5
+    private static let collectionWindow: TimeInterval = 0.1
+    private static let maxConcurrentReads = 2
 
     var displays = CaptureDisplay.connected
     var pointer: () -> CGPoint = { NSEvent.mouseLocation }
@@ -20,18 +33,18 @@ final class FirstCapture {
     private final class Attempt {
         let displays: [CaptureDisplay]
         let deadline: TimeInterval
-        var collectUntil: TimeInterval?
+        var collectionDeadline: TimeInterval?
         let priority: [CGDirectDisplayID]
         var pending: [(CGDirectDisplayID, FrameRead)] = []
         var frames: [CGDirectDisplayID: CapturedScreenSnapshot] = [:]
         var running = 0
         var enumeration: Task<Void, Never>?
-        var timeout: (@MainActor () -> Void)?
-        var collect: (@MainActor () -> Void)?
-        let reply: CheckedContinuation<([CapturedScreenSnapshot], Bool), Error>
+        var cancelTimeoutTimer: (@MainActor () -> Void)?
+        var cancelCollectionTimer: (@MainActor () -> Void)?
+        let reply: CheckedContinuation<Outcome, Error>
 
         init(_ displays: [CaptureDisplay], pointer: CGPoint, deadline: TimeInterval,
-             reply: CheckedContinuation<([CapturedScreenSnapshot], Bool), Error>) {
+             reply: CheckedContinuation<Outcome, Error>) {
             self.deadline = deadline
             self.displays = displays
             let first = displays.first { $0.frame.contains(pointer) } ?? displays.first
@@ -41,15 +54,15 @@ final class FirstCapture {
     }
     private var current: Attempt?
 
-    func capture(_ screens: [CaptureDisplay], pointer: CGPoint) async throws -> ([CapturedScreenSnapshot], Bool) {
-        guard !enumerating, framesInFlight < 2, current == nil else { throw Notice.busy }
-        guard !screens.isEmpty else { return ([], false) }
+    func capture(_ screens: [CaptureDisplay], pointer: CGPoint) async throws -> Outcome {
+        guard !enumerating, framesInFlight < Self.maxConcurrentReads, current == nil else { throw Failure.busy }
+        guard !screens.isEmpty else { return Outcome(snapshots: [], isPartial: false) }
         return try await withCheckedThrowingContinuation { reply in
-            let attempt = Attempt(screens, pointer: pointer, deadline: now() + 5, reply: reply)
+            let attempt = Attempt(screens, pointer: pointer, deadline: now() + Self.captureTimeout, reply: reply)
             current = attempt
-            attempt.timeout = schedule(5) { [weak self, weak attempt] in
+            attempt.cancelTimeoutTimer = schedule(Self.captureTimeout) { [weak self, weak attempt] in
                 guard let self, let attempt, self.current === attempt else { return }
-                self.seal(attempt, emptyError: Notice.timeout)
+                self.seal(attempt, emptyFailure: .timeout)
             }
             enumerating = true
             attempt.enumeration = Task { [self, attempt] in
@@ -66,13 +79,19 @@ final class FirstCapture {
     private func acceptsResults(_ attempt: Attempt) -> Bool {
         guard current === attempt else { return false }
         // A framework callback can be dequeued before an overdue main-thread timer.
-        if now() >= attempt.deadline { seal(attempt, emptyError: Notice.timeout); return false }
-        if let end = attempt.collectUntil, now() >= end { seal(attempt); return current === attempt }
+        if now() >= attempt.deadline {
+            seal(attempt, emptyFailure: .timeout)
+            return false
+        }
+        if let deadline = attempt.collectionDeadline, now() >= deadline {
+            seal(attempt)
+            return current === attempt
+        }
         return true
     }
 
     private func pump(_ attempt: Attempt) {
-        while current === attempt, framesInFlight < 2, !attempt.pending.isEmpty {
+        while current === attempt, framesInFlight < Self.maxConcurrentReads, !attempt.pending.isEmpty {
             let (id, read) = attempt.pending.removeFirst()
             framesInFlight += 1
             attempt.running += 1
@@ -89,9 +108,9 @@ final class FirstCapture {
                 }
                 if let frame, valid(frame, id: id, in: attempt) {
                     attempt.frames[id] = frame
-                    if attempt.collect == nil {
-                        attempt.collectUntil = now() + 0.1
-                        attempt.collect = schedule(0.1) { [weak self, weak attempt] in
+                    if attempt.cancelCollectionTimer == nil {
+                        attempt.collectionDeadline = now() + Self.collectionWindow
+                        attempt.cancelCollectionTimer = schedule(Self.collectionWindow) { [weak self, weak attempt] in
                             guard let self, let attempt, self.current === attempt else { return }
                             self.seal(attempt)
                         }
@@ -110,30 +129,36 @@ final class FirstCapture {
             && frame.frameInGlobalAppKit == live.frame && frame.backingScale == live.scale
     }
 
-    private func seal(_ attempt: Attempt, emptyError: Error? = nil) {
+    private func seal(_ attempt: Attempt, emptyFailure: Failure? = nil) {
         guard current === attempt else { return }
         let accepted = attempt.displays.compactMap { display -> CapturedScreenSnapshot? in
             guard let frame = attempt.frames[display.id], valid(frame, id: display.id, in: attempt) else { return nil }
             return frame
         }
-        if accepted.isEmpty, emptyError == nil, attempt.running > 0 || !attempt.pending.isEmpty {
-            attempt.collect?()
-            attempt.collect = nil
-            attempt.collectUntil = nil
+        if accepted.isEmpty, emptyFailure == nil, attempt.running > 0 || !attempt.pending.isEmpty {
+            attempt.cancelCollectionTimer?()
+            attempt.cancelCollectionTimer = nil
+            attempt.collectionDeadline = nil
             attempt.frames.removeAll()
             return
         }
         retire(attempt)
-        if accepted.isEmpty, let emptyError { attempt.reply.resume(throwing: emptyError) }
-        else { attempt.reply.resume(returning: (accepted, accepted.count < attempt.displays.count)) }
+        if accepted.isEmpty, let emptyFailure {
+            attempt.reply.resume(throwing: emptyFailure)
+        } else {
+            attempt.reply.resume(returning: Outcome(
+                snapshots: accepted,
+                isPartial: accepted.count < attempt.displays.count
+            ))
+        }
     }
 
     private func retire(_ attempt: Attempt) {
         current = nil
         attempt.enumeration?.cancel()
         attempt.enumeration = nil
-        attempt.timeout?()
-        attempt.collect?()
+        attempt.cancelTimeoutTimer?()
+        attempt.cancelCollectionTimer?()
         attempt.pending.removeAll()
         attempt.frames.removeAll()
     }

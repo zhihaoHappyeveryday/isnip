@@ -441,8 +441,18 @@ public enum OutputService {
 
     typealias OriginalReply = @MainActor (Result<URL, Error>) -> Void
     typealias OptimizationReply = @MainActor @Sendable (URL, PNGOptimizationOutcome) -> Void
-    typealias ImageWriter = @MainActor (CGImage, SaveTarget, ExportImageFormat, Double, Bool, PngCompressionQualityPreset,
-                                        SaveCommitPermit, OptimizationReply?, @escaping OriginalReply) -> Void
+
+    struct ImageWriteRequest {
+        let image: CGImage
+        let target: SaveTarget
+        let format: ExportImageFormat
+        let scale: Double
+        let smartPngCompression: Bool
+        let quality: PngCompressionQualityPreset
+        let permit: SaveCommitPermit
+    }
+
+    typealias ImageWriter = @MainActor (ImageWriteRequest, OptimizationReply?, @escaping OriginalReply) -> Void
 
     struct SavePanelSelection {
         let evidence: SaveTarget?
@@ -757,19 +767,36 @@ public enum OutputService {
     }
 
     static func writeEncodedImage(using delivery: PNGFileDelivery) -> ImageWriter {
-        { image, target, format, scale, compress, quality, permit, optimized, original in
-            let source: PNGSource = format == .png ? .image(image, scale: scale) : .formatted(image, format, scale: scale)
-            writePNG(source, target: target, smartCompress: format == .png && compress, quality: quality, permit: permit,
-                     delivery: delivery, onFinalCompressed: optimized, original: original)
+        { request, optimized, original in
+            let source: PNGSource = request.format == .png
+                ? .image(request.image, scale: request.scale)
+                : .formatted(request.image, request.format, scale: request.scale)
+            deliverImage(
+                source,
+                target: request.target,
+                optimizePNG: request.format == .png && request.smartPngCompression,
+                quality: request.quality,
+                permit: request.permit,
+                delivery: delivery,
+                onFinalCompressed: optimized,
+                original: original
+            )
         }
     }
 
-    nonisolated static func writePNG(_ source: PNGSource, target: SaveTarget, smartCompress: Bool, quality: PngCompressionQualityPreset,
-                         permit: SaveCommitPermit, delivery: PNGFileDelivery = .shared,
-                         onFinalCompressed: OptimizationReply?, original: @escaping OriginalReply) {
+    nonisolated static func deliverImage(
+        _ source: PNGSource,
+        target: SaveTarget,
+        optimizePNG: Bool,
+        quality: PngCompressionQualityPreset,
+        permit: SaveCommitPermit,
+        delivery: PNGFileDelivery = .shared,
+        onFinalCompressed: OptimizationReply?,
+        original: @escaping OriginalReply
+    ) {
         // The original callback precedes optional optimization even in a termination modal loop.
         var deliveredURL: URL?
-        delivery.save(source, target: target, optimize: smartCompress, quality: quality, isCurrent: permit.isCurrent) { result in
+        delivery.save(source, target: target, optimize: optimizePNG, quality: quality, isCurrent: permit.isCurrent) { result in
             deliveredURL = try? result.get()
             RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { original(result) } }
         } finished: { outcome in

@@ -6,6 +6,11 @@ import AirSnipCore
 
 @MainActor
 public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDelegate {
+    enum CaptureNotice: Equatable {
+        case partial
+        case failure(FirstCapture.Failure)
+    }
+
     @Published public private(set) var config: AirSnipConfig
     @Published public private(set) var hotkeyRegistrationErrors: [String] = []
 
@@ -28,11 +33,11 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     var hasRecordingPermission = ScreenCaptureService.hasScreenCapturePermission
     let firstCapture = FirstCapture()
     var captureDisplays: (() async throws -> [CapturedScreenSnapshot])?
-    var reportCaptureNotice: (FirstCapture.Notice) -> Void = { notice in
+    var reportCaptureNotice: (CaptureNotice) -> Void = { notice in
         let message: String = switch notice {
         case .partial: L10n.tr("部分屏幕未能获取", "Some screens could not be captured.")
-        case .busy: L10n.tr("系统抓屏仍未响应，请稍后再试", "Screen capture is still busy. Try again shortly.")
-        case .timeout: L10n.tr("抓屏超时，请重试", "Screen capture timed out. Try again.")
+        case .failure(.busy): L10n.tr("系统抓屏仍未响应，请稍后再试", "Screen capture is still busy. Try again shortly.")
+        case .failure(.timeout): L10n.tr("抓屏超时，请重试", "Screen capture timed out. Try again.")
         }
         ToastHUD.show(message, kind: .warning)
     }
@@ -245,7 +250,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
     }
 
-    func flushPreferences(_ completion: (() -> Void)? = nil) { preferences.flush(completion) }
+    func flushPreferences(_ onAttemptFinished: (() -> Void)? = nil) {
+        preferences.flush(onAttemptFinished: onAttemptFinished)
+    }
 
     private func applyConfig(_ next: AirSnipConfig) {
         guard next != config else { return }
@@ -654,27 +661,32 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             }
             if fromMenu { try? await Task.sleep(nanoseconds: 150_000_000) }
             guard isCurrent() else { return }
-            guard self.hasRecordingPermission() else { self.showRecordingGuidance(); return }
+            guard self.hasRecordingPermission() else {
+                self.showRecordingGuidance()
+                return
+            }
             do {
-                let snapshots: [CapturedScreenSnapshot]
-                let missing: Bool
-                if let capture = self.captureDisplays { snapshots = try await capture(); missing = false }
-                else { (snapshots, missing) = try await self.firstCapture.capture(screens, pointer: pointer) }
+                let outcome: FirstCapture.Outcome
+                if let capture = self.captureDisplays {
+                    outcome = FirstCapture.Outcome(snapshots: try await capture(), isPartial: false)
+                } else {
+                    outcome = try await self.firstCapture.capture(screens, pointer: pointer)
+                }
                 guard isCurrent() else { return }
-                if !snapshots.isEmpty {
+                if !outcome.snapshots.isEmpty {
                     let coordinator = self.makeSessionCoordinator(mode: mode, translateOCR: translateOCR, ocrRequest: result)
                     self.activeCaptureSession = coordinator
                     self.snapshotAttempt = nil
                     self.snapshotTask = nil
-                    coordinator.startWithSnapshots(snapshots)
-                    if missing { self.reportCaptureNotice(.partial) }
+                    coordinator.startWithSnapshots(outcome.snapshots)
+                    if outcome.isPartial { self.reportCaptureNotice(.partial) }
                     return
                 }
-            } catch let notice as FirstCapture.Notice {
+            } catch let failure as FirstCapture.Failure {
                 if isCurrent() {
                     self.snapshotAttempt = nil
                     self.snapshotTask = nil
-                    self.reportCaptureNotice(notice)
+                    self.reportCaptureNotice(.failure(failure))
                 }
                 return
             } catch is CancellationError {

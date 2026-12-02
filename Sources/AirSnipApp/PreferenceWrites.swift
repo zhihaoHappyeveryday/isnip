@@ -11,7 +11,7 @@ final class PreferenceWrites {
     private var version = 0
     private var durable = 0
     private var writing: Int?
-    private var waiters: [(Int, () -> Void)] = []
+    private var waiters: [(version: Int, onAttemptFinished: () -> Void)] = []
     private var pending: (AirSnipConfig, URL)?
 
     func modified(_ config: AirSnipConfig, at url: URL) {
@@ -21,24 +21,39 @@ final class PreferenceWrites {
         cancelTimer = schedule(0.25) { [weak self] in self?.flush() }
     }
 
-    func flush(_ completion: (() -> Void)? = nil) {
+    /// Callbacks wait for the write attempt, not for a successful write.
+    func flush(onAttemptFinished: (() -> Void)? = nil) {
         cancelTimer?()
         cancelTimer = nil
-        guard durable != version, let (config, url) = pending else { completion?(); return }
-        if let completion { waiters.append((version, completion)) }
+        guard durable != version, let (config, url) = pending else {
+            onAttemptFinished?()
+            return
+        }
+        if let onAttemptFinished {
+            waiters.append((version, onAttemptFinished))
+        }
         guard writing == nil else { return }
-        let started = version, write = self.write
+        let started = version
+        let write = self.write
         writing = started
         queue.async {
             let success = (try? write(config, url)) != nil
-            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated {
-                self.writing = nil
-                if success { self.durable = started }
-                let due = self.waiters.filter { $0.0 <= started }
-                self.waiters.removeAll { $0.0 <= started }
-                for (_, notify) in due { notify() }
-                if self.version > started && self.cancelTimer == nil { self.flush() }
-            } }
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated {
+                    self.writing = nil
+                    if success {
+                        self.durable = started
+                    }
+                    let due = self.waiters.filter { $0.version <= started }
+                    self.waiters.removeAll { $0.version <= started }
+                    for waiter in due {
+                        waiter.onAttemptFinished()
+                    }
+                    if self.version > started && self.cancelTimer == nil {
+                        self.flush()
+                    }
+                }
+            }
         }
     }
 }
