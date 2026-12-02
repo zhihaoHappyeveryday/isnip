@@ -860,6 +860,10 @@ private struct CaptureAndPinPane: View {
 
             MagpieRowDivider()
 
+            PinHistoryDirectoryRow(app: app, mode: .editable)
+
+            MagpieRowDivider()
+
             MagpieSettingRow(title: L10n.tr("每次询问保存位置", "Ask Where to Save Each Time", in: lang)) {
                 MagpieBooleanSwitch(
                     isOn: Binding(
@@ -2103,20 +2107,27 @@ private struct OCRSettingsPane: View {
 // MARK: - 7. About (关于 / About)
 
 private struct PinHistoryDirectoryRow: View {
+    enum Mode {
+        case editable
+        case readOnly
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
+    var mode: Mode = .editable
     var subtitle: String? = nil
 
     var body: some View {
         let historyRoot = OutputService.pinHistoryRootURL(for: app.config)
+        let tip: String? = mode == .editable ? L10n.tr(
+            "按关闭日期存放贴图。默认跟随截图保存目录。",
+            "Stores closed pins by date. By default, follows the screenshot save location.", in: lang
+        ) : nil
         MagpieSettingRow(
             title: L10n.tr("贴图历史目录", "Pin History Directory", in: lang),
             subtitle: subtitle,
-            infoTip: L10n.tr(
-                "按关闭日期存放贴图。默认跟随截图保存目录。",
-                "Stores closed pins by date. By default, follows the screenshot save location.", in: lang
-            )
+            infoTip: tip
         ) {
             HStack(spacing: 6) {
                 Text(OutputService.displayPath(for: historyRoot))
@@ -2124,7 +2135,7 @@ private struct PinHistoryDirectoryRow: View {
                     .foregroundStyle(MagpiePalette(colorScheme: colorScheme).inkMono)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .frame(maxWidth: 260, alignment: .trailing)
+                    .frame(maxWidth: mode == .readOnly ? 340 : 260, alignment: .trailing)
                 MagpieCopyButton(value: historyRoot.path)
                 MagpieTextAction(L10n.tr("打开", "Open", in: lang)) {
                     do {
@@ -2137,14 +2148,16 @@ private struct PinHistoryDirectoryRow: View {
                         )
                     }
                 }
-                MagpieTextAction(L10n.tr("更改…", "Change…", in: lang)) {
-                    if let chosen = OutputService.chooseSaveDirectory(initial: historyRoot.deletingLastPathComponent()) {
-                        app.updateConfig { $0.pinHistoryDirectory = chosen.path }
+                if mode == .editable {
+                    MagpieTextAction(L10n.tr("更改…", "Change…", in: lang)) {
+                        if let chosen = OutputService.chooseSaveDirectory(initial: historyRoot.deletingLastPathComponent()) {
+                            app.updateConfig { $0.pinHistoryDirectory = chosen.path }
+                        }
                     }
-                }
-                if app.config.pinHistoryDirectory != nil {
-                    MagpieTextAction(L10n.tr("恢复默认", "Restore Default", in: lang)) {
-                        app.updateConfig { $0.pinHistoryDirectory = nil }
+                    if app.config.pinHistoryDirectory != nil {
+                        MagpieTextAction(L10n.tr("恢复默认", "Restore Default", in: lang)) {
+                            app.updateConfig { $0.pinHistoryDirectory = nil }
+                        }
                     }
                 }
             }
@@ -2294,7 +2307,7 @@ private struct AboutSettingsPane: View {
 
             MagpieRowDivider()
 
-            PinHistoryDirectoryRow(app: app)
+            PinHistoryDirectoryRow(app: app, mode: .readOnly)
 
             MagpieRowDivider()
 
@@ -2453,6 +2466,9 @@ private struct SettingsSearchResultsPane: View {
                     }
                 })
             },
+            SearchEntry(id: "cap.pin-history", keywords: "截图 capture 关于 about 贴图历史目录 存储路径 恢复缓存 pin history directory storage cache") {
+                AnyView(PinHistoryDirectoryRow(app: app, mode: .editable, subtitle: SettingsTab.captureAndPin.title(in: lang)))
+            },
             SearchEntry(id: "cap.format", keywords: "截图 capture 默认格式 PNG JPEG WebP导出 default format") {
                 AnyView(MagpieSettingRow(title: L10n.tr("默认格式", "Default Format", in: lang), subtitle: SettingsTab.captureAndPin.title(in: lang)) {
                     MagpieSegmentedPicker(
@@ -2579,9 +2595,6 @@ private struct SettingsSearchResultsPane: View {
                         MagpieTextAction(L10n.tr("打开", "Open", in: lang)) { NSWorkspace.shared.open(configDirURL) }
                     }
                 })
-            },
-            SearchEntry(id: "ab.pin-history", keywords: "关于 贴图历史目录 存储路径 恢复缓存 about pin history directory storage cache") {
-                AnyView(PinHistoryDirectoryRow(app: app, subtitle: SettingsTab.about.title(in: lang)))
             },
             SearchEntry(id: "ab.project", keywords: "关于 项目说明 原项目 二次开发 维护 about project info original project maintenance zzusec/isnip") {
                 AnyView(ProjectInfoRow())

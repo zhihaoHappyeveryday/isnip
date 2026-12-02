@@ -720,6 +720,62 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testPinHistoryDirectoryIsEditableInCaptureAndReadOnlyInAbout() async throws {
+        try await withSettingsWindow(language: .zhHans, tab: .captureAndPin) { window, app in
+            let saveFrame = try settingFrame(await waitForSetting("保存位置", in: window))
+            let historyFrame = try settingFrame(await waitForSetting("贴图历史目录", in: window))
+            let askFrame = try settingFrame(await waitForSetting("每次询问保存位置", in: window))
+            XCTAssertGreaterThan(saveFrame.midY, historyFrame.midY)
+            XCTAssertGreaterThan(historyFrame.midY, askFrame.midY)
+
+            @MainActor func rowButtons(titleFrame: NSRect) throws -> [String] {
+                try LocalAccessibility.matches(in: window) {
+                    LocalAccessibility.value("accessibilityRole", on: $0) as? String == NSAccessibility.Role.button.rawValue
+                }.compactMap { element -> String? in
+                    guard abs(try settingFrame(element).midY - titleFrame.midY) < 16 else { return nil }
+                    return LocalAccessibility.value("accessibilityLabel", on: element) as? String
+                }
+            }
+
+            let defaultButtons = try rowButtons(titleFrame: historyFrame)
+            XCTAssertTrue(defaultButtons.contains("打开"))
+            XCTAssertTrue(defaultButtons.contains("更改…"))
+            XCTAssertFalse(defaultButtons.contains("恢复默认"))
+
+            app.updateConfig { $0.pinHistoryDirectory = "/tmp/custom-pin-history" }
+            _ = try await waitForSetting("恢复默认", in: window)
+            try await pressSetting("恢复默认", in: window)
+            XCTAssertNil(app.config.pinHistoryDirectory)
+        }
+
+        try await withSettingsWindow(language: .zhHans, tab: .about) { window, app in
+            app.updateConfig { $0.pinHistoryDirectory = "/tmp/custom-pin-history" }
+            let historyFrame = try settingFrame(await waitForSetting("贴图历史目录", in: window))
+            let rowButtons = try LocalAccessibility.matches(in: window) {
+                LocalAccessibility.value("accessibilityRole", on: $0) as? String == NSAccessibility.Role.button.rawValue
+            }.compactMap { element -> String? in
+                guard abs(try settingFrame(element).midY - historyFrame.midY) < 16 else { return nil }
+                return LocalAccessibility.value("accessibilityLabel", on: element) as? String
+            }
+            XCTAssertTrue(rowButtons.contains("打开"))
+            XCTAssertFalse(rowButtons.contains("更改…"))
+            XCTAssertFalse(rowButtons.contains("恢复默认"))
+            XCTAssertNil(setting("更改…", in: window))
+            XCTAssertNil(setting("恢复默认", in: window))
+        }
+
+        try await withSettingsWindow(language: .zhHans, query: "贴图历史目录") { window, _ in
+            _ = try await waitForSetting("贴图历史目录", in: window)
+            _ = try await waitForSetting("更改…", in: window)
+            let captureSubtitle = LocalAccessibility.matches(in: window) {
+                LocalAccessibility.value("accessibilityRole", on: $0) as? String == NSAccessibility.Role.staticText.rawValue
+                    && LocalAccessibility.value("accessibilityValue", on: $0) as? String == "截图"
+            }
+            XCTAssertFalse(captureSubtitle.isEmpty)
+        }
+    }
+
+    @MainActor
     private func withSettingsWindow(
         toolbar: ToolbarConfig = ToolbarConfig(), language: AppLanguage = .en,
         tab: SettingsTab = .toolbar, query: String = "", page: ToolbarSettingsPage = .visibility,
