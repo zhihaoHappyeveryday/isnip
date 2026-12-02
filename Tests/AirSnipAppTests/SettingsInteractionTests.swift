@@ -37,7 +37,6 @@ final class SettingsInteractionTests: XCTestCase {
         let oldPolicy = app.activationPolicy()
         let wasActive = app.isActive
         _ = app.setActivationPolicy(.accessory)
-        app.activate(ignoringOtherApps: true)
         defer {
             if !wasActive && app.isActive { app.deactivate() }
             app.setActivationPolicy(oldPolicy)
@@ -52,8 +51,27 @@ final class SettingsInteractionTests: XCTestCase {
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
-        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
         defer { window.close() }
+
+        @MainActor func prepareKeyboardWindow() async throws {
+            app.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(2))
+            repeat {
+                // XCTest hasn't run NSApplication's event loop before sending the menu key.
+                while let event = app.nextEvent(matching: .appKitDefined, until: .distantPast,
+                                                inMode: .default, dequeue: true) {
+                    app.sendEvent(event)
+                }
+                if app.isActive, window.isKeyWindow { return }
+                try await Task.sleep(for: .milliseconds(15))
+            } while clock.now < deadline
+            XCTFail("The native menu test window did not become key")
+        }
+
+        try await prepareKeyboardWindow()
         host.layoutSubtreeIfNeeded()
         func controls(_ view: NSView) -> [NSControl] {
             (view as? NSControl).map { [$0] } ?? view.subviews.flatMap(controls)
@@ -74,27 +92,20 @@ final class SettingsInteractionTests: XCTestCase {
         let sliderAX = try XCTUnwrap(accessible["Radius"])
         XCTAssertEqual(picker.selectedItem?.title, "PNG")
         XCTAssertTrue(window.makeFirstResponder(picker))
-        // Deliver keys only inside the native menu's tracking loop, after any window
-        // activation events left by earlier AppKit tests have been dispatched.
-        func openMenu(selectJPEG: Bool, withKeyboard: Bool = false) throws {
-            let navigation = Timer(timeInterval: 0.08, repeats: true) { timer in
+        func openMenu(select index: Int? = nil, withKeyboard: Bool = false) throws {
+            var enteredTracking = false
+            // Space and AX still open the real menu. Select via its native
+            // target/action instead of racing AppKit's menu navigation queue.
+            let action = Timer(timeInterval: 0.03, repeats: false) { _ in
                 MainActor.assumeIsolated {
-                    let key = !selectJPEG ? kVK_Escape : picker.menu?.highlightedItem?.title == "JPEG" ? kVK_Return : kVK_DownArrow
-                    if key != kVK_DownArrow { timer.invalidate() }
-                    for down in [true, false] {
-                        if let cg = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: down),
-                           let event = NSEvent(cgEvent: cg) {
-                            app.postEvent(event, atStart: false)
-                        }
-                    }
+                    guard let menu = picker.menu else { return }
+                    enteredTracking = true
+                    if let index { menu.performActionForItem(at: index) }
+                    menu.cancelTrackingWithoutAnimation()
                 }
             }
-            let timeout = Timer(timeInterval: 2, repeats: false) { _ in
-                MainActor.assumeIsolated { picker.menu?.cancelTrackingWithoutAnimation() }
-            }
-            RunLoop.main.add(navigation, forMode: .eventTracking)
-            RunLoop.main.add(timeout, forMode: .eventTracking)
-            defer { navigation.invalidate(); timeout.invalidate() }
+            RunLoop.main.add(action, forMode: .eventTracking)
+            defer { action.invalidate() }
             if withKeyboard {
                 let space = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
@@ -103,10 +114,12 @@ final class SettingsInteractionTests: XCTestCase {
             } else {
                 XCTAssertTrue((menuAX as AnyObject).accessibilityPerformPress?() ?? false)
             }
+            XCTAssertTrue(enteredTracking, "The popup did not open its native menu")
         }
-        try openMenu(selectJPEG: false)
+        try openMenu()
         XCTAssertEqual(choice, 1)
-        try openMenu(selectJPEG: true, withKeyboard: true)
+        try await prepareKeyboardWindow()
+        try openMenu(select: 1, withKeyboard: true)
         XCTAssertEqual(choice, 2)
         XCTAssertFalse(picker.focusRingMaskBounds.isEmpty)
         XCTAssertTrue(window.makeFirstResponder(slider))
@@ -287,11 +300,11 @@ final class SettingsInteractionTests: XCTestCase {
     @MainActor
     func testToolbarOrderHandlesEmptyHiddenCardAndOneOrNoToolbarItems() async throws {
         let hint = "All toolbar items are hidden. The floating toolbar will not appear during capture."
-        try await withToolbarSettings(toolbar: ToolbarConfig(hidden: [ToolbarSlot.fill.key])) { window, _ in
-            try await pressSetting("Button Order", in: window)
-            let trailingEdge = try await renderedOrderTrailingEdge(in: window)
+        let stylesHidden = ToolbarConfig(hidden: [ToolbarSlot.fill.key])
+        try await withToolbarSettings(toolbar: stylesHidden, page: .order) { window, _ in
+            let restore = try settingFrame(await waitForSetting("Restore Default Order", in: window))
             let row = try settingFrame(await waitForSetting("Rectangle", in: window))
-            XCTAssertTrue(try hasDragHandle(at: row, trailingEdge: trailingEdge, in: window))
+            XCTAssertTrue(try hasDragHandle(at: row, trailingEdge: restore.maxX, in: window))
             XCTAssertNil(setting("Show them again in Visibility", in: window))
             XCTAssertNil(setting(hint, in: window))
         }
@@ -299,11 +312,10 @@ final class SettingsInteractionTests: XCTestCase {
         let onlyCancel = ToolbarSlot.defaultMainOrder.filter { $0 != .cancel }
         for hideEntireToolbar in [false, true] {
             let slots = hideEntireToolbar ? ToolbarSlot.hideableSlots : onlyCancel
-            try await withToolbarSettings(toolbar: ToolbarConfig(hidden: slots.map(\.key))) { window, _ in
-                try await pressSetting("Button Order", in: window)
-                let trailingEdge = try await renderedOrderTrailingEdge(in: window)
+            try await withToolbarSettings(toolbar: ToolbarConfig(hidden: slots.map(\.key)), page: .order) { window, _ in
+                let restore = try settingFrame(await waitForSetting("Restore Default Order", in: window))
                 let cancel = try settingFrame(await waitForSetting("Cancel", in: window))
-                XCTAssertFalse(try hasDragHandle(at: cancel, trailingEdge: trailingEdge, in: window))
+                XCTAssertFalse(try hasDragHandle(at: cancel, trailingEdge: restore.maxX, in: window))
                 if hideEntireToolbar {
                     _ = try await waitForSetting(hint, in: window)
                 } else {
@@ -324,9 +336,16 @@ final class SettingsInteractionTests: XCTestCase {
             let done = try settingFrame(await waitForSetting("Done", in: window))
             let ellipse = try settingFrame(await waitForSetting("Ellipse", in: window))
 
+            let write = app.preferences.write
+            app.preferences.write = { config, url in
+                XCTFail("Hidden rows and no-op drags must not write preferences")
+                try write(config, url)
+            }
             try dragRow(from: ellipse, to: rect, in: window)
             try dragRow(from: rect, to: rect.offsetBy(dx: 20, dy: 0), in: window)
             XCTAssertEqual(app.config.toolbar, toolbar, "Hidden rows and no-op drags must not change the order")
+            await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
+            app.preferences.write = write
 
             try dragRow(from: rect, to: done, in: window)
             let expected: [ToolbarSlot] = [.tool(.line), .cancel, .copy, .tool(.rect)] + hidden
@@ -337,6 +356,54 @@ final class SettingsInteractionTests: XCTestCase {
             let saved = AirSnipConfig.load(from: app.configURL).toolbar
             XCTAssertEqual(saved.mainOrder, expected)
             XCTAssertEqual(saved.hidden, toolbar.hidden)
+        }
+    }
+
+    @MainActor
+    func testToolbarOrderDoesNotCommitAnInterruptedDrag() async throws {
+        try await withToolbarSettings { window, app in
+            try await pressSetting("Button Order", in: window)
+            let first = try settingFrame(await waitForSetting("Rectangle", in: window))
+            let fourth = try settingFrame(await waitForSetting("Arrow", in: window))
+            let destination = NSPoint(x: first.midX, y: fourth.midY)
+            try sendMouse(.leftMouseDown, at: NSPoint(x: first.midX, y: first.midY), in: window)
+            try sendMouse(.leftMouseDragged, at: destination, in: window)
+            NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+            try sendMouse(.leftMouseUp, at: destination, in: window)
+
+            XCTAssertEqual(app.config.toolbar, ToolbarConfig())
+            await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
+        }
+    }
+
+    @MainActor
+    func testToolbarOrderDragReachesOffscreenButtonsAtMinimumWindowHeight() async throws {
+        try await withToolbarSettings { window, app in
+            window.setContentSize(NSSize(width: 880, height: 500))
+            try await pressSetting("Button Order", in: window)
+            let first = try settingFrame(await waitForSetting("Rectangle", in: window))
+            let viewportBottom = window.convertPoint(toScreen: .zero).y
+
+            @MainActor func lastRowIsVisible() throws -> Bool {
+                guard let done = setting("Done", in: window) else { return false }
+                return try settingFrame(done).midY > viewportBottom + 30
+            }
+            XCTAssertFalse(try lastRowIsVisible(), "The last row must begin offscreen")
+            let edge = NSPoint(x: first.midX, y: viewportBottom + 6)
+            try sendMouse(.leftMouseDown, at: NSPoint(x: first.midX, y: first.midY), in: window)
+            try sendMouse(.leftMouseDragged, at: edge, in: window)
+
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(2))
+            while try !lastRowIsVisible(), clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertTrue(try lastRowIsVisible(), "Holding the drag at the edge should scroll the settings page")
+            XCTAssertEqual(app.config.toolbar, ToolbarConfig(), "Do not write while the mouse is still down")
+            try sendMouse(.leftMouseUp, at: edge, in: window)
+
+            XCTAssertEqual(app.config.toolbar.mainOrder, Array(ToolbarSlot.defaultMainOrder.dropFirst()) + [.tool(.rect)])
+            await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
         }
     }
 
@@ -461,7 +528,7 @@ final class SettingsInteractionTests: XCTestCase {
     @MainActor
     private func withToolbarSettings(
         toolbar: ToolbarConfig = ToolbarConfig(), language: AppLanguage = .en,
-        tab: SettingsTab = .toolbar, query: String = "",
+        tab: SettingsTab = .toolbar, query: String = "", page: ToolbarSettingsPage = .visibility,
         _ check: (NSWindow, AirSnipAppController) async throws -> Void
     ) async throws {
         _ = NSApplication.shared
@@ -469,9 +536,11 @@ final class SettingsInteractionTests: XCTestCase {
         let board = NSPasteboard.withUniqueName()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let previousLanguage = L10n.current
+        let previousTheme = ToastHUD.getTheme
         defer {
             restoreAX()
             L10n.current = previousLanguage
+            ToastHUD.getTheme = previousTheme
             board.releaseGlobally()
             try? FileManager.default.removeItem(at: root)
         }
@@ -479,10 +548,12 @@ final class SettingsInteractionTests: XCTestCase {
         var config = AirSnipConfig()
         config.language = language
         config.toolbar = toolbar
+        config.lastSaveDirectory = root.path
         try config.save(to: configURL)
         let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
         let login = LoginItemSettings(read: { .notRegistered }, register: { XCTFail() }, unregister: { XCTFail() })
         let view = SettingsRootView(app: app, initialTab: tab, initialSearchQuery: query,
+                                    initialToolbarPage: page,
                                     recorder: ShortcutRecorder(), login: login, readPermissions: { (false, false) })
         let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
                                     styleMask: [.titled], backing: .buffered, defer: false)
@@ -523,33 +594,11 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
-    private func renderedOrderTrailingEdge(in window: NSWindow) async throws -> CGFloat {
-        let subtitle = try await waitForSetting("List order (top to bottom) becomes toolbar order (left to right)", in: window)
-        let restore = try await waitForSetting("Restore Default Order", in: window)
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(2))
-        repeat {
-            let frame = try settingFrame(subtitle)
-            // SwiftUI publishes its AX tree before the new page has been drawn.
-            // This part of the subtitle extends past Visibility's short item count.
-            let text = NSRect(x: frame.midX, y: frame.midY - 6, width: 45, height: 12)
-            if try hasInk(in: text, window: window) { return try settingFrame(restore).maxX }
-            try await Task.sleep(for: .milliseconds(15))
-        } while clock.now < deadline
-        XCTFail("The Button Order page was not drawn")
-        return try settingFrame(restore).maxX
-    }
-
-    @MainActor
     private func hasDragHandle(at row: NSRect, trailingEdge: CGFloat, in window: NSWindow) throws -> Bool {
         // The handle is decorative and isn't in the AX tree. Sample the rendered
         // row's trailing edge (aligned with Restore Default Order), away from dividers.
         let area = NSRect(x: trailingEdge - 23, y: row.midY - 6, width: 23, height: 12)
-        return try hasInk(in: area, window: window)
-    }
-
-    @MainActor
-    private func hasInk(in area: NSRect, window: NSWindow) throws -> Bool {
+        window.displayIfNeeded()
         let view = try XCTUnwrap(window.contentView)
         let local = view.convert(window.convertFromScreen(area), from: nil)
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: local))
@@ -568,19 +617,23 @@ final class SettingsInteractionTests: XCTestCase {
 
     @MainActor
     private func dragRow(from start: NSRect, to end: NSRect, in window: NSWindow) throws {
-        let origin = window.convertPoint(fromScreen: NSPoint(x: start.midX, y: start.midY))
-        let destination = window.convertPoint(fromScreen: NSPoint(x: end.midX, y: end.midY))
         func send(_ type: NSEvent.EventType, at fraction: CGFloat) throws {
-            let location = NSPoint(x: origin.x + (destination.x - origin.x) * fraction,
-                                   y: origin.y + (destination.y - origin.y) * fraction)
-            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
-                with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-            )))
+            let point = NSPoint(x: start.midX + (end.midX - start.midX) * fraction,
+                                y: start.midY + (end.midY - start.midY) * fraction)
+            try sendMouse(type, at: point, in: window)
         }
         try send(.leftMouseDown, at: 0)
         for fraction in [0.2, 0.5, 0.8, 1.0] { try send(.leftMouseDragged, at: fraction) }
         try send(.leftMouseUp, at: 1)
+    }
+
+    @MainActor
+    private func sendMouse(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow) throws {
+        window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+            with: type, location: window.convertPoint(fromScreen: point), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        )))
     }
 
     @MainActor

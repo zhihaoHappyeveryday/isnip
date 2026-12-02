@@ -252,7 +252,7 @@ public struct SettingsRootView: View {
     @ObservedObject var app: AirSnipAppController
     @StateObject private var updateState = SettingsUpdateState()
     @State private var selectedTab: SettingsTab
-    @State private var toolbarPage = ToolbarSettingsPage.visibility
+    @State private var toolbarPage: ToolbarSettingsPage
     @State private var searchQuery: String
     @StateObject private var recorder: ShortcutRecorder
     @StateObject private var login: LoginItemSettings
@@ -267,6 +267,7 @@ public struct SettingsRootView: View {
     }
 
     init(app: AirSnipAppController, initialTab: SettingsTab = .general, initialSearchQuery: String = "",
+         initialToolbarPage: ToolbarSettingsPage = .visibility,
          recorder: ShortcutRecorder, login: LoginItemSettings = LoginItemSettings(),
          readPermissions: @escaping @MainActor () -> (screenCapture: Bool, accessibility: Bool) = {
              (ScreenCaptureService.hasScreenCapturePermission(), AccessibilityService.hasPermission())
@@ -276,6 +277,7 @@ public struct SettingsRootView: View {
         _recorder = StateObject(wrappedValue: recorder)
         self.app = app
         self._selectedTab = State(initialValue: initialTab)
+        self._toolbarPage = State(initialValue: initialToolbarPage)
         self._searchQuery = State(initialValue: initialSearchQuery)
     }
 
@@ -1004,7 +1006,7 @@ private struct CaptureAndPinPane: View {
 
 // MARK: - 3. Toolbar (工具栏 / Toolbar)
 
-private enum ToolbarSettingsPage: CaseIterable {
+enum ToolbarSettingsPage: CaseIterable {
     case visibility
     case order
 
@@ -1050,8 +1052,7 @@ private struct ToolbarOrderPane: View {
         let translation: CGFloat
     }
 
-    private static let rowHeight: CGFloat = 30
-    private static let rowStride = rowHeight + 1 // MagpieRowDivider is one point tall.
+    private static let rowStride = MagpieSettingRowStyle.compactHeight + MagpieRowDivider.height
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
@@ -1152,11 +1153,7 @@ private struct ToolbarOrderPane: View {
 
     private func row(_ slot: ToolbarSlot, style: RowStyle) -> some View {
         let p = MagpiePalette(colorScheme: colorScheme)
-        return HStack(spacing: 8) {
-            Text(label(for: slot))
-                .font(.system(size: 13.5))
-                .foregroundStyle(style == .hidden ? p.inkSecondary : p.inkPrimary)
-            Spacer()
+        return MagpieSettingRow(title: label(for: slot), style: style == .hidden ? .mutedCompact : .compact) {
             switch style {
             case .movable:
                 Image(systemName: "line.3.horizontal")
@@ -1171,8 +1168,6 @@ private struct ToolbarOrderPane: View {
                 EmptyView()
             }
         }
-        .padding(.horizontal, 20)
-        .frame(height: Self.rowHeight)
     }
 
     private func label(for slot: ToolbarSlot) -> String {
@@ -1202,17 +1197,7 @@ private struct ToolbarOrderPane: View {
     }
 
     private func move(_ slot: ToolbarSlot, by steps: Int) {
-        let toolbar = app.config.toolbar
-        let order = toolbar.mainOrder
-        var visible = order.filter(toolbar.isVisible)
-        guard let source = visible.firstIndex(of: slot) else { return }
-        let destination = min(max(source + steps, 0), visible.count - 1)
-        guard source != destination else { return }
-
-        visible.remove(at: source)
-        visible.insert(slot, at: destination)
-        let newOrder = visible + order.filter { !toolbar.isVisible($0) }
-        app.updateConfig { $0.toolbar.mainOrder = newOrder }
+        app.updateConfig { $0.toolbar.moveVisibleMainButton(slot, by: steps) }
     }
 }
 
@@ -1233,36 +1218,107 @@ private struct ToolbarOrderDragRegion: NSViewRepresentable {
         var onDrag: ((CGFloat?) -> Void)?
         var onDrop: ((CGFloat) -> Void)?
         private var startY: CGFloat?
-        private var isDragging = false
+        private var dragPoint: NSPoint?
+        private var scrollTimer: Timer?
 
         override var mouseDownCanMoveWindow: Bool { false }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func mouseDown(with event: NSEvent) {
-            startY = documentY(for: event)
-            isDragging = false
+            resetTracking()
+            guard let window else { return }
+            startY = documentY(at: event.locationInWindow)
             onDrag?(nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey(_:)),
+                                                   name: NSWindow.didResignKeyNotification, object: window)
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard let startY, isDragging || abs(documentY(for: event) - startY) >= 4 else { return }
-            isDragging = true
-            _ = enclosingScrollView?.documentView?.autoscroll(with: event)
-            onDrag?(documentY(for: event) - startY)
+            let point = event.locationInWindow
+            guard let startY else { return }
+            let displacement = documentY(at: point) - startY
+            guard dragPoint != nil || abs(displacement) >= 4 else { return }
+            dragPoint = point
+            onDrag?(displacement)
+            startAutoscrollIfNeeded(at: point)
         }
 
         override func mouseUp(with event: NSEvent) {
-            if let startY, isDragging {
-                onDrop?(documentY(for: event) - startY)
+            let displacement = dragPoint == nil ? nil : startY.map { documentY(at: event.locationInWindow) - $0 }
+            resetTracking()
+            if let displacement { onDrop?(displacement) }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow !== window { resetTracking() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        @objc private func windowResignedKey(_ notification: Notification) {
+            let wasDragging = dragPoint != nil
+            resetTracking()
+            if wasDragging { onDrag?(nil) }
+        }
+
+        private func resetTracking() {
+            if startY != nil, let window {
+                NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
             }
+            stopAutoscroll()
             startY = nil
-            isDragging = false
+            dragPoint = nil
+        }
+
+        private func startAutoscrollIfNeeded(at point: NSPoint) {
+            guard scrollTimer == nil, let clip = enclosingScrollView?.contentView,
+                  autoscrollStep(at: point, in: clip) != 0 else { return }
+            // Keep scrolling while the pointer is held at the edge, even if no new mouseDragged arrives.
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+                MainActor.assumeIsolated {
+                    guard let self else { timer.invalidate(); return }
+                    self.autoscroll()
+                }
+            }
+            scrollTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+
+        private func stopAutoscroll() {
+            scrollTimer?.invalidate()
+            scrollTimer = nil
+        }
+
+        private func autoscroll() {
+            guard let startY, let point = dragPoint, let scroll = enclosingScrollView else {
+                stopAutoscroll()
+                return
+            }
+            let clip = scroll.contentView
+            let step = autoscrollStep(at: point, in: clip)
+            let next = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: step)).origin
+            guard next.y != clip.bounds.minY else {
+                stopAutoscroll()
+                return
+            }
+            clip.scroll(to: next)
+            scroll.reflectScrolledClipView(clip)
+            onDrag?(documentY(at: point) - startY)
+        }
+
+        private func autoscrollStep(at point: NSPoint, in clip: NSClipView) -> CGFloat {
+            let y = clip.convert(point, from: nil).y
+            let edgeZone: CGFloat = 24
+            let fromMin = y - clip.bounds.minY
+            let fromMax = clip.bounds.maxY - y
+            if fromMin < edgeZone { return -min(edgeZone, edgeZone - fromMin) / 2 }
+            if fromMax < edgeZone { return min(edgeZone, edgeZone - fromMax) / 2 }
+            return 0
         }
 
         // Use the outer scroll view's document space, not the animated row's frame.
-        private func documentY(for event: NSEvent) -> CGFloat {
-            guard let document = enclosingScrollView?.documentView else { return -event.locationInWindow.y }
-            let y = document.convert(event.locationInWindow, from: nil).y
+        private func documentY(at point: NSPoint) -> CGFloat {
+            guard let document = enclosingScrollView?.documentView else { return -point.y }
+            let y = document.convert(point, from: nil).y
             return document.isFlipped ? y : -y
         }
     }

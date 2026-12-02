@@ -249,6 +249,8 @@ public struct MagpieCard<Content: View>: View {
 }
 
 public struct MagpieRowDivider: View {
+    static let height: CGFloat = 1
+
     @Environment(\.colorScheme) private var colorScheme
 
     public init() {}
@@ -257,7 +259,7 @@ public struct MagpieRowDivider: View {
         let p = MagpiePalette(colorScheme: colorScheme)
         Rectangle()
             .fill(p.rowDivider)
-            .frame(height: 1)
+            .frame(height: Self.height)
     }
 }
 
@@ -285,10 +287,19 @@ public struct MagpieSectionGroupRow: View {
     }
 }
 
-// MARK: - Standard Setting Row
+// MARK: - Setting Row
+
+enum MagpieSettingRowStyle {
+    case standard
+    case compact
+    case mutedCompact
+
+    static let compactHeight: CGFloat = 30
+}
 
 public struct MagpieSettingRow<Control: View>: View {
     @Environment(\.colorScheme) private var colorScheme
+    private let style: MagpieSettingRowStyle
     let title: String
     var subtitle: String? = nil
     var infoTip: String? = nil
@@ -300,20 +311,28 @@ public struct MagpieSettingRow<Control: View>: View {
         infoTip: String? = nil,
         @ViewBuilder control: @escaping () -> Control
     ) {
+        self.style = .standard
         self.title = title
         self.subtitle = subtitle
         self.infoTip = infoTip
         self.control = control
     }
 
+    init(title: String, style: MagpieSettingRowStyle, @ViewBuilder control: @escaping () -> Control) {
+        self.style = style
+        self.title = title
+        self.control = control
+    }
+
     public var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
+        let isCompact = style != .standard
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     Text(title)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(p.inkPrimary)
+                        .font(.system(size: 13.5, weight: isCompact ? .regular : .medium))
+                        .foregroundStyle(style == .mutedCompact ? p.inkSecondary : p.inkPrimary)
                     if let infoTip, !infoTip.isEmpty {
                         Image(systemName: "info.circle")
                             .font(.system(size: 12, weight: .regular))
@@ -332,7 +351,8 @@ public struct MagpieSettingRow<Control: View>: View {
             control()
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, subtitle == nil ? 13.5 : 12.5)
+        .padding(.vertical, isCompact ? 0 : (subtitle == nil ? 13.5 : 12.5))
+        .frame(height: isCompact ? MagpieSettingRowStyle.compactHeight : nil)
     }
 }
 

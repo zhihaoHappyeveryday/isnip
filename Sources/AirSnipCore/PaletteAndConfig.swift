@@ -363,6 +363,18 @@ public struct ToolbarConfig: Codable, Equatable, Sendable {
         mainOrder != ToolbarSlot.defaultMainOrder
     }
 
+    package mutating func moveVisibleMainButton(_ slot: ToolbarSlot, by steps: Int) {
+        let order = mainOrder
+        var visible = order.filter(isVisible)
+        guard let source = visible.firstIndex(of: slot) else { return }
+        let distance = min(max(steps, -source), visible.count - 1 - source)
+        guard distance != 0 else { return }
+
+        visible.remove(at: source)
+        visible.insert(slot, at: source + distance)
+        mainOrder = visible + order.filter { !isVisible($0) }
+    }
+
     public mutating func resetMainOrder() {
         order = nil
     }
