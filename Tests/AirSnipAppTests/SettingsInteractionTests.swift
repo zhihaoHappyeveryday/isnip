@@ -196,6 +196,151 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testToolbarShowAllAppendsRestoredButtonsInCustomOrder() async throws {
+        var toolbar = ToolbarConfig()
+        let first: [ToolbarSlot] = [.ocr, .save, .pin]
+        let remaining = ToolbarSlot.defaultMainOrder.filter { !first.contains($0) }
+        toolbar.mainOrder = first + remaining
+        toolbar.setVisible(.pin, false)
+        toolbar.setVisible(.ocr, false)
+        toolbar.setVisible(.color(0), false)
+
+        try await withToolbarSettings(toolbar: toolbar) { window, app in
+            try await pressSetting("Show All", in: window)
+
+            XCTAssertTrue(app.config.toolbar.hidden.isEmpty)
+            XCTAssertEqual(app.config.toolbar.mainOrder, [.save] + remaining + [.ocr, .pin])
+            await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
+        }
+    }
+
+    @MainActor
+    func testToolbarOrderSearchOpensTheOrderSubpageDirectly() async throws {
+        let queries: [(String, AppLanguage)] = [
+            ("按钮顺序", .zhHans), ("拖动调整顺序", .zhHans), ("排序", .zhHans),
+            ("Button Order", .en), ("Drag to Reorder", .en)
+        ]
+        for (query, language) in queries {
+            try await withToolbarSettings(language: language, tab: .general, query: query) { window, _ in
+                let title = language.isEnglish ? "Button Order" : "按钮顺序"
+                let open = language.isEnglish ? "Open Button Order" : "打开按钮顺序"
+                let orderHeading = language.isEnglish ? "Drag to Reorder" : "拖动调整顺序"
+                let visibilityHeading = language.isEnglish ? "Floating Toolbar Items" : "悬浮工具栏槽位"
+                _ = try await waitForSetting(title, in: window)
+                try await pressSetting(open, in: window)
+
+                _ = try await waitForSetting(orderHeading, in: window)
+                XCTAssertNil(setting(visibilityHeading, in: window))
+                XCTAssertNil(setting(open, in: window))
+            }
+        }
+    }
+
+    @MainActor
+    func testToolbarOrderSeparatesVisibleRowsFromReadOnlyHiddenRows() async throws {
+        let hiddenMain: [ToolbarSlot] = [.tool(.rect), .ocr]
+        let toolbar = ToolbarConfig(hidden: (hiddenMain + [.color(0)]).map(\.key))
+        try await withToolbarSettings(toolbar: toolbar) { window, _ in
+            window.setContentSize(NSSize(width: 880, height: 820))
+            try await pressSetting("Button Order", in: window)
+            let top = try settingFrame(await waitForSetting("Drag to Reorder", in: window))
+            let bottom = try settingFrame(await waitForSetting("Hidden Buttons (2)", in: window))
+            _ = try await waitForSetting("Show them again in Visibility", in: window)
+            XCTAssertGreaterThan(top.midY, bottom.midY)
+
+            var rows: [(slot: ToolbarSlot, frame: NSRect)] = []
+            for slot in ToolbarSlot.defaultMainOrder {
+                let name = switch slot {
+                case .tool(let tool): tool.displayName(in: .en)
+                case .copy: "Done"
+                default: slot.label(in: .en)
+                }
+                rows.append((slot, try settingFrame(await waitForSetting(name, in: window))))
+            }
+            rows.sort { $0.frame.midY > $1.frame.midY }
+            XCTAssertEqual(rows.filter { $0.frame.midY > bottom.midY }.map(\.slot),
+                           ToolbarSlot.defaultMainOrder.filter { !hiddenMain.contains($0) })
+            XCTAssertEqual(rows.filter { $0.frame.midY < bottom.midY }.map(\.slot), hiddenMain)
+            XCTAssertNil(setting("Color 1", in: window))
+
+            let restore = try settingFrame(await waitForSetting("Restore Default Order", in: window))
+            let hiddenTags = LocalAccessibility.matches(in: window) {
+                LocalAccessibility.value("accessibilityValue", on: $0) as? String == "Hidden"
+                    || LocalAccessibility.value("accessibilityLabel", on: $0) as? String == "Hidden"
+            }
+            XCTAssertEqual(hiddenTags.count, 2)
+            for tag in hiddenTags {
+                XCTAssertEqual(try settingFrame(tag).maxX, restore.maxX, accuracy: 1,
+                               "The hidden tag occupies the trailing edge, with no drag handle after it")
+            }
+            let buttons = LocalAccessibility.matches(in: window) {
+                LocalAccessibility.value("accessibilityRole", on: $0) as? String == NSAccessibility.Role.button.rawValue
+            }
+            XCTAssertTrue(try buttons.allSatisfy { try settingFrame($0).midY > bottom.midY })
+            let scrollAreas = LocalAccessibility.matches(in: window) {
+                LocalAccessibility.value("accessibilityRole", on: $0) as? String == NSAccessibility.Role.scrollArea.rawValue
+            }
+            XCTAssertEqual(scrollAreas.count, 1, "Both cards must scroll with the settings page")
+        }
+    }
+
+    @MainActor
+    func testToolbarOrderHandlesEmptyHiddenCardAndOneOrNoToolbarItems() async throws {
+        let hint = "All toolbar items are hidden. The floating toolbar will not appear during capture."
+        try await withToolbarSettings(toolbar: ToolbarConfig(hidden: [ToolbarSlot.fill.key])) { window, _ in
+            try await pressSetting("Button Order", in: window)
+            let trailingEdge = try await renderedOrderTrailingEdge(in: window)
+            let row = try settingFrame(await waitForSetting("Rectangle", in: window))
+            XCTAssertTrue(try hasDragHandle(at: row, trailingEdge: trailingEdge, in: window))
+            XCTAssertNil(setting("Show them again in Visibility", in: window))
+            XCTAssertNil(setting(hint, in: window))
+        }
+
+        let onlyCancel = ToolbarSlot.defaultMainOrder.filter { $0 != .cancel }
+        for hideEntireToolbar in [false, true] {
+            let slots = hideEntireToolbar ? ToolbarSlot.hideableSlots : onlyCancel
+            try await withToolbarSettings(toolbar: ToolbarConfig(hidden: slots.map(\.key))) { window, _ in
+                try await pressSetting("Button Order", in: window)
+                let trailingEdge = try await renderedOrderTrailingEdge(in: window)
+                let cancel = try settingFrame(await waitForSetting("Cancel", in: window))
+                XCTAssertFalse(try hasDragHandle(at: cancel, trailingEdge: trailingEdge, in: window))
+                if hideEntireToolbar {
+                    _ = try await waitForSetting(hint, in: window)
+                } else {
+                    XCTAssertNil(setting(hint, in: window))
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testToolbarOrderDragPersistsOnlyAnActualVisibleMove() async throws {
+        let visible: [ToolbarSlot] = [.tool(.rect), .tool(.line), .cancel, .copy]
+        let hidden = ToolbarSlot.defaultMainOrder.filter { !visible.contains($0) }
+        let toolbar = ToolbarConfig(hidden: (hidden + [.fill]).map(\.key))
+        try await withToolbarSettings(toolbar: toolbar) { window, app in
+            try await pressSetting("Button Order", in: window)
+            let rect = try settingFrame(await waitForSetting("Rectangle", in: window))
+            let done = try settingFrame(await waitForSetting("Done", in: window))
+            let ellipse = try settingFrame(await waitForSetting("Ellipse", in: window))
+
+            try dragRow(from: ellipse, to: rect, in: window)
+            try dragRow(from: rect, to: rect.offsetBy(dx: 20, dy: 0), in: window)
+            XCTAssertEqual(app.config.toolbar, toolbar, "Hidden rows and no-op drags must not change the order")
+
+            try dragRow(from: rect, to: done, in: window)
+            let expected: [ToolbarSlot] = [.tool(.line), .cancel, .copy, .tool(.rect)] + hidden
+            XCTAssertEqual(app.config.toolbar.mainOrder, expected)
+            XCTAssertEqual(app.config.toolbar.hidden, toolbar.hidden)
+
+            await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
+            let saved = AirSnipConfig.load(from: app.configURL).toolbar
+            XCTAssertEqual(saved.mainOrder, expected)
+            XCTAssertEqual(saved.hidden, toolbar.hidden)
+        }
+    }
+
+    @MainActor
     func testLoginRowReflectsWindowActivationInGeneralAndSearch() async throws {
         _ = NSApplication.shared
         let restoreAX = LocalAccessibility.enable()
@@ -311,6 +456,137 @@ final class SettingsInteractionTests: XCTestCase {
             XCTAssertEqual(active, 0)
             XCTAssertNotNil(handlers.last?(key) ?? nil)
         }
+    }
+
+    @MainActor
+    private func withToolbarSettings(
+        toolbar: ToolbarConfig = ToolbarConfig(), language: AppLanguage = .en,
+        tab: SettingsTab = .toolbar, query: String = "",
+        _ check: (NSWindow, AirSnipAppController) async throws -> Void
+    ) async throws {
+        _ = NSApplication.shared
+        let restoreAX = LocalAccessibility.enable()
+        let board = NSPasteboard.withUniqueName()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let previousLanguage = L10n.current
+        defer {
+            restoreAX()
+            L10n.current = previousLanguage
+            board.releaseGlobally()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let configURL = root.appendingPathComponent("config.json")
+        var config = AirSnipConfig()
+        config.language = language
+        config.toolbar = toolbar
+        try config.save(to: configURL)
+        let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+        let login = LoginItemSettings(read: { .notRegistered }, register: { XCTFail() }, unregister: { XCTFail() })
+        let view = SettingsRootView(app: app, initialTab: tab, initialSearchQuery: query,
+                                    recorder: ShortcutRecorder(), login: login, readPermissions: { (false, false) })
+        let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
+                                    styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.isMovableByWindowBackground = true
+        window.contentView = NSHostingView(rootView: view)
+        window.orderFront(nil)
+        defer {
+            window.close()
+            app.settingsController = nil
+        }
+        try await check(window, app)
+    }
+
+    @MainActor
+    private func setting(_ text: String, in window: NSWindow) -> NSObject? {
+        LocalAccessibility.matches(in: window) {
+            LocalAccessibility.value("accessibilityLabel", on: $0) as? String == text
+                || LocalAccessibility.value("accessibilityValue", on: $0) as? String == text
+        }.first
+    }
+
+    @MainActor
+    private func waitForSetting(_ text: String, in window: NSWindow) async throws -> NSObject {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while clock.now < deadline {
+            window.contentView?.layoutSubtreeIfNeeded()
+            if let element = setting(text, in: window) { return element }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        return try XCTUnwrap(setting(text, in: window), "Missing setting: \(text)")
+    }
+
+    @MainActor
+    private func settingFrame(_ element: NSObject) throws -> NSRect {
+        try XCTUnwrap(LocalAccessibility.value("accessibilityFrame", on: element) as? NSValue).rectValue
+    }
+
+    @MainActor
+    private func renderedOrderTrailingEdge(in window: NSWindow) async throws -> CGFloat {
+        let subtitle = try await waitForSetting("List order (top to bottom) becomes toolbar order (left to right)", in: window)
+        let restore = try await waitForSetting("Restore Default Order", in: window)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        repeat {
+            let frame = try settingFrame(subtitle)
+            // SwiftUI publishes its AX tree before the new page has been drawn.
+            // This part of the subtitle extends past Visibility's short item count.
+            let text = NSRect(x: frame.midX, y: frame.midY - 6, width: 45, height: 12)
+            if try hasInk(in: text, window: window) { return try settingFrame(restore).maxX }
+            try await Task.sleep(for: .milliseconds(15))
+        } while clock.now < deadline
+        XCTFail("The Button Order page was not drawn")
+        return try settingFrame(restore).maxX
+    }
+
+    @MainActor
+    private func hasDragHandle(at row: NSRect, trailingEdge: CGFloat, in window: NSWindow) throws -> Bool {
+        // The handle is decorative and isn't in the AX tree. Sample the rendered
+        // row's trailing edge (aligned with Restore Default Order), away from dividers.
+        let area = NSRect(x: trailingEdge - 23, y: row.midY - 6, width: 23, height: 12)
+        return try hasInk(in: area, window: window)
+    }
+
+    @MainActor
+    private func hasInk(in area: NSRect, window: NSWindow) throws -> Bool {
+        let view = try XCTUnwrap(window.contentView)
+        let local = view.convert(window.convertFromScreen(area), from: nil)
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: local))
+        view.cacheDisplay(in: local, to: bitmap)
+        var darkest: CGFloat = 1
+        var lightest: CGFloat = 0
+        for y in 0..<bitmap.pixelsHigh {
+            for x in 0..<bitmap.pixelsWide {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                darkest = min(darkest, color.redComponent)
+                lightest = max(lightest, color.redComponent)
+            }
+        }
+        return lightest - darkest > 0.14
+    }
+
+    @MainActor
+    private func dragRow(from start: NSRect, to end: NSRect, in window: NSWindow) throws {
+        let origin = window.convertPoint(fromScreen: NSPoint(x: start.midX, y: start.midY))
+        let destination = window.convertPoint(fromScreen: NSPoint(x: end.midX, y: end.midY))
+        func send(_ type: NSEvent.EventType, at fraction: CGFloat) throws {
+            let location = NSPoint(x: origin.x + (destination.x - origin.x) * fraction,
+                                   y: origin.y + (destination.y - origin.y) * fraction)
+            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+            )))
+        }
+        try send(.leftMouseDown, at: 0)
+        for fraction in [0.2, 0.5, 0.8, 1.0] { try send(.leftMouseDragged, at: fraction) }
+        try send(.leftMouseUp, at: 1)
+    }
+
+    @MainActor
+    private func pressSetting(_ text: String, in window: NSWindow) async throws {
+        let element = try await waitForSetting(text, in: window)
+        XCTAssertTrue((element as AnyObject).accessibilityPerformPress?() ?? false, "Could not click \(text)")
     }
 }
 

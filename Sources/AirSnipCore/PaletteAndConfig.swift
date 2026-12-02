@@ -373,11 +373,10 @@ public struct ToolbarConfig: Codable, Equatable, Sendable {
 
     public mutating func setVisible(_ slot: ToolbarSlot, _ visible: Bool) {
         guard slot != .cancel else { return }
-        let k = slot.key
         if visible {
-            hidden.removeAll { $0 == k }
+            restoreVisibility(for: [slot.key])
         } else if isVisible(slot) {
-            hidden.append(k)
+            hidden.append(slot.key)
         }
     }
 
@@ -393,9 +392,29 @@ public struct ToolbarConfig: Codable, Equatable, Sendable {
     }
 
     public mutating func setGroupVisible(_ group: ToolbarGroup, _ visible: Bool) {
-        for s in group.slots {
-            setVisible(s, visible)
+        if visible {
+            restoreVisibility(for: Set(group.slots.map(\.key)))
+        } else {
+            for slot in group.slots {
+                setVisible(slot, false)
+            }
         }
+    }
+
+    public mutating func showAll() {
+        restoreVisibility(for: Set(hidden))
+    }
+
+    private mutating func restoreVisibility(for keys: Set<String>) {
+        let previousOrder = mainOrder
+        let previouslyVisible = previousOrder.filter(isVisible)
+        hidden.removeAll { keys.contains($0) }
+        guard previousOrder != ToolbarSlot.defaultMainOrder else { return }
+
+        let restored = previousOrder.filter { isVisible($0) && !previouslyVisible.contains($0) }
+        guard !restored.isEmpty else { return }
+        let newOrder = previouslyVisible + restored + previousOrder.filter { !isVisible($0) }
+        if newOrder != previousOrder { mainOrder = newOrder }
     }
 
     public var isEntireToolbarHidden: Bool {

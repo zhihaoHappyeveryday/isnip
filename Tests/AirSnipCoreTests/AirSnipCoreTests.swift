@@ -97,35 +97,117 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertFalse(restored.toolbar.isVisible(.pin))
     }
 
-    func testRestoringDefaultToolbarOrderPreservesVisibility() throws {
-        var config = AirSnipConfig()
-        config.toolbar.setVisible(.ocr, false)
-        config.toolbar.mainOrder = [.ocr] + config.toolbar.mainOrder.filter { $0 != .ocr }
-        let encoded = try JSONEncoder().encode(config)
-        var restored = try JSONDecoder().decode(AirSnipConfig.self, from: encoded)
+    func testRestoringOneMainToolbarButtonWithCustomOrderAppendsAfterVisibleButtons() {
+        var toolbar = ToolbarConfig()
+        let remaining = ToolbarSlot.defaultMainOrder.filter { $0 != .ocr && $0 != .pin && $0 != .save }
+        toolbar.mainOrder = [.ocr, .pin, .save] + remaining
+        toolbar.setVisible(.pin, false)
+        toolbar.setVisible(.ocr, false)
+        XCTAssertEqual(toolbar.mainOrder, [.ocr, .pin, .save] + remaining)
 
-        XCTAssertEqual(restored.toolbar.mainOrder.first, .ocr)
-        XCTAssertFalse(restored.toolbar.isVisible(.ocr))
-        restored.toolbar.setVisible(.ocr, true)
-        XCTAssertEqual(restored.toolbar.mainOrder.first, .ocr)
+        toolbar.setVisible(.ocr, true)
 
-        restored.toolbar.setVisible(.ocr, false)
-        var reorderedBackToDefault = restored
-        reorderedBackToDefault.toolbar.mainOrder = ToolbarSlot.defaultMainOrder
-        XCTAssertFalse(reorderedBackToDefault.toolbar.hasCustomMainOrder)
-        XCTAssertFalse(reorderedBackToDefault.toolbar.isVisible(.ocr))
+        XCTAssertEqual(toolbar.mainOrder, [.save] + remaining + [.ocr, .pin])
+        XCTAssertEqual(toolbar.hidden, [ToolbarSlot.pin.key])
+        XCTAssertTrue(toolbar.hasCustomMainOrder)
+    }
 
-        restored.toolbar.resetMainOrder()
-        XCTAssertEqual(restored.toolbar.mainOrder.first, .tool(.rect))
-        XCTAssertFalse(restored.toolbar.hasCustomMainOrder)
-        XCTAssertFalse(restored.toolbar.isVisible(.ocr))
+    func testRestoringToolbarGroupAppendsOnlyNewlyVisibleButtonsInTheirCustomOrder() {
+        var toolbar = ToolbarConfig()
+        let first: [ToolbarSlot] = [.ocr, .longshot, .pin, .undo, .save]
+        let remaining = ToolbarSlot.defaultMainOrder.filter { !first.contains($0) }
+        toolbar.mainOrder = first + remaining
+        toolbar.setVisible(.longshot, false)
+        toolbar.setVisible(.ocr, false)
+        toolbar.setVisible(.save, false)
+        toolbar.setVisible(.undo, false)
+
+        toolbar.setGroupVisible(.output, true)
+
+        XCTAssertEqual(toolbar.mainOrder, [.pin] + remaining + [.ocr, .longshot, .undo, .save])
+        XCTAssertEqual(toolbar.hidden, [ToolbarSlot.save.key, ToolbarSlot.undo.key])
+        XCTAssertEqual(toolbar.groupState(.output), .all)
+    }
+
+    func testShowAllAppendsHiddenMainButtonsInCustomOrderAndClearsLegacyHiddenKeys() {
+        var toolbar = ToolbarConfig(hidden: ["retired.button", ToolbarSlot.cancel.key])
+        let first: [ToolbarSlot] = [.save, .ocr, .pin]
+        let remaining = ToolbarSlot.defaultMainOrder.filter { !first.contains($0) }
+        toolbar.mainOrder = first + remaining
+        toolbar.setVisible(.pin, false)
+        toolbar.setVisible(.ocr, false)
+        toolbar.setVisible(.fill, false)
+
+        toolbar.showAll()
+
+        XCTAssertEqual(toolbar.mainOrder, [.save] + remaining + [.ocr, .pin])
+        XCTAssertTrue(toolbar.hidden.isEmpty)
+    }
+
+    func testDefaultToolbarOrderRestoresSingleGroupAndAllButtonsToTheirOriginalPositions() {
+        let defaults = ToolbarConfig()
+        var toolbar = defaults
+
+        toolbar.setVisible(.ocr, false)
+        XCTAssertFalse(toolbar.isVisible(.ocr))
+        toolbar.setVisible(.ocr, true)
+        XCTAssertEqual(toolbar, defaults)
+
+        toolbar.setGroupVisible(.tools, false)
+        XCTAssertEqual(toolbar.groupState(.tools), .none)
+        toolbar.setGroupVisible(.tools, true)
+        XCTAssertEqual(toolbar, defaults)
+
+        for group in ToolbarGroup.allCases { toolbar.setGroupVisible(group, false) }
+        XCTAssertTrue(toolbar.isEntireToolbarHidden)
+        toolbar.showAll()
+        XCTAssertEqual(toolbar, defaults)
+        XCTAssertEqual(toolbar.mainOrder.filter(toolbar.isVisible), ToolbarSlot.defaultMainOrder)
+        XCTAssertFalse(toolbar.hasCustomMainOrder)
+    }
+
+    func testRestoringStyleSlotsOrAlreadyVisibleButtonsLeavesStoredCustomOrderUntouched() {
+        var toolbar = ToolbarConfig()
+        let first: [ToolbarSlot] = [.ocr, .save]
+        toolbar.mainOrder = first + ToolbarSlot.defaultMainOrder.filter { !first.contains($0) }
+        toolbar.setVisible(.ocr, false)
+        let baseline = toolbar
+
+        toolbar.setVisible(.fill, false)
+        toolbar.setGroupVisible(.colors, false)
+        toolbar.setVisible(.fill, true)
+        toolbar.setGroupVisible(.colors, true)
+        toolbar.setVisible(.save, true)
+
+        XCTAssertEqual(toolbar, baseline)
+    }
+
+    func testRestoringDefaultToolbarOrderPreservesVisibility() {
+        var toolbar = ToolbarConfig()
+        toolbar.mainOrder = [.ocr] + toolbar.mainOrder.filter { $0 != .ocr }
+        toolbar.setVisible(.ocr, false)
+        var reorderedBackToDefault = toolbar
+        reorderedBackToDefault.mainOrder = ToolbarSlot.defaultMainOrder
+        XCTAssertFalse(reorderedBackToDefault.hasCustomMainOrder)
+        XCTAssertFalse(reorderedBackToDefault.isVisible(.ocr))
+
+        toolbar.resetMainOrder()
+        XCTAssertEqual(toolbar.mainOrder, ToolbarSlot.defaultMainOrder)
+        XCTAssertFalse(toolbar.hasCustomMainOrder)
+        XCTAssertFalse(toolbar.isVisible(.ocr))
+
+        toolbar.setVisible(.ocr, true)
+        XCTAssertEqual(toolbar.mainOrder, ToolbarSlot.defaultMainOrder)
+        XCTAssertFalse(toolbar.hasCustomMainOrder)
+        XCTAssertTrue(toolbar.isVisible(.ocr))
     }
 
     func testMainToolbarOrderKeepsKnownPositionsWhenButtonsChange() throws {
-        let saved = Data(#"{"toolbar":{"hidden":[],"order":["output.ocr","removed.button","file.copy"]}}"#.utf8)
+        let saved = Data(#"{"toolbar":{"hidden":[],"order":["output.ocr","removed.button","file.copy","output.ocr","edit.fill"]}}"#.utf8)
         let config = try JSONDecoder().decode(AirSnipConfig.self, from: saved)
         let remaining = ToolbarSlot.defaultMainOrder.filter { $0 != .ocr && $0 != .copy }
         XCTAssertEqual(config.toolbar.mainOrder, [.ocr, .copy] + remaining)
+        XCTAssertTrue(config.toolbar.hasCustomMainOrder)
     }
 
     func testHotkeyConflictDetectionAndUnbound() {

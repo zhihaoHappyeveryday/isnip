@@ -3234,10 +3234,22 @@ public enum SmokeTestRunner {
             return false
         }
 
-        session.mutateConfig { $0.toolbar = config.toolbar }
+        session.mutateConfig { $0.toolbar.setVisible(.ocr, true) }
+        guard let defaultVisibleAgain = session.renderToolbarVerificationSample(),
+              defaultVisibleAgain.buttonIDs == defaultToolbarIDs, !hasUniformToolbarSpacing(defaultVisibleAgain) else {
+            fputs("FAIL: Restoring OCR in the default toolbar changed its position or dividers\n", stderr)
+            return false
+        }
+
+        session.mutateConfig {
+            $0.toolbar = config.toolbar
+            $0.toolbar.setVisible(.ocr, false)
+            $0.toolbar.setVisible(.ocr, true)
+        }
         guard let visibleAgain = session.renderToolbarVerificationSample(),
-              visibleAgain.buttonIDs == reorderedToolbarIDs else {
-            fputs("FAIL: OCR did not return to its reordered position\n", stderr)
+              visibleAgain.buttonIDs == reorderedToolbarIDs.filter({ $0 != "output.ocr" }) + ["output.ocr"],
+              hasUniformToolbarSpacing(visibleAgain) else {
+            fputs("FAIL: Restoring OCR in the custom toolbar did not append it after the visible buttons\n", stderr)
             return false
         }
         var didRunOCR = false

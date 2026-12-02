@@ -252,6 +252,7 @@ public struct SettingsRootView: View {
     @ObservedObject var app: AirSnipAppController
     @StateObject private var updateState = SettingsUpdateState()
     @State private var selectedTab: SettingsTab
+    @State private var toolbarPage = ToolbarSettingsPage.visibility
     @State private var searchQuery: String
     @StateObject private var recorder: ShortcutRecorder
     @StateObject private var login: LoginItemSettings
@@ -360,9 +361,15 @@ public struct SettingsRootView: View {
                             app: app,
                             query: trimmedSearch,
                             updateState: updateState,
-                            onSelectTab: { tab in
+                            onSelect: { destination in
                                 searchQuery = ""
-                                selectedTab = tab
+                                switch destination {
+                                case .tab(let tab):
+                                    selectedTab = tab
+                                case .toolbar(let page):
+                                    toolbarPage = page
+                                    selectedTab = .toolbar
+                                }
                             }
                         )
                     } else {
@@ -372,7 +379,7 @@ public struct SettingsRootView: View {
                         case .captureAndPin:
                             CaptureAndPinPane(app: app)
                         case .toolbar:
-                            ToolbarSettingsPane(app: app)
+                            ToolbarSettingsPane(app: app, page: $toolbarPage)
                         case .hotkeys:
                             HotkeysSettingsPane(app: app)
                         case .editor:
@@ -392,8 +399,14 @@ public struct SettingsRootView: View {
         }
         .environmentObject(recorder)
         .environmentObject(login)
-        .onChange(of: selectedTab) { recorder.stop() }
-        .onChange(of: trimmedSearch) { recorder.stop() }
+        .onChange(of: selectedTab) {
+            recorder.stop()
+            if selectedTab != .toolbar { toolbarPage = .visibility }
+        }
+        .onChange(of: trimmedSearch) {
+            recorder.stop()
+            if !trimmedSearch.isEmpty { toolbarPage = .visibility }
+        }
         .onDisappear { recorder.stop() }
         .environment(\.appLanguage, lang)
         .frame(minWidth: 760, idealWidth: 880, maxWidth: .infinity, minHeight: 500, idealHeight: 640, maxHeight: .infinity)
@@ -991,23 +1004,27 @@ private struct CaptureAndPinPane: View {
 
 // MARK: - 3. Toolbar (工具栏 / Toolbar)
 
-private struct ToolbarSettingsPane: View {
-    private enum Page {
-        case visibility
-        case order
-    }
+private enum ToolbarSettingsPage: CaseIterable {
+    case visibility
+    case order
 
+    func title(in lang: AppLanguage) -> String {
+        switch self {
+        case .visibility: return L10n.tr("显示与隐藏", "Visibility", in: lang)
+        case .order: return L10n.tr("按钮顺序", "Button Order", in: lang)
+        }
+    }
+}
+
+private struct ToolbarSettingsPane: View {
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
-    @State private var page = Page.visibility
+    @Binding var page: ToolbarSettingsPage
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             MagpieSegmentedPicker(
-                options: [
-                    (.visibility, L10n.tr("显示与隐藏", "Visibility", in: lang)),
-                    (.order, L10n.tr("按钮顺序", "Button Order", in: lang))
-                ],
+                options: ToolbarSettingsPage.allCases.map { ($0, $0.title(in: lang)) },
                 selection: $page
             )
 
@@ -1022,55 +1039,140 @@ private struct ToolbarSettingsPane: View {
 }
 
 private struct ToolbarOrderPane: View {
+    private enum RowStyle {
+        case movable
+        case fixed
+        case hidden
+    }
+
+    private struct RowDrag {
+        let slot: ToolbarSlot
+        let translation: CGFloat
+    }
+
+    private static let rowHeight: CGFloat = 30
+    private static let rowStride = rowHeight + 1 // MagpieRowDivider is one point tall.
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
+    @State private var drag: RowDrag?
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         let toolbar = app.config.toolbar
         let order = toolbar.mainOrder
+        let visible = order.filter(toolbar.isVisible)
+        let hidden = order.filter { !toolbar.isVisible($0) }
         let hasCustomOrder = toolbar.hasCustomMainOrder
 
-        MagpieCard {
-            MagpieSettingRow(
-                title: L10n.tr("拖动调整顺序", "Drag to Reorder", in: lang),
-                subtitle: L10n.tr("列表从上到下对应工具栏从左到右", "List order (top to bottom) becomes toolbar order (left to right)", in: lang)
-            ) {
-                MagpieTextAction(L10n.tr("恢复默认顺序", "Restore Default Order", in: lang), prominent: hasCustomOrder) {
-                    app.updateConfig { $0.toolbar.resetMainOrder() }
+        VStack(alignment: .leading, spacing: 14) {
+            MagpieCard {
+                MagpieSettingRow(
+                    title: L10n.tr("拖动调整顺序", "Drag to Reorder", in: lang),
+                    subtitle: L10n.tr("列表从上到下对应工具栏从左到右", "List order (top to bottom) becomes toolbar order (left to right)", in: lang)
+                ) {
+                    MagpieTextAction(L10n.tr("恢复默认顺序", "Restore Default Order", in: lang), prominent: hasCustomOrder) {
+                        app.updateConfig { $0.toolbar.resetMainOrder() }
+                    }
+                    .disabled(!hasCustomOrder)
                 }
-                .disabled(!hasCustomOrder)
+                if toolbar.isEntireToolbarHidden {
+                    MagpieRowDivider()
+                    Text(L10n.tr(
+                        "当前已隐藏全部工具栏项目，截图时不会显示工具栏",
+                        "All toolbar items are hidden. The floating toolbar will not appear during capture.",
+                        in: lang
+                    ))
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.inkSecondary)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12.5)
+                }
+                rows(visible, style: visible.count > 1 ? .movable : .fixed)
             }
 
-            MagpieRowDivider()
-            List {
-                ForEach(order, id: \.key) { slot in
-                    HStack(spacing: 8) {
-                        Text(label(for: slot))
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(p.inkPrimary)
-                        Spacer()
-                        if !toolbar.isVisible(slot) {
-                            Text(L10n.tr("已隐藏", "Hidden", in: lang))
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(p.inkSecondary)
-                        }
-                        Image(systemName: "line.3.horizontal")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(p.inkTertiary)
-                            .accessibilityHidden(true)
+            if !hidden.isEmpty {
+                MagpieCard {
+                    MagpieSettingRow(
+                        title: L10n.tr("已隐藏的按钮（\(hidden.count)）", "Hidden Buttons (\(hidden.count))", in: lang),
+                        subtitle: L10n.tr("可在「显示与隐藏」中恢复", "Show them again in Visibility", in: lang)
+                    ) {
+                        EmptyView()
                     }
-                    .listRowInsets(EdgeInsets(top: 7, leading: 20, bottom: 7, trailing: 20))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparatorTint(p.rowDivider)
+                    rows(hidden, style: .hidden)
                 }
-                .onMove(perform: move)
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .frame(height: 300)
         }
+    }
+
+    private func rows(_ slots: [ToolbarSlot], style: RowStyle) -> some View {
+        let p = MagpiePalette(colorScheme: colorScheme)
+        return VStack(spacing: 0) {
+            ForEach(Array(slots.enumerated()), id: \.element) { index, slot in
+                let cell = VStack(spacing: 0) {
+                    MagpieRowDivider()
+                    row(slot, style: style)
+                }
+                if style == .movable {
+                    let isDragged = drag?.slot == slot
+                    let offset = rowOffset(at: index, in: slots)
+                    cell
+                        .background(isDragged ? p.cardBg : Color.clear)
+                        .overlay {
+                            ToolbarOrderDragRegion(
+                                onDrag: { translation in
+                                    drag = translation.map { RowDrag(slot: slot, translation: $0) }
+                                },
+                                onDrop: { translation in
+                                    drag = nil
+                                    move(slot, by: rowSteps(for: translation))
+                                }
+                            )
+                            .accessibilityHidden(true)
+                        }
+                        .offset(y: offset)
+                        .zIndex(isDragged ? 1 : 0)
+                        .animation(drag == nil || isDragged ? nil : .easeOut(duration: 0.12), value: offset)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityActions {
+                            if index > 0 {
+                                Button(L10n.tr("上移", "Move Up", in: lang)) { move(slot, by: -1) }
+                            }
+                            if index + 1 < slots.count {
+                                Button(L10n.tr("下移", "Move Down", in: lang)) { move(slot, by: 1) }
+                            }
+                        }
+                } else {
+                    cell
+                }
+            }
+        }
+    }
+
+    private func row(_ slot: ToolbarSlot, style: RowStyle) -> some View {
+        let p = MagpiePalette(colorScheme: colorScheme)
+        return HStack(spacing: 8) {
+            Text(label(for: slot))
+                .font(.system(size: 13.5))
+                .foregroundStyle(style == .hidden ? p.inkSecondary : p.inkPrimary)
+            Spacer()
+            switch style {
+            case .movable:
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.inkTertiary)
+                    .accessibilityHidden(true)
+            case .hidden:
+                Text(L10n.tr("已隐藏", "Hidden", in: lang))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.inkSecondary)
+            case .fixed:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 20)
+        .frame(height: Self.rowHeight)
     }
 
     private func label(for slot: ToolbarSlot) -> String {
@@ -1081,12 +1183,88 @@ private struct ToolbarOrderPane: View {
         }
     }
 
-    private func move(from source: IndexSet, to destination: Int) {
-        let currentOrder = app.config.toolbar.mainOrder
-        var order = currentOrder
-        order.move(fromOffsets: source, toOffset: destination)
-        guard order != currentOrder else { return }
-        app.updateConfig { $0.toolbar.mainOrder = order }
+    private func rowOffset(at index: Int, in slots: [ToolbarSlot]) -> CGFloat {
+        guard let drag, let source = slots.firstIndex(of: drag.slot) else { return 0 }
+        if index == source {
+            let top = -CGFloat(source) * Self.rowStride
+            let bottom = CGFloat(slots.count - 1 - source) * Self.rowStride
+            return min(max(drag.translation, top), bottom)
+        }
+
+        let destination = source + rowSteps(for: drag.translation)
+        if index > source && index <= destination { return -Self.rowStride }
+        if index < source && index >= destination { return Self.rowStride }
+        return 0
+    }
+
+    private func rowSteps(for translation: CGFloat) -> Int {
+        Int((translation / Self.rowStride).rounded())
+    }
+
+    private func move(_ slot: ToolbarSlot, by steps: Int) {
+        let toolbar = app.config.toolbar
+        let order = toolbar.mainOrder
+        var visible = order.filter(toolbar.isVisible)
+        guard let source = visible.firstIndex(of: slot) else { return }
+        let destination = min(max(source + steps, 0), visible.count - 1)
+        guard source != destination else { return }
+
+        visible.remove(at: source)
+        visible.insert(slot, at: destination)
+        let newOrder = visible + order.filter { !toolbar.isVisible($0) }
+        app.updateConfig { $0.toolbar.mainOrder = newOrder }
+    }
+}
+
+private struct ToolbarOrderDragRegion: NSViewRepresentable {
+    var onDrag: (CGFloat?) -> Void
+    var onDrop: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> DragView {
+        DragView()
+    }
+
+    func updateNSView(_ view: DragView, context: Context) {
+        view.onDrag = onDrag
+        view.onDrop = onDrop
+    }
+
+    final class DragView: NSView {
+        var onDrag: ((CGFloat?) -> Void)?
+        var onDrop: ((CGFloat) -> Void)?
+        private var startY: CGFloat?
+        private var isDragging = false
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            startY = documentY(for: event)
+            isDragging = false
+            onDrag?(nil)
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let startY, isDragging || abs(documentY(for: event) - startY) >= 4 else { return }
+            isDragging = true
+            _ = enclosingScrollView?.documentView?.autoscroll(with: event)
+            onDrag?(documentY(for: event) - startY)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            if let startY, isDragging {
+                onDrop?(documentY(for: event) - startY)
+            }
+            startY = nil
+            isDragging = false
+        }
+
+        // Use the outer scroll view's document space, not the animated row's frame.
+        private func documentY(for event: NSEvent) -> CGFloat {
+            guard let document = enclosingScrollView?.documentView else { return -event.locationInWindow.y }
+            let y = document.convert(event.locationInWindow, from: nil).y
+            return document.isFlipped ? y : -y
+        }
     }
 }
 
@@ -1112,7 +1290,7 @@ private struct ToolbarVisibilityPane: View {
                 )
             ) {
                 MagpieTextAction(L10n.tr("全部显示", "Show All", in: lang), prominent: visibleSlots < totalSlots) {
-                    app.updateConfig { $0.toolbar.hidden.removeAll() }
+                    app.updateConfig { $0.toolbar.showAll() }
                 }
                 .disabled(visibleSlots == totalSlots)
             }
@@ -2050,13 +2228,18 @@ private struct AboutSettingsPane: View {
 
 // MARK: - Live Cross-Tab Search ("查找设置" / "Search settings")
 
+private enum SettingsSearchDestination {
+    case tab(SettingsTab)
+    case toolbar(ToolbarSettingsPage)
+}
+
 private struct SettingsSearchResultsPane: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
     let query: String
     @ObservedObject var updateState: SettingsUpdateState
-    let onSelectTab: (SettingsTab) -> Void
+    let onSelect: (SettingsSearchDestination) -> Void
 
     private struct SearchEntry: Identifiable {
         let id: String
@@ -2131,12 +2314,12 @@ private struct SettingsSearchResultsPane: View {
             },
             SearchEntry(id: "gen.perm.screen", keywords: "通用 general 权限 屏幕录制 录屏 授权 screen recording permission") {
                 AnyView(MagpieSettingRow(title: L10n.tr("屏幕录制权限", "Screen Recording", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
-                    MagpieTextAction(L10n.tr("前往查看", "Open General", in: lang)) { onSelectTab(.general) }
+                    MagpieTextAction(L10n.tr("前往查看", "Open General", in: lang)) { onSelect(.tab(.general)) }
                 })
             },
             SearchEntry(id: "gen.perm.ax", keywords: "通用 general 权限 辅助功能 授权 accessibility permission") {
                 AnyView(MagpieSettingRow(title: L10n.tr("辅助功能权限", "Accessibility", in: lang), subtitle: SettingsTab.general.title(in: lang)) {
-                    MagpieTextAction(L10n.tr("前往查看", "Open General", in: lang)) { onSelectTab(.general) }
+                    MagpieTextAction(L10n.tr("前往查看", "Open General", in: lang)) { onSelect(.tab(.general)) }
                 })
             },
             SearchEntry(id: "cap.compress", keywords: "截图 capture 智能无损压缩 pngquant oxipng png compression lossless") {
@@ -2217,7 +2400,16 @@ private struct SettingsSearchResultsPane: View {
             },
             SearchEntry(id: "tb.slots", keywords: "工具栏 toolbar 槽位 隐藏 显示 按钮 矩形 箭头 模糊 聚光灯 items") {
                 AnyView(MagpieSettingRow(title: L10n.tr("悬浮工具栏槽位", "Floating Toolbar Items", in: lang), subtitle: SettingsTab.toolbar.title(in: lang)) {
-                    MagpieTextAction(L10n.tr("打开工具栏设置", "Open Toolbar", in: lang), prominent: true) { onSelectTab(.toolbar) }
+                    MagpieTextAction(L10n.tr("打开工具栏设置", "Open Toolbar", in: lang), prominent: true) {
+                        onSelect(.toolbar(.visibility))
+                    }
+                })
+            },
+            SearchEntry(id: "tb.order", keywords: "工具栏 toolbar 按钮顺序 拖动调整顺序 排序 Button Order Drag to Reorder") {
+                AnyView(MagpieSettingRow(title: ToolbarSettingsPage.order.title(in: lang), subtitle: SettingsTab.toolbar.title(in: lang)) {
+                    MagpieTextAction(L10n.tr("打开按钮顺序", "Open Button Order", in: lang), prominent: true) {
+                        onSelect(.toolbar(.order))
+                    }
                 })
             },
             SearchEntry(id: "hk.shot", keywords: "快捷键 shortcuts 热键 开始截图 ^A ⌃A screenshot hotkey") {
@@ -2247,7 +2439,7 @@ private struct SettingsSearchResultsPane: View {
             },
             SearchEntry(id: "ed.style", keywords: "标注 annotation 线宽 模糊强度 字号 填充 调色板 颜色 stroke blur font color") {
                 AnyView(MagpieSettingRow(title: L10n.tr("标注默认样式与颜色", "Annotation Style & Colors", in: lang), subtitle: SettingsTab.editor.title(in: lang)) {
-                    MagpieTextAction(L10n.tr("打开标注设置", "Open Annotation", in: lang), prominent: true) { onSelectTab(.editor) }
+                    MagpieTextAction(L10n.tr("打开标注设置", "Open Annotation", in: lang), prominent: true) { onSelect(.tab(.editor)) }
                 })
             },
             SearchEntry(id: "ocr.lang", keywords: "OCR 与翻译 识别语言 中文 英文 日语 韩语 离线识字 recognition language") {
