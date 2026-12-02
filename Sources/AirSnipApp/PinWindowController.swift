@@ -5,7 +5,37 @@ import AirSnipCore
 
 @MainActor
 public final class PinManager: ObservableObject {
+    enum VisibilityAction {
+        case hideAll
+        case showAll
+    }
+
+    struct PinDisplay {
+        let id: CGDirectDisplayID?
+        let frame: CGRect
+        let visibleFrame: CGRect
+    }
+
+    private struct HiddenPin {
+        let id: ObjectIdentifier
+        let frame: CGRect
+        let displays: [PinDisplay]
+    }
+
+    private enum AdmissionLimit {
+        case count
+        case oversizedImage
+    }
+
     @Published public private(set) var windows: [PinWindowController] = []
+    // Front to back, independent of temporary window ordering or occlusion.
+    private var hiddenPins: [HiddenPin] = []
+    private(set) var clearanceID = UUID()
+    var canChangePinVisibility: () -> Bool = { true }
+    var onHiddenPinCountChanged: (() -> Void)?
+    var visibilityDisplays: () -> [PinDisplay] = {
+        NSScreen.screens.map { PinDisplay(id: $0.captureID, frame: $0.frame, visibleFrame: $0.visibleFrame) }
+    }
     let pasteboard: NSPasteboard
     var writeOriginalText: (String) -> Bool
     let history: ClosedPinHistory
@@ -69,7 +99,95 @@ public final class PinManager: ObservableObject {
     }
 
     public var count: Int { windows.count }
+    var hiddenCount: Int { hiddenPins.count }
+    var visibleCount: Int { count - hiddenCount }
+    var hiddenWindowNumbers: Set<Int> {
+        Set(windows.filter { isUserHidden($0) }.map(\.window.windowNumber))
+    }
     public var hasClickThroughPins: Bool { windows.contains { $0.isClickThrough } }
+
+    var allowsVisibilityChanges: Bool { !isQuitting && canChangePinVisibility() }
+
+    var toggleVisibilityAction: VisibilityAction? {
+        if visibleCount > 0 { return .hideAll }
+        return hiddenCount > 0 ? .showAll : nil
+    }
+
+    fileprivate func isUserHidden(_ pin: PinWindowController) -> Bool {
+        frameBeforeHiding(pin) != nil
+    }
+
+    fileprivate func frameBeforeHiding(_ pin: PinWindowController) -> CGRect? {
+        hiddenPins.first { $0.id == ObjectIdentifier(pin) }?.frame
+    }
+
+    func toggleVisibility() {
+        guard let action = toggleVisibilityAction else { return }
+        changeVisibility(action)
+    }
+
+    func changeVisibility(_ action: VisibilityAction) {
+        guard allowsVisibilityChanges else { return }
+        switch action {
+        case .hideAll: hideAllPins()
+        case .showAll: showAllPins()
+        }
+    }
+
+    private func orderedVisiblePins() -> [PinWindowController] {
+        let visible = windows.filter { !isUserHidden($0) }
+        let byNumber = Dictionary(uniqueKeysWithValues: visible.map { ($0.window.windowNumber, $0) })
+        let windowNumbers = NSWindow.windowNumbers(options: [.allSpaces]) ?? []
+        return windowNumbers.compactMap { byNumber[$0.intValue] }
+    }
+
+    private func hideAllPins() {
+        guard visibleCount > 0 else { return }
+        let ordered = orderedVisiblePins()
+        let orderedIDs = Set(ordered.map(ObjectIdentifier.init))
+        // Unordered windows have no live Z-order. Keep them behind the ordered group.
+        let unordered = windows.filter { !isUserHidden($0) && !orderedIDs.contains(ObjectIdentifier($0)) }
+        let hiding = ordered + unordered
+        let displays = visibilityDisplays()
+        let batch = hiding.map { HiddenPin(id: ObjectIdentifier($0), frame: $0.window.frame, displays: displays) }
+        clearanceID = UUID()
+        hiddenPins.insert(contentsOf: batch, at: 0)
+        for pin in hiding { pin.hide() }
+        onHiddenPinCountChanged?()
+    }
+
+    private func showAllPins() {
+        guard hiddenCount > 0 else { return }
+        let byID = Dictionary(uniqueKeysWithValues: windows.map { (ObjectIdentifier($0), $0) })
+        let displays = visibilityDisplays()
+        var windowAbove = orderedVisiblePins().last?.window.windowNumber
+        for hidden in hiddenPins {
+            guard let pin = byID[hidden.id] else { continue }
+            let screenChanged = !displays.elementsEqual(hidden.displays) { $0.id == $1.id && $0.frame == $1.frame }
+            let target = screenChanged ? Self.recoveryDisplay(for: hidden.frame, on: displays) : nil
+            pin.restoreFrameAfterHiding(hidden.frame, in: target?.visibleFrame)
+            let window = pin.window
+            if let windowAbove {
+                window.order(.below, relativeTo: windowAbove)
+            } else {
+                window.orderFrontRegardless()
+            }
+            windowAbove = window.windowNumber
+        }
+        hiddenPins.removeAll()
+        onHiddenPinCountChanged?()
+    }
+
+    private static func recoveryDisplay(for frame: CGRect, on displays: [PinDisplay]) -> PinDisplay? {
+        if let containing = displays.first(where: { $0.visibleFrame.contains(frame) }) {
+            return containing
+        }
+        func overlap(_ display: PinDisplay) -> CGFloat {
+            let intersection = display.visibleFrame.intersection(frame)
+            return intersection.isNull ? 0 : intersection.width * intersection.height
+        }
+        return displays.max { overlap($0) < overlap($1) }
+    }
 
     @discardableResult
     public func createPin(
@@ -132,6 +250,10 @@ public final class PinManager: ObservableObject {
         let config = getConfig?() ?? AirSnipConfig()
         pendingTransfers[id] = ClosedPinHistory.Transfer(pin.snapshot(), ledger: history.ledger)
         pin.retire(alreadyClosing: alreadyClosing)
+        if let hiddenIndex = hiddenPins.firstIndex(where: { $0.id == ObjectIdentifier(pin) }) {
+            hiddenPins.remove(at: hiddenIndex)
+            onHiddenPinCountChanged?()
+        }
         performHistoryAction { [weak self] in
             guard let self, let transferred = self.pendingTransfers.removeValue(forKey: id) else { return }
             let resolveRoot = self.historyRootURL
@@ -177,6 +299,7 @@ public final class PinManager: ObservableObject {
     public func restoreLastClosedPin(
         config: AirSnipConfig,
         canAcceptRestore: @escaping () -> Bool = { true },
+        isHistoryRequestCurrent: @escaping () -> Bool = { true },
         handleClipboard: @escaping () -> Bool = { false },
         completion: @escaping () -> Void = {}
     ) {
@@ -185,26 +308,30 @@ public final class PinManager: ObservableObject {
                 completion()
                 return
             }
-            self.restoreAfterSettings(config: config, canAcceptRestore: canAcceptRestore, handleClipboard: handleClipboard, completion: completion)
+            self.restoreAfterSettings(
+                config: config, canAcceptRestore: canAcceptRestore, isHistoryRequestCurrent: isHistoryRequestCurrent,
+                handleClipboard: handleClipboard, completion: completion
+            )
         }
     }
 
     private func restoreAfterSettings(
         config: AirSnipConfig,
         canAcceptRestore: @escaping () -> Bool,
+        isHistoryRequestCurrent: @escaping () -> Bool,
         handleClipboard: @escaping () -> Bool,
         completion: @escaping () -> Void
     ) {
         history.restoreLast(if: { [weak self] hasHistory in
             guard let self, canAcceptRestore(), !self.isQuitting, !handleClipboard() else { return false }
-            return !hasHistory || self.canOpenPin(config: self.getConfig?() ?? config)
+            return hasHistory && isHistoryRequestCurrent() && self.canOpenPin(config: self.getConfig?() ?? config)
         }, reserveOversized: { [weak self] in
-            guard let self, !self.isQuitting, canAcceptRestore(),
+            guard let self, !self.isQuitting, canAcceptRestore(), isHistoryRequestCurrent(),
                   self.canPreparePin(config: self.getConfig?() ?? config, oversized: true) else { return false }
             self.preparingOversizedRestore = true
             return true
         }, releaseOversized: { [weak self] in self?.preparingOversizedRestore = false }, accept: { [weak self] snapshot in
-            guard let self, canAcceptRestore(), !self.isQuitting else { return false }
+            guard let self, canAcceptRestore(), !self.isQuitting, isHistoryRequestCurrent() else { return false }
             guard let snapshot else { return true }
             guard self.canOpenPin(config: self.getConfig?() ?? config, image: snapshot.backup == nil ? snapshot.image : nil) else { return false }
             let pin = PinWindowController(restoring: snapshot, manager: self)
@@ -212,7 +339,7 @@ public final class PinManager: ObservableObject {
             pin.show()
             return true
         }, completion: { [weak self] restored, skippedUnreadable in
-            if skippedUnreadable {
+            if skippedUnreadable, isHistoryRequestCurrent() {
                 self?.showHistoryWarning("部分贴图历史文件无法读取", "Some closed pin files could not be read")
             }
             completion()
@@ -249,19 +376,43 @@ public final class PinManager: ObservableObject {
 
     func canPreparePin(config: AirSnipConfig, oversized: Bool) -> Bool {
         if oversized, preparingOversizedRestore || windows.contains(where: { $0.backup == nil && Self.oversized($0.cgImage) }) {
-            showHistoryWarning("请先关闭已有的超大贴图", "Close the existing oversized pin first")
+            showPinLimit(.oversizedImage, config: config)
             return false
         }
         guard count < config.pinMaxCount else {
-            ToastHUD.show(
-                L10n.tr("贴图已达上限", "Pin limit reached", in: config.language),
-                kind: .warning,
-                detail: L10n.tr("关闭贴图，腾出位置后再试", "Close pins to make room, then try again", in: config.language),
-                countText: "\(count) / \(config.pinMaxCount)"
-            )
+            showPinLimit(.count, config: config)
             return false
         }
         return true
+    }
+
+    private func showPinLimit(_ limit: AdmissionLimit, config: AirSnipConfig) {
+        let language = config.language
+        let title = switch limit {
+        case .count: L10n.tr("贴图已达上限", "Pin limit reached", in: language)
+        case .oversizedImage: L10n.tr("请先关闭已有的超大贴图", "Close the existing oversized pin first", in: language)
+        }
+        let hiddenCount = self.hiddenCount
+        if hiddenCount > 0 {
+            let detail = L10n.tr(
+                "当前已有 \(count) 张贴图（其中 \(hiddenCount) 张已隐藏）。可从菜单栏显示全部贴图后关闭部分贴图，或选择「关闭全部贴图」。",
+                "There are \(count) pins (\(hiddenCount) hidden). Choose Show All Pins from the menu bar and close some, or choose Close All Pins.",
+                in: language
+            )
+            ToastHUD.show(title, kind: .warning, detail: detail)
+            return
+        }
+        switch limit {
+        case .count:
+            ToastHUD.show(
+                title,
+                kind: .warning,
+                detail: L10n.tr("关闭贴图，腾出位置后再试", "Close pins to make room, then try again", in: language),
+                countText: "\(count) / \(config.pinMaxCount)"
+            )
+        case .oversizedImage:
+            ToastHUD.show(title, kind: .warning)
+        }
     }
 
     private static func oversized(_ image: CGImage) -> Bool {
@@ -301,8 +452,15 @@ public final class PinManager: ObservableObject {
 
     func finishQuit(_ saved: Bool) {
         quitFailed = !saved
-        if saved { while let pin = windows.popLast() { pin.retire() } }
-        else { isQuitting = false }
+        if saved {
+            while let pin = windows.popLast() { pin.retire() }
+            if !hiddenPins.isEmpty {
+                hiddenPins.removeAll()
+                onHiddenPinCountChanged?()
+            }
+        } else {
+            isQuitting = false
+        }
     }
 
     public func restoreAllClickThrough() {
@@ -425,7 +583,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     public private(set) var showBorder: Bool
     public private(set) var isClickThrough: Bool = false
 
-    private weak var manager: PinManager?
+    fileprivate weak var manager: PinManager?
     private let contentView: PinCanvasView
     fileprivate var backup: PinBackup?
     private var visibleFrame: NSRect
@@ -616,10 +774,12 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidChangeScreen(_ notification: Notification) {
-        if !contentView.isMovingWindow { refreshDisplayBounds() }
+        guard !contentView.isMovingWindow else { return }
+        refreshDisplayBounds()
     }
 
     fileprivate func refreshDisplayBounds(dropPoint: NSPoint? = nil) {
+        guard manager?.isUserHidden(self) != true else { return }
         let dropScreen = dropPoint.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }
         let screen = dropScreen ?? Self.screen(containing: window.frame)
         guard let visible = screen?.visibleFrame, visible != visibleFrame else { return }
@@ -630,6 +790,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func show() {
+        guard let manager, !manager.isUserHidden(self) else { return }
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(contentView)
     }
@@ -637,6 +798,19 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     func hide() {
         if let browsingHint { ToastHUD.dismiss(browsingHint) }
         window.orderOut(nil)
+    }
+
+    fileprivate func restoreFrameAfterHiding(_ original: CGRect, in recoveryBounds: CGRect?) {
+        var frame = original
+        if let bounds = recoveryBounds {
+            visibleFrame = bounds
+            if !bounds.contains(frame) {
+                frame = Self.frameInside(bounds, size: original.size, origin: original.origin)
+                // Keep the top-left of a window larger than its new screen reachable.
+                if frame.width > bounds.width { frame.origin.x = bounds.minX }
+            }
+        }
+        if window.frame != frame { setPinFrame(frame) }
     }
 
     private static let retiredImage = PixelBufferRGBA(width: 1, height: 1, rgba: [0, 0, 0, 0]).makeCGImage()!
@@ -664,7 +838,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         PinSnapshot(
             image: cgImage, originalText: originalText,
             displayState: PinDisplayState(
-                frame: window.frame, baseSize: baseSize, backingScale: backingScale, zoomScale: zoomScale,
+                frame: manager?.frameBeforeHiding(self) ?? window.frame,
+                baseSize: baseSize, backingScale: backingScale, zoomScale: zoomScale,
                 preferredOpacity: opacity, effectiveWindowOpacity: window.alphaValue,
                 showBorder: showBorder, isClickThrough: isClickThrough,
                 imageOrigin: viewport.isClipped ? viewport.imageRect.origin : nil
@@ -774,6 +949,11 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         manager?.onRequestAnnotatePin?(self)
     }
 
+    var canStartAnnotation: Bool {
+        guard let manager, !manager.isUserHidden(self) else { return false }
+        return window.isVisible
+    }
+
     public func requestOCR() {
         manager?.onRequestOCRPin?(self)
     }
@@ -822,7 +1002,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 }
 
 @MainActor
-private final class PinCanvasView: NSView {
+private final class PinCanvasView: NSView, NSMenuItemValidation {
     private enum Drag {
         case window(mouse: NSPoint, origin: NSPoint)
         case image(mouse: NSPoint, origin: NSPoint)
@@ -1036,7 +1216,7 @@ private final class PinCanvasView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let owner else { return nil }
+        guard let owner, let manager = owner.manager else { return nil }
         let menu = NSMenu(title: L10n.tr("贴图", "Pin"))
         let editItem = NSMenuItem(title: L10n.tr("标注", "Annotate"), action: #selector(onEdit), keyEquivalent: " ")
         editItem.keyEquivalentModifierMask = []
@@ -1105,11 +1285,40 @@ private final class PinCanvasView: NSView {
         closeItem.target = self
         menu.addItem(closeItem)
 
-        let closeAllItem = NSMenuItem(title: L10n.tr("关闭全部", "Close All"), action: #selector(onCloseAll), keyEquivalent: "")
+        let hiddenCount = manager.hiddenCount
+        let language = manager.getConfig?().language
+        if hiddenCount > 0 {
+            let title = L10n.tr("显示全部贴图（恢复 \(hiddenCount) 张）", "Show All Pins (\(hiddenCount) Hidden)", in: language)
+            addVisibilityItem(title, action: #selector(onShowAllPins), symbol: "eye", to: menu)
+        }
+        let hideTitle = L10n.tr("隐藏全部贴图", "Hide All Pins", in: language)
+        addVisibilityItem(hideTitle, action: #selector(onHideAllPins), symbol: "eye.slash", to: menu)
+
+        let closeTitle = hiddenCount > 0
+            ? L10n.tr("关闭全部（含 \(hiddenCount) 张已隐藏）", "Close All (including \(hiddenCount) Hidden)", in: language)
+            : L10n.tr("关闭全部", "Close All", in: language)
+        let closeAllItem = NSMenuItem(title: closeTitle, action: #selector(onCloseAll), keyEquivalent: "")
         closeAllItem.image = pinMenuIcon("xmark.circle")
         closeAllItem.target = self
         menu.addItem(closeAllItem)
         return menu
+    }
+
+    private func addVisibilityItem(_ title: String, action: Selector, symbol: String, to menu: NSMenu) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.image = pinMenuIcon(symbol)
+        item.target = self
+        item.isEnabled = owner?.manager?.allowsVisibilityChanges == true
+        menu.addItem(item)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(onHideAllPins), #selector(onShowAllPins):
+            return owner?.manager?.allowsVisibilityChanges == true
+        default:
+            return true
+        }
     }
 
     @objc private func onEdit() { owner?.requestAnnotation() }
@@ -1125,5 +1334,7 @@ private final class PinCanvasView: NSView {
     @objc private func onClickThrough() { owner?.setClickThrough(true) }
     @objc private func onReset() { owner?.resetTransform() }
     @objc private func onClose() { owner?.closeSelf() }
+    @objc private func onHideAllPins() { owner?.manager?.changeVisibility(.hideAll) }
+    @objc private func onShowAllPins() { owner?.manager?.changeVisibility(.showAll) }
     @objc private func onCloseAll() { owner?.closeAllPins() }
 }

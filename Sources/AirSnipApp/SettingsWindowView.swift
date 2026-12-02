@@ -1529,6 +1529,8 @@ private struct HotkeysSettingsPane: View {
                     app.updateConfig { $0.hotkeys.pin = b }
                 }
                 MagpieRowDivider()
+                PinVisibilityHotkeyRow(app: app)
+                MagpieRowDivider()
                 HotkeyRow(title: L10n.tr("切换贴图边框", "Toggle Pin Borders", in: lang), slotID: "global.pinBorder", binding: app.config.hotkeys.pinBorderToggle) { b in
                     app.updateConfig { $0.hotkeys.pinBorderToggle = b }
                 }
@@ -1569,6 +1571,21 @@ private struct HotkeysSettingsPane: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct PinVisibilityHotkeyRow: View {
+    @Environment(\.appLanguage) private var lang
+    @ObservedObject var app: AirSnipAppController
+    var subtitle: String?
+
+    var body: some View {
+        HotkeyRow(
+            title: HotkeyConfig.pinVisibilityTitle(in: lang), subtitle: subtitle,
+            slotID: "global.togglePinsVisibility", binding: app.config.hotkeys.togglePinsVisibility
+        ) { binding in
+            app.updateConfig { $0.hotkeys.togglePinsVisibility = binding }
         }
     }
 }
@@ -1632,6 +1649,7 @@ private struct HotkeyRow: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("清除「\(title)」快捷键", "Clear shortcut for \(title)", in: lang))
                     .help(L10n.tr("清除快捷键", "Clear shortcut", in: lang))
                 } else {
                     Spacer().frame(width: 20)
@@ -2492,6 +2510,9 @@ private struct SettingsSearchResultsPane: View {
                 AnyView(HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), subtitle: SettingsTab.hotkeys.title(in: lang), slotID: "s.global.trans", binding: app.config.hotkeys.translateSelection) { b in
                     app.updateConfig { $0.hotkeys.translateSelection = b }
                 })
+            },
+            SearchEntry(id: "hk.pinVisibility", keywords: "快捷键 shortcuts 热键 隐藏/显示全部贴图 隐藏全部贴图 显示全部贴图 Hide / Show All Pins Hide All Pins") {
+                AnyView(PinVisibilityHotkeyRow(app: app, subtitle: SettingsTab.hotkeys.title(in: lang)))
             },
             SearchEntry(id: "ed.style", keywords: "标注 annotation 线宽 模糊强度 字号 填充 调色板 颜色 stroke blur font color") {
                 AnyView(MagpieSettingRow(title: L10n.tr("标注默认样式与颜色", "Annotation Style & Colors", in: lang), subtitle: SettingsTab.editor.title(in: lang)) {

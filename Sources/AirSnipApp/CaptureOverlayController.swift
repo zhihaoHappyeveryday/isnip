@@ -634,8 +634,12 @@ public final class CaptureSessionCoordinator: NSObject {
 
     public func startPinAnnotation() {
         guard phase == .editing else { return }
-        guard let pin = pinBeingAnnotated,
-              let screen = pin.window.screen ?? NSScreen.main ?? NSScreen.screens.first,
+        guard let pin = pinBeingAnnotated, pin.canStartAnnotation else {
+            closeAllWindows()
+            onSessionEnded?()
+            return
+        }
+        guard let screen = pin.window.screen ?? NSScreen.main ?? NSScreen.screens.first,
               let pixels = makePixelSource(pin.cgImage) else {
             failOpeningEditor()
             return

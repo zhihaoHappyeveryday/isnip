@@ -1,11 +1,12 @@
 import AppKit
 import Carbon
+import CoreText
 import Darwin
 import SwiftUI
 import AirSnipCore
 
 @MainActor
-public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDelegate {
+public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDelegate, NSMenuItemValidation {
     enum CaptureNotice: Equatable {
         case partial
         case failure(FirstCapture.Failure)
@@ -58,7 +59,11 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         self.init(configURL: configURL, pinPasteboard: pinPasteboard, pinHistoryCloseTime: Date.init)
     }
 
-    init(configURL: URL, pinPasteboard: NSPasteboard, pinHistoryCloseTime: @escaping () -> Date, ocrManager: OCRBubbleManager? = nil, beforeHistoryLoad: @escaping () -> Void = {}) {
+    init(
+        configURL: URL, pinPasteboard: NSPasteboard, pinHistoryCloseTime: @escaping () -> Date,
+        ocrManager: OCRBubbleManager? = nil, beforeHistoryLoad: @escaping () -> Void = {},
+        readHistoryImage: @escaping (URL) -> CGImage? = ClosedPinHistory.readImageFile
+    ) {
         self.ocrBubbleManager = ocrManager ?? OCRBubbleManager()
         self.configURL = configURL
         lastPinnedClipboardCopyURL = configURL.deletingPathExtension().appendingPathExtension("pinned-clipboard-copy.json")
@@ -71,6 +76,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             historyConfigURL: configURL,
             historyCloseTime: pinHistoryCloseTime,
             historyLimit: loadedConfig.pinHistoryLimit, beforeLoad: beforeHistoryLoad,
+            readHistoryImage: readHistoryImage,
             historyRootURL: OutputService.pinHistoryRootURL(for:)
         )
         L10n.current = loadedConfig.language
@@ -100,6 +106,16 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
         pinManager.onWillCloseAll = { [weak self] in
             self?.activeCaptureSession?.closeWithAllPins()
+        }
+        pinManager.canChangePinVisibility = { [weak self] in
+            guard let self else { return false }
+            return !self.isCapturingSnapshots && self.activeCaptureSession == nil && self.activeLongshotSession == nil
+        }
+        pinManager.onHiddenPinCountChanged = { [weak self] in self?.refreshStatusBarIcon() }
+        firstCapture.enumerate = { [weak pinManager] displays in
+            try await ScreenCaptureService.displayReaders(
+                for: displays, excludingWindowNumbers: pinManager?.hiddenWindowNumbers ?? []
+            )
         }
         pinManager.onRequestOCRPin = { [weak self] pin in
             guard let self else { return }
@@ -148,6 +164,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 self.triggerOCRTranslation()
             case .pin:
                 self.triggerPinOrRestore()
+            case .togglePinsVisibility:
+                self.pinManager.toggleVisibility()
             case .pinBorderToggle:
                 self.pinManager.toggleAllBorders()
             }
@@ -268,6 +286,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         if config.language != oldLang {
             ocrBubbleManager.appLanguage = config.language
             selectionTranslation.refreshLanguage()
+            refreshStatusBarIcon()
         }
         if config.hotkeys != oldHotkeys || config.language != oldLang {
             hotkeyRegistrationErrors = hotkeyManager.apply(hotkeys: config.hotkeys, lang: config.language)
@@ -281,16 +300,23 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     // MARK: - Menu Bar Status Item
 
-    private func setupStatusBarItem() {
+    @discardableResult
+    func setupStatusBarItem() -> NSStatusItem {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button {
-            button.image = makeMenuBarTemplateIcon()
-            button.toolTip = "iSnip"
-        }
+        item.button?.toolTip = "iSnip"
+        statusItem = item
+        refreshStatusBarIcon()
         statusMenu.delegate = self
         populateStatusMenu(statusMenu)
         item.menu = statusMenu
-        self.statusItem = item
+        return item
+    }
+
+    private func refreshStatusBarIcon() {
+        guard let statusItem else { return }
+        let count = pinManager.hiddenCount
+        statusItem.button?.image = makeMenuBarTemplateIcon(hiddenCount: count)
+        statusItem.length = count == 0 ? NSStatusItem.squareLength : NSStatusItem.variableLength
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
@@ -421,6 +447,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         pinItem.image = menuIcon("pin")
         pinItem.target = self
         menu.addItem(pinItem)
+        addPinVisibilityItems(to: menu)
 
         menu.addItem(.separator())
 
@@ -442,7 +469,11 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 restoreItem.target = self
                 menu.addItem(restoreItem)
             }
-            let closePins = NSMenuItem(title: L10n.tr("关闭全部贴图", "Close All Pins", in: l), action: #selector(menuCloseAllPins), keyEquivalent: "")
+            let hidden = pinManager.hiddenCount
+            let closeTitle = hidden > 0
+                ? L10n.tr("关闭全部贴图（含 \(hidden) 张已隐藏）", "Close All Pins (including \(hidden) Hidden)", in: l)
+                : L10n.tr("关闭全部贴图", "Close All Pins", in: l)
+            let closePins = NSMenuItem(title: closeTitle, action: #selector(menuCloseAllPins), keyEquivalent: "")
             closePins.image = menuIcon("xmark.circle")
             closePins.target = self
             menu.addItem(closePins)
@@ -470,6 +501,39 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         menu.addItem(quitItem)
     }
 
+    private func addPinVisibilityItems(to menu: NSMenu) {
+        let language = config.language
+        let hiddenCount = pinManager.hiddenCount
+        func add(_ action: PinManager.VisibilityAction, title: String, selector: Selector, symbol: String) {
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+            if action == pinManager.toggleVisibilityAction {
+                applyMenuShortcut(config.hotkeys.togglePinsVisibility, to: item, baseTitle: title)
+            }
+            item.image = menuIcon(symbol)
+            item.target = self
+            item.isEnabled = pinManager.allowsVisibilityChanges
+            menu.addItem(item)
+        }
+
+        if pinManager.visibleCount > 0 {
+            add(.hideAll, title: L10n.tr("隐藏全部贴图", "Hide All Pins", in: language),
+                selector: #selector(menuHideAllPins), symbol: "eye.slash")
+        }
+        if hiddenCount > 0 {
+            add(.showAll, title: L10n.tr("显示全部贴图（\(hiddenCount) 张）", "Show All Pins (\(hiddenCount))", in: language),
+                selector: #selector(menuShowAllPins), symbol: "eye")
+        }
+    }
+
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(menuHideAllPins), #selector(menuShowAllPins):
+            return pinManager.allowsVisibilityChanges
+        default:
+            return true
+        }
+    }
+
     @objc private func menuCapture() {
         startScreenCaptureOverlay(mode: .normalCapture, fromMenu: true)
     }
@@ -489,6 +553,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         triggerOCRTranslation(fromMenu: true)
     }
     @objc private func menuPinOrRestore() { triggerPinOrRestore() }
+    @objc private func menuHideAllPins() { pinManager.changeVisibility(.hideAll) }
+    @objc private func menuShowAllPins() { pinManager.changeVisibility(.showAll) }
     @objc private func menuOCRClipboard() { triggerOCRFromClipboard() }
     @objc private func menuOCRFile() { triggerOCRFromFile() }
     @objc private func menuRestoreClickThrough() { pinManager.restoreAllClickThrough() }
@@ -499,50 +565,93 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     @objc private func menuQuit() { NSApp.terminate(nil) }
 
-    private func makeMenuBarTemplateIcon() -> NSImage {
-        let size = NSSize(width: 18, height: 18)
-        let img = NSImage(size: size, flipped: false) { _ in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            ctx.setStrokeColor(NSColor.black.cgColor)
-            ctx.setFillColor(NSColor.black.cgColor)
-            ctx.setLineWidth(1.55)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-
-            // Four precision optical viewfinder corner brackets (matching the iSnip 3D AppIcon)
-            let minX: CGFloat = 2.5
-            let maxX: CGFloat = 15.5
-            let minY: CGFloat = 3.0
-            let maxY: CGFloat = 15.0
-            let arm: CGFloat = 3.6
-            let r: CGFloat = 2.0
-
-            // Top-left
-            ctx.move(to: CGPoint(x: minX, y: maxY - arm))
-            ctx.addArc(tangent1End: CGPoint(x: minX, y: maxY), tangent2End: CGPoint(x: minX + arm, y: maxY), radius: r)
-            ctx.addLine(to: CGPoint(x: minX + arm, y: maxY))
-            // Top-right
-            ctx.move(to: CGPoint(x: maxX - arm, y: maxY))
-            ctx.addArc(tangent1End: CGPoint(x: maxX, y: maxY), tangent2End: CGPoint(x: maxX, y: maxY - arm), radius: r)
-            ctx.addLine(to: CGPoint(x: maxX, y: maxY - arm))
-            // Bottom-left
-            ctx.move(to: CGPoint(x: minX, y: minY + arm))
-            ctx.addArc(tangent1End: CGPoint(x: minX, y: minY), tangent2End: CGPoint(x: minX + arm, y: minY), radius: r)
-            ctx.addLine(to: CGPoint(x: minX + arm, y: minY))
-            // Bottom-right
-            ctx.move(to: CGPoint(x: maxX - arm, y: minY))
-            ctx.addArc(tangent1End: CGPoint(x: maxX, y: minY), tangent2End: CGPoint(x: maxX, y: minY + arm), radius: r)
-            ctx.addLine(to: CGPoint(x: maxX, y: minY + arm))
-            ctx.strokePath()
-
-            // Center optical aperture ring + subtle focus dot
-            ctx.setLineWidth(1.35)
-            ctx.strokeEllipse(in: CGRect(x: 6.3, y: 6.3, width: 5.4, height: 5.4))
-            ctx.fillEllipse(in: CGRect(x: 8.2, y: 8.2, width: 1.6, height: 1.6))
+    private func makeMenuBarTemplateIcon(hiddenCount: Int) -> NSImage {
+        let number = String(hiddenCount)
+        let width: CGFloat = hiddenCount == 0 ? 18 : 23 + 6 * CGFloat(number.count)
+        let img = NSImage(size: NSSize(width: width, height: 18), flipped: false) { _ in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            if hiddenCount == 0 {
+                Self.drawOpticalViewfinder(in: context)
+            } else {
+                Self.drawStackedPinStatus(number, width: width, in: context)
+            }
             return true
         }
         img.isTemplate = true
+        if hiddenCount > 0 {
+            img.accessibilityDescription = L10n.tr(
+                "iSnip，\(hiddenCount) 张贴图已隐藏", "iSnip, \(hiddenCount) hidden pins", in: config.language
+            )
+        }
         return img
+    }
+
+    private static func drawStackedPinStatus(_ number: String, width: CGFloat, in context: CGContext) {
+        context.saveGState()
+        context.setStrokeColor(NSColor.black.withAlphaComponent(0.45).cgColor)
+        context.setLineWidth(1.25)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.move(to: CGPoint(x: 5.4, y: 16.8))
+        context.addArc(tangent1End: CGPoint(x: 17.6, y: 16.8), tangent2End: CGPoint(x: 17.6, y: 5.2), radius: 2)
+        context.addLine(to: CGPoint(x: 17.6, y: 5.2))
+        context.strokePath()
+        context.restoreGState()
+
+        context.saveGState()
+        context.translateBy(x: -0.9, y: -0.9)
+        context.scaleBy(x: 0.92, y: 0.92)
+        drawOpticalViewfinder(in: context)
+        context.restoreGState()
+
+        let base = NSFont.monospacedDigitSystemFont(ofSize: 10.4, weight: .semibold)
+        let rounded = base.fontDescriptor.withDesign(.rounded)?.addingAttributes([
+            .featureSettings: [[NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
+                                .selectorIdentifier: kMonospacedNumbersSelector]]
+        ])
+        let font = rounded.flatMap { NSFont(descriptor: $0, size: base.pointSize) } ?? base
+        let text = NSAttributedString(string: number, attributes: [.font: font, .foregroundColor: NSColor.black])
+        let line = CTLineCreateWithAttributedString(text)
+        let glyphs = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        let lane = CGRect(x: 18.8, y: 2, width: width - 19.3, height: 14)
+        context.textMatrix = .identity
+        context.textPosition = CGPoint(x: lane.midX - glyphs.midX, y: lane.midY - glyphs.midY)
+        CTLineDraw(line, context)
+    }
+
+    private static func drawOpticalViewfinder(in context: CGContext) {
+        context.setStrokeColor(NSColor.black.cgColor)
+        context.setFillColor(NSColor.black.cgColor)
+        context.setLineWidth(1.55)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+
+        let minX: CGFloat = 2.5
+        let maxX: CGFloat = 15.5
+        let minY: CGFloat = 3.0
+        let maxY: CGFloat = 15.0
+        let arm: CGFloat = 3.6
+        let radius: CGFloat = 2.0
+
+        // Four optical viewfinder brackets matching the app icon.
+        context.move(to: CGPoint(x: minX, y: maxY - arm))
+        context.addArc(tangent1End: CGPoint(x: minX, y: maxY), tangent2End: CGPoint(x: minX + arm, y: maxY), radius: radius)
+        context.addLine(to: CGPoint(x: minX + arm, y: maxY))
+        context.move(to: CGPoint(x: maxX - arm, y: maxY))
+        context.addArc(tangent1End: CGPoint(x: maxX, y: maxY), tangent2End: CGPoint(x: maxX, y: maxY - arm), radius: radius)
+        context.addLine(to: CGPoint(x: maxX, y: maxY - arm))
+        context.move(to: CGPoint(x: minX, y: minY + arm))
+        context.addArc(tangent1End: CGPoint(x: minX, y: minY), tangent2End: CGPoint(x: minX + arm, y: minY), radius: radius)
+        context.addLine(to: CGPoint(x: minX + arm, y: minY))
+        context.move(to: CGPoint(x: maxX - arm, y: minY))
+        context.addArc(tangent1End: CGPoint(x: maxX, y: minY), tangent2End: CGPoint(x: maxX, y: minY + arm), radius: radius)
+        context.addLine(to: CGPoint(x: maxX, y: minY + arm))
+        context.strokePath()
+
+        // Aperture ring and focus dot.
+        context.setLineWidth(1.35)
+        context.strokeEllipse(in: CGRect(x: 6.3, y: 6.3, width: 5.4, height: 5.4))
+        context.fillEllipse(in: CGRect(x: 8.2, y: 8.2, width: 1.6, height: 1.6))
     }
 
     // MARK: - Workflows
@@ -725,6 +834,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             completion()
             return
         }
+        let clearanceAtRequest = pinManager.clearanceID
         let board = pasteboard ?? pinManager.pasteboard
         let revision = OutputService.clipboardCopyID(for: board, currentRevision: board.changeCount)
         var wantsClipboard = revision != lastPinnedClipboardCopy
@@ -738,6 +848,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         pinManager.restoreLastClosedPin(config: config, canAcceptRestore: { [weak self] in
             guard let self else { return false }
             return !self.saves.blocksNewEditor && !self.pinManager.isQuitting && !self.isCapturingSnapshots && self.activeCaptureSession == nil
+        }, isHistoryRequestCurrent: { [weak pinManager] in
+            // Only history expires on clearance. A queued clipboard copy still has priority.
+            pinManager?.clearanceID == clearanceAtRequest
         }, handleClipboard: { [weak self] in
             guard let self, wantsClipboard, revision != self.lastPinnedClipboardCopy else { return false }
             // Queued requests carry only the revision. If the board changed while the sole
@@ -899,6 +1012,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             config: config,
             autoStartScroll: forceAutoScroll || config.longshotAutoScroll
         )
+        ls.excludedPinWindowIDs = pinManager.hiddenWindowNumbers
         ls.onSpeedChanged = { [weak self, weak ls] newSpeed in
             guard let self, let ls, self.activeLongshotSession === ls else { return }
             self.updateConfig { $0.longshotScrollSpeed = newSpeed }

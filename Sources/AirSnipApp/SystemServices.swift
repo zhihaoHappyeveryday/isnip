@@ -214,6 +214,7 @@ public enum ScreenCaptureService {
 
     static func displayReaders(
         for displays: [CaptureDisplay],
+        excludingWindowNumbers: Set<Int> = [],
         windowList: @escaping @Sendable () -> [GlobalWindowDescriptor] = { queryOnScreenWindowsGlobalTopDown() },
         shareableContent: () async throws -> SCShareableContent = {
             try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -225,6 +226,7 @@ public enum ScreenCaptureService {
         let globalWindows = await Task.detached(priority: .userInitiated, operation: windowList).value
         try Task.checkCancellation()
         let shareable = try await shareableContent()
+        let excluded = shareable.windows.filter { excludingWindowNumbers.contains(Int($0.windowID)) }
         var readers: [CGDirectDisplayID: FirstCapture.FrameRead] = [:]
         for display in displays {
             guard let scDisplay = shareable.displays.first(where: { $0.displayID == display.id }) else { continue }
@@ -233,7 +235,7 @@ public enum ScreenCaptureService {
                 let scale = display.scale
                 let pixelW = max(1, Int((display.frame.width * scale).rounded()))
                 let pixelH = max(1, Int((display.frame.height * scale).rounded()))
-                let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                let filter = SCContentFilter(display: scDisplay, excludingWindows: excluded)
                 let cfg = SCStreamConfiguration()
                 cfg.width = pixelW
                 cfg.height = pixelH
@@ -253,6 +255,7 @@ public enum ScreenCaptureService {
 
                 let localScreenSize = ASRect(x: 0, y: 0, width: screenTopDown.width, height: screenTopDown.height)
                 let localWindows: [WindowSnapCandidate] = globalWindows.compactMap { desc in
+                    guard !excludingWindowNumbers.contains(Int(desc.windowID)) else { return nil }
                     let wr = desc.globalRectTopDown
                     let ix0 = max(screenTopDown.minX, wr.minX)
                     let iy0 = max(screenTopDown.minY, wr.minY)
@@ -987,6 +990,7 @@ public final class GlobalHotkeyManager {
         case windowCapture = 6
         case translateSelection = 7
         case translateCapture = 8
+        case togglePinsVisibility = 9
     }
 
     private static let globalSignature = OSType(0x4153_4E50)    // 'ASNP'
@@ -1123,6 +1127,7 @@ public final class GlobalHotkeyManager {
             (.translateSelection, L10n.tr("划词翻译", "Translate Selection", in: lang), hotkeys.translateSelection),
             (.translateCapture, L10n.tr("截图翻译", "Capture & Translate", in: lang), hotkeys.translateCapture),
             (.pin, L10n.tr("贴图或恢复", "Pin or Restore", in: lang), hotkeys.pin),
+            (.togglePinsVisibility, HotkeyConfig.pinVisibilityTitle(in: lang), hotkeys.togglePinsVisibility),
             (.pinBorderToggle, L10n.tr("贴图边框", "Pin Border", in: lang), hotkeys.pinBorderToggle),
         ]
 

@@ -604,6 +604,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     public var translateSelection: HotkeyBinding
     public var translateCapture: HotkeyBinding
     public var pin: HotkeyBinding
+    public var togglePinsVisibility: HotkeyBinding
     public var pinBorderToggle: HotkeyBinding
     public var recapture: HotkeyBinding
     public var longshot: HotkeyBinding
@@ -617,6 +618,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
         translateSelection: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_D, modifiers: [.option]),
         translateCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.option]),
         pin: HotkeyBinding = HotkeyBinding(keyCode: kVK_F3, modifiers: []),
+        togglePinsVisibility: HotkeyBinding = .unbound,
         pinBorderToggle: HotkeyBinding = HotkeyBinding(keyCode: kVK_F3, modifiers: [.control]),
         recapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_F1, modifiers: [.shift]),
         longshot: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: []),
@@ -629,6 +631,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
         self.translateSelection = translateSelection
         self.translateCapture = translateCapture
         self.pin = pin
+        self.togglePinsVisibility = togglePinsVisibility
         self.pinBorderToggle = pinBorderToggle
         self.recapture = recapture
         self.longshot = longshot
@@ -637,7 +640,11 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case screenshot, windowCapture, longshotCapture, ocrCapture, translateSelection, translateCapture
-        case pin, pinBorderToggle, recapture, longshot, ocr
+        case pin, togglePinsVisibility, pinBorderToggle, recapture, longshot, ocr
+    }
+
+    public static func pinVisibilityTitle(in language: AppLanguage) -> String {
+        L10n.tr("隐藏/显示全部贴图", "Hide / Show All Pins", in: language)
     }
 
     public init(from decoder: Decoder) throws {
@@ -650,6 +657,8 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
         self.screenshot = ss
         self.ocrCapture = oc
         self.pin = pn
+        self.togglePinsVisibility = try c.decodeIfPresent(HotkeyBinding.self, forKey: .togglePinsVisibility)
+            ?? defaults.togglePinsVisibility
         self.pinBorderToggle = pb
         if let decodedLS = try c.decodeIfPresent(HotkeyBinding.self, forKey: .longshotCapture) {
             self.longshotCapture = decodedLS
@@ -1318,6 +1327,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
             (L10n.tr("划词翻译", "Translate Selection", in: l), hotkeys.translateSelection),
             (L10n.tr("截图翻译", "Capture & Translate", in: l), hotkeys.translateCapture),
             (L10n.tr("贴图或恢复", "Pin or Restore", in: l), hotkeys.pin),
+            (HotkeyConfig.pinVisibilityTitle(in: l), hotkeys.togglePinsVisibility),
             (L10n.tr("贴图边框", "Pin Border", in: l), hotkeys.pinBorderToggle),
         ]
         for i in 0..<globalList.count {

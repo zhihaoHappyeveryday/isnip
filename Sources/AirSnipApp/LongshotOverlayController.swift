@@ -117,6 +117,7 @@ public final class LongshotSessionController: ObservableObject {
     var requestAccessibility = AccessibilityService.requestPermissionPrompt
     var openAccessibilitySettings = AccessibilityService.openSystemSettings
     var makeSource: SourceFactory = LongshotCaptureSource.init
+    var excludedPinWindowIDs: Set<Int> = []
     var exportBuffer: (LongshotCanvas) -> LongshotOutput? = { $0.makeOutput() }
     var makeExportImage: (LongshotOutput) -> CGImage? = { $0.makeCGImage() }
 
@@ -722,7 +723,7 @@ public final class LongshotSessionController: ObservableObject {
                 viewportTopDown: session.viewportTopDown,
                 frameSize: session.frameSize,
                 targetWindow: session.targetWindow,
-                excludedWindowIDs: session.currentOwnWindowIDs()
+                excludedWindowIDs: session.currentOwnWindowIDs().union(session.excludedPinWindowIDs)
             )
         }
 

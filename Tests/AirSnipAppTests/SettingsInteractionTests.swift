@@ -172,6 +172,53 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testPinVisibilityShortcutCanBeRecordedClearedAndResetFromPageAndSearch() async throws {
+        let key = HotkeyBinding(keyCode: kVK_ANSI_H, modifiers: [.control, .option])
+        func registeredBinding(_ app: AirSnipAppController) -> HotkeyBinding? {
+            var registered: HotkeyBinding?
+            _ = GlobalHotkeyManager.registerBindings(app.config.hotkeys, lang: app.config.language, supportsTranslation: true,
+                keyboard: { action, binding in
+                    if action == .togglePinsVisibility { registered = binding }
+                    return true
+                }, mouse: { action, _ in XCTAssertNotEqual(action, .togglePinsVisibility) })
+            return registered
+        }
+
+        for language in [AppLanguage.zhHans, .en] {
+            let title = language.isEnglish ? "Hide / Show All Pins" : "隐藏/显示全部贴图"
+            for query in ["", title] {
+                var receiveKey: ShortcutRecorder.EventHandler?
+                let recorder = ShortcutRecorder(install: { handler in
+                    receiveKey = handler
+                    return NSObject()
+                }, remove: { _ in receiveKey = nil })
+                try await withToolbarSettings(language: language, tab: .hotkeys, query: query, recorder: recorder) { window, app in
+                    _ = try await waitForSetting(title, in: window)
+                    XCTAssertNil(registeredBinding(app))
+                    try await pressSetting(HotkeyBinding.unbound.displayString(in: language), in: window)
+                    XCTAssertNotNil(recorder.slot)
+                    let event = try XCTUnwrap(NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: [.control, .option], timestamp: 0,
+                        windowNumber: window.windowNumber, context: nil, characters: "h", charactersIgnoringModifiers: "h",
+                        isARepeat: false, keyCode: UInt16(kVK_ANSI_H)
+                    ))
+                    XCTAssertNil(try XCTUnwrap(receiveKey)(event))
+                    XCTAssertEqual(registeredBinding(app), key)
+                    try await pressSetting(language.isEnglish ? "Clear shortcut for \(title)" : "清除「\(title)」快捷键", in: window)
+                    XCTAssertNil(registeredBinding(app))
+
+                    if query.isEmpty {
+                        app.updateConfig { $0.hotkeys.togglePinsVisibility = key }
+                        try await pressSetting(language.isEnglish ? "Reset Defaults" : "恢复默认", in: window)
+                        XCTAssertNil(registeredBinding(app))
+                    }
+                    await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testSettingsKeyViewLoopReachesEditorOCRAndSearchControls() throws {
         _ = NSApplication.shared
         let board = NSPasteboard.withUniqueName()
@@ -529,6 +576,7 @@ final class SettingsInteractionTests: XCTestCase {
     private func withToolbarSettings(
         toolbar: ToolbarConfig = ToolbarConfig(), language: AppLanguage = .en,
         tab: SettingsTab = .toolbar, query: String = "", page: ToolbarSettingsPage = .visibility,
+        recorder: ShortcutRecorder? = nil,
         _ check: (NSWindow, AirSnipAppController) async throws -> Void
     ) async throws {
         _ = NSApplication.shared
@@ -554,7 +602,7 @@ final class SettingsInteractionTests: XCTestCase {
         let login = LoginItemSettings(read: { .notRegistered }, register: { XCTFail() }, unregister: { XCTFail() })
         let view = SettingsRootView(app: app, initialTab: tab, initialSearchQuery: query,
                                     initialToolbarPage: page,
-                                    recorder: ShortcutRecorder(), login: login, readPermissions: { (false, false) })
+                                    recorder: recorder ?? ShortcutRecorder(), login: login, readPermissions: { (false, false) })
         let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
                                     styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -563,6 +611,7 @@ final class SettingsInteractionTests: XCTestCase {
         window.orderFront(nil)
         defer {
             window.close()
+            app.hotkeyManager.unregisterAll()
             app.settingsController = nil
         }
         try await check(window, app)
