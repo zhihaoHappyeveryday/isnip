@@ -2275,7 +2275,7 @@ final class CaptureCursorTests: XCTestCase {
             waiting[a.id]?.resume(returning: frame(a, id: a.id))
             let outcome = try await capture.value
             XCTAssertEqual(outcome.snapshots.compactMap(\.displayID), delivery == .valid ? [a.id, b.id] : [a.id])
-            XCTAssertEqual(outcome.isPartial, delivery != .valid)
+            XCTAssertEqual(outcome.hasMissingDisplays, delivery != .valid)
             XCTAssertTrue(clock.pendingDeadlines.isEmpty, "No timer wait after the last physical reply")
         }
     }

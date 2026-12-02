@@ -40,7 +40,7 @@ extension NSSavePanel: SavePanelSurface {
     }
 }
 
-/// Keeps the inspected target at confirmation time and checks it against the final Save As choice.
+/// Checks the final Save As choice against the inspection result available at confirmation.
 @MainActor
 final class PanelEvidence: NSObject, NSOpenSavePanelDelegate {
     typealias Read = (URL, @escaping @MainActor (SaveTarget?) -> Void) -> Void

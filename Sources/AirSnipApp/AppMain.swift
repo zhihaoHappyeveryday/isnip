@@ -668,7 +668,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             do {
                 let outcome: FirstCapture.Outcome
                 if let capture = self.captureDisplays {
-                    outcome = FirstCapture.Outcome(snapshots: try await capture(), isPartial: false)
+                    outcome = FirstCapture.Outcome(snapshots: try await capture(), hasMissingDisplays: false)
                 } else {
                     outcome = try await self.firstCapture.capture(screens, pointer: pointer)
                 }
@@ -679,7 +679,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                     self.snapshotAttempt = nil
                     self.snapshotTask = nil
                     coordinator.startWithSnapshots(outcome.snapshots)
-                    if outcome.isPartial { self.reportCaptureNotice(.partial) }
+                    if outcome.hasMissingDisplays { self.reportCaptureNotice(.partial) }
                     return
                 }
             } catch let failure as FirstCapture.Failure {

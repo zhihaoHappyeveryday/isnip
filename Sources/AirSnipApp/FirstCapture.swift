@@ -8,7 +8,7 @@ final class FirstCapture {
 
     struct Outcome {
         let snapshots: [CapturedScreenSnapshot]
-        let isPartial: Bool
+        let hasMissingDisplays: Bool
     }
 
     enum Failure: Error, Equatable {
@@ -56,7 +56,7 @@ final class FirstCapture {
 
     func capture(_ screens: [CaptureDisplay], pointer: CGPoint) async throws -> Outcome {
         guard !enumerating, framesInFlight < Self.maxConcurrentReads, current == nil else { throw Failure.busy }
-        guard !screens.isEmpty else { return Outcome(snapshots: [], isPartial: false) }
+        guard !screens.isEmpty else { return Outcome(snapshots: [], hasMissingDisplays: false) }
         return try await withCheckedThrowingContinuation { reply in
             let attempt = Attempt(screens, pointer: pointer, deadline: now() + Self.captureTimeout, reply: reply)
             current = attempt
@@ -148,7 +148,7 @@ final class FirstCapture {
         } else {
             attempt.reply.resume(returning: Outcome(
                 snapshots: accepted,
-                isPartial: accepted.count < attempt.displays.count
+                hasMissingDisplays: accepted.count < attempt.displays.count
             ))
         }
     }

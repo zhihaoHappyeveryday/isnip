@@ -103,12 +103,12 @@ final class SaveOperations {
         let job = Job(permit, route: initialRoute, complete: completion)
         jobs[job.id] = job
 
-        func cancel() {
+        func finishCancelled() {
             self.finish(.cancelled, for: job)
         }
         permit.onInvalidate = { [weak job] in
             guard let job, job.state != .inFlight else { return }
-            cancel()
+            finishCancelled()
         }
 
         func fail(_ error: Error) {
@@ -147,7 +147,7 @@ final class SaveOperations {
             write(request, optimized) { result in
                 guard self.jobs[job.id] === job else { return }
                 guard permit.isCurrent() else {
-                    cancel()
+                    finishCancelled()
                     return
                 }
                 switch result {
@@ -168,7 +168,7 @@ final class SaveOperations {
 
         func saveAs(in directory: URL) {
             guard !self.quitting else {
-                cancel()
+                finishCancelled()
                 return
             }
             job.state = .choosing
@@ -176,7 +176,7 @@ final class SaveOperations {
                 config: config, directory: directory, previous: permit.previousChoice
             )
             guard let picked = choice, permit.isCurrent(), self.jobs[job.id] === job else {
-                cancel()
+                finishCancelled()
                 return
             }
             permit.previousChoice = picked
@@ -196,7 +196,7 @@ final class SaveOperations {
             let quickURL = directory.appendingPathComponent(basename, isDirectory: false).appendingPathExtension(quickFormat.fileExtension)
             job.start = { [weak job] route in
                 guard let job, self.jobs[job.id] === job, permit.isCurrent() else {
-                    cancel()
+                    finishCancelled()
                     return
                 }
                 switch route {
