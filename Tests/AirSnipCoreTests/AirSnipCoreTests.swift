@@ -324,8 +324,26 @@ final class AirSnipCoreTests: XCTestCase {
         try assertLosslessWebPRoundtrip(PixelBufferRGBA(width: w, height: h, rgba: rgba))
     }
 
+    func testVP8LEncodingRespectsImageIOEdgeLimitOnBothAxes() throws {
+        for (width, height) in [(16_383, 32), (32, 16_383)] {
+            try assertLosslessWebPRoundtrip(PixelBufferRGBA(width: width, height: height,
+                rgba: Array(repeating: 255, count: width * height * 4)))
+        }
+        for (width, height) in [(16_384, 32), (32, 16_384)] {
+            let oversized = PixelBufferRGBA(width: width, height: height,
+                rgba: Array(repeating: 255, count: width * height * 4))
+            XCTAssertThrowsError(try VP8LLosslessEncoder.encode(oversized)) { error in
+                guard case ImageEncodingError.webpDimensionsExceeded(let reportedWidth, let reportedHeight) = error else {
+                    return XCTFail("Unexpected error: \(error)")
+                }
+                XCTAssertEqual(reportedWidth, width)
+                XCTAssertEqual(reportedHeight, height)
+            }
+        }
+    }
+
     private func assertLosslessWebPRoundtrip(_ original: PixelBufferRGBA) throws {
-        let webpData = VP8LLosslessEncoder.encode(original)
+        let webpData = try VP8LLosslessEncoder.encode(original)
         guard let src = CGImageSourceCreateWithData(webpData as CFData, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
               let decoded = PixelBufferRGBA(cgImage: cg) else {

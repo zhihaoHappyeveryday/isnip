@@ -95,7 +95,8 @@ final class SaveOperations {
             job.isReporting = false
             finish(.failed)
         }
-        let fallsBackToPNG = config.lastSaveFormat == .webp && !ImageEncoder.supportsWebPDimensions(of: image)
+        let webPSizeError = ImageEncoder.webPDimensionError(width: image.width, height: image.height)
+        let fallsBackToPNG = config.lastSaveFormat == .webp && webPSizeError != nil
         let quickFormat: ExportImageFormat = fallsBackToPNG ? .png : config.lastSaveFormat
         // Keep the lossless behavior of WebP even when the usual PNG settings would quantize colors.
         let quickSmartCompression = config.smartPngCompression && !fallsBackToPNG
@@ -116,6 +117,7 @@ final class SaveOperations {
                     let choice = choose.map { $0(config) } ?? OutputService.chooseSaveDestination(config: config, directory: directory, previous: permit.previousChoice)
                     guard let picked = choice, permit.isCurrent(), self.jobs[job.id] === job else { finish(.cancelled); return }
                     permit.previousChoice = picked
+                    if picked.format == .webp, let webPSizeError { failed(webPSizeError); return }
                     guard let evidence = picked.evidence, evidence.url == picked.url, picked.format.accepts(picked.url) else {
                         failed(CocoaError(.fileWriteInvalidFileName)); return
                     }

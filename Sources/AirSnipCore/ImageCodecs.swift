@@ -733,8 +733,9 @@ public enum ImageEncoder {
     // VP8L permits 16,384 px per side, but macOS ImageIO cannot decode WebP at that boundary.
     static let maximumWebPDimension = 16_383
 
-    package static func supportsWebPDimensions(of image: CGImage) -> Bool {
-        max(image.width, image.height) <= maximumWebPDimension
+    package static func webPDimensionError(width: Int, height: Int) -> ImageEncodingError? {
+        guard max(width, height) > maximumWebPDimension else { return nil }
+        return .webpDimensionsExceeded(width: width, height: height)
     }
 
     package static func effectiveScale(_ scale: Double) -> Double {
@@ -802,13 +803,11 @@ public enum ImageEncoder {
             let props = dpiProperties(for: .jpeg, scale: scale, jpegQuality: jpegQuality)
             return try encodeWithImageIO(image, utType: UTType.jpeg.identifier, properties: props)
         case .webp:
-            guard supportsWebPDimensions(of: image) else {
-                throw ImageEncodingError.webpDimensionsExceeded(width: image.width, height: image.height)
-            }
+            if let error = webPDimensionError(width: image.width, height: image.height) { throw error }
             guard let buf = PixelBufferRGBA(cgImage: image) else {
                 throw ImageEncodingError.invalidImage
             }
-            return VP8LLosslessEncoder.encode(buf, scale: scale)
+            return try VP8LLosslessEncoder.encode(buf, scale: scale)
         }
     }
 
@@ -1106,9 +1105,11 @@ public enum VP8LLosslessEncoder {
         return bytes
     }
 
-    public static func encode(_ buffer: PixelBufferRGBA, scale: Double = 1.0) -> Data {
+    /// Throws if either dimension exceeds the macOS ImageIO compatibility limit.
+    public static func encode(_ buffer: PixelBufferRGBA, scale: Double = 1.0) throws -> Data {
         let width = buffer.width
         let height = buffer.height
+        if let error = ImageEncoder.webPDimensionError(width: width, height: height) { throw error }
         let rgba = buffer.rgba
         let count = width * height
 
