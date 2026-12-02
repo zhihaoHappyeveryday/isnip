@@ -497,9 +497,13 @@ final class SettingsInteractionTests: XCTestCase {
     @MainActor
     func testLoginItemAwaitingApprovalOffersSystemSettings() async throws {
         var systemStatus = SMAppService.Status.notFound
+        var withdrawals = 0
         let login = LoginItemSettings(read: { systemStatus }, register: {
             systemStatus = .requiresApproval
-        }, unregister: { XCTFail("Enabling must not unregister the login item") })
+        }, unregister: {
+            withdrawals += 1
+            systemStatus = .notRegistered
+        })
         var openedURLs: [URL] = []
 
         try await withSettingsWindow(
@@ -513,6 +517,10 @@ final class SettingsInteractionTests: XCTestCase {
 
             try await pressSetting("Open Login Items Settings", in: window)
             XCTAssertEqual(openedURLs.map(\.absoluteString), [loginItemsSettingsURL])
+
+            try await pressLoginItemChoice("Off", language: .en, in: window)
+            XCTAssertEqual(withdrawals, 1, "Pending registration must be removable from the row")
+            XCTAssertEqual(login.status, .notRegistered)
         }
     }
 
@@ -536,6 +544,8 @@ final class SettingsInteractionTests: XCTestCase {
             XCTAssertFalse(app.config.autoStart)
             XCTAssertTrue(openedURLs.isEmpty, "A failure must not open System Settings automatically")
 
+            try await pressSetting("On", in: window)
+            XCTAssertEqual(registrations, 2, "An unconfirmed registration must leave On available to retry")
             try await pressSetting("Open Login Items Settings", in: window)
             XCTAssertEqual(openedURLs.map(\.absoluteString), [loginItemsSettingsURL])
             systemStatus = .enabled
