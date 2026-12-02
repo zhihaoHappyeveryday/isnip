@@ -95,11 +95,14 @@ final class SaveOperations {
             job.isReporting = false
             finish(.failed)
         }
-        let preferred: ExportImageFormat = config.lastSaveFormat == .webp && max(image.width, image.height) > 16384 ? .png : config.lastSaveFormat
+        let fallsBackToPNG = config.lastSaveFormat == .webp && !ImageEncoder.supportsWebPDimensions(of: image)
+        let quickFormat: ExportImageFormat = fallsBackToPNG ? .png : config.lastSaveFormat
+        // Keep the lossless behavior of WebP even when the usual PNG settings would quantize colors.
+        let quickSmartCompression = config.smartPngCompression && !fallsBackToPNG
         let basename = config.nameStyle.formatBaseName()
         func begin(in directory: URL) {
             guard self.jobs[job.id] === job else { return }
-            let quickURL = directory.appendingPathComponent(basename, isDirectory: false).appendingPathExtension(preferred.fileExtension)
+            let quickURL = directory.appendingPathComponent(basename, isDirectory: false).appendingPathExtension(quickFormat.fileExtension)
             job.start = { [weak job] useQuick in
                 guard let job, self.jobs[job.id] === job, permit.isCurrent() else { finish(.cancelled); return }
                 let selection: OutputService.SavePanelSelection?
@@ -120,7 +123,7 @@ final class SaveOperations {
                     target = evidence
                 }
                 job.state = .inFlight
-                write(image, target, selection?.format ?? preferred, scale, selection?.smartPngCompression ?? config.smartPngCompression,
+                write(image, target, selection?.format ?? quickFormat, scale, selection?.smartPngCompression ?? quickSmartCompression,
                       selection?.quality ?? config.pngCompressionQuality, permit, optimized) { result in
                     guard self.jobs[job.id] === job else { return }
                     guard permit.isCurrent() else { finish(.cancelled); return }

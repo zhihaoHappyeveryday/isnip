@@ -294,9 +294,10 @@ public enum ImageEncodingError: LocalizedError {
         case .finalizeFailed:
             return L10n.tr("写入图像失败", "Failed to write image data")
         case .webpDimensionsExceeded(let w, let h):
+            let limit = ImageEncoder.maximumWebPDimension
             return L10n.tr(
-                "WebP 单边上限 16384 px（当前 \(w)×\(h)），请改存 PNG",
-                "WebP maximum dimension is 16384 px (current \(w)×\(h)); please save as PNG"
+                "WebP 单边上限 \(limit) px（当前 \(w)×\(h)），请改存 PNG",
+                "WebP maximum dimension is \(limit) px (current \(w)×\(h)); please save as PNG"
             )
         }
     }
@@ -729,6 +730,13 @@ public enum PngSmartCompressor {
 }
 
 public enum ImageEncoder {
+    // VP8L permits 16,384 px per side, but macOS ImageIO cannot decode WebP at that boundary.
+    static let maximumWebPDimension = 16_383
+
+    package static func supportsWebPDimensions(of image: CGImage) -> Bool {
+        max(image.width, image.height) <= maximumWebPDimension
+    }
+
     package static func effectiveScale(_ scale: Double) -> Double {
         max(1.0, scale.isFinite ? scale : 2.0)
     }
@@ -794,7 +802,7 @@ public enum ImageEncoder {
             let props = dpiProperties(for: .jpeg, scale: scale, jpegQuality: jpegQuality)
             return try encodeWithImageIO(image, utType: UTType.jpeg.identifier, properties: props)
         case .webp:
-            guard image.width <= 16384 && image.height <= 16384 else {
+            guard supportsWebPDimensions(of: image) else {
                 throw ImageEncodingError.webpDimensionsExceeded(width: image.width, height: image.height)
             }
             guard let buf = PixelBufferRGBA(cgImage: image) else {

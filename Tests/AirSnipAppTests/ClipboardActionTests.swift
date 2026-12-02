@@ -886,12 +886,16 @@ extension ClipboardActionTests {
 
     func testActualLongshotFileFormatAndWebPLimitOnBothAxes() throws {
         try withApp { app, board, dir in
-            let cases: [(Int, Int, ExportImageFormat, ExportImageFormat?)] = [
-                (80, 40, .jpeg, nil), (80, 40, .webp, nil), (80, 40, .png, .jpeg), (80, 40, .jpeg, .png),
-                (80, 40, .png, .webp), (16_384, 2, .webp, nil), (2, 16_384, .webp, nil),
-                (16_385, 2, .webp, nil), (2, 16_385, .webp, nil), (16_385, 2, .png, .webp)
+            let cases: [(width: Int, height: Int, preferred: ExportImageFormat,
+                         explicit: ExportImageFormat?, output: ExportImageFormat?)] = [
+                (80, 40, .jpeg, nil, .jpeg), (80, 40, .webp, nil, .webp),
+                (80, 40, .png, .jpeg, .jpeg), (80, 40, .jpeg, .png, .png), (80, 40, .png, .webp, .webp),
+                (16_383, 32, .webp, nil, .webp), (32, 16_383, .webp, nil, .webp),
+                (16_384, 32, .webp, nil, .png), (32, 16_384, .webp, nil, .png),
+                (16_384, 32, .png, .webp, nil), (32, 16_384, .png, .webp, nil)
             ]
-            for (w, h, preferred, explicit) in cases {
+            for (w, h, preferred, explicit, expectedFormat) in cases {
+                let dimensions = "\(w)×\(h)"
                 let out = dir.appendingPathComponent(UUID().uuidString)
                 try FileManager.default.createDirectory(at: out, withIntermediateDirectories: false)
                 app.updateConfig { $0.askBeforeSave = false; $0.lastSaveDirectory = out.path; $0.lastSaveFormat = preferred }
@@ -902,10 +906,24 @@ extension ClipboardActionTests {
                 }
                 app.saves.reportFailure = { _, error in
                     errors += 1
-                    guard case ImageEncodingError.webpDimensionsExceeded = error else { return XCTFail("Unexpected error: \(error)") }
+                    guard case ImageEncodingError.webpDimensionsExceeded(let width, let height) = error else {
+                        return XCTFail("Unexpected error: \(error)")
+                    }
+                    XCTAssertEqual(width, w)
+                    XCTAssertEqual(height, h)
+                    XCTAssertTrue(error.localizedDescription.contains("16383"), "The error must tell users the new limit")
+                }
+                var original = pixels(w, h)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let offset = (y * w + x) * 4
+                        original.rgba[offset] = UInt8(truncatingIfNeeded: x + 3 * y)
+                        original.rgba[offset + 1] = UInt8(truncatingIfNeeded: 7 * x + y)
+                        original.rgba[offset + 2] = UInt8(truncatingIfNeeded: x ^ y)
+                    }
                 }
                 let before = board.changeCount
-                try pageSave(app, try XCTUnwrap(pixels(w, h).makeCGImage()), scale: 1.5, forceDialog: explicit != nil) { _ in
+                try pageSave(app, try XCTUnwrap(original.makeCGImage()), scale: 1.5, forceDialog: explicit != nil) { _ in
                     guard let explicit else { XCTFail("Quick save failed"); return nil }
                     return .init(url: out.appendingPathComponent("chosen." + explicit.fileExtension), format: explicit, smartPngCompression: false, quality: .balanced)
                 }
@@ -913,34 +931,65 @@ extension ClipboardActionTests {
                 XCTAssertEqual(before + 1, board.changeCount)
                 XCTAssertEqual(encodes, 1)
                 let files = try FileManager.default.contentsOfDirectory(at: out, includingPropertiesForKeys: nil)
-                if explicit == .webp && max(w, h) > 16_384 {
-                    XCTAssertTrue(files.isEmpty)
-                    XCTAssertEqual(errors, 1)
+                guard let format = expectedFormat else {
+                    XCTAssertTrue(files.isEmpty, "Explicit WebP at \(dimensions) must leave no output or staging file")
+                    XCTAssertEqual(errors, 1, dimensions)
+                    app.saves.failedIDs.forEach { app.saves.abandon($0) }
                     continue
                 }
-                let format = explicit ?? (max(w, h) > 16_384 ? .png : preferred)
-                XCTAssertEqual(errors, 0)
+                XCTAssertEqual(errors, 0, dimensions)
+                XCTAssertEqual(files.count, 1, dimensions)
                 let file = try XCTUnwrap(files.first)
-                XCTAssertEqual(file.pathExtension, format.fileExtension)
+                XCTAssertEqual(file.pathExtension, format.fileExtension, dimensions)
                 let source = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))
                 let type: UTType = format == .jpeg ? .jpeg : (format == .png ? .png : .webP)
-                XCTAssertEqual(CGImageSourceGetType(source) as String?, type.identifier)
-                let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
-                if format == .webp && max(w, h) == 16_384 {
-                    // ImageIO reports the type but omits dimensions at the VP8L 14-bit limit.
-                    // Read the actual lossless bitstream dimensions, not the filename or VP8X canvas.
-                    let bytes = try Data(contentsOf: file)
-                    let header = try XCTUnwrap(bytes.range(of: Data("VP8L".utf8))).upperBound + 4
-                    XCTAssertEqual(bytes[header], 0x2f)
-                    let bits = bytes[(header + 1)...(header + 4)].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
-                    XCTAssertEqual(Int(bits & 0x3fff) + 1, w)
-                    XCTAssertEqual(Int((bits >> 14) & 0x3fff) + 1, h)
+                guard CGImageSourceGetType(source) as String? == type.identifier else {
+                    XCTFail("Expected \(type.identifier) data at \(dimensions)")
                     continue
                 }
-                XCTAssertEqual(properties[kCGImagePropertyPixelWidth] as? Int, w)
-                XCTAssertEqual(properties[kCGImagePropertyPixelHeight] as? Int, h)
+                let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+                XCTAssertEqual(properties[kCGImagePropertyPixelWidth] as? Int, w, dimensions)
+                XCTAssertEqual(properties[kCGImagePropertyPixelHeight] as? Int, h, dimensions)
                 if format != .webp { XCTAssertEqual(properties[kCGImagePropertyDPIWidth] as? Double, 108) }
+                if format != .jpeg {
+                    let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil), dimensions)
+                    XCTAssertTrue(PixelBufferRGBA(cgImage: decoded) == original, "Round trip must preserve all pixels at \(dimensions)")
+                }
             }
+        }
+    }
+
+    func testWebPQuickSaveFallbackDoesNotQuantizePixelsWhenSmartPNGIsEnabled() throws {
+        try withApp { app, board, dir in
+            let original = pixels(32, 16_384)
+            let image = try XCTUnwrap(original.makeCGImage())
+            var config = app.config
+            config.askBeforeSave = false
+            config.lastSaveFormat = .webp
+            config.smartPngCompression = true
+            let delivery = PNGFileDelivery(registry: dir.appendingPathComponent("owners"), supervisor: HelperSupervisor())
+            delivery.helper = { _ in nil }
+            let writer = OutputService.writeEncodedImage(using: delivery)
+            let pasteboardVersion = board.changeCount
+            var savedURL: URL?
+            app.saves.save(image: image, scale: 2, config: config, forceDialog: false, choose: { _ in
+                XCTFail("A WebP quick-save fallback should not show a panel")
+                return nil
+            }, write: { image, target, format, scale, compress, quality, permit, optimized, complete in
+                XCTAssertFalse(compress, "WebP is lossless; its fallback must not request palette quantization")
+                writer(image, target, format, scale, compress, quality, permit, optimized, complete)
+            }) { result in
+                guard case .saved(let outcome) = result else { return XCTFail("The fallback should save") }
+                savedURL = outcome.url
+            }
+            waitForSave(app)
+            let file = try XCTUnwrap(savedURL)
+            XCTAssertEqual(file.pathExtension, "png")
+            let source = try XCTUnwrap(CGImageSourceCreateWithURL(file as CFURL, nil))
+            XCTAssertEqual(CGImageSourceGetType(source) as String?, UTType.png.identifier)
+            let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            XCTAssertTrue(PixelBufferRGBA(cgImage: decoded) == original)
+            XCTAssertEqual(board.changeCount, pasteboardVersion, "Ordinary save must not write to the clipboard")
         }
     }
 }
