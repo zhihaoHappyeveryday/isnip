@@ -1496,18 +1496,6 @@ final class CaptureCursorTests: XCTestCase {
         }
     }
 
-    private func deliverCarbonHotkey(_ action: GlobalHotkeyManager.Action) throws {
-        var event: EventRef?
-        XCTAssertEqual(CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed),
-                                   0, EventAttributes(kEventAttributeNone), &event), noErr)
-        let press = try XCTUnwrap(event)
-        defer { ReleaseEvent(press) }
-        var hotkey = EventHotKeyID(signature: 0x4153_4E50, id: action.rawValue)
-        XCTAssertEqual(SetEventParameter(press, EventParamName(kEventParamDirectObject),
-            EventParamType(typeEventHotKeyID), MemoryLayout<EventHotKeyID>.size, &hotkey), noErr)
-        XCTAssertEqual(SendEventToEventTarget(press, GetApplicationEventTarget()), noErr)
-    }
-
     func testGlobalHotkeysReceivedInsideSaveCannotReplayAfterSuccess() async throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
@@ -1524,8 +1512,8 @@ final class CaptureCursorTests: XCTestCase {
         let destination = app.configURL.deletingLastPathComponent().appendingPathComponent("saved.png")
         app.saves.chooseDestination = { _ in
             do {
-                try self.deliverCarbonHotkey(.screenshot)
-                try self.deliverCarbonHotkey(.pin)
+                try deliverCarbonHotkey(.screenshot)
+                try deliverCarbonHotkey(.pin)
             } catch { XCTFail(String(describing: error)) }
             return .init(url: destination,
                          format: .png, smartPngCompression: false, quality: .balanced)
@@ -2837,6 +2825,19 @@ final class CursorSystemProbe {
             imp_removeBlock(replacement)
         }
     }
+}
+
+@MainActor
+func deliverCarbonHotkey(_ action: GlobalHotkeyManager.Action) throws {
+    var event: EventRef?
+    XCTAssertEqual(CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed),
+                               0, EventAttributes(kEventAttributeNone), &event), noErr)
+    let press = try XCTUnwrap(event)
+    defer { ReleaseEvent(press) }
+    var hotkey = EventHotKeyID(signature: 0x4153_4E50, id: action.rawValue)
+    XCTAssertEqual(SetEventParameter(press, EventParamName(kEventParamDirectObject),
+        EventParamType(typeEventHotKeyID), MemoryLayout<EventHotKeyID>.size, &hotkey), noErr)
+    XCTAssertEqual(SendEventToEventTarget(press, GetApplicationEventTarget()), noErr)
 }
 
 @MainActor

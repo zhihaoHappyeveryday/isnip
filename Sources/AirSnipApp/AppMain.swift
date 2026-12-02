@@ -107,9 +107,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         pinManager.onWillCloseAll = { [weak self] in
             self?.activeCaptureSession?.closeWithAllPins()
         }
-        pinManager.canChangePinVisibility = { [weak self] in
-            guard let self else { return false }
-            return !self.isCapturingSnapshots && self.activeCaptureSession == nil && self.activeLongshotSession == nil
+        pinManager.isCaptureBlockingPinVisibility = { [weak self] in
+            guard let self else { return true }
+            return self.isCapturingSnapshots || self.activeCaptureSession != nil || self.activeLongshotSession != nil
         }
         pinManager.onHiddenPinCountChanged = { [weak self] in self?.refreshStatusBarIcon() }
         firstCapture.enumerate = { [weak pinManager] displays in
@@ -834,7 +834,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             completion()
             return
         }
-        let clearanceAtRequest = pinManager.clearanceID
+        let historyRequest = pinManager.makeHistoryRestoreRequest()
         let board = pasteboard ?? pinManager.pasteboard
         let revision = OutputService.clipboardCopyID(for: board, currentRevision: board.changeCount)
         var wantsClipboard = revision != lastPinnedClipboardCopy
@@ -845,12 +845,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             wantsClipboard = board.availableType(from: NSImage.imageTypes.map(NSPasteboard.PasteboardType.init(rawValue:)) + [.string]) != nil
         }
         if wantsClipboard { pendingClipboardReaders += 1 }
-        pinManager.restoreLastClosedPin(config: config, canAcceptRestore: { [weak self] in
+        pinManager.restoreLastClosedPin(config: config, historyRequest: historyRequest, canAcceptRestore: { [weak self] in
             guard let self else { return false }
             return !self.saves.blocksNewEditor && !self.pinManager.isQuitting && !self.isCapturingSnapshots && self.activeCaptureSession == nil
-        }, isHistoryRequestCurrent: { [weak pinManager] in
-            // Only history expires on clearance. A queued clipboard copy still has priority.
-            pinManager?.clearanceID == clearanceAtRequest
         }, handleClipboard: { [weak self] in
             guard let self, wantsClipboard, revision != self.lastPinnedClipboardCopy else { return false }
             // Queued requests carry only the revision. If the board changed while the sole

@@ -174,16 +174,6 @@ final class SettingsInteractionTests: XCTestCase {
     @MainActor
     func testPinVisibilityShortcutCanBeRecordedClearedAndResetFromPageAndSearch() async throws {
         let key = HotkeyBinding(keyCode: kVK_ANSI_H, modifiers: [.control, .option])
-        func registeredBinding(_ app: AirSnipAppController) -> HotkeyBinding? {
-            var registered: HotkeyBinding?
-            _ = GlobalHotkeyManager.registerBindings(app.config.hotkeys, lang: app.config.language, supportsTranslation: true,
-                keyboard: { action, binding in
-                    if action == .togglePinsVisibility { registered = binding }
-                    return true
-                }, mouse: { action, _ in XCTAssertNotEqual(action, .togglePinsVisibility) })
-            return registered
-        }
-
         for language in [AppLanguage.zhHans, .en] {
             let title = language.isEnglish ? "Hide / Show All Pins" : "隐藏/显示全部贴图"
             for query in ["", title] {
@@ -192,9 +182,21 @@ final class SettingsInteractionTests: XCTestCase {
                     receiveKey = handler
                     return NSObject()
                 }, remove: { _ in receiveKey = nil })
-                try await withToolbarSettings(language: language, tab: .hotkeys, query: query, recorder: recorder) { window, app in
+                try await withSettingsWindow(language: language, tab: .hotkeys, query: query, recorder: recorder) { window, app in
+                    var registered: [GlobalHotkeyManager.Action: HotkeyBinding] = [:]
+                    app.hotkeyManager.keyboardRegistrationOverride = { action, binding in
+                        registered[action] = binding
+                        return true
+                    }
+                    func checkRegistration(_ visibilityBinding: HotkeyBinding?, file: StaticString = #filePath, line: UInt = #line) {
+                        XCTAssertNotNil(registered[.screenshot], "The settings change must apply the bindings", file: file, line: line)
+                        XCTAssertEqual(registered[.togglePinsVisibility], visibilityBinding, file: file, line: line)
+                        registered.removeAll()
+                    }
+
                     _ = try await waitForSetting(title, in: window)
-                    XCTAssertNil(registeredBinding(app))
+                    app.hotkeyManager.apply(hotkeys: app.config.hotkeys, lang: language)
+                    checkRegistration(nil)
                     try await pressSetting(HotkeyBinding.unbound.displayString(in: language), in: window)
                     XCTAssertNotNil(recorder.slot)
                     let event = try XCTUnwrap(NSEvent.keyEvent(
@@ -203,14 +205,29 @@ final class SettingsInteractionTests: XCTestCase {
                         isARepeat: false, keyCode: UInt16(kVK_ANSI_H)
                     ))
                     XCTAssertNil(try XCTUnwrap(receiveKey)(event))
-                    XCTAssertEqual(registeredBinding(app), key)
+                    let boundAction = try XCTUnwrap(registered.first(where: { $0.value == key })?.key)
+                    checkRegistration(key)
+                    if language == .en, query.isEmpty {
+                        let image = try XCTUnwrap(PixelBufferRGBA(
+                            width: 80, height: 60, rgba: Array(repeating: 255, count: 80 * 60 * 4)
+                        ).makeCGImage())
+                        XCTAssertTrue(app.pinManager.createPin(
+                            cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config
+                        ))
+                        defer { app.pinManager.finishQuit(true) }
+                        try deliverCarbonHotkey(boundAction)
+                        XCTAssertEqual(app.pinManager.hiddenCount, 1)
+                        try deliverCarbonHotkey(boundAction)
+                        XCTAssertEqual(app.pinManager.hiddenCount, 0)
+                    }
                     try await pressSetting(language.isEnglish ? "Clear shortcut for \(title)" : "清除「\(title)」快捷键", in: window)
-                    XCTAssertNil(registeredBinding(app))
+                    checkRegistration(nil)
 
                     if query.isEmpty {
                         app.updateConfig { $0.hotkeys.togglePinsVisibility = key }
+                        checkRegistration(key)
                         try await pressSetting(language.isEnglish ? "Reset Defaults" : "恢复默认", in: window)
-                        XCTAssertNil(registeredBinding(app))
+                        checkRegistration(nil)
                     }
                     await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
                 }
@@ -265,7 +282,7 @@ final class SettingsInteractionTests: XCTestCase {
         toolbar.setVisible(.ocr, false)
         toolbar.setVisible(.color(0), false)
 
-        try await withToolbarSettings(toolbar: toolbar) { window, app in
+        try await withSettingsWindow(toolbar: toolbar) { window, app in
             try await pressSetting("Show All", in: window)
 
             XCTAssertTrue(app.config.toolbar.hidden.isEmpty)
@@ -281,7 +298,7 @@ final class SettingsInteractionTests: XCTestCase {
             ("Button Order", .en), ("Drag to Reorder", .en)
         ]
         for (query, language) in queries {
-            try await withToolbarSettings(language: language, tab: .general, query: query) { window, _ in
+            try await withSettingsWindow(language: language, tab: .general, query: query) { window, _ in
                 let title = language.isEnglish ? "Button Order" : "按钮顺序"
                 let open = language.isEnglish ? "Open Button Order" : "打开按钮顺序"
                 let orderHeading = language.isEnglish ? "Drag to Reorder" : "拖动调整顺序"
@@ -300,7 +317,7 @@ final class SettingsInteractionTests: XCTestCase {
     func testToolbarOrderSeparatesVisibleRowsFromReadOnlyHiddenRows() async throws {
         let hiddenMain: [ToolbarSlot] = [.tool(.rect), .ocr]
         let toolbar = ToolbarConfig(hidden: (hiddenMain + [.color(0)]).map(\.key))
-        try await withToolbarSettings(toolbar: toolbar) { window, _ in
+        try await withSettingsWindow(toolbar: toolbar) { window, _ in
             window.setContentSize(NSSize(width: 880, height: 820))
             try await pressSetting("Button Order", in: window)
             let top = try settingFrame(await waitForSetting("Drag to Reorder", in: window))
@@ -348,7 +365,7 @@ final class SettingsInteractionTests: XCTestCase {
     func testToolbarOrderHandlesEmptyHiddenCardAndOneOrNoToolbarItems() async throws {
         let hint = "All toolbar items are hidden. The floating toolbar will not appear during capture."
         let stylesHidden = ToolbarConfig(hidden: [ToolbarSlot.fill.key])
-        try await withToolbarSettings(toolbar: stylesHidden, page: .order) { window, _ in
+        try await withSettingsWindow(toolbar: stylesHidden, page: .order) { window, _ in
             let restore = try settingFrame(await waitForSetting("Restore Default Order", in: window))
             let row = try settingFrame(await waitForSetting("Rectangle", in: window))
             XCTAssertTrue(try hasDragHandle(at: row, trailingEdge: restore.maxX, in: window))
@@ -359,7 +376,7 @@ final class SettingsInteractionTests: XCTestCase {
         let onlyCancel = ToolbarSlot.defaultMainOrder.filter { $0 != .cancel }
         for hideEntireToolbar in [false, true] {
             let slots = hideEntireToolbar ? ToolbarSlot.hideableSlots : onlyCancel
-            try await withToolbarSettings(toolbar: ToolbarConfig(hidden: slots.map(\.key)), page: .order) { window, _ in
+            try await withSettingsWindow(toolbar: ToolbarConfig(hidden: slots.map(\.key)), page: .order) { window, _ in
                 let restore = try settingFrame(await waitForSetting("Restore Default Order", in: window))
                 let cancel = try settingFrame(await waitForSetting("Cancel", in: window))
                 XCTAssertFalse(try hasDragHandle(at: cancel, trailingEdge: restore.maxX, in: window))
@@ -377,7 +394,7 @@ final class SettingsInteractionTests: XCTestCase {
         let visible: [ToolbarSlot] = [.tool(.rect), .tool(.line), .cancel, .copy]
         let hidden = ToolbarSlot.defaultMainOrder.filter { !visible.contains($0) }
         let toolbar = ToolbarConfig(hidden: (hidden + [.fill]).map(\.key))
-        try await withToolbarSettings(toolbar: toolbar) { window, app in
+        try await withSettingsWindow(toolbar: toolbar) { window, app in
             try await pressSetting("Button Order", in: window)
             let rect = try settingFrame(await waitForSetting("Rectangle", in: window))
             let done = try settingFrame(await waitForSetting("Done", in: window))
@@ -408,7 +425,7 @@ final class SettingsInteractionTests: XCTestCase {
 
     @MainActor
     func testToolbarOrderDoesNotCommitAnInterruptedDrag() async throws {
-        try await withToolbarSettings { window, app in
+        try await withSettingsWindow { window, app in
             try await pressSetting("Button Order", in: window)
             let first = try settingFrame(await waitForSetting("Rectangle", in: window))
             let fourth = try settingFrame(await waitForSetting("Arrow", in: window))
@@ -425,7 +442,7 @@ final class SettingsInteractionTests: XCTestCase {
 
     @MainActor
     func testToolbarOrderDragReachesOffscreenButtonsAtMinimumWindowHeight() async throws {
-        try await withToolbarSettings { window, app in
+        try await withSettingsWindow { window, app in
             window.setContentSize(NSSize(width: 880, height: 500))
             try await pressSetting("Button Order", in: window)
             let first = try settingFrame(await waitForSetting("Rectangle", in: window))
@@ -573,7 +590,7 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
-    private func withToolbarSettings(
+    private func withSettingsWindow(
         toolbar: ToolbarConfig = ToolbarConfig(), language: AppLanguage = .en,
         tab: SettingsTab = .toolbar, query: String = "", page: ToolbarSettingsPage = .visibility,
         recorder: ShortcutRecorder? = nil,

@@ -71,7 +71,7 @@ final class PinVisibilityTests: XCTestCase {
     }
 
     func testClearanceRejectsEarlierHistoryReadsAndQueuedRequestsWithoutConsumingHistory() async throws {
-        for clearFromMenu in [false, true] {
+        for path in [HistoryClearancePath.hotkey, .statusMenu, .directManagerRestore] {
             let reading = expectation(description: "F3 is decoding the stored image")
             let release = DispatchSemaphore(value: 0)
             var firstRead = true
@@ -93,10 +93,17 @@ final class PinVisibilityTests: XCTestCase {
 
             let first = expectation(description: "Earlier read completed")
             let queued = expectation(description: "Earlier queued request completed")
-            app.triggerPinOrRestore { first.fulfill() }
+            func requestRestore(completion: @escaping () -> Void) {
+                if path == .directManagerRestore {
+                    pins.restoreLastClosedPin(config: app.config, completion: completion)
+                } else {
+                    app.triggerPinOrRestore(completion: completion)
+                }
+            }
+            requestRestore { first.fulfill() }
             await fulfillment(of: [reading], timeout: 3)
-            app.triggerPinOrRestore { queued.fulfill() }
-            if clearFromMenu {
+            requestRestore { queued.fulfill() }
+            if path == .statusMenu {
                 try fixture.selectStatusItem("Hide All Pins")
             } else {
                 app.hotkeyManager.onTrigger?(.togglePinsVisibility)
@@ -114,6 +121,12 @@ final class PinVisibilityTests: XCTestCase {
             XCTAssertEqual(pins.windows.last?.originalText, "Closed before F3")
             XCTAssertEqual(pins.windows.filter { $0.window.isVisible }.count, 1)
         }
+    }
+
+    private enum HistoryClearancePath {
+        case hotkey
+        case statusMenu
+        case directManagerRestore
     }
 
     func testEmptyOrBlockedToggleDoesNotExpireInFlightHistory() async throws {
@@ -251,6 +264,50 @@ final class PinVisibilityTests: XCTestCase {
         XCTAssertEqual(window.frame.maxY, small.visibleFrame.maxY, accuracy: 1)
         XCTAssertEqual(window.frame.size, original.size)
         XCTAssertEqual(pin.zoomScale, zoom)
+    }
+
+    func testDisplayRemovalDoesNotMoveAPinWhoseOriginalPositionIsStillReachable() throws {
+        let fixture = try makeFixture()
+        let pins = fixture.app.pinManager
+        let origin = fixture.screen.visibleFrame.origin
+        let available = CGRect(origin: origin, size: CGSize(width: 360, height: 320))
+        let otherFrame = CGRect(x: available.maxX, y: origin.y, width: 360, height: 320)
+        let primary = PinManager.PinDisplay(id: 101, frame: available, visibleFrame: available)
+        let removed = PinManager.PinDisplay(id: 102, frame: otherFrame, visibleFrame: otherFrame)
+        pins.visibilityDisplays = { [primary, removed] }
+        let pin = try fixture.openPin(at: CGPoint(x: available.maxX - 110, y: available.minY + 80))
+        let original = pin.window.frame
+        XCTAssertGreaterThan(original.maxX, available.maxX)
+        XCTAssertLessThan(original.midX, available.maxX)
+
+        try fixture.selectStatusItem("Hide All Pins")
+        pins.visibilityDisplays = { [primary] }
+        try fixture.selectStatusItem("Show All Pins (1)")
+        XCTAssertTrue(pin.window.isVisible)
+        XCTAssertEqual(pin.window.frame, original)
+    }
+
+    func testDisplayRemovalPrefersAScreenThatCanFitTheWholeWindow() throws {
+        let fixture = try makeFixture()
+        let pins = fixture.app.pinManager
+        let origin = fixture.screen.visibleFrame.origin
+        let smallFrame = CGRect(origin: origin, size: CGSize(width: 120, height: 110))
+        let removedFrame = CGRect(x: smallFrame.maxX, y: origin.y, width: 380, height: 340)
+        let largeFrame = CGRect(x: removedFrame.maxX, y: origin.y, width: 390, height: 320)
+        let small = PinManager.PinDisplay(id: 101, frame: smallFrame, visibleFrame: smallFrame)
+        let removed = PinManager.PinDisplay(id: 102, frame: removedFrame, visibleFrame: removedFrame)
+        let spacious = PinManager.PinDisplay(id: 103, frame: largeFrame, visibleFrame: largeFrame)
+        pins.visibilityDisplays = { [small, removed, spacious] }
+        let pin = try fixture.openPin(at: CGPoint(x: smallFrame.maxX - 30, y: origin.y + 30))
+        let original = pin.window.frame
+        XCTAssertTrue(original.intersects(smallFrame))
+        XCTAssertFalse(original.intersects(largeFrame))
+
+        try fixture.selectStatusItem("Hide All Pins")
+        pins.visibilityDisplays = { [small, spacious] }
+        try fixture.selectStatusItem("Show All Pins (1)")
+        XCTAssertTrue(largeFrame.contains(pin.window.frame))
+        XCTAssertEqual(pin.window.frame.size, original.size)
     }
 
     func testStatusIconUpdatesWithoutOpeningMenuAndRendersAtBothScales() throws {
@@ -788,6 +845,7 @@ private final class PinVisibilityFixture {
             configURL: configURL, pinPasteboard: pasteboard, pinHistoryCloseTime: Date.init,
             ocrManager: ocr, readHistoryImage: readHistoryImage
         )
+        app.hotkeyManager.keyboardRegistrationOverride = { _, _ in true }
     }
 
     func openPin(image: CGImage? = nil, at origin: CGPoint? = nil, text: String? = nil) throws -> PinWindowController {

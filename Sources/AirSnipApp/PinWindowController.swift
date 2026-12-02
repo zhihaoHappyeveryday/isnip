@@ -16,6 +16,10 @@ public final class PinManager: ObservableObject {
         let visibleFrame: CGRect
     }
 
+    public struct HistoryRestoreRequest {
+        fileprivate let hideAllGeneration: UUID
+    }
+
     private struct HiddenPin {
         let id: ObjectIdentifier
         let frame: CGRect
@@ -30,8 +34,8 @@ public final class PinManager: ObservableObject {
     @Published public private(set) var windows: [PinWindowController] = []
     // Front to back, independent of temporary window ordering or occlusion.
     private var hiddenPins: [HiddenPin] = []
-    private(set) var clearanceID = UUID()
-    var canChangePinVisibility: () -> Bool = { true }
+    private var hideAllGeneration = UUID()
+    var isCaptureBlockingPinVisibility: () -> Bool = { false }
     var onHiddenPinCountChanged: (() -> Void)?
     var visibilityDisplays: () -> [PinDisplay] = {
         NSScreen.screens.map { PinDisplay(id: $0.captureID, frame: $0.frame, visibleFrame: $0.visibleFrame) }
@@ -106,7 +110,7 @@ public final class PinManager: ObservableObject {
     }
     public var hasClickThroughPins: Bool { windows.contains { $0.isClickThrough } }
 
-    var allowsVisibilityChanges: Bool { !isQuitting && canChangePinVisibility() }
+    var allowsVisibilityChanges: Bool { !isQuitting && !isCaptureBlockingPinVisibility() }
 
     var toggleVisibilityAction: VisibilityAction? {
         if visibleCount > 0 { return .hideAll }
@@ -150,7 +154,7 @@ public final class PinManager: ObservableObject {
         let hiding = ordered + unordered
         let displays = visibilityDisplays()
         let batch = hiding.map { HiddenPin(id: ObjectIdentifier($0), frame: $0.window.frame, displays: displays) }
-        clearanceID = UUID()
+        hideAllGeneration = UUID()
         hiddenPins.insert(contentsOf: batch, at: 0)
         for pin in hiding { pin.hide() }
         onHiddenPinCountChanged?()
@@ -163,9 +167,9 @@ public final class PinManager: ObservableObject {
         var windowAbove = orderedVisiblePins().last?.window.windowNumber
         for hidden in hiddenPins {
             guard let pin = byID[hidden.id] else { continue }
-            let screenChanged = !displays.elementsEqual(hidden.displays) { $0.id == $1.id && $0.frame == $1.frame }
-            let target = screenChanged ? Self.recoveryDisplay(for: hidden.frame, on: displays) : nil
-            pin.restoreFrameAfterHiding(hidden.frame, in: target?.visibleFrame)
+            let layoutChanged = !displays.elementsEqual(hidden.displays) { $0.id == $1.id && $0.frame == $1.frame }
+            let recoveryFrames = layoutChanged ? displays.map(\.visibleFrame) : []
+            pin.restoreFrameAfterHiding(hidden.frame, on: recoveryFrames)
             let window = pin.window
             if let windowAbove {
                 window.order(.below, relativeTo: windowAbove)
@@ -176,17 +180,6 @@ public final class PinManager: ObservableObject {
         }
         hiddenPins.removeAll()
         onHiddenPinCountChanged?()
-    }
-
-    private static func recoveryDisplay(for frame: CGRect, on displays: [PinDisplay]) -> PinDisplay? {
-        if let containing = displays.first(where: { $0.visibleFrame.contains(frame) }) {
-            return containing
-        }
-        func overlap(_ display: PinDisplay) -> CGFloat {
-            let intersection = display.visibleFrame.intersection(frame)
-            return intersection.isNull ? 0 : intersection.width * intersection.height
-        }
-        return displays.max { overlap($0) < overlap($1) }
     }
 
     @discardableResult
@@ -296,51 +289,61 @@ public final class PinManager: ObservableObject {
         }
     }
 
+    func makeHistoryRestoreRequest() -> HistoryRestoreRequest {
+        HistoryRestoreRequest(hideAllGeneration: hideAllGeneration)
+    }
+
     public func restoreLastClosedPin(
         config: AirSnipConfig,
+        historyRequest: HistoryRestoreRequest? = nil,
         canAcceptRestore: @escaping () -> Bool = { true },
-        isHistoryRequestCurrent: @escaping () -> Bool = { true },
         handleClipboard: @escaping () -> Bool = { false },
         completion: @escaping () -> Void = {}
     ) {
+        let request = historyRequest ?? makeHistoryRestoreRequest()
         performHistoryAction { [weak self] in
             guard let self else {
                 completion()
                 return
             }
             self.restoreAfterSettings(
-                config: config, canAcceptRestore: canAcceptRestore, isHistoryRequestCurrent: isHistoryRequestCurrent,
-                handleClipboard: handleClipboard, completion: completion
+                request, config: config, canAcceptRestore: canAcceptRestore, handleClipboard: handleClipboard, completion: completion
             )
         }
     }
 
     private func restoreAfterSettings(
+        _ request: HistoryRestoreRequest,
         config: AirSnipConfig,
         canAcceptRestore: @escaping () -> Bool,
-        isHistoryRequestCurrent: @escaping () -> Bool,
         handleClipboard: @escaping () -> Bool,
         completion: @escaping () -> Void
     ) {
+        func acceptsHistory(in manager: PinManager) -> Bool {
+            !manager.isQuitting && canAcceptRestore() && request.hideAllGeneration == manager.hideAllGeneration
+        }
+
         history.restoreLast(if: { [weak self] hasHistory in
             guard let self, canAcceptRestore(), !self.isQuitting, !handleClipboard() else { return false }
-            return hasHistory && isHistoryRequestCurrent() && self.canOpenPin(config: self.getConfig?() ?? config)
+            // Only history expires. A queued clipboard copy still has priority.
+            return hasHistory && request.hideAllGeneration == self.hideAllGeneration
+                && self.canOpenPin(config: self.getConfig?() ?? config)
         }, reserveOversized: { [weak self] in
-            guard let self, !self.isQuitting, canAcceptRestore(), isHistoryRequestCurrent(),
+            guard let self, acceptsHistory(in: self),
                   self.canPreparePin(config: self.getConfig?() ?? config, oversized: true) else { return false }
             self.preparingOversizedRestore = true
             return true
         }, releaseOversized: { [weak self] in self?.preparingOversizedRestore = false }, accept: { [weak self] snapshot in
-            guard let self, canAcceptRestore(), !self.isQuitting, isHistoryRequestCurrent() else { return false }
+            guard let self, acceptsHistory(in: self) else { return false }
             guard let snapshot else { return true }
             guard self.canOpenPin(config: self.getConfig?() ?? config, image: snapshot.backup == nil ? snapshot.image : nil) else { return false }
             let pin = PinWindowController(restoring: snapshot, manager: self)
             self.windows.append(pin)
             pin.show()
             return true
-        }, completion: { [weak self] restored, skippedUnreadable in
-            if skippedUnreadable, isHistoryRequestCurrent() {
-                self?.showHistoryWarning("部分贴图历史文件无法读取", "Some closed pin files could not be read")
+        }, completion: { [weak self] _, skippedUnreadable in
+            if skippedUnreadable, let self, request.hideAllGeneration == self.hideAllGeneration {
+                self.showHistoryWarning("部分贴图历史文件无法读取", "Some closed pin files could not be read")
             }
             completion()
         })
@@ -800,14 +803,25 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         window.orderOut(nil)
     }
 
-    fileprivate func restoreFrameAfterHiding(_ original: CGRect, in recoveryBounds: CGRect?) {
+    fileprivate func restoreFrameAfterHiding(_ original: CGRect, on recoveryFrames: [CGRect]) {
+        func overlap(_ available: CGRect) -> CGFloat {
+            let intersection = available.intersection(original)
+            return intersection.isNull ? 0 : intersection.width * intersection.height
+        }
+
         var frame = original
-        if let bounds = recoveryBounds {
-            visibleFrame = bounds
-            if !bounds.contains(frame) {
+        let grip = PinCanvasView.moveGrip(in: original)
+        let dragPoint = CGPoint(x: grip.midX, y: grip.midY)
+        if let reachable = recoveryFrames.first(where: { $0.contains(dragPoint) }) {
+            visibleFrame = reachable
+        } else {
+            let fitting = recoveryFrames.filter { $0.width >= original.width && $0.height >= original.height }
+            let candidates = fitting.isEmpty ? recoveryFrames : fitting
+            if let bounds = candidates.max(by: { overlap($0) < overlap($1) }) {
+                visibleFrame = bounds
                 frame = Self.frameInside(bounds, size: original.size, origin: original.origin)
-                // Keep the top-left of a window larger than its new screen reachable.
-                if frame.width > bounds.width { frame.origin.x = bounds.minX }
+                // Keep the drag grip reachable when the original window cannot fully fit.
+                if frame.width > bounds.width { frame.origin.x = bounds.midX - frame.width / 2 }
             }
         }
         if window.frame != frame { setPinFrame(frame) }
@@ -1026,9 +1040,13 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
     }
 
     private var moveGrip: NSRect {
+        Self.moveGrip(in: bounds)
+    }
+
+    static func moveGrip(in bounds: NSRect) -> NSRect {
         let width = min(48, bounds.width)
-        return NSRect(x: bounds.midX - width / 2, y: max(0, bounds.height - 20),
-                      width: width, height: min(20, bounds.height))
+        let height = min(20, bounds.height)
+        return NSRect(x: bounds.midX - width / 2, y: bounds.maxY - height, width: width, height: height)
     }
 
     override var acceptsFirstResponder: Bool { true }

@@ -1002,6 +1002,7 @@ public final class GlobalHotkeyManager {
     private var transientHandler: ((UInt32) -> Void)?
     private var mouseMonitor: Any?
     private var boundMouseActions: [MouseExtraButton: Action] = [:]
+    var keyboardRegistrationOverride: ((Action, HotkeyBinding) -> Bool)?
     public var onTrigger: ((Action) -> Void)?
 
     nonisolated(unsafe) private static weak var sharedInstance: GlobalHotkeyManager?
@@ -1090,8 +1091,11 @@ public final class GlobalHotkeyManager {
         unregisterAll()
         let supportsTranslation: Bool
         if #available(macOS 15, *) { supportsTranslation = true } else { supportsTranslation = false }
-        let failures = Self.registerBindings(hotkeys, lang: lang, supportsTranslation: supportsTranslation,
-                                             keyboard: registerKeyboard, mouse: { self.boundMouseActions[$1] = $0 })
+        let failures = Self.registerBindings(
+            hotkeys, lang: lang, supportsTranslation: supportsTranslation,
+            keyboard: keyboardRegistrationOverride ?? registerKeyboard,
+            mouse: { action, button in self.boundMouseActions[button] = action }
+        )
         if !boundMouseActions.isEmpty {
             mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .otherMouseDown) { [weak self] ev in
                 guard let btn = MouseExtraButton(rawValue: ev.buttonNumber) else { return }
