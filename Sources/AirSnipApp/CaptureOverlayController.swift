@@ -177,7 +177,7 @@ public final class CaptureSessionCoordinator: NSObject {
     private(set) var screenControllers: [OverlayScreenController] = []
     private var trackingMenus: Set<ObjectIdentifier> = []
     enum Phase: Equatable {
-        case editing, saving(UUID), terminated
+        case openingPin, editing, saving(UUID), terminated
     }
     private(set) var phase: Phase = .editing
     var liveDisplays = CaptureDisplay.connected
@@ -346,6 +346,7 @@ public final class CaptureSessionCoordinator: NSObject {
     public var onSessionEnded: (() -> Void)?
     private var saveProgress: ToastHUD.Presentation?
     private var pendingPinState: PinAnnotationState?
+    private var pinDecode: Task<CGImage?, Never>?
     private(set) var savePermit: SaveCommitPermit?
     var didSave: ((OutputService.SaveOutcome) -> Void)?
     var makePixelSource: (CGImage) -> ImagePixelSource? = ImagePixelSource.init
@@ -659,9 +660,50 @@ public final class CaptureSessionCoordinator: NSObject {
             onSessionEnded?()
             return
         }
+        pin.attachAnnotation(self)
+        switch pin.pinAnnotationState?.baseImage {
+        case .raw(let base):
+            presentPinEditor(pin, base: base)
+        case .compressedPNG(let data):
+            decodePinBase(data, for: pin)
+        case nil:
+            presentPinEditor(pin, base: pin.cgImage)
+        }
+    }
+
+    private func decodePinBase(_ data: Data, for pin: PinWindowController) {
+        guard let state = pin.pinAnnotationState, let decode = pin.annotationBaseDecoder else {
+            failOpeningEditor()
+            return
+        }
+        let expectedAssetID = state.assetID
+        let width = state.pixelWidth
+        let height = state.pixelHeight
+        phase = .openingPin
+        let task = Task.detached(priority: .userInitiated) { () -> CGImage? in
+            guard !Task.isCancelled else { return nil }
+            let image = autoreleasepool { decode(data, width, height) }
+            return Task.isCancelled ? nil : image
+        }
+        pinDecode = task
+        Task { @MainActor [weak self, weak pin] in
+            let image = await task.value
+            guard let self, let pin, self.phase == .openingPin, !task.isCancelled else { return }
+            self.pinDecode = nil
+            guard pin.canPresentAnnotation(self, assetID: expectedAssetID),
+                  let image, image.width == width, image.height == height else {
+                self.failOpeningEditor()
+                return
+            }
+            self.phase = .editing
+            self.presentPinEditor(pin, base: image)
+        }
+    }
+
+    private func presentPinEditor(_ pin: PinWindowController, base: CGImage) {
         let state = pin.pinAnnotationState
         guard let screen = pin.window.screen ?? NSScreen.main ?? NSScreen.screens.first,
-              let base = pin.annotationBaseImage(), let pixels = makePixelSource(base) else {
+              let pixels = makePixelSource(base) else {
             failOpeningEditor()
             return
         }
@@ -701,7 +743,7 @@ public final class CaptureSessionCoordinator: NSObject {
             entryState: PinAnnotationEntry(assetID: state?.assetID, document: state?.document ?? .init())
         )
 
-        pin.beginAnnotation(self)
+        pin.hide()
         presentOverlays([ctrl])
     }
 
@@ -761,27 +803,34 @@ public final class CaptureSessionCoordinator: NSObject {
         self.config = config
     }
 
-    func finishPrimaryAction(image: CGImage, scale: Double, source: CGDirectDisplayID? = nil,
-                             annotationState: PinAnnotationState? = nil) {
+    func finishPrimaryAction(image: CGImage, scale: Double, source: CGDirectDisplayID? = nil) {
+        finishPrimaryAction(PinAnnotationOutput(image: image, state: nil), scale: scale, source: source)
+    }
+
+    fileprivate func finishPrimaryAction(_ output: PinAnnotationOutput, scale: Double, source: CGDirectDisplayID?) {
         guard phase == .editing else { return }
         outputDisplayID = source ?? interactionCanvas?.ownerController?.sourceID
         let edited = pinBeingAnnotated
         closeAllWindows()
         if let pin = edited {
-            applyAnnotation(image, state: annotationState, to: pin)
+            applyAnnotation(output, to: pin)
         } else {
-            onCompleteCopy?(image, scale)
+            onCompleteCopy?(output.image, scale)
         }
         onSessionEnded?()
     }
 
-    func finishWithSave(image: CGImage, scale: Double, forceDialog: Bool = false, source: CGDirectDisplayID? = nil,
-                        annotationState: PinAnnotationState? = nil) {
+    func finishWithSave(image: CGImage, scale: Double, forceDialog: Bool = false, source: CGDirectDisplayID? = nil) {
+        finishWithSave(PinAnnotationOutput(image: image, state: nil), scale: scale, forceDialog: forceDialog, source: source)
+    }
+
+    fileprivate func finishWithSave(_ output: PinAnnotationOutput, scale: Double, forceDialog: Bool, source: CGDirectDisplayID?) {
         guard phase == .editing else { return }
         outputDisplayID = source ?? interactionCanvas?.ownerController?.sourceID
         let attempt = UUID()
         phase = .saving(attempt)
-        pendingPinState = annotationState
+        pendingPinState = output.state
+        let image = output.image
         invalidateSelection()
         spacePressed = false
         endDrags()
@@ -810,7 +859,7 @@ public final class CaptureSessionCoordinator: NSObject {
         if case .saved(let outcome) = result {
             let edited = pinBeingAnnotated
             closeAllWindows()
-            if let pin = edited { applyAnnotation(image, state: annotationState, to: pin) }
+            if let pin = edited { applyAnnotation(PinAnnotationOutput(image: image, state: annotationState), to: pin) }
             didSave?(outcome)
             onSessionEnded?()
         } else {
@@ -821,28 +870,35 @@ public final class CaptureSessionCoordinator: NSObject {
         }
     }
 
-    func finishWithPin(image: CGImage, scale: Double, appKitOrigin: CGPoint?, annotationState: PinAnnotationState? = nil) {
+    func finishWithPin(image: CGImage, scale: Double, appKitOrigin: CGPoint?) {
+        finishWithPin(PinAnnotationOutput(image: image, state: nil), scale: scale, appKitOrigin: appKitOrigin)
+    }
+
+    fileprivate func finishWithPin(_ output: PinAnnotationOutput, scale: Double, appKitOrigin: CGPoint?) {
         guard phase == .editing else { return }
         let edited = pinBeingAnnotated
         let reserved: PinWindowController?
         if edited == nil, onCompletePin == nil, let reservePin {
-            guard let accepted = reservePin(PinAnnotationOutput(image: image, state: annotationState), scale, appKitOrigin) else {
+            guard let accepted = reservePin(output, scale, appKitOrigin) else {
                 return
             }
             reserved = accepted
         } else { reserved = nil }
         closeAllWindows()
-        reserved?.show()
+        if let reserved {
+            reserved.show()
+            reserved.scheduleBaseImageCompression()
+        }
         if let pin = edited {
-            applyAnnotation(image, state: annotationState, to: pin)
+            applyAnnotation(output, to: pin)
         } else {
-            onCompletePin?(image, scale, appKitOrigin)
+            onCompletePin?(output.image, scale, appKitOrigin)
         }
         onSessionEnded?()
     }
 
-    private func applyAnnotation(_ image: CGImage, state: PinAnnotationState?, to pin: PinWindowController) {
-        pin.finishAnnotation(image: image, annotationState: state, preserveGeometry: presentation.windowedToolbarScale != nil)
+    private func applyAnnotation(_ output: PinAnnotationOutput, to pin: PinWindowController) {
+        pin.finishAnnotation(output, preserveGeometry: presentation.windowedToolbarScale != nil)
     }
 
     func finishWithOCR(image: CGImage, anchorScreenPoint: NSPoint?, source: CGDirectDisplayID? = nil) {
@@ -886,6 +942,8 @@ public final class CaptureSessionCoordinator: NSObject {
         if let saveProgress { ToastHUD.dismiss(saveProgress); self.saveProgress = nil }
         draftInputChanged()
         phase = .terminated
+        pinDecode?.cancel()
+        pinDecode = nil
         pendingPinState = nil
         savePermit?.invalidate()
         savePermit = nil
@@ -1968,7 +2026,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private func pendingCommittedPreview(in ctx: CGContext, image: AnnotationImage,
                                          documentClip: ASRect, preview: BlurPreview?) -> CGImage? {
         guard let firstBlurFrame else { return nil }
-        if requiresDiscardConfirmation {
+        if let entryState, document.objects != entryState.document.objects {
             self.firstBlurFrame = nil
             return nil
         }
@@ -3625,7 +3683,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     private func annotationResizeHandle(at point: ASPoint, for object: AnnotationObject) -> ResizeHandle? {
         let box = documentProjection.canvasRect(object.boundingBox)
-        return object.resizeHandles.first { point.distance(to: $0.position(in: box)) <= 8 }
+        let handles = entryState == nil ? object.resizeHandles : object.visibleResizeHandles(in: box)
+        return handles.first { point.distance(to: $0.position(in: box)) <= 8 }
+    }
+
+    private func cornerHandleOnCanvas(for object: AnnotationObject) -> ASPoint? {
+        object.cornerHandlePoint.map(documentProjection.canvasPoint)
     }
 
     private func hitsAnnotationBorder(_ object: AnnotationObject, at point: ASPoint) -> Bool {
@@ -3739,7 +3802,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             }
         } else {
             if let selObj = document.selectedObject,
-               let cp = selObj.cornerHandlePoint,
+               let cp = cornerHandleOnCanvas(for: selObj),
                pt.distance(to: cp) <= 8.0 {
                 if hoveredItemID != "gizmo.corner" {
                     activeTooltip = nil
@@ -3798,7 +3861,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         if let id = hoveredItemID, let item = toolbarHitItems.first(where: { $0.id == id }) {
             dirty = dirty.union(item.rect)
         }
-        if hoveredItemID == "gizmo.corner", let point = document.selectedObject?.cornerHandlePoint {
+        if hoveredItemID == "gizmo.corner", let selected = document.selectedObject, let point = cornerHandleOnCanvas(for: selected) {
             dirty = dirty.union(CGRect(origin: point.cgPoint, size: .zero).insetBy(dx: -10, dy: -10))
         }
         if let handle = hoveredResizeHandle, let selection {
@@ -3853,7 +3916,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             if let h = annotationResizeHandle(at: pt, for: selObj) {
                 return DirectionalResizeCursor.cursor(for: h)
             }
-            if let cp = selObj.cornerHandlePoint, pt.distance(to: documentProjection.canvasPoint(cp)) <= 8.0 {
+            if let cp = cornerHandleOnCanvas(for: selObj), pt.distance(to: cp) <= 8.0 {
                 return .pointingHand
             }
             if let curve = selObj.curveControlPoints,
@@ -3976,8 +4039,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             case .text:
                 beginInlineTextEdit(existingObject: hitCandidate, at: pointInDocument)
                 return
-            case .number:
-                document.selectedID = hitCandidate.id
+            case .number where entryState != nil && document.selectedID == hitCandidate.id:
+                // At small pin scales, a selected badge's handles can cover its center.
                 beginInlineNumberEdit(for: hitCandidate)
                 return
             default:
@@ -4012,7 +4075,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 }
             }
             // 4b. Corner radius circular handle
-            if let cp = selObj.cornerHandlePoint, pt.distance(to: documentProjection.canvasPoint(cp)) <= 8.0 {
+            if let cp = cornerHandleOnCanvas(for: selObj), pt.distance(to: cp) <= 8.0 {
                 document.recordSnapshotForMutation()
                 dragOp = .adjustingCornerRadius(id: selObj.id, box: selObj.boundingBox)
                 return
@@ -4043,10 +4106,17 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // 7. Double-click a blank selection to copy.
-        if event.clickCount == 2, sel.contains(pt), hitCandidate == nil, !placingText || editedTextID == nil {
-            finishPrimaryAction()
-            return
+        // 7. Double-click a number to edit it or double-click a blank selection to copy.
+        if event.clickCount == 2, sel.contains(pt) {
+            if let hitCandidate, case .number = hitCandidate.kind {
+                document.selectedID = hitCandidate.id
+                beginInlineNumberEdit(for: hitCandidate)
+                return
+            }
+            if hitCandidate == nil, !placingText || editedTextID == nil {
+                finishPrimaryAction()
+                return
+            }
         }
 
         // 8. Ctrl / Cmd + drag object body -> move object (EDT-11 channel 1)
@@ -4743,14 +4813,20 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     private func performUndo() {
         commitInlineEditorsIfNeeded()
-        if document.canUndo { coordinator?.invalidateSelection() }
-        if document.undo() { needsDisplay = true }
+        guard document.canUndo else { return }
+        coordinator?.invalidateSelection()
+        document.undo()
+        endDrag()
+        needsDisplay = true
     }
 
     private func performRedo() {
         commitInlineEditorsIfNeeded()
-        if document.canRedo { coordinator?.invalidateSelection() }
-        if document.redo() { needsDisplay = true }
+        guard document.canRedo else { return }
+        coordinator?.invalidateSelection()
+        document.redo()
+        endDrag()
+        needsDisplay = true
     }
 
     // Text styling helpers
@@ -5106,7 +5182,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         let raw = cropRawSelectionImage()
         let image = annotationImage
         let output: CGImage
-        if document.isEmpty {
+        if document.isEmpty, !coordinator.isPinAnnotation {
             guard let raw, let prepared = image == nil ? independentPinCrop(raw) : raw else {
                 warnPixelPreparation()
                 return nil
@@ -5190,8 +5266,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private func finishPrimaryAction() {
         if coordinator?.isPinAnnotation == true {
             guard let output = preparePinOutput() else { return }
-            coordinator?.finishPrimaryAction(image: output.image, scale: outputBackingScale, source: ownerController?.sourceID,
-                                             annotationState: output.state)
+            coordinator?.finishPrimaryAction(output, scale: outputBackingScale, source: ownerController?.sourceID)
             return
         }
         guard let out = bakeCurrentSelectionOutput() else { return }
@@ -5201,8 +5276,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private func triggerSaveOutput(forceDialog: Bool = false) {
         if coordinator?.isPinAnnotation == true {
             guard let output = preparePinOutput() else { return }
-            coordinator?.finishWithSave(image: output.image, scale: outputBackingScale, forceDialog: forceDialog,
-                                         source: ownerController?.sourceID, annotationState: output.state)
+            coordinator?.finishWithSave(output, scale: outputBackingScale, forceDialog: forceDialog, source: ownerController?.sourceID)
             return
         }
         guard let out = bakeCurrentSelectionOutput() else { return }
@@ -5212,7 +5286,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     func triggerPinOutput() {
         guard let sel = selection, let output = preparePinOutput() else { return }
         let appKitOrigin = window?.convertPoint(toScreen: convert(CGPoint(x: sel.minX, y: sel.maxY), to: nil))
-        coordinator?.finishWithPin(image: output.image, scale: outputBackingScale, appKitOrigin: appKitOrigin, annotationState: output.state)
+        coordinator?.finishWithPin(output, scale: outputBackingScale, appKitOrigin: appKitOrigin)
     }
 
     private func triggerOCR() {

@@ -2,6 +2,11 @@ import XCTest
 @testable import AirSnipCore
 
 final class AnnotationHistoryTests: XCTestCase {
+    func testEmptyDocumentInitializerCanStillBePassedAsAFactory() {
+        let makeDocument: () -> AnnotationDocument = AnnotationDocument.init
+        XCTAssertTrue(makeDocument().isEmpty)
+    }
+
     func testSnapshotPreservesBothBranchesAndOnlyRealEditsClearRedo() throws {
         let document = AnnotationDocument()
         let box = makeBox(1)
@@ -108,6 +113,30 @@ final class AnnotationHistoryTests: XCTestCase {
         XCTAssertTrue(document.undo())
         XCTAssertTrue(document.undo())
         XCTAssertTrue(document.isEmpty)
+    }
+
+    func testNoOpCommandsDoNotDropTheUndoBaselineOfAnActiveDrag() {
+        let document = AnnotationDocument()
+        let box = makeBox(1)
+        document.add(box)
+        document.recordSnapshotForMutation()
+        XCTAssertFalse(document.redo())
+        document.updateObject(id: box.id, recordUndo: true) { $0.style = box.style }
+        document.updateObject(id: box.id, recordUndo: false) { $0.translate(dx: 10, dy: 0) }
+        document.endGesture()
+
+        XCTAssertTrue(document.undo())
+        XCTAssertEqual(document.objects, [box])
+        XCTAssertTrue(document.redo())
+        XCTAssertEqual(document.objects.first?.boundingBox.minX, 11)
+
+        let imported = AnnotationDocument(snapshot: .init(objects: [box]))
+        imported.recordSnapshotForMutation()
+        XCTAssertFalse(imported.undo())
+        imported.updateObject(id: box.id, recordUndo: false) { $0.translate(dx: 10, dy: 0) }
+        imported.endGesture()
+        XCTAssertTrue(imported.undo())
+        XCTAssertEqual(imported.objects, [box])
     }
 
     private func makeBox(_ x: Double) -> AnnotationObject {

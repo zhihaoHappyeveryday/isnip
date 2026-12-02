@@ -87,48 +87,56 @@ private final class PNGScanlines {
     }
 
     func feed(_ data: Data, paletteCount: Int?, valid: () -> Bool) -> Bool {
-        guard !ended || data.isEmpty else { return false }
-        return data.withUnsafeBytes { input in
-            stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
-            stream.avail_in = UInt32(input.count)
-            guard !input.isEmpty else { return true }
-            repeat {
-                guard valid() else { return false }
-                let rc = buffer.withUnsafeMutableBufferPointer { output in
-                    stream.next_out = output.baseAddress
-                    stream.avail_out = UInt32(output.count)
-                    return inflate(&stream, Z_NO_FLUSH)
-                }
-                if rc == Z_BUF_ERROR, stream.avail_in == 0 { return true }
-                guard rc == Z_OK || rc == Z_STREAM_END else { return false }
-                let end = buffer.count - Int(stream.avail_out)
-                var index = 0
-                while index < end {
-                    guard let row = rows.last, rowOffset != 0 || buffer[index] <= 4 else { return false }
-                    let n = min(end - index, row.length - rowOffset)
-                    if let colors = paletteCount, colors < (1 << bits) {
-                        for i in 0..<n {
-                            let offset = rowOffset + i
-                            if offset == 0 { rowFilter = buffer[index + i] }
-                            else if !appendIndexByte(buffer[index + i], column: offset - 1, pixels: row.pixels, colors: colors) { return false }
-                        }
-                    }
-                    index += n
-                    rowOffset += n
-                    if rowOffset == row.length {
-                        rowOffset = 0
-                        rows[rows.count - 1].count -= 1
-                        if !indexedRow.isEmpty {
-                            swap(&indexedRow, &previousIndexedRow)
-                            indexedRow.removeAll(keepingCapacity: true)
-                        }
-                        if rows.last?.count == 0 { rows.removeLast(); previousIndexedRow.removeAll(keepingCapacity: true) }
+        data.withUnsafeBytes { feed($0, paletteCount: paletteCount, valid: valid) }
+    }
+
+    func feed(_ input: UnsafeRawBufferPointer, paletteCount: Int?, valid: () -> Bool) -> Bool {
+        guard !ended || input.isEmpty else { return false }
+        guard !input.isEmpty else { return true }
+        stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
+        stream.avail_in = UInt32(input.count)
+        repeat {
+            guard valid() else { return false }
+            let result = buffer.withUnsafeMutableBufferPointer { output in
+                stream.next_out = output.baseAddress
+                stream.avail_out = UInt32(output.count)
+                return inflate(&stream, Z_NO_FLUSH)
+            }
+            if result == Z_BUF_ERROR, stream.avail_in == 0 { return true }
+            guard result == Z_OK || result == Z_STREAM_END else { return false }
+            let end = buffer.count - Int(stream.avail_out)
+            var index = 0
+            while index < end {
+                guard let row = rows.last, rowOffset != 0 || buffer[index] <= 4 else { return false }
+                let count = min(end - index, row.length - rowOffset)
+                if let colors = paletteCount, colors < (1 << bits) {
+                    for i in 0..<count {
+                        let offset = rowOffset + i
+                        if offset == 0 { rowFilter = buffer[index + i] }
+                        else if !appendIndexByte(buffer[index + i], column: offset - 1, pixels: row.pixels, colors: colors) { return false }
                     }
                 }
-                if rc == Z_STREAM_END { ended = true; return stream.avail_in == 0 }
-            } while stream.avail_in > 0 || stream.avail_out == 0
-            return true
-        }
+                index += count
+                rowOffset += count
+                if rowOffset == row.length {
+                    rowOffset = 0
+                    rows[rows.count - 1].count -= 1
+                    if !indexedRow.isEmpty {
+                        swap(&indexedRow, &previousIndexedRow)
+                        indexedRow.removeAll(keepingCapacity: true)
+                    }
+                    if rows.last?.count == 0 {
+                        rows.removeLast()
+                        previousIndexedRow.removeAll(keepingCapacity: true)
+                    }
+                }
+            }
+            if result == Z_STREAM_END {
+                ended = true
+                return stream.avail_in == 0
+            }
+        } while stream.avail_in > 0 || stream.avail_out == 0
+        return true
     }
 }
 
@@ -208,13 +216,29 @@ enum PNGFileValidation {
 enum PNGMemoryValidation {
     private static let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
 
-    static func validate(_ data: Data, readImageData: (UnsafePointer<UInt8>, Int) -> Void = { _, _ in }) -> Bool {
+    static func validateRaster(_ data: Data, width: Int, height: Int, depth: Int, valid: () -> Bool) -> Bool {
+        guard valid(), data.count >= 33 else { return false }
+        let raster = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> PNGScanlines? in
+            let encodedWidth = UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
+            let encodedHeight = UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 20, as: UInt32.self))
+            guard encodedWidth == width, encodedHeight == height, width > 0, height > 0, bytes[24] == depth,
+                  let channels = [0: 1, 2: 3, 3: 1, 4: 2, 6: 4][bytes[25]] else { return nil }
+            return PNGScanlines(width: width, height: height, bits: channels * depth, interlaced: bytes[28] == 1)
+        }
+        guard let raster else { return false }
+        let complete = validate(data) { bytes, paletteCount in
+            raster.feed(bytes, paletteCount: paletteCount, valid: valid)
+        }
+        return complete && raster.complete && valid()
+    }
+
+    static func validate(_ data: Data, readImageData: (UnsafeRawBufferPointer, Int?) -> Bool = { _, _ in true }) -> Bool {
         guard data.count >= 33, data.starts(with: signature) else { return false }
         return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
             var offset = signature.count
             var imageDataLength = 0
             var previous = ""
-            var hasPalette = false
+            var paletteCount = 0
             var startedImageData = false
             while bytes.count - offset >= 12 {
                 let length = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
@@ -227,18 +251,19 @@ enum PNGMemoryValidation {
                 offset += length + 12
                 switch type {
                 case "IHDR":
-                    guard previous.isEmpty, length == 13, data[26] == 0, data[27] == 0, data[28] <= 1 else { return false }
+                    guard previous.isEmpty, length == 13, bytes[26] == 0, bytes[27] == 0, bytes[28] <= 1 else { return false }
                     let depths: [Int: [UInt8]] = [0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16]]
-                    guard depths[Int(data[25])]?.contains(data[24]) == true else { return false }
+                    guard depths[Int(bytes[25])]?.contains(bytes[24]) == true else { return false }
                 case "PLTE":
-                    guard !hasPalette, !startedImageData, data[25] != 0, data[25] != 4, length > 0,
+                    guard paletteCount == 0, !startedImageData, bytes[25] != 0, bytes[25] != 4, length > 0,
                           length <= 768, length.isMultiple(of: 3) else { return false }
-                    hasPalette = true
+                    paletteCount = length / 3
                 case "IDAT":
-                    guard !startedImageData || previous == "IDAT", data[25] != 3 || hasPalette else { return false }
+                    let indexed = bytes[25] == 3
+                    guard !startedImageData || previous == "IDAT", !indexed || paletteCount > 0 else { return false }
                     startedImageData = true
                     imageDataLength += length
-                    readImageData(payload + 4, length)
+                    guard readImageData(UnsafeRawBufferPointer(start: payload + 4, count: length), indexed ? paletteCount : nil) else { return false }
                 case "IEND":
                     return length == 0 && offset == bytes.count && imageDataLength > 0
                 default:

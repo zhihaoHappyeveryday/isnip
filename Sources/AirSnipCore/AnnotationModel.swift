@@ -429,6 +429,16 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         return ResizeHandle.allCases
     }
 
+    package func visibleResizeHandles(in projectedBounds: ASRect) -> [ResizeHandle] {
+        resizeHandles.filter { handle in
+            switch handle {
+            case .top, .bottom: return projectedBounds.width >= 36
+            case .left, .right: return projectedBounds.height >= 36
+            default: return true
+            }
+        }
+    }
+
     public var cornerRadius: Double {
         switch kind {
         case .rect(_, _, let r, _),
@@ -678,7 +688,9 @@ public final class AnnotationDocument {
     private var undoStack: [[AnnotationObject]] = []
     private var redoStack: [[AnnotationObject]] = []
 
-    public init(snapshot: Snapshot = Snapshot()) {
+    public init() {}
+
+    public init(snapshot: Snapshot) {
         objects = snapshot.objects
         undoStack = snapshot.undoStack
         redoStack = snapshot.redoStack
@@ -745,16 +757,17 @@ public final class AnnotationDocument {
     }
 
     public func updateObject(id: UUID, recordUndo: Bool, mutate: (inout AnnotationObject) -> Void) {
-        endNudge()
         guard let idx = objects.firstIndex(where: { $0.id == id }) else { return }
         if recordUndo {
-            endGesture()
             var updated = objects[idx]
             mutate(&updated)
             guard updated != objects[idx] else { return }
+            endGesture()
+            endNudge()
             recordEdit(from: objects)
             objects[idx] = updated
         } else {
+            endNudge()
             mutate(&objects[idx])
         }
     }
@@ -774,6 +787,7 @@ public final class AnnotationDocument {
 
     @discardableResult
     public func undo() -> Bool {
+        guard canUndo else { return false }
         endGesture()
         endNudge()
         guard let prev = undoStack.popLast() else { return false }
@@ -787,9 +801,9 @@ public final class AnnotationDocument {
 
     @discardableResult
     public func redo() -> Bool {
+        guard pendingEdit == nil, let next = redoStack.popLast() else { return false }
         endGesture()
         endNudge()
-        guard let next = redoStack.popLast() else { return false }
         undoStack.append(objects)
         objects = next
         if let sel = selectedID, !objects.contains(where: { $0.id == sel }) {

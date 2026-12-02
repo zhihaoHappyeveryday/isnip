@@ -634,7 +634,6 @@ public enum AnnotationRenderer {
 
         ctx.saveGState()
         let isText = if case .text = object.kind { true } else { false }
-        let handles = object.resizeHandles
         ctx.setStrokeColor(CGColor(srgbRed: 0.09, green: 0.56, blue: 1.0, alpha: 0.85))
         ctx.setLineWidth(1.0)
         if !isText { ctx.setLineDash(phase: 0, lengths: [4, 3]) }
@@ -643,10 +642,8 @@ public enum AnnotationRenderer {
 
         // Keep small corner handles on the text frame for resizing.
         let handleDiameter: CGFloat = isText ? 5 : 6.8
-        for h in handles {
-            if (h == .top || h == .bottom) && box.width < 36 { continue }
-            if (h == .left || h == .right) && box.height < 36 { continue }
-            let p = h.position(in: box)
+        for handle in object.visibleResizeHandles(in: box) {
+            let p = handle.position(in: box)
             let hr = CGRect(
                 x: CGFloat(p.x) - handleDiameter * 0.5,
                 y: CGFloat(p.y) - handleDiameter * 0.5,

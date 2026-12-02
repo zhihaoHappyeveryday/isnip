@@ -30,14 +30,65 @@ final class AnnotationProjectionTests: XCTestCase {
             XCTAssertEqual(normalized, expected)
         }
 
-        let raw = try XCTUnwrap(PixelBufferRGBA(width: 600, height: 383, rgba: [UInt8](repeating: 255, count: 600 * 383 * 4)).makeCGImage())
+        var raster = [UInt8](repeating: 255, count: 600 * 383 * 4)
+        for y in 36..<110 {
+            for x in 196..<242 {
+                let offset = (y * 600 + x) * 4
+                raster[offset..<offset + 3] = [0, 0, 0]
+            }
+        }
+        let raw = try XCTUnwrap(PixelBufferRGBA(width: 600, height: 383, rgba: raster).makeCGImage())
         let baked = try XCTUnwrap(AnnotationRenderer.bakeOutput(rawSelection: raw, objects: normalized.objects,
                                                                selectionOrigin: ASPoint(0, 0), pixelScale: 2))
         let onePass = try XCTUnwrap(AnnotationRenderer.bakeOutput(rawSelection: raw, objects: original,
                                                                  selectionOrigin: ASPoint(10, 8.5), pixelScale: 2))
         let pixels = try XCTUnwrap(PixelBufferRGBA(cgImage: baked))
         XCTAssertEqual(pixels, PixelBufferRGBA(cgImage: onePass))
-        XCTAssertEqual(pixels.pixel(x: 589, y: 379), RGBAColor(r: 210, g: 20, b: 16))
+        let ink = RGBAColor(r: 210, g: 20, b: 16)
+        XCTAssertEqual(pixels.pixel(x: 589, y: 379), ink, "Clipped rectangle at the bottom edge")
+        XCTAssertEqual(Int(pixels.pixel(x: 32, y: 190).g), 98, accuracy: 2, "Translucent ellipse over the dimmed region")
+        XCTAssertEqual(pixels.pixel(x: 39, y: 115), ink, "Line midpoint")
+        XCTAssertEqual(pixels.pixel(x: 181, y: 113), ink, "Cubic arrow at t = 0.5")
+        XCTAssertEqual(pixels.pixel(x: 95, y: 307), ink, "Freehand start, including its separate translation")
+        XCTAssertEqual(pixels.pixel(x: 506, y: 228), ink, "Badge beneath its white label")
+        XCTAssertEqual(Int(pixels.pixel(x: 80, y: 48).g), 156, accuracy: 2, "Multiply highlight inside the spotlight")
+        XCTAssertEqual(pixels.pixel(x: 500, y: 70).g, 255, "Unpainted spotlight interior")
+        XCTAssertEqual(Int(pixels.pixel(x: 20, y: 70).g), 122, accuracy: 2, "Outside the spotlight")
+        XCTAssertEqual(pixels.pixel(x: 197, y: 47).g, 0, "Rounded blur corner leaves the black source")
+        XCTAssertEqual(Int(pixels.pixel(x: 241, y: 70).g), 122, accuracy: 3, "Blur averages the interior black/white edge")
+
+        func hasTextInk(in rows: Range<Int>) -> Bool {
+            rows.contains { y in
+                (272..<392).contains { x in
+                    let sample = pixels.pixel(x: x, y: y)
+                    return Int(sample.r) - Int(sample.g) > 80
+                }
+            }
+        }
+        XCTAssertFalse(hasTextInk(in: 150..<159), "The text must not start above its measured origin")
+        XCTAssertTrue(hasTextInk(in: 162..<190), "First line contains Chinese glyphs")
+        XCTAssertTrue(hasTextInk(in: 195..<219), "Second line starts below the explicit line break")
+        XCTAssertTrue(hasTextInk(in: 229..<257), "The canonical width wraps the English line")
+    }
+
+    func testOverlappingSpotlightsPreserveTheUnionAndRoundTheirCornersAtBothScales() throws {
+        let style = AnnotationStyle(color: RGBAColor(r: 0, g: 0, b: 0))
+        let objects = [
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(10, 10), b: ASPoint(52, 46), cornerRadius: 8)),
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(34, 28), b: ASPoint(84, 69), cornerRadius: 7))
+        ]
+        for scale in [1, 2] {
+            let side = 100 * scale
+            let raw = try XCTUnwrap(PixelBufferRGBA(width: side, height: side, rgba: [UInt8](repeating: 255, count: side * side * 4)).makeCGImage())
+            let image = try XCTUnwrap(AnnotationRenderer.bakeOutput(rawSelection: raw, objects: objects,
+                                                                    selectionOrigin: ASPoint(0, 0), pixelScale: Double(scale)))
+            let pixels = try XCTUnwrap(PixelBufferRGBA(cgImage: image))
+            XCTAssertEqual(pixels.pixel(x: 20 * scale, y: 20 * scale).g, 255)
+            XCTAssertEqual(pixels.pixel(x: 42 * scale, y: 36 * scale).g, 255, "The overlapping part isn't dimmed twice")
+            XCTAssertEqual(pixels.pixel(x: 72 * scale, y: 60 * scale).g, 255)
+            XCTAssertEqual(Int(pixels.pixel(x: 10 * scale, y: 10 * scale).g), 122, accuracy: 2)
+            XCTAssertEqual(Int(pixels.pixel(x: 88 * scale, y: 45 * scale).g), 122, accuracy: 2)
+        }
     }
 
     private func objects(startingAt origin: ASPoint, ids: [UUID]) -> [AnnotationObject] {

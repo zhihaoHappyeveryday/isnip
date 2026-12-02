@@ -2407,8 +2407,9 @@ public enum SmokeTestRunner {
         let applied = pin.cgImage
         let reopenedSession = CaptureSessionCoordinator(config: config, mode: .pinAnnotation(pin))
         reopenedSession.startPinAnnotation()
-        defer { if reopenedSession.hasVisibleWindows { reopenedSession.cancelSession() } }
-        guard let reopenedNumber = reopenedSession.activeWindowNumbers.first,
+        defer { reopenedSession.cancelSession() }
+        guard waitForPinHistoryWork({ reopenedSession.phase != .openingPin }),
+              let reopenedNumber = reopenedSession.activeWindowNumbers.first,
               let reopenedEditor = NSApp.window(withWindowNumber: reopenedNumber),
               let reopened = reopenedEditor.captureCanvas,
               let escape = key(kVK_Escape, "\u{1b}", in: reopenedEditor),
@@ -2437,7 +2438,8 @@ public enum SmokeTestRunner {
             let fullScreen = CaptureSessionCoordinator(config: AirSnipConfig(), mode: .pinAnnotation(pin))
             fullScreen.startPinAnnotation()
             defer { fullScreen.cancelSession() }
-            guard fullScreen.hasVisibleWindows, !pin.window.isVisible else {
+            guard waitForPinHistoryWork({ fullScreen.phase != .openingPin }),
+                  fullScreen.hasVisibleWindows, !pin.window.isVisible else {
                 fputs("FAIL: Pin annotation did not open in the default full-screen mode\n", stderr)
                 return false
             }
@@ -2445,6 +2447,8 @@ public enum SmokeTestRunner {
 
         let closingSession = CaptureSessionCoordinator(config: config, mode: .pinAnnotation(pin))
         closingSession.startPinAnnotation()
+        defer { closingSession.cancelSession() }
+        guard waitForPinHistoryWork({ closingSession.phase != .openingPin }) else { return false }
         var endedWithoutRestoringPin = false
         closingSession.onSessionEnded = { endedWithoutRestoringPin = !pin.window.isVisible }
         manager.onWillCloseAll = { [weak closingSession] in closingSession?.closeWithAllPins() }

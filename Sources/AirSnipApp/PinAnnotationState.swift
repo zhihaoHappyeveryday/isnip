@@ -40,6 +40,7 @@ final class PinBaseImageCompression: @unchecked Sendable {
     let assetID: UUID
     private let lock = NSLock()
     private var image: CGImage?
+    private var cancelled = false
 
     init(assetID: UUID, image: CGImage) {
         self.assetID = assetID
@@ -47,15 +48,22 @@ final class PinBaseImageCompression: @unchecked Sendable {
     }
 
     func cancel() {
-        lock.withLock { image = nil }
+        lock.withLock {
+            cancelled = true
+            image = nil
+        }
     }
+
+    var isCancelled: Bool { lock.withLock { cancelled } }
 
     func encode(using encoder: (CGImage) -> Data?) -> Data? {
         let input = lock.withLock {
             defer { image = nil }
             return image
         }
-        guard let input, let data = encoder(input), PinBaseImagePNG.matches(data, image: input) else { return nil }
+        // ImageIO cannot interrupt an active encode, but cancellation stops validation and delivery.
+        guard let input, !isCancelled, let data = encoder(input),
+              PinBaseImagePNG.matches(data, image: input, valid: { !isCancelled }) else { return nil }
         return data
     }
 }

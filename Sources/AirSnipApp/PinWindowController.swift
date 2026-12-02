@@ -233,7 +233,6 @@ public final class PinManager: ObservableObject {
             annotationState: annotationState
         )
         windows.append(controller)
-        controller.scheduleBaseImageCompression()
         return controller
     }
 
@@ -875,36 +874,43 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         )
     }
 
-    func finishAnnotation(image: CGImage? = nil, annotationState: PinAnnotationState? = nil, preserveGeometry: Bool = false) {
-        guard manager?.windows.contains(where: { $0 === self }) == true else { return }
-        annotationSession = nil
-        if let image {
-            if image === cgImage || (preserveGeometry && image.width == cgImage.width && image.height == cgImage.height) {
-                applyAnnotatedImage(image, annotationState: annotationState)
-            } else {
-                replaceImage(image, annotationState: annotationState)
-            }
-        }
-        show()
+    func finishAnnotation(image: CGImage? = nil, preserveGeometry: Bool = false) {
+        finishAnnotation(image.map { PinAnnotationOutput(image: $0, state: nil) }, preserveGeometry: preserveGeometry)
     }
 
-    private func applyAnnotatedImage(_ image: CGImage, annotationState: PinAnnotationState?) {
-        if image === cgImage, annotationState?.assetID == pinAnnotationState?.assetID,
-           annotationState?.document == pinAnnotationState?.document { return }
-        if image !== cgImage { backup = nil }
-        cgImage = image
-        acceptAnnotationState(annotationState)
+    func finishAnnotation(_ output: PinAnnotationOutput?, preserveGeometry: Bool) {
+        guard manager?.windows.contains(where: { $0 === self }) == true else { return }
+        annotationSession = nil
+        var changed = false
+        if let output {
+            let image = output.image
+            let keepGeometry = image === cgImage || (preserveGeometry && image.width == cgImage.width && image.height == cgImage.height)
+            changed = applyAnnotatedImage(output)
+            if !keepGeometry { fitReplacementImage() }
+        }
+        if !window.isVisible { show() }
+        if changed { scheduleBaseImageCompression() }
+    }
+
+    @discardableResult
+    private func applyAnnotatedImage(_ output: PinAnnotationOutput) -> Bool {
+        if output.image === cgImage, output.state?.assetID == pinAnnotationState?.assetID,
+           output.state?.document == pinAnnotationState?.document { return false }
+        if output.image !== cgImage { backup = nil }
+        cgImage = output.image
+        acceptAnnotationState(output.state)
         contentView.needsDisplay = true
+        return true
     }
 
     public func updateImage(_ newImage: CGImage) {
-        replaceImage(newImage, annotationState: nil)
+        applyAnnotatedImage(PinAnnotationOutput(image: newImage, state: nil))
+        fitReplacementImage()
         annotationSession?.cancelSession()
     }
 
-    private func replaceImage(_ newImage: CGImage, annotationState: PinAnnotationState?) {
-        applyAnnotatedImage(newImage, annotationState: annotationState)
-        baseSize = newImage.pinSize(at: backingScale)
+    private func fitReplacementImage() {
+        baseSize = cgImage.pinSize(at: backingScale)
         showWholeImage(anchor: NSPoint(x: viewport.size.width / 2, y: viewport.size.height / 2))
     }
 
@@ -918,10 +924,9 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
             baseImageCompression = nil
         }
         pinAnnotationState = state
-        scheduleBaseImageCompression()
     }
 
-    fileprivate func scheduleBaseImageCompression() {
+    func scheduleBaseImageCompression() {
         guard baseImageCompression == nil, let manager, let state = pinAnnotationState,
               case .raw(let image) = state.baseImage else { return }
         let job = PinBaseImageCompression(assetID: state.assetID, image: image)
@@ -929,6 +934,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         let encode = manager.encodeAnnotationBase
         manager.annotationCompressionQueue.async { [weak self] in
             let data = autoreleasepool { job.encode(using: encode) }
+            guard !job.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in self?.finishBaseImageCompression(job, data: data) }
         }
     }
@@ -941,21 +947,20 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         pinAnnotationState?.baseImage = .compressedPNG(data)
     }
 
-    func annotationBaseImage() -> CGImage? {
-        guard let state = pinAnnotationState else { return cgImage }
-        switch state.baseImage {
-        case .raw(let image):
-            return image
-        case .compressedPNG(let data):
-            guard let image = manager?.decodeAnnotationBase(data, state.pixelWidth, state.pixelHeight),
-                  image.width == state.pixelWidth, image.height == state.pixelHeight else { return nil }
-            return image
-        }
+    var annotationBaseDecoder: ((Data, Int, Int) -> CGImage?)? { manager?.decodeAnnotationBase }
+
+    func canPresentAnnotation(_ session: CaptureSessionCoordinator, assetID: UUID) -> Bool {
+        manager?.isQuitting == false && annotationSession === session && pinAnnotationState?.assetID == assetID
     }
 
-    func beginAnnotation(_ session: CaptureSessionCoordinator) {
+    func attachAnnotation(_ session: CaptureSessionCoordinator) {
         annotationSession = session
-        hide()
+    }
+
+    func cancelOpeningAnnotation() -> Bool {
+        guard let annotationSession, annotationSession.phase == .openingPin else { return false }
+        annotationSession.cancelSession()
+        return true
     }
 
     public func setShowBorder(_ on: Bool) {
@@ -1280,7 +1285,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
 
         switch Int(event.keyCode) {
         case kVK_Escape:
-            owner.closeSelf()
+            if !owner.cancelOpeningAnnotation() { owner.closeSelf() }
         case kVK_Space:
             owner.requestAnnotation()
         case kVK_ANSI_T:

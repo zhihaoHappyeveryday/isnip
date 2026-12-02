@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import XCTest
+import zlib
 @testable import AirSnipCore
 
 final class PinBaseImagePNGTests: XCTestCase {
@@ -40,6 +41,26 @@ final class PinBaseImagePNGTests: XCTestCase {
         }
         XCTAssertTrue(released)
         XCTAssertEqual(try raster(decoded, space: space), try raster(input, space: space))
+    }
+
+    func testCorruptRasterWithValidChunkCRCDoesNotReplaceTheRawImage() throws {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let image = try makeImage(space: space, depth: 8)
+        let png = try XCTUnwrap(PinBaseImagePNG.encode(image))
+        let type = try XCTUnwrap(png.range(of: Data("IDAT".utf8)))
+        let length = png[type.lowerBound - 4..<type.lowerBound].reduce(0) { ($0 << 8) | Int($1) }
+        XCTAssertGreaterThan(length, 4)
+        var corrupt = png
+        corrupt[type.upperBound] ^= 0xff // Break zlib, not the PNG chunk framing.
+        let chunk = corrupt[type.lowerBound..<type.upperBound + length]
+        let crc = chunk.withUnsafeBytes { crc32(0, $0.bindMemory(to: UInt8.self).baseAddress, UInt32(chunk.count)) }
+        let checksum = (0..<4).reversed().map { UInt8(truncatingIfNeeded: crc >> (8 * $0)) }
+        corrupt.replaceSubrange(type.upperBound + length..<type.upperBound + length + 4, with: checksum)
+
+        XCTAssertTrue(PinBaseImagePNG.matches(png, image: image))
+        XCTAssertFalse(PinBaseImagePNG.matches(png, image: image, valid: { false }))
+        XCTAssertFalse(PinBaseImagePNG.matches(corrupt, image: image))
+        XCTAssertNil(PinBaseImagePNG.decode(corrupt, width: 3, height: 2))
     }
 
     private func makeImage(space: CGColorSpace, depth: Int) throws -> CGImage {

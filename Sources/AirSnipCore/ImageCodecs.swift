@@ -495,7 +495,10 @@ public enum PngSmartCompressor {
 
     private static func pngImageData(_ data: Data) -> Data? {
         var imageData = Data()
-        guard PNGMemoryValidation.validate(data, readImageData: { imageData.append($0, count: $1) }) else { return nil }
+        guard PNGMemoryValidation.validate(data, readImageData: { bytes, _ in
+            imageData.append(contentsOf: bytes)
+            return true
+        }) else { return nil }
         return imageData
     }
 

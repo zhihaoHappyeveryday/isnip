@@ -84,6 +84,12 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         XCTAssertEqual(session.screenControllers.first?.hostID, secondDisplay.id)
         try second.button(.tool(.line))
         try second.drag(from: start, to: end)
+        let sample = CGPoint(x: start.x + (end.x - start.x) / 4, y: start.y)
+        try second.click(at: CGPoint(x: sample.x, y: sample.y + 28))
+        for deviceScale in [firstDisplay.scale, secondDisplay.scale] {
+            XCTAssertLessThan(try second.renderedPixel(at: sample, deviceScale: deviceScale).g, 50)
+            XCTAssertEqual(try second.renderedPixel(at: CGPoint(x: sample.x, y: sample.y + 12), deviceScale: deviceScale).g, 255)
+        }
         try second.key(kVK_Return, "\r")
 
         let output = pin.cgImage
@@ -176,7 +182,14 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         XCTAssertTrue(pin.cgImage === marked)
         XCTAssertEqual(pin.pinAnnotationState?.document, state.document)
 
-        let cleaner = try fixture.reopen(pin)
+        pin.requestAnnotation()
+        let cleaningSession = try XCTUnwrap(fixture.app.activeCaptureSession)
+        let deadline = Date().addingTimeInterval(5)
+        while cleaningSession.phase == .openingPin, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotEqual(cleaningSession.phase, .openingPin)
+        let cleaner = try PinAnnotationEditor(cleaningSession)
         try cleaner.key(kVK_ANSI_Z, "z", modifiers: .command)
         try cleaner.key(kVK_Return, "\r")
         XCTAssertEqual(PixelBufferRGBA(cgImage: pin.cgImage), PixelBufferRGBA(cgImage: base))
@@ -412,6 +425,7 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         for failure in [nil, wrongSize] as [CGImage?] {
             manager.decodeAnnotationBase = { _, _, _ in failure }
             pin.requestAnnotation()
+            if let session = fixture.app.activeCaptureSession { waitForPinOpening(session) }
             XCTAssertNil(fixture.app.activeCaptureSession)
             XCTAssertTrue(pin.window.isVisible)
             XCTAssertTrue(pin.cgImage === committed)
@@ -424,6 +438,46 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         try restored.key(kVK_ANSI_Z, "z", modifiers: [.command, .shift])
         try restored.key(kVK_Return, "\r")
         XCTAssertEqual(pin.pinAnnotationState?.document.objects.count, 2)
+    }
+
+    @MainActor
+    func testSlowCompressedReopenLeavesThePinVisibleAndEscapeCancelsOnlyTheEditor() throws {
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let pin = try fixture.makeMarkedPin()
+        fixture.waitForCompression()
+        let entry = try XCTUnwrap(pin.pinAnnotationState)
+        let committed = pin.cgImage
+        let started = expectation(description: "The decoder is running off the main thread")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        fixture.app.pinManager.decodeAnnotationBase = { data, width, height in
+            XCTAssertFalse(Thread.isMainThread)
+            started.fulfill()
+            if !Thread.isMainThread { _ = release.wait(timeout: .now() + 4) }
+            return PinBaseImagePNG.decode(data, width: width, height: height)
+        }
+        pin.requestAnnotation()
+        let pending = try XCTUnwrap(fixture.app.activeCaptureSession)
+        wait(for: [started], timeout: 3)
+        XCTAssertFalse(pending.hasVisibleWindows)
+        XCTAssertTrue(pin.window.isVisible)
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: pin.window.windowNumber,
+            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: UInt16(kVK_Escape)
+        ))
+        pin.window.contentView?.keyDown(with: escape)
+        release.signal()
+        XCTAssertEqual(pending.phase, .terminated)
+        XCTAssertNil(fixture.app.activeCaptureSession)
+        XCTAssertTrue(pin.window.isVisible)
+        XCTAssertTrue(pin.cgImage === committed)
+        XCTAssertEqual(pin.pinAnnotationState?.document, entry.document)
+
+        fixture.app.pinManager.decodeAnnotationBase = PinBaseImagePNG.decode
+        let retry = try fixture.reopen(pin)
+        XCTAssertFalse(pending.hasVisibleWindows)
+        XCTAssertTrue(retry.session.hasVisibleWindows)
     }
 
     @MainActor
@@ -697,6 +751,21 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         XCTAssertLessThan(try pixel(in: final, at: CGPoint(x: 52, y: 35)).g, 50)
         XCTAssertTrue(pin.cgImage === committed)
         XCTAssertTrue(pin.window.isVisible)
+
+        for zoomStep in [-1.0, 2.0] {
+            let direction: CGFloat = zoomStep < 0 ? -1 : 1
+            for _ in 0..<Int(abs(zoomStep) * 9) {
+                pin.adjustZoom(delta: direction, anchorInWindow: pinCenter(pin))
+            }
+            let scaled = try fixture.reopen(pin)
+            let inside = scaled.location(on: pin, x: sample.x, y: sample.y)
+            let outside = scaled.location(on: pin, x: 39, y: sample.y)
+            let deviceScale = zoomStep < 0 ? 2.0 : 1.0
+            XCTAssertEqual(Int(try scaled.renderedPixel(at: inside, deviceScale: deviceScale).r), Int(obscured), accuracy: 6)
+            XCTAssertEqual(try scaled.renderedPixel(at: outside, deviceScale: deviceScale).r, 255)
+            try scaled.key(kVK_Escape, "\u{1b}")
+            XCTAssertTrue(pin.cgImage === committed)
+        }
     }
 
     @MainActor
@@ -739,6 +808,35 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         XCTAssertTrue(pin.cgImage === committed)
         XCTAssertTrue(pin.window.isVisible)
         XCTAssertEqual(pin.pinAnnotationState?.document, entry)
+    }
+
+    @MainActor
+    func testOCRAfterUndoingAllMarksGetsIndependentPixelsAndLeavesThePinUntouched() throws {
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let pin = try fixture.makeMarkedPin()
+        fixture.waitForCompression()
+        let state = try XCTUnwrap(pin.pinAnnotationState)
+        guard case .compressedPNG = state.baseImage else { return XCTFail("Expected a compressed entry asset") }
+        let committed = pin.cgImage
+        var decoded: CGImage?
+        fixture.app.pinManager.decodeAnnotationBase = { data, width, height in
+            let image = PinBaseImagePNG.decode(data, width: width, height: height)
+            decoded = image
+            return image
+        }
+        let editor = try fixture.reopen(pin)
+        try editor.key(kVK_ANSI_Z, "z", modifiers: .command)
+        var received: CGImage?
+        editor.session.onStartOCR = { image, _ in received = image }
+        try editor.button(.ocr)
+
+        let ocr = try XCTUnwrap(received)
+        let base = try XCTUnwrap(decoded)
+        XCTAssertFalse(ocr === base)
+        XCTAssertEqual(PixelBufferRGBA(cgImage: ocr), PixelBufferRGBA(cgImage: base))
+        XCTAssertTrue(pin.cgImage === committed)
+        XCTAssertEqual(pin.pinAnnotationState?.document, state.document)
     }
 
     @MainActor
@@ -798,6 +896,11 @@ final class ReversiblePinAnnotationTests: XCTestCase {
             try shapes.button(.tool(.rect))
             try shapes.drag(from: shapes.location(on: pin, x: 136, y: 141), to: shapes.location(on: pin, x: 205, y: 189))
             try shapes.drag(from: shapes.location(on: pin, x: 205, y: 189), to: shapes.location(on: pin, x: 233, y: 203))
+            if zoomDirection < 0 {
+                // The side midpoint is too close to the corners to draw a handle at 50%.
+                // Dragging that part of the visible border must move rather than resize the shape.
+                try shapes.drag(from: shapes.location(on: pin, x: 136, y: 172), to: shapes.location(on: pin, x: 140, y: 182))
+            }
             try shapes.button(.copy)
             let objects = try XCTUnwrap(pin.pinAnnotationState?.document.objects)
             XCTAssertEqual(objects.count, 3)
@@ -806,9 +909,9 @@ final class ReversiblePinAnnotationTests: XCTestCase {
             XCTAssertEqual(center, tip)
             XCTAssertEqual(center.x, 200, accuracy: 0.001)
             XCTAssertEqual(center.y, 113, accuracy: 0.001)
-            XCTAssertEqual(objects[2].boundingBox.minX, 136, accuracy: 0.001)
-            XCTAssertEqual(objects[2].boundingBox.maxX, 233, accuracy: 0.001)
-            XCTAssertEqual(objects[2].boundingBox.maxY, 203, accuracy: 0.001)
+            XCTAssertEqual(objects[2].boundingBox.minX, zoomDirection < 0 ? 140 : 136, accuracy: 0.001)
+            XCTAssertEqual(objects[2].boundingBox.maxX, zoomDirection < 0 ? 237 : 233, accuracy: 0.001)
+            XCTAssertEqual(objects[2].boundingBox.maxY, zoomDirection < 0 ? 213 : 203, accuracy: 0.001)
         }
     }
 
@@ -1088,6 +1191,7 @@ private struct PinAnnotationEditor {
 
     init(_ session: CaptureSessionCoordinator) throws {
         self.session = session
+        waitForPinOpening(session)
         window = try XCTUnwrap(NSApp.windows.first { session.activeWindowNumbers.contains($0.windowNumber) })
         canvas = try XCTUnwrap(window.captureCanvas)
     }
@@ -1135,6 +1239,24 @@ private struct PinAnnotationEditor {
                             y: Int(point.y * CGFloat(image.height) / rect.height))
     }
 
+    func renderedPixel(at point: CGPoint, deviceScale: Double) throws -> RGBAColor {
+        let selection = try XCTUnwrap(canvas.selection).cgRect
+        let width = Int(ceil(selection.width * deviceScale))
+        let height = Int(ceil(selection.height * deviceScale))
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                             bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.translateBy(x: 0, y: Double(height))
+        context.scaleBy(x: deviceScale, y: -deviceScale)
+        context.translateBy(x: -selection.minX, y: -selection.minY)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        canvas.draw(selection)
+        NSGraphicsContext.restoreGraphicsState()
+        let pixels = try XCTUnwrap(context.makeImage().flatMap(PixelBufferRGBA.init(cgImage:)))
+        return pixels.pixel(x: Int((point.x - selection.minX) * deviceScale), y: Int((point.y - selection.minY) * deviceScale))
+    }
+
     func location(on pin: PinWindowController, x: Double, y: Double) -> CGPoint {
         let displayedImage = pin.projectedImageFrame
         let global = CGPoint(x: displayedImage.minX + x * pin.zoomScale, y: displayedImage.maxY - y * pin.zoomScale)
@@ -1147,5 +1269,13 @@ private struct PinAnnotationEditor {
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
             context: nil, eventNumber: 0, clickCount: count, pressure: 1
         ))
+    }
+}
+
+@MainActor
+private func waitForPinOpening(_ session: CaptureSessionCoordinator) {
+    let deadline = Date().addingTimeInterval(5)
+    while session.phase == .openingPin, Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
     }
 }

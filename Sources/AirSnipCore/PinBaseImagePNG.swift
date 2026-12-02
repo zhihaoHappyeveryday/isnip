@@ -8,10 +8,9 @@ package enum PinBaseImagePNG {
         return try? ImageEncoder.encode(image, format: .png, smartPngCompression: false)
     }
 
-    package static func matches(_ data: Data, image: CGImage) -> Bool {
-        guard let source = source(data, width: image.width, height: image.height),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return false }
-        return properties[kCGImagePropertyDepth] as? Int == image.bitsPerComponent
+    package static func matches(_ data: Data, image: CGImage, valid: () -> Bool = { true }) -> Bool {
+        PNGMemoryValidation.validateRaster(data, width: image.width, height: image.height,
+                                           depth: image.bitsPerComponent, valid: valid)
     }
 
     package static func decode(_ data: Data, width: Int, height: Int) -> CGImage? {
