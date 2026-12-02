@@ -7,6 +7,8 @@ import XCTest
 @testable import AirSnipApp
 
 final class SettingsInteractionTests: XCTestCase {
+    private let loginItemsSettingsURL = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+
     @MainActor
     func testPickerAndSliderExposeOneFocusableControlAndHonorDiscreteActions() async throws {
         // The cursor suite changes the process activation policy. AppKit may then
@@ -472,6 +474,123 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testLoginItemCanBeEnabledFromNotFound() async throws {
+        for (language, query) in [(AppLanguage.en, "autostart"), (.zhHans, "")] {
+            var systemStatus = SMAppService.Status.notFound
+            var registrations = 0
+            let login = LoginItemSettings(read: { systemStatus }, register: {
+                registrations += 1
+                systemStatus = .enabled
+            }, unregister: { XCTFail("Enabling must not unregister the login item") })
+
+            try await withSettingsWindow(language: language, tab: .general, query: query, login: login) { window, app in
+                _ = try await waitForSetting(language.isEnglish ? "Off" : "未开启", in: window)
+                try await pressLoginItemChoice(language.isEnglish ? "On" : "开启", language: language, in: window)
+                _ = try await waitForSetting(language.isEnglish ? "Enabled" : "已开启", in: window)
+                XCTAssertEqual(registrations, 1)
+                XCTAssertEqual(login.status, .enabled)
+                XCTAssertFalse(app.config.autoStart, "The legacy preference must not be written")
+            }
+        }
+    }
+
+    @MainActor
+    func testLoginItemAwaitingApprovalOffersSystemSettings() async throws {
+        var systemStatus = SMAppService.Status.notFound
+        let login = LoginItemSettings(read: { systemStatus }, register: {
+            systemStatus = .requiresApproval
+        }, unregister: { XCTFail("Enabling must not unregister the login item") })
+        var openedURLs: [URL] = []
+
+        try await withSettingsWindow(
+            tab: .general, query: "autostart", login: login, openURL: { openedURLs.append($0) }
+        ) { window, _ in
+            try await pressSetting("On", in: window)
+            _ = try await waitForSetting("Awaiting approval", in: window)
+            XCTAssertEqual(login.status, .requiresApproval)
+            XCTAssertNil(setting("Enabled", in: window))
+            XCTAssertTrue(openedURLs.isEmpty, "Approval must not open System Settings automatically")
+
+            try await pressSetting("Open Login Items Settings", in: window)
+            XCTAssertEqual(openedURLs.map(\.absoluteString), [loginItemsSettingsURL])
+        }
+    }
+
+    @MainActor
+    func testLoginItemUnconfirmedRegistrationStaysOffAndOffersSystemSettings() async throws {
+        var systemStatus = SMAppService.Status.notFound
+        var registrations = 0
+        var openedURLs: [URL] = []
+        let login = LoginItemSettings(read: { systemStatus }, register: {
+            registrations += 1
+        }, unregister: { XCTFail("Enabling must not unregister the login item") })
+
+        try await withSettingsWindow(
+            tab: .general, query: "autostart", login: login, openURL: { openedURLs.append($0) }
+        ) { window, app in
+            try await pressSetting("On", in: window)
+            XCTAssertEqual(registrations, 1)
+            XCTAssertEqual(login.status, .notFound)
+            _ = try await waitForSetting("Off · Could not complete the add request", in: window)
+            XCTAssertNil(setting("Enabled", in: window))
+            XCTAssertFalse(app.config.autoStart)
+            XCTAssertTrue(openedURLs.isEmpty, "A failure must not open System Settings automatically")
+
+            try await pressSetting("Open Login Items Settings", in: window)
+            XCTAssertEqual(openedURLs.map(\.absoluteString), [loginItemsSettingsURL])
+            systemStatus = .enabled
+            NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+            _ = try await waitForSetting("Enabled", in: window)
+            XCTAssertNil(setting("Open Login Items Settings", in: window))
+        }
+    }
+
+    @MainActor
+    func testLoginItemRegistrationErrorShowsRefreshedStatusAndOffersSystemSettings() async throws {
+        var systemStatus = SMAppService.Status.notFound
+        var openedURLs: [URL] = []
+        let login = LoginItemSettings(read: { systemStatus }, register: {
+            systemStatus = .notRegistered
+            throw CocoaError(.fileWriteNoPermission)
+        }, unregister: { XCTFail("Enabling must not unregister the login item") })
+
+        try await withSettingsWindow(
+            language: .zhHans, tab: .general, login: login, openURL: { openedURLs.append($0) }
+        ) { window, app in
+            try await pressLoginItemChoice("开启", language: .zhHans, in: window)
+            _ = try await waitForSetting("未开启 · 添加登录项请求失败", in: window)
+            XCTAssertEqual(login.status, .notRegistered, "Read the system state even when register throws")
+            XCTAssertNil(setting("已开启", in: window))
+            XCTAssertFalse(app.config.autoStart)
+
+            try await pressSetting("打开登录项设置", in: window)
+            XCTAssertEqual(openedURLs.map(\.absoluteString), [loginItemsSettingsURL])
+        }
+    }
+
+    @MainActor
+    func testLoginItemUnregistrationErrorKeepsEnabledAndOffersSystemSettings() async throws {
+        var openedURLs: [URL] = []
+        let login = LoginItemSettings(
+            read: { .enabled },
+            register: { XCTFail("Disabling must not register the login item") },
+            unregister: { throw CocoaError(.fileWriteNoPermission) }
+        )
+
+        try await withSettingsWindow(
+            tab: .general, query: "autostart", login: login, openURL: { openedURLs.append($0) }
+        ) { window, _ in
+            _ = try await waitForSetting("Enabled", in: window)
+            try await pressLoginItemChoice("Off", language: .en, in: window)
+            _ = try await waitForSetting("Enabled · Could not complete the remove request", in: window)
+            XCTAssertEqual(login.status, .enabled)
+
+            try await pressSetting("Open Login Items Settings", in: window)
+            XCTAssertEqual(openedURLs.map(\.absoluteString), [loginItemsSettingsURL])
+        }
+    }
+
+    @MainActor
     func testLoginRowReflectsWindowActivationInGeneralAndSearch() async throws {
         _ = NSApplication.shared
         let restoreAX = LocalAccessibility.enable()
@@ -483,6 +602,7 @@ final class SettingsInteractionTests: XCTestCase {
         var config = AirSnipConfig()
         config.language = .en
         config.autoStart = true // The saved bool must not override the external service.
+        config.lastSaveDirectory = root.path
         try config.save(to: configURL)
         let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
         defer { app.settingsController = nil }
@@ -498,7 +618,7 @@ final class SettingsInteractionTests: XCTestCase {
             window.orderFront(nil)
             defer { window.close() }
             for (external, label) in [(SMAppService.Status.notRegistered, "Off"), (.enabled, "Enabled"),
-                                      (.requiresApproval, "Awaiting approval"), (.notFound, "Service unavailable")] {
+                                      (.requiresApproval, "Awaiting approval"), (.notFound, "Off")] {
                 status = external
                 NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
                 let clock = ContinuousClock()
@@ -593,7 +713,8 @@ final class SettingsInteractionTests: XCTestCase {
     private func withSettingsWindow(
         toolbar: ToolbarConfig = ToolbarConfig(), language: AppLanguage = .en,
         tab: SettingsTab = .toolbar, query: String = "", page: ToolbarSettingsPage = .visibility,
-        recorder: ShortcutRecorder? = nil,
+        recorder: ShortcutRecorder? = nil, login: LoginItemSettings? = nil,
+        openURL: @escaping (URL) -> Void = { XCTFail("Unexpected URL: \($0)") },
         _ check: (NSWindow, AirSnipAppController) async throws -> Void
     ) async throws {
         _ = NSApplication.shared
@@ -616,7 +737,7 @@ final class SettingsInteractionTests: XCTestCase {
         config.lastSaveDirectory = root.path
         try config.save(to: configURL)
         let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
-        let login = LoginItemSettings(read: { .notRegistered }, register: { XCTFail() }, unregister: { XCTFail() })
+        let login = login ?? LoginItemSettings(read: { .notRegistered }, register: { XCTFail() }, unregister: { XCTFail() })
         let view = SettingsRootView(app: app, initialTab: tab, initialSearchQuery: query,
                                     initialToolbarPage: page,
                                     recorder: recorder ?? ShortcutRecorder(), login: login, readPermissions: { (false, false) })
@@ -624,7 +745,11 @@ final class SettingsInteractionTests: XCTestCase {
                                     styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.isMovableByWindowBackground = true
-        window.contentView = NSHostingView(rootView: view)
+        let testOpenURL = OpenURLAction { url in
+            openURL(url)
+            return .handled
+        }
+        window.contentView = NSHostingView(rootView: view.environment(\.openURL, testOpenURL))
         window.orderFront(nil)
         defer {
             window.close()
@@ -706,6 +831,24 @@ final class SettingsInteractionTests: XCTestCase {
     private func pressSetting(_ text: String, in window: NSWindow) async throws {
         let element = try await waitForSetting(text, in: window)
         XCTAssertTrue((element as AnyObject).accessibilityPerformPress?() ?? false, "Could not click \(text)")
+    }
+
+    @MainActor
+    private func pressLoginItemChoice(_ choice: String, language: AppLanguage, in window: NSWindow) async throws {
+        let title = language.isEnglish ? "Launch at Login" : "开机自动启动"
+        let titleFrame = try settingFrame(await waitForSetting(title, in: window))
+        let buttons = LocalAccessibility.matches(in: window) {
+            LocalAccessibility.value("accessibilityLabel", on: $0) as? String == choice
+                && LocalAccessibility.value("accessibilityRole", on: $0) as? String == NSAccessibility.Role.button.rawValue
+        }
+        // General has other switches with the same button labels. Use the one beside the login item title.
+        let closestButton = try buttons.min { first, second in
+            let firstDistance = abs(try settingFrame(first).midY - titleFrame.midY)
+            let secondDistance = abs(try settingFrame(second).midY - titleFrame.midY)
+            return firstDistance < secondDistance
+        }
+        let button = try XCTUnwrap(closestButton, "Missing login item choice: \(choice)")
+        XCTAssertTrue((button as AnyObject).accessibilityPerformPress?() ?? false, "Could not click \(choice) for \(title)")
     }
 }
 

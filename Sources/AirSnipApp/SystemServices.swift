@@ -1167,7 +1167,28 @@ public final class GlobalHotkeyManager {
 }
 
 final class LoginItemSettings: ObservableObject {
+    enum Change {
+        case register
+        case unregister
+
+        func isConfirmed(by status: SMAppService.Status) -> Bool {
+            switch (self, status) {
+            case (.register, .enabled), (.register, .requiresApproval),
+                 (.unregister, .notRegistered), (.unregister, .notFound):
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    struct FailedChange {
+        let change: Change
+        let error: Error?
+    }
+
     @Published private(set) var status = SMAppService.Status.notFound
+    @Published private(set) var failedChange: FailedChange?
     private let read: () -> SMAppService.Status
     private let register: () throws -> Void
     private let unregister: () throws -> Void
@@ -1180,21 +1201,45 @@ final class LoginItemSettings: ObservableObject {
         self.unregister = unregister
     }
 
-    func refresh() { status = read() }
+    var isRegistered: Bool { Change.register.isConfirmed(by: status) }
 
-    func setEnabled(_ enabled: Bool) -> Bool {
-        defer { refresh() }
-        do {
-            switch (enabled, read()) {
-            case (true, .notRegistered): try register()
-            case (false, .enabled), (false, .requiresApproval): try unregister()
-            case (_, .notFound): return false
-            default: break
-            }
-            return true
-        } catch {
-            return false
+    func refresh() {
+        let reportedStatus = read()
+        guard status != reportedStatus else { return }
+        status = reportedStatus
+        if failedChange?.change.isConfirmed(by: reportedStatus) == true {
+            failedChange = nil
         }
+    }
+
+    @discardableResult
+    func setEnabled(_ shouldLaunchAtLogin: Bool) -> Bool {
+        refresh()
+        let change: Change = shouldLaunchAtLogin ? .register : .unregister
+        let performChange: () throws -> Void
+        switch (change, status) {
+        case (.register, .notRegistered), (.register, .notFound):
+            performChange = register
+        case (.unregister, .enabled), (.unregister, .requiresApproval):
+            performChange = unregister
+        default:
+            return change.isConfirmed(by: status)
+        }
+
+        let result = Result(catching: performChange)
+        refresh()
+        let error: Error?
+        switch result {
+        case .success where change.isConfirmed(by: status):
+            failedChange = nil
+            return true
+        case .success:
+            error = nil
+        case .failure(let underlyingError):
+            error = underlyingError
+        }
+        failedChange = FailedChange(change: change, error: error)
+        return false
     }
 }
 
@@ -1202,8 +1247,8 @@ public enum LaunchAtLoginManager {
     public static var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
 
     @discardableResult
-    public static func setEnabled(_ enabled: Bool) -> Bool {
-        LoginItemSettings().setEnabled(enabled)
+    public static func setEnabled(_ shouldLaunchAtLogin: Bool) -> Bool {
+        LoginItemSettings().setEnabled(shouldLaunchAtLogin)
     }
 }
 

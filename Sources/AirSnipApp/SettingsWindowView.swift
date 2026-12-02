@@ -542,34 +542,50 @@ private struct SettingsSearchField: View {
 
 private struct LoginItemRow: View {
     @Environment(\.appLanguage) private var lang
+    @Environment(\.openURL) private var openURL
     @EnvironmentObject private var login: LoginItemSettings
 
-    private var detail: String {
+    private static let loginItemsSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+    )!
+
+    private var statusDescription: String {
         switch login.status {
         case .enabled: return L10n.tr("已开启", "Enabled", in: lang)
         case .requiresApproval: return L10n.tr("待用户批准", "Awaiting approval", in: lang)
-        case .notRegistered: return L10n.tr("未开启", "Off", in: lang)
+        case .notRegistered, .notFound: return L10n.tr("未开启", "Off", in: lang)
         default: return L10n.tr("服务不可用", "Service unavailable", in: lang)
         }
     }
 
+    private var detail: String {
+        guard let failedChange = login.failedChange else { return statusDescription }
+        let failureDescription: String
+        switch failedChange.change {
+        case .register:
+            failureDescription = L10n.tr("添加登录项请求失败", "Could not complete the add request", in: lang)
+        case .unregister:
+            failureDescription = L10n.tr("移除登录项请求失败", "Could not complete the remove request", in: lang)
+        }
+        return "\(statusDescription) · \(failureDescription)"
+    }
+
     var body: some View {
-        MagpieSettingRow(title: L10n.tr("开机自动启动", "Launch at Login", in: lang), subtitle: detail) {
+        MagpieSettingRow(
+            title: L10n.tr("开机自动启动", "Launch at Login", in: lang),
+            subtitle: detail,
+            infoTip: login.failedChange?.error?.localizedDescription
+        ) {
             HStack {
-                if login.status == .requiresApproval {
-                    MagpieTextAction(L10n.tr("前往系统设置", "Open System Settings", in: lang)) {
-                        SMAppService.openSystemSettingsLoginItems()
+                if login.status == .requiresApproval || login.failedChange != nil {
+                    MagpieTextAction(L10n.tr("打开登录项设置", "Open Login Items Settings", in: lang)) {
+                        openURL(Self.loginItemsSettingsURL)
                     }
                 }
                 MagpieBooleanSwitch(isOn: Binding(
-                    get: { login.status == .enabled || login.status == .requiresApproval },
-                    set: { enabled in
-                        if !login.setEnabled(enabled) {
-                            ToastHUD.show(L10n.tr("无法更改登录项", "Could not update login item", in: lang), kind: .warning)
-                        }
-                    }
+                    get: { login.isRegistered },
+                    set: { login.setEnabled($0) }
                 ))
-                .disabled(login.status == .notFound)
             }
         }
         .onAppear { login.refresh() }
