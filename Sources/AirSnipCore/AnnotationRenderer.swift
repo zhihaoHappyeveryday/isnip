@@ -3,6 +3,59 @@ import CoreGraphics
 import CoreText
 import AppKit
 
+private struct BlurRegion {
+    static let tileSize = 256
+
+    let pixels: PixelRect
+    let radius: Int
+    let origin: ASPoint
+    let scale: CGSize
+
+    init?(bounds: ASRect, radiusInPoints: Double, source: ImagePixelSource, origin: ASPoint, scale: CGSize) {
+        // Map both endpoints so a partly visible source pixel isn't lost to rounding.
+        func pixelRange(_ start: Double, _ end: Double, origin: Double, scale: Double, limit: Int) -> Range<Int> {
+            let low = ((start - origin) * scale).rounded(.down)
+            let high = ((end - origin) * scale).rounded(.up)
+            return Int(max(0, min(Double(limit), low)))..<Int(max(0, min(Double(limit), high)))
+        }
+        let x = pixelRange(bounds.minX, bounds.maxX, origin: origin.x, scale: scale.width, limit: source.width)
+        let y = pixelRange(bounds.minY, bounds.maxY, origin: origin.y, scale: scale.height, limit: source.height)
+        guard !x.isEmpty, !y.isEmpty else { return nil }
+        self.pixels = PixelRect(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count)
+        self.radius = Int(max(2, min(96, (radiusInPoints * max(1, scale.width * 0.65)).rounded())))
+        self.origin = origin
+        self.scale = scale
+    }
+
+    func destination(for rect: PixelRect) -> CGRect {
+        CGRect(x: origin.x + Double(rect.x) / scale.width, y: origin.y + Double(rect.y) / scale.height,
+               width: Double(rect.width) / scale.width, height: Double(rect.height) / scale.height)
+    }
+
+    func forEachPreviewTile(in ctx: CGContext, sourceID: UUID, visible: CGRect, visit: (PreviewTile, CGRect) -> Void) {
+        let device = ctx.convertToDeviceSpace(CGRect(x: origin.x, y: origin.y, width: 1 / scale.width, height: 1 / scale.height))
+        let grid = BlurGrid(source: sourceID, region: pixels, radius: radius, scaleX: device.width, scaleY: device.height,
+                            phaseX: device.minX, phaseY: device.minY, originX: origin.x, originY: origin.y)
+        let dx = Double(pixels.width) / Double(grid.width) / scale.width
+        let dy = Double(pixels.height) / Double(grid.height) / scale.height
+        let projected = destination(for: pixels)
+        let clip = visible.intersection(projected)
+        guard !clip.isEmpty else { return }
+        let startX = max(0, Int(floor((clip.minX - projected.minX) / dx)) / Self.tileSize * Self.tileSize)
+        let startY = max(0, Int(floor((clip.minY - projected.minY) / dy)) / Self.tileSize * Self.tileSize)
+        let endX = min(grid.width, Int(ceil((clip.maxX - projected.minX) / dx)))
+        let endY = min(grid.height, Int(ceil((clip.maxY - projected.minY) / dy)))
+        for ty in stride(from: startY, to: endY, by: Self.tileSize) {
+            for tx in stride(from: startX, to: endX, by: Self.tileSize) {
+                let core = PixelRect(x: tx, y: ty, width: min(grid.width - tx, Self.tileSize), height: min(grid.height - ty, Self.tileSize))
+                let dest = CGRect(x: projected.minX + Double(tx) * dx, y: projected.minY + Double(ty) * dy,
+                                  width: Double(core.width) * dx, height: Double(core.height) * dy)
+                if visible.intersects(dest) { visit(PreviewTile(grid: grid, core: core), dest) }
+            }
+        }
+    }
+}
+
 public enum AnnotationRenderer {
     public static func measureText(
         _ text: String,
@@ -190,6 +243,30 @@ public enum AnnotationRenderer {
                               pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage, preview: preview)
     }
 
+    package static func prepareBlurPreview(
+        in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource, rawOrigin: ASPoint,
+        pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview
+    ) -> Bool {
+        var visibleTiles: [PreviewTile: CGRect] = [:]
+        for object in objects {
+            guard case let .blur(a, b, radius, _) = object.kind else { continue }
+            let bounds = ASRect.between(a, b)
+            guard bounds.width >= 2, bounds.height >= 2,
+                  let region = BlurRegion(bounds: bounds, radiusInPoints: radius, source: source,
+                                          origin: rawOrigin, scale: pixelsPerPoint) else { continue }
+            let visible = clipBounds.cgRect.intersection(bounds.cgRect)
+            region.forEachPreviewTile(in: ctx, sourceID: preview.sourceID, visible: visible) { visibleTiles[$0] = $1 }
+        }
+        // Keep the committed preview when this viewport cannot warm up without evicting its own tiles.
+        let bytes = visibleTiles.keys.reduce(0) { $0 + $1.core.width * $1.core.height * 4 }
+        guard bytes <= BlurPreview.byteBudget else { return false }
+        var ready = true
+        for (tile, dest) in visibleTiles {
+            if preview.request(tile, source: source, dest: dest) == nil { ready = false }
+        }
+        return ready
+    }
+
     private static func renderAnnotations(
         in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?, rawOrigin: ASPoint,
         pixelsPerPoint: CGSize, clipBounds: ASRect, blurImage: (PixelBufferRGBA, Int) -> CGImage?, preview: BlurPreview? = nil
@@ -253,6 +330,14 @@ public enum AnnotationRenderer {
         )
     }
 
+    private static func drawBlurTile(_ image: CGImage, at rect: CGRect, in ctx: CGContext) {
+        ctx.saveGState()
+        ctx.translateBy(x: rect.minX, y: rect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(image, in: CGRect(origin: .zero, size: rect.size))
+        ctx.restoreGState()
+    }
+
     private static func drawSingleObject(
         in ctx: CGContext,
         object: AnnotationObject,
@@ -270,72 +355,47 @@ public enum AnnotationRenderer {
 
         case .blur(let a, let b, let blurRadius, let cornerRadius):
             let box = ASRect.between(a, b)
-            guard box.width >= 2 && box.height >= 2 else { break }
-            guard let raw = source else { return false }
-            let scaleX = Double(pixelsPerPoint.width)
-            let scaleY = Double(pixelsPerPoint.height)
-            guard scaleX.isFinite, scaleY.isFinite, scaleX > 0, scaleY > 0 else { return false }
-            // Intersect projected endpoints, not a rounded origin plus a rounded width:
-            // a partly visible edge pixel can otherwise disappear from the required sample.
-            func pixelRange(_ a: Double, _ b: Double, origin: Double, scale: Double, limit: Int) -> Range<Int> {
-                let lo = ((min(a, b) - origin) * scale).rounded(.down)
-                let hi = ((max(a, b) - origin) * scale).rounded(.up)
-                return Int(max(0, min(Double(limit), lo)))..<Int(max(0, min(Double(limit), hi)))
-            }
-            let x = pixelRange(a.x, b.x, origin: rawOrigin.x, scale: scaleX, limit: raw.width)
-            let y = pixelRange(a.y, b.y, origin: rawOrigin.y, scale: scaleY, limit: raw.height)
-            guard !x.isEmpty, !y.isEmpty else { break }
-            let radius = Int(max(2, min(96, (blurRadius * max(1.0, scaleX * 0.65)).rounded())))
+            guard box.width >= 2, box.height >= 2 else { break }
+            guard let raw = source, pixelsPerPoint.width.isFinite, pixelsPerPoint.height.isFinite,
+                  pixelsPerPoint.width > 0, pixelsPerPoint.height > 0 else { return false }
+            guard let region = BlurRegion(bounds: box, radiusInPoints: blurRadius, source: raw,
+                                          origin: rawOrigin, scale: pixelsPerPoint) else { break }
+
             ctx.saveGState()
             let r = CGFloat(min(cornerRadius, min(box.width, box.height) * 0.5))
-            let clipPath = CGPath(roundedRect: box.cgRect, cornerWidth: r, cornerHeight: r, transform: nil)
-            ctx.addPath(clipPath)
+            ctx.addPath(CGPath(roundedRect: box.cgRect, cornerWidth: r, cornerHeight: r, transform: nil))
             ctx.clip()
             defer { ctx.restoreGState() }
             let visible = ctx.boundingBoxOfClipPath
-            let tileSize = 256
             if let preview {
-                let device = ctx.convertToDeviceSpace(CGRect(x: rawOrigin.x, y: rawOrigin.y, width: 1 / scaleX, height: 1 / scaleY))
-                let grid = BlurGrid(source: preview.sourceID,
-                                    region: PixelRect(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count),
-                                    radius: radius, scaleX: device.width, scaleY: device.height,
-                                    phaseX: device.minX, phaseY: device.minY, originX: rawOrigin.x, originY: rawOrigin.y)
-                let dx = Double(x.count) / Double(grid.width) / scaleX, dy = Double(y.count) / Double(grid.height) / scaleY
-                for ty in stride(from: 0, to: grid.height, by: tileSize) {
-                    for tx in stride(from: 0, to: grid.width, by: tileSize) {
-                        let core = PixelRect(x: tx, y: ty, width: min(grid.width - tx, tileSize), height: min(grid.height - ty, tileSize))
-                        let dest = CGRect(x: rawOrigin.x + Double(x.lowerBound) / scaleX + Double(tx) * dx,
-                                          y: rawOrigin.y + Double(y.lowerBound) / scaleY + Double(ty) * dy,
-                                          width: Double(core.width) * dx, height: Double(core.height) * dy)
-                        guard visible.intersects(dest),
-                              let tile = preview.request(PreviewTile(grid: grid, core: core), source: raw, dest: dest) else { continue }
-                        ctx.saveGState()
-                        ctx.translateBy(x: dest.minX, y: dest.maxY)
-                        ctx.scaleBy(x: 1, y: -1)
-                        ctx.draw(tile, in: CGRect(origin: .zero, size: dest.size))
-                        ctx.restoreGState()
+                region.forEachPreviewTile(in: ctx, sourceID: preview.sourceID, visible: visible) { key, dest in
+                    if let tile = preview.request(key, source: raw, dest: dest) {
+                        drawBlurTile(tile, at: dest, in: ctx)
+                    } else if preview.missingTile == .coverSource {
+                        ctx.setFillColor(CGColor(gray: 0.16, alpha: 1))
+                        ctx.fill(dest)
                     }
                 }
                 break
             }
-            let halo = radius * 3
-            for ty in stride(from: y.lowerBound, to: y.upperBound, by: tileSize) {
-                for tx in stride(from: x.lowerBound, to: x.upperBound, by: tileSize) {
-                    let right = min(tx + tileSize, x.upperBound), bottom = min(ty + tileSize, y.upperBound)
-                    let dest = CGRect(x: rawOrigin.x + Double(tx) / scaleX, y: rawOrigin.y + Double(ty) / scaleY,
-                                      width: Double(right - tx) / scaleX, height: Double(bottom - ty) / scaleY)
+
+            let pixels = region.pixels
+            let tileSize = BlurRegion.tileSize
+            let halo = region.radius * 3
+            for ty in stride(from: pixels.y, to: pixels.maxY, by: tileSize) {
+                for tx in stride(from: pixels.x, to: pixels.maxX, by: tileSize) {
+                    let right = min(tx + tileSize, pixels.maxX)
+                    let bottom = min(ty + tileSize, pixels.maxY)
+                    let dest = region.destination(for: PixelRect(x: tx, y: ty, width: right - tx, height: bottom - ty))
                     guard visible.intersects(dest) else { continue }
-                    let left = max(x.lowerBound, tx - halo), top = max(y.lowerBound, ty - halo)
-                    let sample = PixelRect(x: left, y: top, width: min(right + halo, x.upperBound) - left,
-                                           height: min(bottom + halo, y.upperBound) - top)
-                    guard let pixels = raw.pixels(in: sample), let blurred = blurImage(pixels, radius),
+                    let left = max(pixels.x, tx - halo)
+                    let top = max(pixels.y, ty - halo)
+                    let sample = PixelRect(x: left, y: top, width: min(right + halo, pixels.maxX) - left,
+                                           height: min(bottom + halo, pixels.maxY) - top)
+                    guard let samplePixels = raw.pixels(in: sample), let blurred = blurImage(samplePixels, region.radius),
                           let core = blurred.cropping(to: CGRect(x: tx - left, y: ty - top, width: right - tx, height: bottom - ty))
                     else { return false }
-                    ctx.saveGState()
-                    ctx.translateBy(x: dest.minX, y: dest.maxY)
-                    ctx.scaleBy(x: 1, y: -1)
-                    ctx.draw(core, in: CGRect(origin: .zero, size: dest.size))
-                    ctx.restoreGState()
+                    drawBlurTile(core, at: dest, in: ctx)
                 }
             }
 
@@ -565,8 +625,12 @@ public enum AnnotationRenderer {
 
     /// Screen-only selection adornments (bounding frame, 8 resize handles, corner-radius handle, Bezier curve handles).
     public static func drawSelectionGizmos(in ctx: CGContext, for object: AnnotationObject) {
+        drawSelectionGizmos(in: ctx, for: object, projection: .identity)
+    }
+
+    package static func drawSelectionGizmos(in ctx: CGContext, for object: AnnotationObject, projection: AnnotationProjection) {
         let accent = CGColor(srgbRed: 0.09, green: 0.56, blue: 1.0, alpha: 1.0)
-        let box = object.boundingBox
+        let box = projection.canvasRect(object.boundingBox)
 
         ctx.saveGState()
         let isText = if case .text = object.kind { true } else { false }
@@ -600,7 +664,8 @@ public enum AnnotationRenderer {
         }
 
         // Corner radius circular handle (warm amber core to distinguish from resize handles)
-        if let cp = object.cornerHandlePoint {
+        if let corner = object.cornerHandlePoint {
+            let cp = projection.canvasPoint(corner)
             let r: CGFloat = 4.2
             let cr = CGRect(x: CGFloat(cp.x) - r, y: CGFloat(cp.y) - r, width: r * 2, height: r * 2)
             ctx.saveGState()
@@ -615,17 +680,19 @@ public enum AnnotationRenderer {
 
         // Cubic arrow control handles + dashed guide lines (EDT-3)
         if let curve = object.curveControlPoints {
+            let control1 = projection.canvasPoint(curve.c1).cgPoint
+            let control2 = projection.canvasPoint(curve.c2).cgPoint
             ctx.setStrokeColor(CGColor(srgbRed: 0.09, green: 0.56, blue: 1.0, alpha: 0.65))
             ctx.setLineWidth(1.0)
             ctx.setLineDash(phase: 0, lengths: [3, 3])
-            ctx.move(to: curve.from.cgPoint)
-            ctx.addLine(to: curve.c1.cgPoint)
-            ctx.move(to: curve.to.cgPoint)
-            ctx.addLine(to: curve.c2.cgPoint)
+            ctx.move(to: projection.canvasPoint(curve.from).cgPoint)
+            ctx.addLine(to: control1)
+            ctx.move(to: projection.canvasPoint(curve.to).cgPoint)
+            ctx.addLine(to: control2)
             ctx.strokePath()
             ctx.setLineDash(phase: 0, lengths: [])
 
-            for pt in [curve.c1, curve.c2] {
+            for pt in [control1, control2] {
                 let r: CGFloat = 4.6
                 let cr = CGRect(x: CGFloat(pt.x) - r, y: CGFloat(pt.y) - r, width: r * 2, height: r * 2)
                 ctx.saveGState()

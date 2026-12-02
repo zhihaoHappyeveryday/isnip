@@ -53,6 +53,106 @@ final class BlurResourceTests: XCTestCase {
         let pulse = PixelBufferRGBA(width: 5, height: 1, rgba: [0,0,0,255, 0,0,0,255, 255,0,0,255, 0,0,0,255, 0,0,0,255])
         XCTAssertGreaterThan(BoxBlurEngine.preview(pulse, radiusX: 0.01, radiusY: 0.01).pixel(x: 2, y: 0).r, 230)
     }
+
+    func testLongImageBottomUsesThePhysicalRadiusAcrossTilesAndFailsClosed() throws {
+        let pixels = pattern(width: 530, height: 1_200)
+        let image = try XCTUnwrap(pixels.makeCGImage())
+        let blur = AnnotationObject(style: .init(color: .init(r: 0, g: 0, b: 0)), kind: .blur(
+            a: ASPoint(3.25, 490), b: ASPoint(270, 606), blurRadius: 6, cornerRadius: 13))
+        let source = try XCTUnwrap(pixels.cropped(to: PixelRect(x: 6, y: 980, width: 524, height: 220)))
+        let expected = BoxBlurEngine.blur(source, radius: 8)
+        var radii: [Int] = []
+        let output = try XCTUnwrap(AnnotationRenderer.bakeOutput(rawSelection: image, objects: [blur],
+                                                                 selectionOrigin: ASPoint(0, 0), pixelsPerPoint: CGSize(width: 2, height: 2),
+                                                                 blurImage: { tile, radius in
+            radii.append(radius)
+            return BoxBlurEngine.blur(tile, radius: radius).makeCGImage()
+        }))
+        let baked = try XCTUnwrap(PixelBufferRGBA(cgImage: output))
+        XCTAssertEqual(radii, [8, 8, 8])
+        for x in [260, 261, 262, 263, 500] {
+            XCTAssertEqual(baked.pixel(x: x, y: 1_101), expected.pixel(x: x - 6, y: 121))
+        }
+        XCTAssertEqual(baked.pixel(x: 7, y: 981), pixels.pixel(x: 7, y: 981), "A rounded corner must not paint outside its mask")
+        XCTAssertEqual(baked.pixel(x: 522, y: 1_199), expected.pixel(x: 516, y: 219))
+        XCTAssertEqual(baked.pixel(x: 100, y: 979), pixels.pixel(x: 100, y: 979))
+
+        var tiles = 0
+        let incomplete = AnnotationRenderer.bakeOutput(rawSelection: image, objects: [blur], selectionOrigin: ASPoint(0, 0),
+                                                       pixelsPerPoint: CGSize(width: 2, height: 2), blurImage: { tile, radius in
+            tiles += 1
+            return tiles == 2 ? nil : BoxBlurEngine.blur(tile, radius: radius).makeCGImage()
+        })
+        XCTAssertEqual(tiles, 2)
+        XCTAssertNil(incomplete)
+    }
+
+    func testProjectedBlurTilesMatchSourceSamplesAtOneAndTwoDevicePixelsPerPoint() throws {
+        let width = 530
+        let height = 1_200
+        var rgba = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 980..<height {
+            for x in 0..<262 {
+                let offset = (y * width + x) * 4
+                rgba[offset] = 0
+                rgba[offset + 1] = 0
+                rgba[offset + 2] = 0
+            }
+        }
+        let input = PixelBufferRGBA(width: width, height: height, rgba: rgba)
+        let source = ImagePixelSource(try XCTUnwrap(input.makeCGImage()))
+        let clip = ASRect(x: 112, y: 540, width: 40, height: 40)
+        let selection = ASRect(x: 3, y: 490, width: 262, height: 110)
+        let blur = AnnotationObject(style: .init(color: .init(r: 0, g: 0, b: 0)), kind: .blur(
+            a: ASPoint(selection.minX, selection.minY), b: ASPoint(selection.maxX, selection.maxY), blurRadius: 6, cornerRadius: 13))
+        let samples = try XCTUnwrap(input.cropped(to: PixelRect(x: 6, y: 980, width: 524, height: 220)))
+        let physicalReference = BoxBlurEngine.blur(samples, radius: 8)
+
+        for deviceScale in [1.0, 2.0] {
+            for zoom in [0.5, 1, 2] {
+                let worker = DispatchQueue(label: "test.blur-device-grid")
+                let preview = BlurPreview(workerQueue: worker, missingTile: .coverSource) { _ in }
+                defer { preview.stop() }
+                let rasterScale = deviceScale * zoom
+                let dimension = Int(40 * rasterScale)
+                let ctx = try XCTUnwrap(CGContext(data: nil, width: dimension, height: dimension, bitsPerComponent: 8,
+                                                  bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                let projection = AnnotationProjection(origin: ASPoint(-112 * zoom, -540 * zoom),
+                                                      scale: CGSize(width: zoom, height: zoom))
+                ctx.translateBy(x: 0, y: CGFloat(dimension))
+                ctx.scaleBy(x: deviceScale, y: -deviceScale)
+                ctx.concatenate(projection.transform)
+                let sourceScale = CGSize(width: 2, height: 2)
+                var ready = false
+                for _ in 0..<4 {
+                    preview.beginFrame(selection: clip, objects: [blur], transform: ctx.ctm)
+                    ready = AnnotationRenderer.prepareBlurPreview(in: ctx, objects: [blur], source: source,
+                                                                  rawOrigin: ASPoint(0, 0), pixelsPerPoint: sourceScale,
+                                                                  clipBounds: clip, preview: preview)
+                    preview.endFrame()
+                    if ready { break }
+                    let drained = expectation(description: "Preview worker delivered one tile")
+                    worker.async { DispatchQueue.main.async { drained.fulfill() } }
+                    wait(for: [drained], timeout: 3)
+                }
+                XCTAssertTrue(ready, "1x and 2x device grids must both fill the visible mask")
+                preview.beginFrame(selection: clip, objects: [blur], transform: ctx.ctm)
+                AnnotationRenderer.drawAnnotations(in: ctx, objects: [blur], source: source, rawOrigin: ASPoint(0, 0),
+                                                   pixelsPerPoint: sourceScale, clipBounds: clip, preview: preview)
+                preview.endFrame()
+                let rendered = try XCTUnwrap(ctx.makeImage().flatMap(PixelBufferRGBA.init(cgImage:)))
+                for canvasX in [11, 16, 19, 21, 24, 29] {
+                    let x = Int(Double(canvasX) * rasterScale)
+                    let sourceX = Int(224 + (Double(x) + 0.5) * 2 / rasterScale)
+                    let expected = physicalReference.pixel(x: sourceX - 6, y: 140)
+                    let pixel = rendered.pixel(x: x, y: Int(20 * rasterScale))
+                    XCTAssertEqual(Int(pixel.r), Int(expected.r), accuracy: 20, "Device \(deviceScale), zoom \(zoom), x \(sourceX)")
+                    XCTAssertEqual(pixel.a, 255)
+                }
+            }
+        }
+    }
     func testPreviewCacheOnlyAcceptsCurrentDemandAndReusesAnEquivalentTile() throws {
         let p = pattern(width: 50, height: 40)
         let source = ImagePixelSource(try XCTUnwrap(p.makeCGImage()))

@@ -948,13 +948,18 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                             choose: chooseSaveDestination, completion: complete)
         }
         coordinator.didSave = { [weak self, weak coordinator] outcome in self?.pinManager.didSave(outcome, source: coordinator?.outputDisplayID) }
-        coordinator.reservePin = { [weak self] cgImg, scale, origin in
+        coordinator.canPrepareNewPin = { [weak self] pixelBytes in
+            guard let self, !self.pinManager.isQuitting else { return false }
+            return self.pinManager.canPreparePin(config: self.config, oversized: pixelBytes > PixelCost.budget)
+        }
+        coordinator.reservePin = { [weak self] output, scale, origin in
             guard let self else { return nil }
             return self.pinManager.reservePin(
-                cgImage: cgImg,
+                cgImage: output.image,
                 backingScale: scale,
                 preferredScreenOriginAppKit: origin,
-                config: self.config
+                config: self.config,
+                annotationState: output.state
             )
         }
         coordinator.onStartOCR = { [weak self, weak coordinator] rawImg, anchor in

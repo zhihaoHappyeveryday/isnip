@@ -564,7 +564,12 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
     }
 
     public func hitTestBody(_ point: ASPoint, tolerance: Double = 6.0) -> Bool {
-        let pad = max(tolerance, style.lineWidth * 0.5 + 3.0)
+        hitTestBody(point, tolerance: tolerance, displayScale: 1)
+    }
+
+    fileprivate func hitTestBody(_ point: ASPoint, tolerance: Double, displayScale: Double) -> Bool {
+        let margin = 3.0 / displayScale
+        let pad = max(tolerance / displayScale, style.lineWidth * 0.5 + margin)
         switch kind {
         case .rect(let a, let b, _, let filled):
             let box = ASRect.between(a, b)
@@ -575,14 +580,14 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         case .highlight(let a, let b, _),
              .blur(let a, let b, _, _),
              .glow(let a, let b, _):
-            return ASRect.between(a, b).insetBy(dx: -3.0, dy: -3.0).contains(point)
+            return ASRect.between(a, b).insetBy(dx: -margin, dy: -margin).contains(point)
         case .text:
-            return boundingBox.insetBy(dx: -3.0, dy: -3.0).contains(point)
+            return boundingBox.insetBy(dx: -margin, dy: -margin).contains(point)
         case .arrow(let from, let c1, let c2, let to):
             let pts = CubicCurve.flatten(p0: from, p1: c1, p2: c2, p3: to, count: 32)
-            return CubicCurve.distanceToPolyline(p: point, pts: pts) <= max(pad, 8.0)
+            return CubicCurve.distanceToPolyline(p: point, pts: pts) <= max(pad, 8.0 / displayScale)
         case .line(let from, let to):
-            return CubicCurve.distanceToSegment(p: point, a: from, b: to) <= max(pad, 7.0)
+            return CubicCurve.distanceToSegment(p: point, a: from, b: to) <= max(pad, 7.0 / displayScale)
         case .ellipse(let a, let b, let filled):
             let box = ASRect.between(a, b)
             let rx = max(1.0, box.width * 0.5)
@@ -597,13 +602,14 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
             return delta <= pad
         case .number(let center, let tip, let n, let fs):
             let r = AnnotationKind.badgeRadius(fontSize: fs, number: n)
-            if point.distance(to: center) <= r + 4.0 { return true }
+            if point.distance(to: center) <= r + 4.0 / displayScale { return true }
             if center.distance(to: tip) > r + 4.0 {
-                return CubicCurve.distanceToSegment(p: point, a: center, b: tip) <= max(pad, 7.0)
+                return CubicCurve.distanceToSegment(p: point, a: center, b: tip) <= max(pad, 7.0 / displayScale)
             }
             return false
         case .freehand(let pts):
-            return CubicCurve.distanceToPolyline(p: point.offset(dx: -pts.offset.x, dy: -pts.offset.y), pts: pts.points) <= max(pad, 7.0)
+            return CubicCurve.distanceToPolyline(p: point.offset(dx: -pts.offset.x, dy: -pts.offset.y), pts: pts.points)
+                <= max(pad, 7.0 / displayScale)
         }
     }
 
@@ -621,26 +627,77 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
 public final class AnnotationDocument {
     public static let maxHistory = 100
 
+    public struct Snapshot: Equatable {
+        public let objects: [AnnotationObject]
+        public let undoStack: [[AnnotationObject]]
+        public let redoStack: [[AnnotationObject]]
+
+        public init(objects: [AnnotationObject] = [], undoStack: [[AnnotationObject]] = [], redoStack: [[AnnotationObject]] = []) {
+            self.objects = objects
+            self.undoStack = undoStack
+            self.redoStack = redoStack
+        }
+
+        public func translated(by delta: ASPoint) -> Snapshot {
+            func translate(_ frame: [AnnotationObject]) -> [AnnotationObject] {
+                frame.map { object in
+                    var translated = object
+                    translated.translate(dx: delta.x, dy: delta.y)
+                    return translated
+                }
+            }
+            return Snapshot(objects: translate(objects), undoStack: undoStack.map(translate), redoStack: redoStack.map(translate))
+        }
+    }
+
     public private(set) var objects: [AnnotationObject] = [] { didSet { revision &+= 1 } }
     public private(set) var revision: UInt64 = 0
     public var selectedID: UUID? { didSet { if selectedID != oldValue { endNudge() } } }
-    private var nudgeDeadline: TimeInterval?
+    private struct Nudge {
+        let previous: [AnnotationObject]
+        var deadline: TimeInterval
+    }
+    private var nudge: Nudge?
+    private var gestureStart: [AnnotationObject]?
 
-    public func endNudge() { nudgeDeadline = nil }
+    public func endNudge() {
+        guard let nudge else { return }
+        self.nudge = nil
+        if nudge.previous != objects { recordEdit(from: nudge.previous) }
+    }
 
     public func nudgeSelected(dx: Double, dy: Double, at time: TimeInterval) {
-        guard let id = selectedID, dx != 0 || dy != 0 else { return }
-        let continues = nudgeDeadline.map { time < $0 } ?? false
-        updateObject(id: id, recordUndo: !continues) { $0.translate(dx: dx, dy: dy) }
-        nudgeDeadline = time + 0.35
+        guard let id = selectedID, let index = objects.firstIndex(where: { $0.id == id }), dx != 0 || dy != 0 else { return }
+        endGesture()
+        if let nudge, time >= nudge.deadline { endNudge() }
+        let deadline = time + 0.35
+        if nudge == nil { nudge = Nudge(previous: objects, deadline: deadline) }
+        else { nudge?.deadline = deadline }
+        objects[index].translate(dx: dx, dy: dy)
     }
     private var undoStack: [[AnnotationObject]] = []
     private var redoStack: [[AnnotationObject]] = []
 
-    public init() {}
+    public init(snapshot: Snapshot = Snapshot()) {
+        objects = snapshot.objects
+        undoStack = snapshot.undoStack
+        redoStack = snapshot.redoStack
+    }
 
-    public var canUndo: Bool { !undoStack.isEmpty }
-    public var canRedo: Bool { !redoStack.isEmpty }
+    public var snapshot: Snapshot {
+        guard let previous = pendingEdit else { return Snapshot(objects: objects, undoStack: undoStack, redoStack: redoStack) }
+        var history = undoStack
+        Self.pushUndoSnapshot(previous, onto: &history)
+        return Snapshot(objects: objects, undoStack: history)
+    }
+
+    private var pendingEdit: [AnnotationObject]? {
+        guard let previous = gestureStart ?? nudge?.previous, previous != objects else { return nil }
+        return previous
+    }
+
+    public var canUndo: Bool { !undoStack.isEmpty || pendingEdit != nil }
+    public var canRedo: Bool { !redoStack.isEmpty && pendingEdit == nil }
     public var isEmpty: Bool { objects.isEmpty }
 
     public var selectedObject: AnnotationObject? {
@@ -649,21 +706,38 @@ public final class AnnotationDocument {
     }
 
     public func recordSnapshotForMutation() {
+        endGesture()
         endNudge()
-        pushUndoSnapshot(objects)
+        gestureStart = objects
+    }
+
+    public func endGesture() {
+        guard let previous = gestureStart else { return }
+        gestureStart = nil
+        if previous != objects { recordEdit(from: previous) }
+    }
+
+    private func recordEdit(from previous: [AnnotationObject]) {
+        Self.pushUndoSnapshot(previous, onto: &undoStack)
         redoStack.removeAll()
     }
 
-    private func pushUndoSnapshot(_ snap: [AnnotationObject]) {
+    private static func pushUndoSnapshot(_ snap: [AnnotationObject], onto undoStack: inout [[AnnotationObject]]) {
         if undoStack.last == snap { return }
         undoStack.append(snap)
-        if undoStack.count > Self.maxHistory {
+        if undoStack.first == [] {
+            guard undoStack.count > Self.maxHistory + 1 else { return }
+            undoStack.remove(at: 1)
+            if undoStack[1].isEmpty { undoStack.remove(at: 1) }
+        } else if undoStack.count > Self.maxHistory {
             undoStack.removeFirst(undoStack.count - Self.maxHistory)
         }
     }
 
     public func add(_ object: AnnotationObject, select: Bool = true) {
-        recordSnapshotForMutation()
+        endGesture()
+        endNudge()
+        recordEdit(from: objects)
         objects.append(object)
         if select {
             selectedID = object.id
@@ -674,9 +748,15 @@ public final class AnnotationDocument {
         endNudge()
         guard let idx = objects.firstIndex(where: { $0.id == id }) else { return }
         if recordUndo {
-            recordSnapshotForMutation()
+            endGesture()
+            var updated = objects[idx]
+            mutate(&updated)
+            guard updated != objects[idx] else { return }
+            recordEdit(from: objects)
+            objects[idx] = updated
+        } else {
+            mutate(&objects[idx])
         }
-        mutate(&objects[idx])
     }
 
     @discardableResult
@@ -684,7 +764,9 @@ public final class AnnotationDocument {
         guard let id = selectedID, let idx = objects.firstIndex(where: { $0.id == id }) else {
             return false
         }
-        recordSnapshotForMutation()
+        endGesture()
+        endNudge()
+        recordEdit(from: objects)
         objects.remove(at: idx)
         selectedID = nil
         return true
@@ -692,6 +774,7 @@ public final class AnnotationDocument {
 
     @discardableResult
     public func undo() -> Bool {
+        endGesture()
         endNudge()
         guard let prev = undoStack.popLast() else { return false }
         redoStack.append(objects)
@@ -704,6 +787,7 @@ public final class AnnotationDocument {
 
     @discardableResult
     public func redo() -> Bool {
+        endGesture()
         endNudge()
         guard let next = redoStack.popLast() else { return false }
         undoStack.append(objects)
@@ -715,7 +799,8 @@ public final class AnnotationDocument {
     }
 
     public func clearAll() {
-        endNudge()
+        gestureStart = nil
+        nudge = nil
         objects.removeAll()
         selectedID = nil
         undoStack.removeAll()
@@ -734,8 +819,12 @@ public final class AnnotationDocument {
 
     /// Topmost object hitting `point` (back-to-front in z-order).
     public func hitTopmostObject(at point: ASPoint, excluding excludedID: UUID? = nil) -> AnnotationObject? {
+        hitTopmostObject(at: point, excluding: excludedID, displayScale: 1)
+    }
+
+    package func hitTopmostObject(at point: ASPoint, excluding excludedID: UUID? = nil, displayScale: Double) -> AnnotationObject? {
         for obj in objects.reversed() {
-            if obj.id != excludedID, obj.hitTestBody(point) {
+            if obj.id != excludedID, obj.hitTestBody(point, tolerance: 6, displayScale: displayScale) {
                 return obj
             }
         }

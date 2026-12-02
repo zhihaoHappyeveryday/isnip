@@ -110,6 +110,12 @@ fileprivate struct AnnotationImage {
     let outputScale: Double
     let window: (ownerName: String, includeShadow: Bool)?
     var projectedRect: ASRect? = nil
+    var pinProjection: AnnotationProjection? = nil
+}
+
+fileprivate struct PinAnnotationEntry {
+    let assetID: UUID?
+    let document: AnnotationDocument.Snapshot
 }
 
 fileprivate enum OverlayCanvasSource {
@@ -148,7 +154,7 @@ public final class CaptureSessionCoordinator: NSObject {
         pinBeingAnnotated != nil
     }
 
-    private var pinBeingAnnotated: PinWindowController? {
+    fileprivate var pinBeingAnnotated: PinWindowController? {
         guard case .pinAnnotation(let pin) = mode else { return nil }
         return pin
     }
@@ -242,21 +248,30 @@ public final class CaptureSessionCoordinator: NSObject {
             && (refocusTarget === canvas || !hasOtherSelection(than: canvas))
     }
 
-    private var discardConfirmation: (owner: ObjectIdentifier, revision: UInt64, deadline: TimeInterval)?
+    private struct DiscardConfirmation {
+        let canvas: OverlayCanvasView
+        let revision: UInt64
+        let deadline: TimeInterval
+    }
+    private var discardConfirmation: DiscardConfirmation?
+    var discardClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
-    fileprivate func draftInputChanged() { discardConfirmation = nil }
+    fileprivate func draftInputChanged() {
+        discardConfirmation?.canvas.dismissDiscardBanner()
+        discardConfirmation = nil
+    }
 
     fileprivate func attemptDiscard() {
-        guard config.confirmCancel, let draft = screenControllers.first(where: { $0.canvasView.hasDraft })?.canvasView else {
+        guard config.confirmCancel,
+              let draft = screenControllers.first(where: { $0.canvasView.requiresDiscardConfirmation })?.canvasView else {
             cancelSession()
             return
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        let owner = ObjectIdentifier(draft)
-        if let last = discardConfirmation, last.owner == owner, last.revision == draft.editRevision, now <= last.deadline {
+        let now = discardClock()
+        if let last = discardConfirmation, last.canvas === draft, last.revision == draft.editRevision, now <= last.deadline {
             cancelSession()
         } else {
-            discardConfirmation = (owner, draft.editRevision, now + 1.8)
+            discardConfirmation = DiscardConfirmation(canvas: draft, revision: draft.editRevision, deadline: now + 1.8)
             draft.showDiscardBanner()
         }
     }
@@ -320,7 +335,8 @@ public final class CaptureSessionCoordinator: NSObject {
     private(set) var outputDisplayID: CGDirectDisplayID?
     public var onCompleteCopy: ((CGImage, Double) -> Void)?
     var saveImage: ((CGImage, Double, Bool, AirSnipConfig, SaveCommitPermit, @escaping (OutputService.SaveResult) -> Void) -> Void)?
-    var reservePin: ((CGImage, Double, CGPoint?) -> PinWindowController?)?
+    var canPrepareNewPin: ((_ pixelBytes: Int) -> Bool)?
+    var reservePin: ((PinAnnotationOutput, Double, CGPoint?) -> PinWindowController?)?
     public var onCompletePin: ((CGImage, Double, CGPoint?) -> Void)?
     public var onStartOCR: ((CGImage, NSPoint?) -> Void)?
     public var onStartLongshot: ((NSScreen, ASRect, PixelBufferRGBA, WindowSnapCandidate?, Bool) -> Void)?
@@ -329,18 +345,21 @@ public final class CaptureSessionCoordinator: NSObject {
     var onUpdatePreferences: ((@escaping (inout AirSnipConfig) -> Void) -> Void)?
     public var onSessionEnded: (() -> Void)?
     private var saveProgress: ToastHUD.Presentation?
+    private var pendingPinState: PinAnnotationState?
     private(set) var savePermit: SaveCommitPermit?
     var didSave: ((OutputService.SaveOutcome) -> Void)?
     var makePixelSource: (CGImage) -> ImagePixelSource? = ImagePixelSource.init
     var readPixels: (ImagePixelSource, PixelRect) -> PixelBufferRGBA? = { $0.pixels(in: $1) }
     private weak var previewCanvas: OverlayCanvasView?
     private var previewCache: BlurPreview?
+    var blurPreviewQueue: DispatchQueue?
     fileprivate func preview(for canvas: OverlayCanvasView) -> BlurPreview {
         if previewCanvas === canvas, let previewCache { return previewCache }
-        let invalidate: (CGRect) -> Void = { [weak canvas] rect in canvas?.setNeedsDisplay(rect) }
+        let invalidate: (CGRect) -> Void = { [weak canvas] rect in canvas?.blurPreviewTileReady(in: rect) }
         previewCanvas = canvas
         if let previewCache { previewCache.changeSource(invalidate: invalidate); return previewCache }
-        let cache = BlurPreview(invalidate: invalidate)
+        let cache = BlurPreview(workerQueue: blurPreviewQueue, missingTile: isPinAnnotation ? .coverSource : .showSource,
+                                invalidate: invalidate)
         previewCache = cache
         return cache
     }
@@ -618,7 +637,8 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     private func failOpeningEditor() {
-        ToastHUD.show(L10n.tr("无法准备编辑图像", "Could not prepare the image for editing"), kind: .warning)
+        let detail = isPinAnnotation ? L10n.tr("原贴图仍在，可以重试", "The original pin is unchanged. Try again.") : nil
+        ToastHUD.show(L10n.tr("无法准备编辑图像", "Could not prepare the image for editing"), kind: .warning, detail: detail)
         cancelSession()
     }
 
@@ -639,8 +659,9 @@ public final class CaptureSessionCoordinator: NSObject {
             onSessionEnded?()
             return
         }
+        let state = pin.pinAnnotationState
         guard let screen = pin.window.screen ?? NSScreen.main ?? NSScreen.screens.first,
-              let pixels = makePixelSource(pin.cgImage) else {
+              let base = pin.annotationBaseImage(), let pixels = makePixelSource(base) else {
             failOpeningEditor()
             return
         }
@@ -656,24 +677,31 @@ public final class CaptureSessionCoordinator: NSObject {
             ASRect(x: rect.minX - frame.minX, y: frame.maxY - rect.maxY, width: rect.width, height: rect.height)
         }
         let projected = topDown(pin.projectedImageFrame)
+        let displayPixelsPerPoint = CGSize(width: Double(pixels.width) / projected.width,
+                                           height: Double(pixels.height) / projected.height)
+        let pixelsPerPoint = state?.pixelsPerPoint ?? displayPixelsPerPoint
+        let projection = AnnotationProjection(
+            origin: ASPoint(projected.minX, projected.minY),
+            scale: CGSize(width: pixelsPerPoint.width / displayPixelsPerPoint.width,
+                          height: pixelsPerPoint.height / displayPixelsPerPoint.height)
+        )
         let image = AnnotationImage(
             pixels: pixels,
-            pixelsPerPoint: CGSize(
-                width: CGFloat(pixels.width) / projected.width,
-                height: CGFloat(pixels.height) / projected.height
-            ),
+            pixelsPerPoint: pixelsPerPoint,
             outputScale: pin.backingScale,
             window: nil,
-            projectedRect: projected
+            projectedRect: projected,
+            pinProjection: projection
         )
         let ctrl = OverlayScreenController(
             screen: screen,
             frameInGlobalAppKit: frame,
             source: .fixedImage(image, displayRect: topDown(pinFrame.intersection(frame))),
-            coordinator: self
+            coordinator: self,
+            entryState: PinAnnotationEntry(assetID: state?.assetID, document: state?.document ?? .init())
         )
 
-        pin.hide()
+        pin.beginAnnotation(self)
         presentOverlays([ctrl])
     }
 
@@ -733,24 +761,27 @@ public final class CaptureSessionCoordinator: NSObject {
         self.config = config
     }
 
-    func finishPrimaryAction(image: CGImage, scale: Double, source: CGDirectDisplayID? = nil) {
+    func finishPrimaryAction(image: CGImage, scale: Double, source: CGDirectDisplayID? = nil,
+                             annotationState: PinAnnotationState? = nil) {
         guard phase == .editing else { return }
         outputDisplayID = source ?? interactionCanvas?.ownerController?.sourceID
         let edited = pinBeingAnnotated
         closeAllWindows()
         if let pin = edited {
-            applyAnnotation(image, to: pin)
+            applyAnnotation(image, state: annotationState, to: pin)
         } else {
             onCompleteCopy?(image, scale)
         }
         onSessionEnded?()
     }
 
-    func finishWithSave(image: CGImage, scale: Double, forceDialog: Bool = false, source: CGDirectDisplayID? = nil) {
+    func finishWithSave(image: CGImage, scale: Double, forceDialog: Bool = false, source: CGDirectDisplayID? = nil,
+                        annotationState: PinAnnotationState? = nil) {
         guard phase == .editing else { return }
         outputDisplayID = source ?? interactionCanvas?.ownerController?.sourceID
         let attempt = UUID()
         phase = .saving(attempt)
+        pendingPinState = annotationState
         invalidateSelection()
         spacePressed = false
         endDrags()
@@ -774,10 +805,12 @@ public final class CaptureSessionCoordinator: NSObject {
     private func finishSave(_ result: OutputService.SaveResult, attempt: UUID, image: CGImage) {
         guard phase == .saving(attempt) else { return }
         saveProgress = nil
+        let annotationState = pendingPinState
+        pendingPinState = nil
         if case .saved(let outcome) = result {
             let edited = pinBeingAnnotated
             closeAllWindows()
-            if let pin = edited { applyAnnotation(image, to: pin) }
+            if let pin = edited { applyAnnotation(image, state: annotationState, to: pin) }
             didSave?(outcome)
             onSessionEnded?()
         } else {
@@ -788,35 +821,37 @@ public final class CaptureSessionCoordinator: NSObject {
         }
     }
 
-    func finishWithPin(image: CGImage, scale: Double, appKitOrigin: CGPoint?) {
+    func finishWithPin(image: CGImage, scale: Double, appKitOrigin: CGPoint?, annotationState: PinAnnotationState? = nil) {
         guard phase == .editing else { return }
         let edited = pinBeingAnnotated
         let reserved: PinWindowController?
         if edited == nil, onCompletePin == nil, let reservePin {
-            guard let accepted = reservePin(image, scale, appKitOrigin) else { return }
+            guard let accepted = reservePin(PinAnnotationOutput(image: image, state: annotationState), scale, appKitOrigin) else {
+                return
+            }
             reserved = accepted
         } else { reserved = nil }
         closeAllWindows()
         reserved?.show()
         if let pin = edited {
-            applyAnnotation(image, to: pin)
+            applyAnnotation(image, state: annotationState, to: pin)
         } else {
             onCompletePin?(image, scale, appKitOrigin)
         }
         onSessionEnded?()
     }
 
-    private func applyAnnotation(_ image: CGImage, to pin: PinWindowController) {
-        pin.finishAnnotation(image: image, preserveGeometry: presentation.windowedToolbarScale != nil)
+    private func applyAnnotation(_ image: CGImage, state: PinAnnotationState?, to pin: PinWindowController) {
+        pin.finishAnnotation(image: image, annotationState: state, preserveGeometry: presentation.windowedToolbarScale != nil)
     }
 
-    func finishWithOCR(rawImage: CGImage, anchorScreenPoint: NSPoint?, source: CGDirectDisplayID? = nil) {
+    func finishWithOCR(image: CGImage, anchorScreenPoint: NSPoint?, source: CGDirectDisplayID? = nil) {
         guard phase == .editing else { return }
         outputDisplayID = source ?? interactionCanvas?.ownerController?.sourceID
         let pin = pinBeingAnnotated
         closeAllWindows()
         pin?.finishAnnotation()
-        onStartOCR?(rawImage, anchorScreenPoint)
+        onStartOCR?(image, anchorScreenPoint)
         onSessionEnded?()
     }
 
@@ -849,7 +884,9 @@ public final class CaptureSessionCoordinator: NSObject {
 
     private func closeAllWindows() {
         if let saveProgress { ToastHUD.dismiss(saveProgress); self.saveProgress = nil }
+        draftInputChanged()
         phase = .terminated
+        pendingPinState = nil
         savePermit?.invalidate()
         savePermit = nil
         invalidateSelection()
@@ -908,7 +945,8 @@ final class OverlayScreenController {
         screen: NSScreen,
         frameInGlobalAppKit: CGRect,
         source: OverlayCanvasSource,
-        coordinator: CaptureSessionCoordinator
+        coordinator: CaptureSessionCoordinator,
+        entryState: PinAnnotationEntry? = nil
     ) {
         self.coordinator = coordinator
         if case .screen(let snapshot, _) = source { sourceID = snapshot.displayID }
@@ -945,7 +983,8 @@ final class OverlayScreenController {
             screen: screen,
             frameInGlobalAppKit: frameInGlobalAppKit,
             source: source,
-            coordinator: coordinator
+            coordinator: coordinator,
+            entryState: entryState
         )
         p.permitsFocus = { [weak coordinator, weak view] in
             guard let view else { return false }
@@ -1036,6 +1075,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         return foregroundImage
     }
 
+    private var documentProjection: AnnotationProjection { annotationImage?.pinProjection ?? .identity }
+
     private var canvasBackingScale: Double {
         switch source {
         case .released: return 1
@@ -1100,7 +1141,9 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         didSet { if showsColorCopyConfirmation != oldValue { needsDisplay = true } }
     }
 
-    private let document = AnnotationDocument()
+    private let document: AnnotationDocument
+    private var entryState: PinAnnotationEntry?
+    private var firstBlurFrame: CGImage?
     private var activeTool: AnnotationTool? = nil
     private var activeColorIndex: Int
     private var fillEnabled: Bool = false
@@ -1119,10 +1162,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         case movingSelection(startMouse: ASPoint, initialRect: ASRect)
         case resizingSelection(handle: ResizeHandle, initialRect: ASRect)
         case drawingNewAnnotation(origin: ASPoint, draftObjectID: UUID?, hitCandidateID: UUID?)
-        case movingObject(id: UUID, lastPoint: ASPoint, undoRecorded: Bool)
-        case resizingObject(id: UUID, handle: ResizeHandle, initialBox: ASRect, initialObject: AnnotationObject, undoRecorded: Bool)
-        case adjustingCornerRadius(id: UUID, box: ASRect, undoRecorded: Bool)
-        case adjustingCurveControl(id: UUID, controlIndex: Int, undoRecorded: Bool)
+        case movingObject(id: UUID, lastPoint: ASPoint)
+        case resizingObject(id: UUID, handle: ResizeHandle, initialBox: ASRect, initialObject: AnnotationObject)
+        case adjustingCornerRadius(id: UUID, box: ASRect)
+        case adjustingCurveControl(id: UUID, controlIndex: Int)
         case adjustingColorSV(swatchIndex: Int)
         case adjustingColorHue(swatchIndex: Int)
         case pressingToolbarItem(id: String)
@@ -1187,6 +1230,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     fileprivate var hasCommittedSelection: Bool { selection != nil && !isProvisional }
     fileprivate var editRevision: UInt64 { document.revision }
     fileprivate var hasDraft: Bool { !document.isEmpty || hasInlineEditor || document.canUndo || document.canRedo }
+    fileprivate var requiresDiscardConfirmation: Bool {
+        guard let entryState else { return hasDraft }
+        return document.objects != entryState.document.objects || hasInlineEditor
+    }
     fileprivate var protectsSource: Bool { selectionLocked || hasDraft }
     private var cancelConfirmBanner: String?
     private var cancelBannerTask: Task<Void, Never>?
@@ -1224,13 +1271,19 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         screen: NSScreen,
         frameInGlobalAppKit: CGRect,
         source: OverlayCanvasSource,
-        coordinator: CaptureSessionCoordinator
+        coordinator: CaptureSessionCoordinator,
+        entryState: PinAnnotationEntry?
     ) {
         self.screen = screen
         self.frameInGlobalAppKit = frameInGlobalAppKit
         self.source = source
         self.coordinator = coordinator
         self.presentation = coordinator.presentation
+        self.entryState = entryState
+        self.document = AnnotationDocument(snapshot: entryState?.document ?? .init())
+        if entryState?.document.objects.contains(where: { if case .blur = $0.kind { return true }; return false }) == true {
+            firstBlurFrame = coordinator.pinBeingAnnotated?.cgImage
+        }
         let cfg = coordinator.config
         self.activeTool = nil
         self.activeColorIndex = cfg.toolbar.settleColorIndex(cfg.activeColorIndex)
@@ -1330,6 +1383,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     fileprivate func endDrag() {
         if isProvisional { selection = nil; isProvisional = false; needsDisplay = true }
         clickCandidate = nil
+        document.endGesture()
         dragOp = .none
         if pressedItemID != nil {
             pressedItemID = nil
@@ -1353,6 +1407,9 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         cancelBannerTask?.cancel()
         foregroundImage = nil
         source = .released
+        entryState = nil
+        firstBlurFrame = nil
+        document.clearAll()
         blurredBackdropCGImage = nil
         coordinator = nil
     }
@@ -1379,8 +1436,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             AnnotationObject(
                 style: AnnotationStyle(color: RGBAColor(r: 255, g: 0, b: 0), lineWidth: 2.0),
                 kind: .rect(
-                    a: ASPoint(sel.minX + 8, sel.minY + 8),
-                    b: ASPoint(min(sel.maxX - 8, sel.minX + 68), min(sel.maxY - 8, sel.minY + 48)),
+                    a: documentProjection.documentPoint(ASPoint(sel.minX + 8, sel.minY + 8)),
+                    b: documentProjection.documentPoint(ASPoint(min(sel.maxX - 8, sel.minX + 68), min(sel.maxY - 8, sel.minY + 48))),
                     cornerRadius: 4,
                     filled: false
                 )
@@ -1702,10 +1759,13 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 document.objects
             }
             let preview = coordinator?.preview(for: self)
-            preview?.beginFrame(selection: sel, objects: visibleObjects, transform: ctx.ctm)
+            let documentClip = documentProjection.documentRect(sel)
+            preview?.beginFrame(selection: documentClip, objects: visibleObjects,
+                                transform: documentProjection.transform.concatenating(ctx.ctm))
             defer { preview?.endFrame() }
             if let image = annotationImage {
                 let projected = image.projectedRect ?? sel
+                let firstFrame = pendingCommittedPreview(in: ctx, image: image, documentClip: documentClip, preview: preview)
                 let r = projected.cgRect
                 if isWindowedPinAnnotation {
                     // Transparent parts of the pin still need to receive drawing gestures.
@@ -1730,21 +1790,26 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 ctx.translateBy(x: r.minX, y: r.maxY)
                 ctx.scaleBy(x: 1, y: -1)
                 ctx.interpolationQuality = .high
-                image.cgImage.drawVisibleRegion(
+                (firstFrame ?? image.cgImage).drawVisibleRegion(
                     in: ctx,
                     projectedTo: CGRect(origin: .zero, size: r.size),
                     clippedTo: CGRect(x: sel.minX - r.minX, y: r.maxY - sel.maxY, width: sel.width, height: sel.height)
                 )
                 ctx.restoreGState()
 
-                AnnotationRenderer.drawAnnotations(
-                    in: ctx,
-                    objects: visibleObjects,
-                    source: image.pixels,
-                    rawOrigin: ASPoint(projected.minX, projected.minY),
-                    pixelsPerPoint: image.pixelsPerPoint,
-                    clipBounds: sel, preview: preview
-                )
+                if firstFrame == nil {
+                    ctx.saveGState()
+                    ctx.concatenate(documentProjection.transform)
+                    AnnotationRenderer.drawAnnotations(
+                        in: ctx,
+                        objects: visibleObjects,
+                        source: image.pixels,
+                        rawOrigin: image.pinProjection == nil ? ASPoint(projected.minX, projected.minY) : ASPoint(0, 0),
+                        pixelsPerPoint: image.pixelsPerPoint,
+                        clipBounds: documentClip, preview: preview
+                    )
+                    ctx.restoreGState()
+                }
 
                 drawSelectionFrameAndHandles(in: ctx, selection: sel)
                 drawSelectedAnnotationFrame(in: ctx, selection: sel)
@@ -1892,11 +1957,38 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         }
     }
 
+    fileprivate func blurPreviewTileReady(in rect: CGRect) {
+        if firstBlurFrame != nil, let selection {
+            setNeedsDisplay(selection.cgRect)
+        } else {
+            setNeedsDisplay(rect.applying(documentProjection.transform))
+        }
+    }
+
+    private func pendingCommittedPreview(in ctx: CGContext, image: AnnotationImage,
+                                         documentClip: ASRect, preview: BlurPreview?) -> CGImage? {
+        guard let firstBlurFrame else { return nil }
+        if requiresDiscardConfirmation {
+            self.firstBlurFrame = nil
+            return nil
+        }
+        guard let preview else { return firstBlurFrame }
+        ctx.saveGState()
+        ctx.concatenate(documentProjection.transform)
+        let ready = AnnotationRenderer.prepareBlurPreview(in: ctx, objects: document.objects, source: image.pixels,
+                                                           rawOrigin: ASPoint(0, 0), pixelsPerPoint: image.pixelsPerPoint,
+                                                           clipBounds: documentClip, preview: preview)
+        ctx.restoreGState()
+        guard ready else { return firstBlurFrame }
+        self.firstBlurFrame = nil
+        return nil
+    }
+
     private func drawSelectedAnnotationFrame(in ctx: CGContext, selection: ASRect) {
         guard textEdit == nil, let selected = document.selectedObject else { return }
         ctx.saveGState()
         if case .text = selected.kind { ctx.clip(to: selection.cgRect) }
-        AnnotationRenderer.drawSelectionGizmos(in: ctx, for: selected)
+        AnnotationRenderer.drawSelectionGizmos(in: ctx, for: selected, projection: documentProjection)
         ctx.restoreGState()
     }
 
@@ -3526,6 +3618,20 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     // MARK: - Mouse Events & Direct Manipulation
 
+    private func annotationHit(at point: ASPoint, excluding excludedID: UUID? = nil) -> AnnotationObject? {
+        document.hitTopmostObject(at: documentProjection.documentPoint(point), excluding: excludedID,
+                                  displayScale: documentProjection.minimumScale)
+    }
+
+    private func annotationResizeHandle(at point: ASPoint, for object: AnnotationObject) -> ResizeHandle? {
+        let box = documentProjection.canvasRect(object.boundingBox)
+        return object.resizeHandles.first { point.distance(to: $0.position(in: box)) <= 8 }
+    }
+
+    private func hitsAnnotationBorder(_ object: AnnotationObject, at point: ASPoint) -> Bool {
+        object.hitTestFrameBorder(documentProjection.documentPoint(point), band: 6 / documentProjection.minimumScale)
+    }
+
     private func editablePoint(_ point: ASPoint, in selection: ASRect) -> ASPoint {
         guard case .fixedImage = source, !isWindowedPinAnnotation else { return point }
         // Integer mouse positions can miss a subpoint strip entirely. Only the input
@@ -3723,7 +3829,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             return .crosshair
         case .movingSelection, .movingObject:
             return .closedHand
-        case .resizingSelection(let handle, _), .resizingObject(_, let handle, _, _, _):
+        case .resizingSelection(let handle, _), .resizingObject(_, let handle, _, _):
             return DirectionalResizeCursor.cursor(for: handle)
         case .adjustingCornerRadius, .adjustingCurveControl, .pressingToolbarItem:
             return .pointingHand
@@ -3744,27 +3850,27 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             return .openHand
         }
         if textEdit == nil, let selObj = document.selectedObject {
-            for h in selObj.resizeHandles where pt.distance(to: h.position(in: selObj.boundingBox)) <= 8.0 {
+            if let h = annotationResizeHandle(at: pt, for: selObj) {
                 return DirectionalResizeCursor.cursor(for: h)
             }
-            if let cp = selObj.cornerHandlePoint, pt.distance(to: cp) <= 8.0 {
+            if let cp = selObj.cornerHandlePoint, pt.distance(to: documentProjection.canvasPoint(cp)) <= 8.0 {
                 return .pointingHand
             }
             if let curve = selObj.curveControlPoints,
-               (pt.distance(to: curve.c1) <= 8.0 || pt.distance(to: curve.c2) <= 8.0) {
+               [curve.c1, curve.c2].contains(where: { pt.distance(to: documentProjection.canvasPoint($0)) <= 8 }) {
                 return .pointingHand
             }
-            if selObj.hitTestFrameBorder(pt) {
+            if hitsAnnotationBorder(selObj, at: pt) {
                 return .openHand
             }
         }
-        if (flags.contains(.control) || flags.contains(.command)), document.hitTopmostObject(at: pt) != nil {
+        if (flags.contains(.control) || flags.contains(.command)), annotationHit(at: pt) != nil {
             return .openHand
         }
         if !selectionLocked, let h = hitSelectionResizeHandle(at: pt, in: sel) {
             return DirectionalResizeCursor.cursor(for: h)
         }
-        if activeTool == nil, sel.contains(pt), !selectionLocked || document.hitTopmostObject(at: pt) != nil {
+        if activeTool == nil, sel.contains(pt), !selectionLocked || annotationHit(at: pt) != nil {
             return .openHand
         }
         return canPlaceText(at: pt, in: sel) ? .iBeam : .crosshair
@@ -3783,6 +3889,9 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
         var pt = ASPoint(convert(event.locationInWindow, from: nil))
         let editedTextID = textEdit?.object.id
+        if entryState != nil, !toolbarHitItems.contains(where: { $0.id == ToolbarSlot.cancel.key && $0.rect.contains(pt.cgPoint) }) {
+            coordinator?.draftInputChanged()
+        }
 
         // Commit inline text/number editor if user clicks outside it
         if textEdit != nil || activeNumberField != nil {
@@ -3794,16 +3903,19 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             if picker.panelRect.contains(pt.cgPoint) {
                 ownerController?.focusWindow()
                 if picker.svRect.contains(pt.cgPoint) {
+                    document.recordSnapshotForMutation()
                     dragOp = .adjustingColorSV(swatchIndex: picker.swatchIndex)
                     applyColorPickerSV(at: pt.cgPoint, swatchIndex: picker.swatchIndex)
                     return
                 }
                 if picker.hueRect.contains(pt.cgPoint) {
+                    document.recordSnapshotForMutation()
                     dragOp = .adjustingColorHue(swatchIndex: picker.swatchIndex)
                     applyColorPickerHue(at: pt.cgPoint, swatchIndex: picker.swatchIndex)
                     return
                 }
                 for (qr, qc) in picker.quickRects where qr.contains(pt.cgPoint) {
+                    document.recordSnapshotForMutation()
                     applySwatchColor(qc, at: picker.swatchIndex)
                     let hsv = ColorPalette.rgbToHSV(qc)
                     colorPicker?.hue = hsv.h
@@ -3856,11 +3968,21 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         }
 
         pt = editablePoint(pt, in: sel)
+        let pointInDocument = documentProjection.documentPoint(pt)
         let placingText = canPlaceText(at: pt, in: sel)
-        let hitCandidate = document.hitTopmostObject(at: pt, excluding: placingText ? editedTextID : nil)
-        if event.clickCount == 2, sel.contains(pt), let hitCandidate, case .text = hitCandidate.kind {
-            beginInlineTextEdit(existingObject: hitCandidate, at: pt)
-            return
+        let hitCandidate = annotationHit(at: pt, excluding: placingText ? editedTextID : nil)
+        if event.clickCount == 2, sel.contains(pt), let hitCandidate {
+            switch hitCandidate.kind {
+            case .text:
+                beginInlineTextEdit(existingObject: hitCandidate, at: pointInDocument)
+                return
+            case .number:
+                document.selectedID = hitCandidate.id
+                beginInlineNumberEdit(for: hitCandidate)
+                return
+            default:
+                break
+            }
         }
 
         // 4. Selected object handles & double-click actions (EDT-11 priority order)
@@ -3868,38 +3990,41 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         if let selObj = visibleSelection {
             // 4a. Double-click curve control handle -> reset straight arrow (EDT-3)
             if let curve = selObj.curveControlPoints {
-                if pt.distance(to: curve.c1) <= 8.5 {
+                if pt.distance(to: documentProjection.canvasPoint(curve.c1)) <= 8.5 {
                     if event.clickCount == 2 {
                         document.updateObject(id: selObj.id, recordUndo: true) { _ = $0.resetCurveToStraight() }
                         needsDisplay = true
                         return
                     }
-                    dragOp = .adjustingCurveControl(id: selObj.id, controlIndex: 0, undoRecorded: false)
+                    document.recordSnapshotForMutation()
+                    dragOp = .adjustingCurveControl(id: selObj.id, controlIndex: 0)
                     return
                 }
-                if pt.distance(to: curve.c2) <= 8.5 {
+                if pt.distance(to: documentProjection.canvasPoint(curve.c2)) <= 8.5 {
                     if event.clickCount == 2 {
                         document.updateObject(id: selObj.id, recordUndo: true) { _ = $0.resetCurveToStraight() }
                         needsDisplay = true
                         return
                     }
-                    dragOp = .adjustingCurveControl(id: selObj.id, controlIndex: 1, undoRecorded: false)
+                    document.recordSnapshotForMutation()
+                    dragOp = .adjustingCurveControl(id: selObj.id, controlIndex: 1)
                     return
                 }
             }
             // 4b. Corner radius circular handle
-            if let cp = selObj.cornerHandlePoint, pt.distance(to: cp) <= 8.0 {
-                dragOp = .adjustingCornerRadius(id: selObj.id, box: selObj.boundingBox, undoRecorded: false)
+            if let cp = selObj.cornerHandlePoint, pt.distance(to: documentProjection.canvasPoint(cp)) <= 8.0 {
+                document.recordSnapshotForMutation()
+                dragOp = .adjustingCornerRadius(id: selObj.id, box: selObj.boundingBox)
                 return
             }
             // 4c. 8 object resize handles
-            for h in selObj.resizeHandles where pt.distance(to: h.position(in: selObj.boundingBox)) <= 8.0 {
+            if let h = annotationResizeHandle(at: pt, for: selObj) {
+                document.recordSnapshotForMutation()
                 dragOp = .resizingObject(
                     id: selObj.id,
                     handle: h,
                     initialBox: selObj.boundingBox,
-                    initialObject: selObj,
-                    undoRecorded: false
+                    initialObject: selObj
                 )
                 return
             }
@@ -3918,31 +4043,26 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // 7. Double-click a number to edit it or double-click a blank selection to copy.
-        if event.clickCount == 2, sel.contains(pt) {
-            if let hitCandidate, case .number = hitCandidate.kind {
-                document.selectedID = hitCandidate.id
-                beginInlineNumberEdit(for: hitCandidate)
-                return
-            }
-            if hitCandidate == nil, !placingText || editedTextID == nil {
-                finishPrimaryAction()
-                return
-            }
+        // 7. Double-click a blank selection to copy.
+        if event.clickCount == 2, sel.contains(pt), hitCandidate == nil, !placingText || editedTextID == nil {
+            finishPrimaryAction()
+            return
         }
 
         // 8. Ctrl / Cmd + drag object body -> move object (EDT-11 channel 1)
         let flags = event.modifierFlags
         if flags.contains(.control) || flags.contains(.command), let hitObj = hitCandidate {
             document.selectedID = hitObj.id
-            dragOp = .movingObject(id: hitObj.id, lastPoint: pt, undoRecorded: false)
+            document.recordSnapshotForMutation()
+            dragOp = .movingObject(id: hitObj.id, lastPoint: pointInDocument)
             needsDisplay = true
             return
         }
 
         // 9. Selected object's 6pt frame border -> move object (EDT-11 channel 2)
-        if let selObj = visibleSelection, selObj.hitTestFrameBorder(pt) {
-            dragOp = .movingObject(id: selObj.id, lastPoint: pt, undoRecorded: false)
+        if let selObj = visibleSelection, hitsAnnotationBorder(selObj, at: pt) {
+            document.recordSnapshotForMutation()
+            dragOp = .movingObject(id: selObj.id, lastPoint: pointInDocument)
             return
         }
 
@@ -3951,7 +4071,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             guard let tool = activeTool else {
                 if let hitObj = hitCandidate {
                     document.selectedID = hitObj.id
-                    dragOp = .movingObject(id: hitObj.id, lastPoint: pt, undoRecorded: false)
+                    document.recordSnapshotForMutation()
+                    dragOp = .movingObject(id: hitObj.id, lastPoint: pointInDocument)
                 } else {
                     document.selectedID = nil
                     if !selectionLocked {
@@ -3967,7 +4088,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                     document.selectedID = hc.id
                     needsDisplay = true
                 } else {
-                    beginInlineTextEdit(existingObject: nil, at: pt)
+                    beginInlineTextEdit(existingObject: nil, at: pointInDocument)
                 }
                 return
             }
@@ -3979,15 +4100,15 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 }
                 let obj = AnnotationObject(
                     style: AnnotationStyle(color: currentSwatchColor, lineWidth: currentLineWidth),
-                    kind: .number(center: pt, tip: pt, number: n, fontSize: currentNumberFontSize)
+                    kind: .number(center: pointInDocument, tip: pointInDocument, number: n, fontSize: currentNumberFontSize)
                 )
                 document.add(obj, select: true)
-                dragOp = .drawingNewAnnotation(origin: pt, draftObjectID: obj.id, hitCandidateID: nil)
+                dragOp = .drawingNewAnnotation(origin: pointInDocument, draftObjectID: obj.id, hitCandidateID: nil)
                 needsDisplay = true
                 return
             }
 
-            dragOp = .drawingNewAnnotation(origin: pt, draftObjectID: nil, hitCandidateID: hitCandidate?.id)
+            dragOp = .drawingNewAnnotation(origin: pointInDocument, draftObjectID: nil, hitCandidateID: hitCandidate?.id)
             return
         }
 
@@ -4018,6 +4139,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         if case .none = dragOp { return }
         defer { coordinator?.refreshCursor(from: self, flags: event.modifierFlags) }
         let shift = event.modifierFlags.contains(.shift)
+        let pointInDocument = documentProjection.documentPoint(clampedPt)
 
         switch dragOp {
         case .none:
@@ -4070,56 +4192,50 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 .clampedToBounds(width: Double(bounds.width), height: Double(bounds.height))
             needsDisplay = true
 
-        case .movingObject(let id, let lastPoint, var undoRecorded):
-            var dx = clampedPt.x - lastPoint.x
-            var dy = clampedPt.y - lastPoint.y
+        case .movingObject(let id, let lastPoint):
+            var dx = pointInDocument.x - lastPoint.x
+            var dy = pointInDocument.y - lastPoint.y
             if shift {
                 if abs(dx) >= abs(dy) { dy = 0 } else { dx = 0 }
             }
-            document.updateObject(id: id, recordUndo: !undoRecorded) { obj in
+            document.updateObject(id: id, recordUndo: false) { obj in
                 obj.translate(dx: dx, dy: dy)
             }
-            undoRecorded = true
-            dragOp = .movingObject(id: id, lastPoint: ASPoint(lastPoint.x + dx, lastPoint.y + dy), undoRecorded: undoRecorded)
+            dragOp = .movingObject(id: id, lastPoint: ASPoint(lastPoint.x + dx, lastPoint.y + dy))
             needsDisplay = true
 
-        case .resizingObject(let id, let handle, let initialBox, let initialObj, var undoRecorded):
-            let newBox = computeResizedRect(initial: initialBox, handle: handle, to: clampedPt, proportional: shift)
+        case .resizingObject(let id, let handle, let initialBox, let initialObj):
+            let newBox = computeResizedRect(initial: initialBox, handle: handle, to: pointInDocument, proportional: shift)
             guard newBox.width >= 4 && newBox.height >= 4 else { break }
-            document.updateObject(id: id, recordUndo: !undoRecorded) { obj in
+            document.updateObject(id: id, recordUndo: false) { obj in
                 obj = initialObj
                 obj.applyResize(from: initialBox, to: newBox)
             }
-            undoRecorded = true
-            dragOp = .resizingObject(id: id, handle: handle, initialBox: initialBox, initialObject: initialObj, undoRecorded: undoRecorded)
             needsDisplay = true
 
-        case .adjustingCornerRadius(let id, let box, var undoRecorded):
-            let dx = max(0, box.maxX - clampedPt.x)
-            let dy = max(0, clampedPt.y - box.minY)
+        case .adjustingCornerRadius(let id, let box):
+            let dx = max(0, box.maxX - pointInDocument.x)
+            let dy = max(0, pointInDocument.y - box.minY)
             let dist = min(dx, dy)
             let newR = max(0, dist - 6.0)
-            document.updateObject(id: id, recordUndo: !undoRecorded) { obj in
+            document.updateObject(id: id, recordUndo: false) { obj in
                 obj.setCornerRadius(newR)
             }
-            undoRecorded = true
-            dragOp = .adjustingCornerRadius(id: id, box: box, undoRecorded: undoRecorded)
             needsDisplay = true
 
-        case .adjustingCurveControl(let id, let idx, var undoRecorded):
-            document.updateObject(id: id, recordUndo: !undoRecorded) { obj in
-                obj.setCurveControlPoint(index: idx, to: clampedPt)
+        case .adjustingCurveControl(let id, let idx):
+            document.updateObject(id: id, recordUndo: false) { obj in
+                obj.setCurveControlPoint(index: idx, to: pointInDocument)
             }
-            undoRecorded = true
-            dragOp = .adjustingCurveControl(id: id, controlIndex: idx, undoRecorded: undoRecorded)
             needsDisplay = true
 
         case .drawingNewAnnotation(let origin, let draftObjectID, let hitCandidateID):
             guard let sel = selection, let tool = activeTool else { break }
-            let constrainedPt = ASPoint(
+            let constrainedCanvasPoint = ASPoint(
                 max(sel.minX, min(sel.maxX, clampedPt.x)),
                 max(sel.minY, min(sel.maxY, clampedPt.y))
             )
+            let constrainedPt = documentProjection.documentPoint(constrainedCanvasPoint)
 
             if tool == .number {
                 if let draftID = draftObjectID {
@@ -4134,7 +4250,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 return
             }
 
-            let dist = origin.distance(to: constrainedPt)
+            let dist = documentProjection.canvasPoint(origin).distance(to: constrainedCanvasPoint)
             if draftObjectID == nil && dist < 3.0 {
                 // Still within click hysteresis: don't spawn a tiny 1px shape (EDT-11)
                 return
@@ -4170,6 +4286,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         let candidate = clickVersion == coordinator?.selectionVersion ? clickCandidate : nil
         clickCandidate = nil
         let finishedDrag = dragOp
+        document.endGesture()
         dragOp = .none
         defer {
             displayCursorHitRegions()
@@ -4280,6 +4397,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         guard selection != nil, textEdit == nil else { return }
         let delta = abs(event.scrollingDeltaY) > 0.01 ? event.scrollingDeltaY : event.deltaY
         guard abs(delta) > 0.01 else { return }
+        if entryState != nil { coordinator?.draftInputChanged() }
         let step = delta > 0 ? 1.0 : -1.0
 
         // Adjust selected object or current tool defaults with mouse wheel!
@@ -4405,6 +4523,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     override func keyDown(with event: NSEvent) {
         guard ownerController != nil, coordinator?.phase == .editing else { return }
+        if entryState != nil, Int(event.keyCode) != kVK_Escape { coordinator?.draftInputChanged() }
         if textEdit != nil || activeNumberField != nil {
             if Int(event.keyCode) == kVK_Escape, textEdit?.editor.textView.hasMarkedText() != true {
                 cancelInlineEditors()
@@ -4712,11 +4831,14 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private func beginInlineTextEdit(existingObject: AnnotationObject?, at point: ASPoint) {
         coordinator?.invalidateSelection()
         guard let selection else { return }
+        let projection = documentProjection
+        let fullImage = annotationImage?.projectedRect ?? selection
+        let wrappingWidth = projection.documentRect(fullImage).maxX - point.x
         var object = existingObject ?? AnnotationObject(
             style: AnnotationStyle(color: currentSwatchColor, lineWidth: currentLineWidth),
             kind: .text(pos: point, text: "", fontSize: currentFontSize, fontFamily: currentFontFamily,
                         bold: textBold, italic: textItalic, measuredWidth: 0, measuredHeight: 0,
-                        wrappingWidth: selection.maxX - point.x)
+                        wrappingWidth: wrappingWidth)
         )
         guard case .text(let origin, let text, let size, let family, let bold, let italic, _, _, let wrap) = object.kind else {
             return
@@ -4728,9 +4850,9 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         if isNew {
             object.translate(dx: 0, dy: caretOffsetY)
         }
-        let textOrigin = origin.offset(dx: 0, dy: caretOffsetY)
+        let textOrigin = projection.canvasPoint(origin.offset(dx: 0, dy: caretOffsetY))
         let editor = InlineAnnotationTextEditor(
-            origin: textOrigin.cgPoint, clip: selection.cgRect, layout: layout, text: text,
+            origin: textOrigin.cgPoint, clip: selection.cgRect, displayScale: projection.scale, layout: layout, text: text,
             font: font, color: object.style.color.nsColor
         )
         coordinator?.draftInputChanged()
@@ -4743,7 +4865,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         NSApp.activate(ignoringOtherApps: true)
         window?.makeFirstResponder(editor.textView)
         if existingObject != nil {
-            let local = editor.textView.convert(point.cgPoint, from: self)
+            let local = editor.textView.convert(projection.canvasPoint(point).cgPoint, from: self)
             let index = editor.textView.characterIndexForInsertion(at: local)
             editor.textView.setSelectedRange(NSRange(location: index, length: 0))
         }
@@ -4756,10 +4878,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         guard case .number(let center, _, let n, _) = object.kind else { return }
         editingNumberObjectID = object.id
 
-        let tf = NSTextField(frame: NSRect(x: center.x - 28, y: center.y - 13, width: 56, height: 26))
+        let frame = documentProjection.canvasRect(ASRect(x: center.x - 28, y: center.y - 13, width: 56, height: 26))
+        let tf = NSTextField(frame: frame.cgRect)
         tf.stringValue = "\(n)"
         tf.alignment = .center
-        tf.font = .monospacedDigitSystemFont(ofSize: 13, weight: .bold)
+        tf.font = .monospacedDigitSystemFont(ofSize: 13 * documentProjection.scale.height, weight: .bold)
         coordinator?.draftInputChanged()
         tf.delegate = self
         tf.target = self
@@ -4862,6 +4985,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             windowsLocalTopDown: []
         ))
         foregroundImage = nil
+        entryState = nil
+        firstBlurFrame = nil
         selection = nil
         selectionLocked = false
         windowPickerMode = false
@@ -4936,25 +5061,17 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     // MARK: - Baking Raw vs Output & Finalizing
 
-    private var selectionPixelRect: CGRect? {
-        guard let snapshot = screenSnapshot, let sel = selection, sel.width >= 1 && sel.height >= 1 else { return nil }
-        let pxRect = CGRect(
-            x: (sel.minX * snapshot.backingScale).rounded(.down),
-            y: (sel.minY * snapshot.backingScale).rounded(.down),
-            width: max(1, (sel.width * snapshot.backingScale).rounded()),
-            height: max(1, (sel.height * snapshot.backingScale).rounded())
-        )
-        return pxRect.intersection(CGRect(x: 0, y: 0, width: snapshot.cgImage.width, height: snapshot.cgImage.height))
+    private var selectionCrop: AnnotationCrop? {
+        guard let snapshot = screenSnapshot, let selection else { return nil }
+        return AnnotationCrop(selection: selection, scale: snapshot.backingScale,
+                              imageWidth: snapshot.cgImage.width, imageHeight: snapshot.cgImage.height)
     }
 
-    private var selectionPixelOrigin: ASPoint {
-        guard let rect = selectionPixelRect else { return ASPoint(0, 0) }
-        return ASPoint(rect.minX / canvasBackingScale, rect.minY / canvasBackingScale)
-    }
+    private var selectionPixelOrigin: ASPoint { selectionCrop?.origin ?? ASPoint(0, 0) }
 
     private var selectionPixels: CGImage? {
-        guard let rect = selectionPixelRect else { return nil }
-        return screenSnapshot?.cgImage.cropping(to: rect)
+        guard let crop = selectionCrop else { return nil }
+        return screenSnapshot?.cgImage.cropping(to: crop.pixelRect)
     }
 
     private func cropRawSelectionImage() -> CGImage? {
@@ -4981,7 +5098,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         ToastHUD.show(L10n.tr("无法生成选区图像，可重试", "Could not prepare selection. Try again."), kind: .warning, above: window)
     }
 
-    private func bakeCurrentSelectionOutput(forPin: Bool = false) -> CGImage? {
+    private func bakeCurrentSelectionOutput() -> CGImage? {
         document.endNudge()
         guard let coordinator, coordinator.phase == .editing else { return nil }
         commitInlineEditorsIfNeeded()
@@ -4998,17 +5115,72 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         } else {
             let rect = image?.projectedRect ?? sel
             let scale = image?.pixelsPerPoint ?? CGSize(width: canvasBackingScale, height: canvasBackingScale)
-            guard let raw, let baked = coordinator.bakeAnnotations(raw, document.objects, image == nil ? selectionPixelOrigin : ASPoint(rect.minX, rect.minY), scale) else {
-                ToastHUD.show(L10n.tr("标注未完整生成，未输出，可重试", "Annotations incomplete. Nothing exported. Try again."),
-                              kind: .warning, above: window)
-                return nil
+            let origin: ASPoint
+            if image?.pinProjection != nil {
+                origin = ASPoint(0, 0)
+            } else {
+                origin = image == nil ? selectionPixelOrigin : ASPoint(rect.minX, rect.minY)
             }
+            guard let raw, let baked = bakeAnnotations(on: raw, objects: document.objects, origin: origin, pixelsPerPoint: scale) else { return nil }
             output = baked
         }
-        if !forPin, let image, image.window?.includeShadow == true {
+        if let image, image.window?.includeShadow == true {
             return coordinator.addWindowShadow(output, image.outputScale) ?? output
         }
         return output
+    }
+
+    private func bakeAnnotations(on raw: CGImage, objects: [AnnotationObject], origin: ASPoint, pixelsPerPoint: CGSize) -> CGImage? {
+        guard let image = coordinator?.bakeAnnotations(raw, objects, origin, pixelsPerPoint) else {
+            ToastHUD.show(L10n.tr("标注未完整生成，未输出，可重试", "Annotations incomplete. Nothing exported. Try again."),
+                          kind: .warning, above: window)
+            return nil
+        }
+        return image
+    }
+
+    private func preparePinOutput() -> PinAnnotationOutput? {
+        document.endNudge()
+        guard let coordinator, coordinator.phase == .editing else { return nil }
+        commitInlineEditorsIfNeeded()
+        guard let sel = drawableSelection else { return nil }
+        let fixed = annotationImage
+        guard let raw = cropRawSelectionImage() else {
+            warnPixelPreparation()
+            return nil
+        }
+        if !coordinator.isPinAnnotation, coordinator.onCompletePin == nil, let canPrepare = coordinator.canPrepareNewPin {
+            let stride = document.isEmpty && fixed != nil ? raw.bytesPerRow : 0
+            let bytes = PixelCost.bytes(width: raw.width, height: raw.height, stride: stride) ?? Int.max
+            guard canPrepare(bytes) else { return nil }
+        }
+        guard let base = fixed == nil ? independentPinCrop(raw) : raw else {
+            warnPixelPreparation()
+            return nil
+        }
+        guard !document.isEmpty else { return PinAnnotationOutput(image: base, state: nil) }
+
+        let pixelsPerPoint = fixed?.pixelsPerPoint ?? CGSize(width: canvasBackingScale, height: canvasBackingScale)
+        var snapshot = document.snapshot
+        if entryState == nil {
+            let origin = fixed == nil ? selectionPixelOrigin : ASPoint(sel.minX, sel.minY)
+            snapshot = snapshot.translated(by: ASPoint(-origin.x, -origin.y))
+        }
+        let committed = coordinator.pinBeingAnnotated
+        let image: CGImage
+        if let committed, snapshot.objects == entryState?.document.objects {
+            image = committed.cgImage
+        } else {
+            guard let baked = bakeAnnotations(on: base, objects: snapshot.objects, origin: ASPoint(0, 0),
+                                              pixelsPerPoint: pixelsPerPoint) else { return nil }
+            image = baked
+        }
+        if var state = committed?.pinAnnotationState, state.assetID == entryState?.assetID {
+            state.document = snapshot
+            return PinAnnotationOutput(image: image, state: state)
+        }
+        let state = PinAnnotationState(baseImage: base, pixelsPerPoint: pixelsPerPoint, document: snapshot)
+        return PinAnnotationOutput(image: image, state: state)
     }
 
     private var outputBackingScale: Double {
@@ -5016,27 +5188,46 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func finishPrimaryAction() {
+        if coordinator?.isPinAnnotation == true {
+            guard let output = preparePinOutput() else { return }
+            coordinator?.finishPrimaryAction(image: output.image, scale: outputBackingScale, source: ownerController?.sourceID,
+                                             annotationState: output.state)
+            return
+        }
         guard let out = bakeCurrentSelectionOutput() else { return }
         coordinator?.finishPrimaryAction(image: out, scale: outputBackingScale, source: ownerController?.sourceID)
     }
 
     private func triggerSaveOutput(forceDialog: Bool = false) {
+        if coordinator?.isPinAnnotation == true {
+            guard let output = preparePinOutput() else { return }
+            coordinator?.finishWithSave(image: output.image, scale: outputBackingScale, forceDialog: forceDialog,
+                                         source: ownerController?.sourceID, annotationState: output.state)
+            return
+        }
         guard let out = bakeCurrentSelectionOutput() else { return }
         coordinator?.finishWithSave(image: out, scale: outputBackingScale, forceDialog: forceDialog, source: ownerController?.sourceID)
     }
 
-    private func triggerPinOutput() {
-        guard let sel = selection, let out = bakeCurrentSelectionOutput(forPin: true) else { return }
+    func triggerPinOutput() {
+        guard let sel = selection, let output = preparePinOutput() else { return }
         let appKitOrigin = window?.convertPoint(toScreen: convert(CGPoint(x: sel.minX, y: sel.maxY), to: nil))
-        coordinator?.finishWithPin(image: out, scale: outputBackingScale, appKitOrigin: appKitOrigin)
+        coordinator?.finishWithPin(image: output.image, scale: outputBackingScale, appKitOrigin: appKitOrigin, annotationState: output.state)
     }
 
     private func triggerOCR() {
         document.endNudge()
-        // OCR-4: Strictly pass RAW selection (without annotations) so arrows/blurs never pollute OCR!
-        guard let sel = selection, let raw = cropRawSelectionImage(), let output = annotationImage == nil ? independentPinCrop(raw) : raw else { return }
+        guard let coordinator, let sel = selection else { return }
+        let image: CGImage?
+        if coordinator.isPinAnnotation {
+            image = bakeCurrentSelectionOutput()
+        } else {
+            // OCR-4: Ordinary captures still recognize the unannotated selection.
+            image = cropRawSelectionImage().flatMap { annotationImage == nil ? independentPinCrop($0) : $0 }
+        }
+        guard let image else { return }
         let centerScreen = window?.convertPoint(toScreen: convert(CGPoint(x: sel.midX, y: sel.midY), to: nil))
-        coordinator?.finishWithOCR(rawImage: output, anchorScreenPoint: centerScreen, source: ownerController?.sourceID)
+        coordinator.finishWithOCR(image: image, anchorScreenPoint: centerScreen, source: ownerController?.sourceID)
     }
 
     private func triggerLongshot(forceAutoScroll: Bool = false, clickedWindow: WindowSnapCandidate? = nil) {
@@ -5072,9 +5263,15 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         cancelBannerTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             guard !Task.isCancelled else { return }
-            self?.cancelConfirmBanner = nil
-            self?.needsDisplay = true
+            self?.dismissDiscardBanner()
         }
+    }
+
+    fileprivate func dismissDiscardBanner() {
+        cancelBannerTask?.cancel()
+        cancelBannerTask = nil
+        cancelConfirmBanner = nil
+        needsDisplay = true
     }
 
     // MARK: - Geometry Helpers

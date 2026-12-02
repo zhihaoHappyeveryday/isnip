@@ -57,9 +57,16 @@ private final class PreviewRead {
 /// All control-plane methods run on the overlay thread. Only one tile can be off-thread;
 /// a redraw replaces the remaining lightweight descriptions instead of queuing another raster job.
 public final class BlurPreview {
+    static let byteBudget = 16 * 1024 * 1024
+    package enum MissingTile {
+        case showSource
+        case coverSource
+    }
+
     public private(set) var sourceID: UUID
     private var invalidate: (CGRect) -> Void
-    private let queue = DispatchQueue(label: "io.zzusec.isnip.blur-preview", qos: .userInitiated)
+    private let queue: DispatchQueue
+    let missingTile: MissingTile
     private var tiles: [PreviewTile: (image: CGImage, cost: Int, use: UInt64)] = [:]
     let textLayouts = AnnotationTextLayoutCache()
 
@@ -70,8 +77,15 @@ public final class BlurPreview {
     private var running: (PreviewTile, PreviewRead)?
     private var stopped = false
 
-    public init(sourceID: UUID = UUID(), invalidate: @escaping (CGRect) -> Void) {
+    public convenience init(sourceID: UUID = UUID(), invalidate: @escaping (CGRect) -> Void) {
+        self.init(sourceID: sourceID, missingTile: .showSource, invalidate: invalidate)
+    }
+
+    package init(sourceID: UUID = UUID(), workerQueue: DispatchQueue? = nil, missingTile: MissingTile,
+                 invalidate: @escaping (CGRect) -> Void) {
         self.sourceID = sourceID
+        self.queue = workerQueue ?? DispatchQueue(label: "io.zzusec.isnip.blur-preview", qos: .userInitiated)
+        self.missingTile = missingTile
         self.invalidate = invalidate
     }
     private struct Demand: Equatable { let bounds: ASRect; let radius: Double }
@@ -148,7 +162,7 @@ public final class BlurPreview {
         running = nil
         if accepted, !stopped, let (_, rect) = pending.removeValue(forKey: key), let image {
             let cost = image.bytesPerRow * image.height
-            while bytes + cost > 16 * 1024 * 1024, let least = tiles.min(by: { $0.value.use < $1.value.use }) {
+            while bytes + cost > Self.byteBudget, let least = tiles.min(by: { $0.value.use < $1.value.use }) {
                 bytes -= least.value.cost
                 tiles.removeValue(forKey: least.key)
             }

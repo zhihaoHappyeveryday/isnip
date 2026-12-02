@@ -203,3 +203,51 @@ enum PNGFileValidation {
         return false
     }
 }
+
+// ImageIO alone can tolerate corrupt chunks. Scan without copying the raster.
+enum PNGMemoryValidation {
+    private static let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+    static func validate(_ data: Data, readImageData: (UnsafePointer<UInt8>, Int) -> Void = { _, _ in }) -> Bool {
+        guard data.count >= 33, data.starts(with: signature) else { return false }
+        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
+            var offset = signature.count
+            var imageDataLength = 0
+            var previous = ""
+            var hasPalette = false
+            var startedImageData = false
+            while bytes.count - offset >= 12 {
+                let length = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+                guard length <= Int(Int32.max), length <= bytes.count - offset - 12 else { return false }
+                let type = String(decoding: bytes[offset + 4..<offset + 8], as: UTF8.self)
+                let payload = bytes.bindMemory(to: UInt8.self).baseAddress!.advanced(by: offset + 4)
+                let storedCRC = bytes.loadUnaligned(fromByteOffset: offset + 8 + length, as: UInt32.self)
+                guard crc32(0, payload, UInt32(length + 4)) == UInt32(bigEndian: storedCRC) else { return false }
+                if previous.isEmpty && type != "IHDR" { return false }
+                offset += length + 12
+                switch type {
+                case "IHDR":
+                    guard previous.isEmpty, length == 13, data[26] == 0, data[27] == 0, data[28] <= 1 else { return false }
+                    let depths: [Int: [UInt8]] = [0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16]]
+                    guard depths[Int(data[25])]?.contains(data[24]) == true else { return false }
+                case "PLTE":
+                    guard !hasPalette, !startedImageData, data[25] != 0, data[25] != 4, length > 0,
+                          length <= 768, length.isMultiple(of: 3) else { return false }
+                    hasPalette = true
+                case "IDAT":
+                    guard !startedImageData || previous == "IDAT", data[25] != 3 || hasPalette else { return false }
+                    startedImageData = true
+                    imageDataLength += length
+                    readImageData(payload + 4, length)
+                case "IEND":
+                    return length == 0 && offset == bytes.count && imageDataLength > 0
+                default:
+                    // Unknown critical chunks cannot be safely ignored.
+                    guard payload.pointee & 0x20 != 0 else { return false }
+                }
+                previous = type
+            }
+            return false
+        }
+    }
+}

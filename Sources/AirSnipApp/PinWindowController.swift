@@ -5,6 +5,9 @@ import AirSnipCore
 
 @MainActor
 public final class PinManager: ObservableObject {
+    let annotationCompressionQueue = DispatchQueue(label: "io.zzusec.isnip.pin-base-png", qos: .background)
+    var encodeAnnotationBase = PinBaseImagePNG.encode
+    var decodeAnnotationBase = PinBaseImagePNG.decode
     enum VisibilityAction {
         case hideAll
         case showAll
@@ -197,7 +200,7 @@ public final class PinManager: ObservableObject {
     }
 
     func reservePin(cgImage: CGImage, backingScale: Double, preferredScreenOriginAppKit: CGPoint?,
-                    config: AirSnipConfig, originalText: String? = nil) -> PinWindowController? {
+                    config: AirSnipConfig, originalText: String? = nil, annotationState: PinAnnotationState? = nil) -> PinWindowController? {
         guard !isQuitting, canOpenPin(config: config, image: cgImage) else { return nil }
         let scale = ImageEncoder.effectiveScale(backingScale)
         let size = cgImage.pinSize(at: scale)
@@ -226,9 +229,11 @@ public final class PinManager: ObservableObject {
             showBorder: pendingBorder?.shown ?? config.pinBorder,
             manager: self,
             originalText: originalText,
-            visibleFrame: vis
+            visibleFrame: vis,
+            annotationState: annotationState
         )
         windows.append(controller)
+        controller.scheduleBaseImageCompression()
         return controller
     }
 
@@ -578,6 +583,9 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     private var fileSave: SaveCommitPermit?
     public let window: NSPanel
     public private(set) var cgImage: CGImage
+    private(set) var pinAnnotationState: PinAnnotationState?
+    private var baseImageCompression: PinBaseImageCompression?
+    private weak var annotationSession: CaptureSessionCoordinator?
     public private(set) var baseSize: NSSize
     public let backingScale: Double
     private(set) var originalText: String?
@@ -619,19 +627,20 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     fileprivate convenience init(
         cgImage: CGImage, baseSize: NSSize, backingScale: Double, origin: NSPoint, showBorder: Bool,
-        manager: PinManager, originalText: String?, visibleFrame: NSRect
+        manager: PinManager, originalText: String?, visibleFrame: NSRect, annotationState: PinAnnotationState? = nil
     ) {
         let frame = NSRect(origin: origin, size: baseSize)
         let display = PinDisplayState(
             frame: frame, baseSize: baseSize, backingScale: backingScale, zoomScale: 1,
             preferredOpacity: 1, effectiveWindowOpacity: 1, showBorder: showBorder, isClickThrough: false
         )
-        self.init(cgImage: cgImage, display: display, manager: manager, originalText: originalText, visibleFrame: visibleFrame)
+        self.init(cgImage: cgImage, display: display, manager: manager, originalText: originalText, visibleFrame: visibleFrame,
+                  annotationState: annotationState)
     }
 
     private init(
         cgImage: CGImage, display: PinDisplayState, manager: PinManager,
-        originalText: String?, visibleFrame: NSRect
+        originalText: String?, visibleFrame: NSRect, annotationState: PinAnnotationState? = nil
     ) {
         let backingScale = ImageEncoder.effectiveScale(display.backingScale)
         let baseSize = cgImage.pinSize(at: backingScale)
@@ -647,6 +656,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
             keepPosition: !fitted
         )
         self.cgImage = cgImage
+        self.pinAnnotationState = annotationState?.matching(cgImage)
         self.baseSize = baseSize
         self.backingScale = backingScale
         self.originalText = originalText
@@ -830,6 +840,9 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     private static let retiredImage = PixelBufferRGBA(width: 1, height: 1, rgba: [0, 0, 0, 0]).makeCGImage()!
 
     fileprivate func retire(alreadyClosing: Bool = false) {
+        annotationSession?.closeWithAllPins()
+        annotationSession = nil
+        acceptAnnotationState(nil)
         hide()
         contentView.detach()
         window.delegate = nil
@@ -862,28 +875,87 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         )
     }
 
-    func finishAnnotation(image: CGImage? = nil, preserveGeometry: Bool = false) {
+    func finishAnnotation(image: CGImage? = nil, annotationState: PinAnnotationState? = nil, preserveGeometry: Bool = false) {
         guard manager?.windows.contains(where: { $0 === self }) == true else { return }
+        annotationSession = nil
         if let image {
-            if preserveGeometry, image.width == cgImage.width, image.height == cgImage.height {
-                applyAnnotatedImage(image)
+            if image === cgImage || (preserveGeometry && image.width == cgImage.width && image.height == cgImage.height) {
+                applyAnnotatedImage(image, annotationState: annotationState)
             } else {
-                updateImage(image)
+                replaceImage(image, annotationState: annotationState)
             }
         }
         show()
     }
 
-    private func applyAnnotatedImage(_ image: CGImage) {
-        backup = nil
+    private func applyAnnotatedImage(_ image: CGImage, annotationState: PinAnnotationState?) {
+        if image === cgImage, annotationState?.assetID == pinAnnotationState?.assetID,
+           annotationState?.document == pinAnnotationState?.document { return }
+        if image !== cgImage { backup = nil }
         cgImage = image
+        acceptAnnotationState(annotationState)
         contentView.needsDisplay = true
     }
 
     public func updateImage(_ newImage: CGImage) {
-        applyAnnotatedImage(newImage)
+        replaceImage(newImage, annotationState: nil)
+        annotationSession?.cancelSession()
+    }
+
+    private func replaceImage(_ newImage: CGImage, annotationState: PinAnnotationState?) {
+        applyAnnotatedImage(newImage, annotationState: annotationState)
         baseSize = newImage.pinSize(at: backingScale)
         showWholeImage(anchor: NSPoint(x: viewport.size.width / 2, y: viewport.size.height / 2))
+    }
+
+    private func acceptAnnotationState(_ incoming: PinAnnotationState?) {
+        var state = incoming?.matching(cgImage)
+        if let current = pinAnnotationState, current.assetID == state?.assetID {
+            // A save can finish after compression. Never restore the older raw backing.
+            state?.baseImage = current.baseImage
+        } else {
+            baseImageCompression?.cancel()
+            baseImageCompression = nil
+        }
+        pinAnnotationState = state
+        scheduleBaseImageCompression()
+    }
+
+    fileprivate func scheduleBaseImageCompression() {
+        guard baseImageCompression == nil, let manager, let state = pinAnnotationState,
+              case .raw(let image) = state.baseImage else { return }
+        let job = PinBaseImageCompression(assetID: state.assetID, image: image)
+        baseImageCompression = job
+        let encode = manager.encodeAnnotationBase
+        manager.annotationCompressionQueue.async { [weak self] in
+            let data = autoreleasepool { job.encode(using: encode) }
+            DispatchQueue.main.async { [weak self] in self?.finishBaseImageCompression(job, data: data) }
+        }
+    }
+
+    private func finishBaseImageCompression(_ job: PinBaseImageCompression, data: Data?) {
+        guard baseImageCompression === job else { return }
+        baseImageCompression = nil
+        guard manager != nil, pinAnnotationState?.assetID == job.assetID,
+              case .raw? = pinAnnotationState?.baseImage, let data else { return }
+        pinAnnotationState?.baseImage = .compressedPNG(data)
+    }
+
+    func annotationBaseImage() -> CGImage? {
+        guard let state = pinAnnotationState else { return cgImage }
+        switch state.baseImage {
+        case .raw(let image):
+            return image
+        case .compressedPNG(let data):
+            guard let image = manager?.decodeAnnotationBase(data, state.pixelWidth, state.pixelHeight),
+                  image.width == state.pixelWidth, image.height == state.pixelHeight else { return nil }
+            return image
+        }
+    }
+
+    func beginAnnotation(_ session: CaptureSessionCoordinator) {
+        annotationSession = session
+        hide()
     }
 
     public func setShowBorder(_ on: Bool) {
@@ -964,7 +1036,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     var canStartAnnotation: Bool {
-        guard let manager, !manager.isUserHidden(self) else { return false }
+        guard let manager, !manager.isQuitting, !manager.isUserHidden(self), annotationSession == nil else { return false }
         return window.isVisible
     }
 

@@ -11,15 +11,17 @@ final class InlineAnnotationTextEditor: NSView, NSTextViewDelegate {
     var onCancel: (() -> Void)?
     private let layout: AnnotationTextLayout
 
-    init(origin: NSPoint, clip: NSRect, layout: AnnotationTextLayout, text: String, font: NSFont, color: NSColor) {
+    init(origin: NSPoint, clip: NSRect, displayScale: CGSize, layout: AnnotationTextLayout, text: String, font: NSFont, color: NSColor) {
         self.layout = layout
         let lineHeight = layout.defaultLineHeight(for: font)
         textView = AnnotationTextView(
-            frame: NSRect(x: origin.x - clip.minX, y: origin.y - clip.minY, width: 1, height: lineHeight),
+            frame: NSRect(x: (origin.x - clip.minX) / displayScale.width, y: (origin.y - clip.minY) / displayScale.height,
+                          width: 1, height: lineHeight),
             textContainer: layout.container
         )
         super.init(frame: clip)
 
+        setBoundsSize(NSSize(width: clip.width / displayScale.width, height: clip.height / displayScale.height))
         clipsToBounds = true
         textView.delegate = self
         textView.drawsBackground = false

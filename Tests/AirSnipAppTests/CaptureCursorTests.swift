@@ -588,8 +588,9 @@ final class CaptureCursorTests: XCTestCase {
         var config = fixture.controller.config
         config.pinMaxCount = 1
         XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: config))
-        session.reservePin = { image, scale, origin in
-            manager.reservePin(cgImage: image, backingScale: scale, preferredScreenOriginAppKit: origin, config: config)
+        session.reservePin = { output, scale, origin in
+            manager.reservePin(cgImage: output.image, backingScale: scale, preferredScreenOriginAppKit: origin,
+                               config: config, annotationState: output.state)
         }
         session.onCompletePin = nil
         let selection = CGRect(x: 80, y: 90, width: 320, height: 230)

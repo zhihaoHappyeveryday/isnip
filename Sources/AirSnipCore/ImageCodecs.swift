@@ -493,47 +493,10 @@ public enum PngSmartCompressor {
         return CGImageSourceCreateImageAtIndex(source, 0, nil) != nil && CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
     }
 
-    /// Return the consecutive IDAT payloads only if all chunks are intact and IEND ends the file.
     private static func pngImageData(_ data: Data) -> Data? {
-        guard isValidPNG(data), data.count >= 33 else { return nil }
-        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Data? in
-            var result = Data()
-            var offset = pngMagic.count
-            var previous = ""
-            var hasPalette = false
-            var startedImageData = false
-            while bytes.count - offset >= 12 {
-                let length = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
-                guard length <= Int(Int32.max), length <= bytes.count - offset - 12 else { return nil }
-                let type = String(decoding: bytes[offset + 4..<offset + 8], as: UTF8.self)
-                let payload = bytes.bindMemory(to: UInt8.self).baseAddress!.advanced(by: offset + 4)
-                let storedCRC = bytes.loadUnaligned(fromByteOffset: offset + 8 + length, as: UInt32.self)
-                guard crc32(0, payload, UInt32(length + 4)) == UInt32(bigEndian: storedCRC) else { return nil }
-                if previous.isEmpty && type != "IHDR" { return nil }
-                offset += length + 12
-                switch type {
-                case "IHDR":
-                    guard previous.isEmpty, length == 13, data[26] == 0, data[27] == 0, data[28] <= 1 else { return nil }
-                    let depths: [Int: [UInt8]] = [0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16]]
-                    guard depths[Int(data[25])]?.contains(data[24]) == true else { return nil }
-                case "PLTE":
-                    guard !hasPalette, !startedImageData, data[25] != 0, data[25] != 4, length > 0,
-                          length <= 768, length.isMultiple(of: 3) else { return nil }
-                    hasPalette = true
-                case "IDAT":
-                    guard !startedImageData || previous == "IDAT", data[25] != 3 || hasPalette else { return nil }
-                    startedImageData = true
-                    result.append(payload + 4, count: length)
-                case "IEND":
-                    return length == 0 && offset == bytes.count && !result.isEmpty ? result : nil
-                default:
-                    // Unknown critical chunks cannot be safely ignored.
-                    guard payload.pointee & 0x20 != 0 else { return nil }
-                }
-                previous = type
-            }
-            return nil
-        }
+        var imageData = Data()
+        guard PNGMemoryValidation.validate(data, readImageData: { imageData.append($0, count: $1) }) else { return nil }
+        return imageData
     }
 
     /// Inflate one filtered scanline at a time: checking a tall screenshot doesn't need a second full bitmap.
