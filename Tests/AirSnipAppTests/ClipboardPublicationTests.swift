@@ -114,7 +114,7 @@ extension ClipboardPublicationTests {
             let candidate = try png(pixelsPerMeter: ppm)
             XCTAssertLessThan(candidate.count, raw.count)
             try candidate.write(to: helper.appendingPathExtension("png"))
-            XCTAssertEqual(PngSmartCompressor.clipboardPNG(raw, quality: .balanced, pngquant: helper),
+            XCTAssertEqual(PngSmartCompressor.clipboardPNG(raw, quality: .balanced, pngquant: helper).data,
                            accept ? candidate : raw, "Candidate density: \(ppm) px/m")
         }
     }
@@ -401,7 +401,7 @@ extension ClipboardPublicationTests {
             try candidate.write(to: output)
             publish(expected: raw, label: label)
         }
-        XCTAssertEqual(PngSmartCompressor.clipboardPNG(raw, quality: .balanced, pngquant: nil), raw)
+        XCTAssertEqual(PngSmartCompressor.clipboardPNG(raw, quality: .balanced, pngquant: nil).data, raw)
         try install("#!/missing/isnip-test-interpreter\n", at: tool)
         publish(expected: raw, label: "launch failed")
         try install(script, at: tool)

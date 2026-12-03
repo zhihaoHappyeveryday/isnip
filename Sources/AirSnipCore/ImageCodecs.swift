@@ -368,7 +368,7 @@ public enum PngSmartCompressor {
         }
     }
 
-    package static func bundledHelper(named name: String) -> URL {
+    private static func bundledHelper(named name: String) -> URL {
         Bundle.main.bundleURL.resolvingSymlinksInPath().appendingPathComponent("Contents/Helpers").appendingPathComponent(name)
     }
 
@@ -433,17 +433,34 @@ public enum PngSmartCompressor {
         try ResourceWorkspace(root: FileManager.default.temporaryDirectory, prefix: "isnip-clipboard-")
     }
 
+    package struct ClipboardPNG {
+        package enum Source {
+            case original, bundledQuantizer, externalQuantizer
+        }
+
+        package let data: Data
+        package let source: Source
+
+        package init(data: Data, source: Source) {
+            self.data = data
+            self.source = source
+        }
+    }
+
     /// Selects the one PNG to publish. The file encoder retains its separate, untimed pipeline.
     package static func clipboardPNG(
         _ raw: Data, quality: PngCompressionQualityPreset, pngquant: URL? = resolveHelperBinary(named: "pngquant"),
         workspace makeWorkspace: () throws -> ResourceWorkspace = makeClipboardWorkspace,
         readCandidate: (URL) throws -> Data = { try Data(contentsOf: $0) },
-        validateCandidate: (Data, Data) -> Bool = isCompleteClipboardPNG,
-        didSelectCandidate: (URL) -> Void = { _ in }
-    ) -> Data {
-        // Launch the resolved executable so provenance cannot change while reading the candidate.
-        guard let executable = pngquant?.resolvingSymlinksInPath() else { return raw }
-        guard let ticket = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture) else { return raw }
+        validateCandidate: (Data, Data) -> Bool = isCompleteClipboardPNG
+    ) -> ClipboardPNG {
+        let original = ClipboardPNG(data: raw, source: .original)
+        guard let pngquant else { return original }
+        let bundled = bundledHelper(named: "pngquant")
+        let usesBundledQuantizer = pngquant.resolvingSymlinksInPath() == bundled
+        // Launch the known bundled path, not a mutable alias. Preserve external helpers' invocation paths.
+        let executable = usesBundledQuantizer ? bundled : pngquant
+        guard let ticket = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture) else { return original }
         do {
             let workspace = try makeWorkspace()
             ticket.workspace = workspace
@@ -455,11 +472,11 @@ public enum PngSmartCompressor {
                   let info = try? output.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   info.isRegularFile == true, let size = info.fileSize, size > 0, size < raw.count,
                   let candidate = try? readCandidate(output), candidate.count == size,
-                  validateCandidate(candidate, raw), ticket.valid else { return raw }
-            didSelectCandidate(executable)
-            return candidate
+                  validateCandidate(candidate, raw), ticket.valid else { return original }
+            let source: ClipboardPNG.Source = usesBundledQuantizer ? .bundledQuantizer : .externalQuantizer
+            return ClipboardPNG(data: candidate, source: source)
         } catch {
-            return raw
+            return original
         }
     }
 

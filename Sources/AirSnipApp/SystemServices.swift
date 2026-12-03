@@ -506,9 +506,9 @@ public enum OutputService {
         let pasteboardName: String
         let changeCount: Int
 
-        init(_ board: NSPasteboard, changeCount: Int) {
+        init(_ board: NSPasteboard, changeCount: Int? = nil) {
             pasteboardName = board.name.rawValue
-            self.changeCount = changeCount
+            self.changeCount = changeCount ?? board.changeCount
         }
     }
 
@@ -553,24 +553,28 @@ public enum OutputService {
         write: (NSPasteboard, NSPasteboardWriting) -> Bool, onPublished: (() -> Void)?
     ) -> ClipboardPublication? {
         let token = beginClipboardPublication()
-        var allowsAnnotationHandoff = true
+        let allowsAnnotationHandoff: Bool
         let scale = ImageEncoder.effectiveScale(backingScale)
         let object: NSPasteboardWriting
         if let raw = try? encodePNG(image, scale), !raw.isEmpty {
             let compress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
-            let png = compress && allowsClipboardQuantization(width: image.width, height: image.height)
-                ? PngSmartCompressor.clipboardPNG(raw, quality: config?.pngCompressionQuality ?? .visuallyLossless,
-                                                  pngquant: resolveQuantizer(), workspace: clipboardWorkspace, readCandidate: readCandidate,
-                                                  validateCandidate: validateCandidate, didSelectCandidate: { executable in
-                                                      allowsAnnotationHandoff = executable == PngSmartCompressor.bundledHelper(named: "pngquant")
-                                                  })
-                : raw
+            let png: PngSmartCompressor.ClipboardPNG
+            if compress, allowsClipboardQuantization(width: image.width, height: image.height) {
+                png = PngSmartCompressor.clipboardPNG(
+                    raw, quality: config?.pngCompressionQuality ?? .visuallyLossless, pngquant: resolveQuantizer(),
+                    workspace: clipboardWorkspace, readCandidate: readCandidate, validateCandidate: validateCandidate
+                )
+            } else {
+                png = .init(data: raw, source: .original)
+            }
+            allowsAnnotationHandoff = png.source != .externalQuantizer
             let item = NSPasteboardItem()
-            guard prepareItem(item, png) else { return nil }
+            guard prepareItem(item, png.data) else { return nil }
             object = item
         } else {
             let size = NSSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
             object = NSImage(cgImage: image, size: size)
+            allowsAnnotationHandoff = true
         }
         let version = ClipboardVersion(pasteboard, changeCount: pasteboard.clearContents())
         guard write(pasteboard, object) else { return nil }
@@ -627,7 +631,7 @@ public enum OutputService {
     }
 
     static func readPinFromClipboard(from pasteboard: NSPasteboard, excluding previousCopy: ClipboardCopyID?) -> ClipboardPin? {
-        let version = ClipboardVersion(pasteboard, changeCount: pasteboard.changeCount)
+        let version = ClipboardVersion(pasteboard)
         return clipboardOffer(from: pasteboard, version: version, excluding: previousCopy)?.prepare()
     }
 

@@ -810,9 +810,10 @@ public enum SmokeTestRunner {
               let originalPNG = pasteboard.data(forType: .png),
               let clip = OutputService.readPinFromClipboard(from: pasteboard, excluding: nil) else { return false }
         let copyID = clip.copyID
-        let packaged = Bundle.main.bundleURL.resolvingSymlinksInPath().appendingPathComponent("Contents/Helpers/pngquant")
-        let helper = PngSmartCompressor.resolveHelperBinary(named: "pngquant")?.resolvingSymlinksInPath()
-        let expectedAsset = originalPNG == raw || helper == packaged ? output.state?.assetID : nil
+        guard originalPNG.count < raw.count, let expectedAsset = output.state?.assetID else {
+            fputs("FAIL: Packaged quantizer did not supply the clipboard image\n", stderr)
+            return false
+        }
         print("[smoke] Clipboard publication: original \(raw.count) bytes, published \(originalPNG.count) bytes")
         triggerPinAndWait(app)
         guard let opened = app.pinManager.windows.last, opened.cgImage.width == image.width,

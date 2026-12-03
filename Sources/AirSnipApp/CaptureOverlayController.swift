@@ -335,8 +335,17 @@ public final class CaptureSessionCoordinator: NSObject {
     private(set) var outputDisplayID: CGDirectDisplayID?
     var copyOutput: ((PinAnnotationOutput, Double) -> Void)?
     public var onCompleteCopy: ((CGImage, Double) -> Void)? {
-        get { copyOutput.map { deliver in { image, scale in deliver(PinAnnotationOutput(image: image, state: nil), scale) } } }
-        set { copyOutput = newValue.map { deliver in { output, scale in deliver(output.image, scale) } } }
+        get {
+            guard let copyOutput else { return nil }
+            return { image, scale in copyOutput(PinAnnotationOutput(image: image, state: nil), scale) }
+        }
+        set {
+            guard let copyImage = newValue else {
+                copyOutput = nil
+                return
+            }
+            copyOutput = { output, scale in copyImage(output.image, scale) }
+        }
     }
     var saveImage: ((CGImage, Double, Bool, AirSnipConfig, SaveCommitPermit, @escaping (OutputService.SaveResult) -> Void) -> Void)?
     var canPrepareNewPin: ((_ pixelBytes: Int) -> Bool)?
@@ -5218,7 +5227,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             guard let raw, let baked = bakeAnnotations(on: raw, objects: document.objects, origin: origin, pixelsPerPoint: scale) else { return nil }
             output = baked
             if destination == .clipboard, !document.isEmpty, image?.window?.includeShadow != true,
-               let base = image == nil ? independentPinCrop(raw) : raw {
+               let base = image == nil ? independentPinCrop(raw) : raw,
+               base.width == baked.width, base.height == baked.height {
                 state = PinAnnotationState(baseImage: base, pixelsPerPoint: scale, document: snapshot(relativeTo: origin))
             }
         }

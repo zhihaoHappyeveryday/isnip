@@ -143,7 +143,7 @@ final class ClipboardHandoffTests: XCTestCase {
         fixture.app.readClipboardOffer = { board, version, previous in
             guard let offer = read(board, version, previous) else { return nil }
             return OutputService.ClipboardOffer(copyID: offer.copyID, version: offer.version, estimatedBytes: nil) {
-                (wrong, CGSize(width: 32, height: 23), offer.copyID, nil, false)
+                (cgImage: wrong, pointSize: CGSize(width: 32, height: 23), copyID: offer.copyID, originalText: nil, isTextPreviewClipped: false)
             }
         }
         await fixture.pressF3()
@@ -223,21 +223,25 @@ final class ClipboardHandoffTests: XCTestCase {
         let a = try publishDraft(fixture)
         let frozen = expectation(description: "A accepted as a flat pin")
         fixture.app.triggerPinOrRestore { frozen.fulfill() }
-        let b = try publishDraft(fixture)
+        let b = try publishDraft(fixture, publicImage: fixture.whiteImage(width: 31, height: 23))
         XCTAssertNil(a.base)
         let png = try XCTUnwrap(fixture.board.data(forType: .png))
-        while other.changeCount < fixture.board.changeCount { other.clearContents() }
+        for _ in 0..<max(0, fixture.board.changeCount - other.changeCount) { other.clearContents() }
         other.setData(png, forType: .png)
         XCTAssertEqual(other.changeCount, fixture.board.changeCount)
         await fulfillment(of: [frozen], timeout: 5)
         XCTAssertEqual(manager.count, 1)
-        XCTAssertNil(manager.windows.last?.pinAnnotationState)
+        let frozenPin = try XCTUnwrap(manager.windows.last)
+        XCTAssertNil(frozenPin.pinAnnotationState)
+        XCTAssertEqual(try XCTUnwrap(PixelBufferRGBA(cgImage: frozenPin.cgImage)).pixel(x: 0, y: 0).a, 0)
         await withCheckedContinuation { done in fixture.app.triggerPinOrRestore(from: other) { done.resume() } }
         XCTAssertEqual(manager.count, 2)
         XCTAssertNil(manager.windows.last?.pinAnnotationState)
         XCTAssertNotNil(b.base)
         await fixture.pressF3()
-        XCTAssertEqual(manager.windows.last?.pinAnnotationState?.assetID, b.assetID)
+        let latest = try XCTUnwrap(manager.windows.last)
+        XCTAssertEqual(latest.pinAnnotationState?.assetID, b.assetID)
+        XCTAssertEqual(try XCTUnwrap(PixelBufferRGBA(cgImage: latest.cgImage)).pixel(x: 0, y: 0).r, 255)
     }
 
     func testCompressorAloneObservesExternalCopyEvenIfEncodingFailed() async throws {
@@ -434,6 +438,14 @@ final class ClipboardHandoffTests: XCTestCase {
             if let token = $0.object as? UUID { starts.append(token) }
         }
         defer { NotificationCenter.default.removeObserver(observation) }
+        let publish = fixture.app.writeClipboardImage
+        fixture.app.writeClipboardImage = { image, scale, config, board, published in
+            let before = starts.count
+            let receipt = publish(image, scale, config, board, published)
+            XCTAssertEqual(starts.count, before + 1)
+            XCTAssertEqual(receipt?.token, starts.last)
+            return receipt
+        }
         for action in ["original", "color", "longshot copy", "longshot save"] {
             let probe = try publishDraft(fixture)
             let before = starts.count
@@ -513,7 +525,7 @@ final class ClipboardHandoffTests: XCTestCase {
                 guard let offer = read(board, version, previous) else { return nil }
                 return OutputService.ClipboardOffer(copyID: offer.copyID, version: version, estimatedBytes: preflight ? Int.max : 0) {
                     prepares += 1
-                    return (padded, CGSize(width: 31, height: 23), offer.copyID, nil, false)
+                    return (cgImage: padded, pointSize: CGSize(width: 31, height: 23), copyID: offer.copyID, originalText: nil, isTextPreviewClipped: false)
                 }
             }
             await fixture.pressF3()
@@ -715,6 +727,39 @@ final class ClipboardHandoffTests: XCTestCase {
         }
     }
 
+    func testMismatchedBaseAtPublicationDoesNotInstallOrCompressADraft() async throws {
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        fixture.app.pinManager.encodeAnnotationBase = { _ in
+            XCTFail("A mismatched draft must never reach the compressor")
+            return nil
+        }
+        let probe = try publishDraft(fixture, base: fixture.whiteImage(width: 32, height: 23))
+        XCTAssertNil(probe.base)
+        await fixture.pressF3()
+        let pin = try XCTUnwrap(fixture.app.pinManager.windows.last)
+        XCTAssertEqual(pin.cgImage.width, 31)
+        XCTAssertNil(pin.pinAnnotationState)
+        await drainCompression(fixture)
+    }
+
+    func testWrongCropGeometryDeliversOnlyTheBakedImageToTheCopyCallback() throws {
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let capture = try fixture.capture()
+        try capture.button(.tool(.rect))
+        try capture.drag(from: CGPoint(x: 145, y: 150), to: CGPoint(x: 225, y: 195))
+        let wrong = try fixture.whiteImage(width: 12, height: 8)
+        capture.session.copyCropPixels = { _ in wrong }
+        var delivered: PinAnnotationOutput?
+        capture.session.copyOutput = { output, _ in delivered = output }
+        try capture.button(.copy)
+        let output = try XCTUnwrap(delivered)
+        XCTAssertNil(output.state)
+        XCTAssertEqual(output.image.width, 300)
+        XCTAssertEqual(try XCTUnwrap(PixelBufferRGBA(cgImage: output.image)).pixel(x: 130, y: 85).g, 0, accuracy: 3)
+    }
+
     private final class DraftProbe {
         weak var base: CGImage?
         let assetID: UUID
@@ -725,13 +770,16 @@ final class ClipboardHandoffTests: XCTestCase {
         }
     }
 
-    private func publishDraft(_ fixture: PinAnnotationFixture, scale: Double = 1, base suppliedBase: CGImage? = nil) throws -> DraftProbe {
+    private func publishDraft(
+        _ fixture: PinAnnotationFixture, scale: Double = 1, base suppliedBase: CGImage? = nil,
+        publicImage: CGImage? = nil
+    ) throws -> DraftProbe {
         let base = try suppliedBase ?? fixture.whiteImage(width: 31, height: 23)
         let document = AnnotationDocument()
         document.add(AnnotationObject(style: AnnotationStyle(color: RGBAColor(r: 255, g: 0, b: 0), lineWidth: 2),
                                       kind: .line(from: ASPoint(1, 1), to: ASPoint(8, 8))))
         let state = PinAnnotationState(baseImage: base, pixelsPerPoint: CGSize(width: 1, height: 1), document: document.snapshot)
-        let image = try XCTUnwrap(PixelBufferRGBA(width: 31, height: 23, rgba: Array(repeating: 0, count: 31 * 23 * 4)).makeCGImage())
+        let image = try publicImage ?? XCTUnwrap(PixelBufferRGBA(width: 31, height: 23, rgba: Array(repeating: 0, count: 31 * 23 * 4)).makeCGImage())
         let coordinator = fixture.app.makeSessionCoordinator(mode: .normalCapture)
         let publish = try XCTUnwrap(coordinator.copyOutput)
         publish(PinAnnotationOutput(image: image, state: state), scale)
