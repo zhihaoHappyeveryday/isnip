@@ -1176,6 +1176,62 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertEqual(scale, 2)
     }
 
+    func testWindowClipboardHandoffUsesUnshadowedSourceAxesNotPreviewOrFinalSize() async throws {
+        enum Shadow: CaseIterable { case off, on, renderFailure }
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let app = fixture.controller
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1301, height: 291, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: 1301, height: 291), cornerWidth: 15, cornerHeight: 15, transform: nil))
+        context.fillPath()
+        let image = try XCTUnwrap(context.makeImage())
+        for scale in [1.0, 2.0] {
+            for previewWidth in [600.0, 1500.0] {
+                for shadow in Shadow.allCases {
+                    app.updateConfig { $0.windowCaptureShadow = shadow != .off }
+                    let frame = CGRect(origin: fixture.frame.origin, size: CGSize(width: previewWidth, height: fixture.frame.height))
+                    let snapshot = try fixture.snapshot(in: frame, candidates: [pickerCandidate()])
+                    let (session, overlay) = try fixture.start(.directWindowCapture, snapshot: snapshot)
+                    session.hasWindowCapturePermission = { true }
+                    session.captureIsolatedWindow = { _, _ in .init(image: image, scale: scale) }
+                    if shadow == .renderFailure { session.addWindowShadow = { _, _ in nil } }
+                    try overlay.click(at: CGPoint(x: 130, y: 120))
+                    await session.windowTask?.value
+                    let selection = try XCTUnwrap(overlay.canvas.selection)
+                    try overlay.click(at: overlay.button("tool.rect").center)
+                    try overlay.stroke(from: CGPoint(x: selection.minX + 10, y: selection.minY + 12),
+                                       to: CGPoint(x: selection.minX + 58, y: selection.minY + 41))
+                    try overlay.key(kVK_Return)
+                    let publicImage = try XCTUnwrap(OutputService.readImageFromClipboard(from: fixture.board)).cgImage
+                    await withCheckedContinuation { done in app.triggerPinOrRestore { done.resume() } }
+                    let pin = try XCTUnwrap(app.pinManager.windows.last)
+                    XCTAssertEqual(pin.cgImage.width, 1301 + (shadow == .on ? Int(68 * scale) : 0))
+                    XCTAssertEqual(pin.cgImage.height, 291 + (shadow == .on ? Int(68 * scale) : 0))
+                    XCTAssertTrue(PixelBufferRGBA(cgImage: pin.cgImage) == PixelBufferRGBA(cgImage: publicImage))
+                    if shadow == .off {
+                        let state = try XCTUnwrap(pin.pinAnnotationState)
+                        XCTAssertEqual(state.pixelsPerPoint, CGSize(width: 1301 / selection.width, height: 291 / selection.height))
+                        XCTAssertEqual(state.document.objects.first?.boundingBox, ASRect(x: 10, y: 12, width: 48, height: 29))
+                        pin.requestAnnotation()
+                        let edit = try XCTUnwrap(app.activeCaptureSession)
+                        let deadline = ContinuousClock.now + .seconds(5)
+                        while edit.phase == .openingPin, ContinuousClock.now < deadline { await Task.yield() }
+                        let editor = try PinAnnotationEditor(edit)
+                        try editor.key(kVK_ANSI_Z, "z", modifiers: .command)
+                        try editor.key(kVK_Return, "\r")
+                        XCTAssertNil(pin.pinAnnotationState)
+                        XCTAssertTrue(PixelBufferRGBA(cgImage: pin.cgImage) == PixelBufferRGBA(cgImage: image))
+                    } else {
+                        XCTAssertNil(pin.pinAnnotationState)
+                    }
+                    pin.closeSelf()
+                }
+            }
+        }
+    }
+
     func testMixedScaleWindowCopySaveAndPinUseFrozenSourceIdentity() async throws {
         let fixture = try CursorFixture { cfg in
             cfg.windowCaptureShadow = true

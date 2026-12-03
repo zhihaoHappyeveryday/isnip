@@ -638,12 +638,23 @@ final class ReversiblePinAnnotationTests: XCTestCase {
 
     @MainActor
     func testPinCreatedAfter105CaptureEditsReopensToTheEmptyFloorAndRedoJumpsBack() throws {
+        try checkDeepUndoAndRedo(via: .pin)
+        try checkDeepUndoAndRedo(via: .copy)
+    }
+
+    @MainActor
+    private func checkDeepUndoAndRedo(via action: ToolbarSlot) throws {
         let fixture = try PinAnnotationFixture()
         defer { fixture.cleanUp() }
         let capture = try fixture.capture()
         try capture.button(.tool(.number))
         for _ in 0..<105 { try capture.click(at: CGPoint(x: 150, y: 145)) }
-        try capture.button(.pin)
+        try capture.button(action)
+        if action == .copy {
+            let accepted = expectation(description: "F3 accepted the copied image")
+            fixture.app.triggerPinOrRestore { accepted.fulfill() }
+            wait(for: [accepted], timeout: 5)
+        }
         let pin = try XCTUnwrap(fixture.app.pinManager.windows.first)
         XCTAssertEqual(pin.pinAnnotationState?.document.objects.count, 105)
         let editor = try fixture.reopen(pin)
@@ -690,6 +701,12 @@ final class ReversiblePinAnnotationTests: XCTestCase {
 
     @MainActor
     func testPendingBlurUsesTheCommittedFrameAndStrictOCRFailureKeepsTheDraft() throws {
+        try checkBlurPreviewAndStrictOCR(via: .pin)
+        try checkBlurPreviewAndStrictOCR(via: .copy)
+    }
+
+    @MainActor
+    private func checkBlurPreviewAndStrictOCR(via action: ToolbarSlot) throws {
         let fixture = try PinAnnotationFixture()
         defer { fixture.cleanUp() }
         var pixels = [UInt8](repeating: 255, count: 650 * 430 * 4)
@@ -705,7 +722,12 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         let capture = try fixture.capture(image: base)
         try capture.button(.tool(.blur))
         try capture.drag(from: CGPoint(x: 110, y: 135), to: CGPoint(x: 255, y: 215))
-        try capture.button(.pin)
+        try capture.button(action)
+        if action == .copy {
+            let accepted = expectation(description: "F3 accepted the copied image")
+            fixture.app.triggerPinOrRestore { accepted.fulfill() }
+            wait(for: [accepted], timeout: 5)
+        }
         let pin = try XCTUnwrap(fixture.app.pinManager.windows.first)
         let committed = pin.cgImage
         let sample = CGPoint(x: 130, y: 105)
@@ -1084,7 +1106,7 @@ final class ReversiblePinAnnotationTests: XCTestCase {
 }
 
 @MainActor
-private final class PinAnnotationFixture {
+final class PinAnnotationFixture {
     let directory: URL
     let board = NSPasteboard.withUniqueName()
     let app: AirSnipAppController
@@ -1124,7 +1146,7 @@ private final class PinAnnotationFixture {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    func capture(image: CGImage? = nil, backingScale: Double = 1) throws -> PinAnnotationEditor {
+    func capture(image: CGImage? = nil, backingScale: Double = 1, selection: CGRect? = nil) throws -> PinAnnotationEditor {
         let size = CGSize(width: 650, height: 430)
         let base = try image ?? whiteImage(width: Int(size.width * backingScale), height: Int(size.height * backingScale))
         let frame = CGRect(origin: screen.visibleFrame.origin, size: size)
@@ -1136,6 +1158,7 @@ private final class PinAnnotationFixture {
         let session = app.makeSessionCoordinator(mode: .normalCapture)
         session.startWithSnapshots([snapshot])
         let editor = try PinAnnotationEditor(session)
+        let crop = selection ?? crop
         try editor.drag(from: crop.origin, to: CGPoint(x: crop.maxX, y: crop.maxY))
         return editor
     }
@@ -1148,6 +1171,14 @@ private final class PinAnnotationFixture {
     func reopen(_ pin: PinWindowController) throws -> PinAnnotationEditor {
         pin.requestAnnotation()
         return try PinAnnotationEditor(XCTUnwrap(app.activeCaptureSession))
+    }
+
+    func reopenAfterDecoding(_ pin: PinWindowController) async throws -> PinAnnotationEditor {
+        pin.requestAnnotation()
+        let session = try XCTUnwrap(app.activeCaptureSession)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while session.phase == .openingPin, ContinuousClock.now < deadline { await Task.yield() }
+        return try PinAnnotationEditor(session)
     }
 
     func makeMarkedPin() throws -> PinWindowController {
@@ -1184,7 +1215,7 @@ private final class PinAnnotationFixture {
 }
 
 @MainActor
-private struct PinAnnotationEditor {
+struct PinAnnotationEditor {
     let session: CaptureSessionCoordinator
     let window: NSWindow
     let canvas: OverlayCanvasView

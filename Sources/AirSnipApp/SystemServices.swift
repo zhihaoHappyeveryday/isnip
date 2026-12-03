@@ -502,10 +502,36 @@ public enum OutputService {
 
     private static let clipboardRewriteType = NSPasteboard.PasteboardType("io.zzusec.airsnip.clipboard-rewrite")
 
+    struct ClipboardVersion: Equatable {
+        let pasteboardName: String
+        let changeCount: Int
+
+        init(_ board: NSPasteboard, changeCount: Int) {
+            pasteboardName = board.name.rawValue
+            self.changeCount = changeCount
+        }
+    }
+
+    public struct ClipboardPublication {
+        let version: ClipboardVersion
+        let token: UUID
+        let allowsAnnotationHandoff: Bool
+    }
+
+    static let publicationBegan = Notification.Name("io.zzusec.isnip.clipboard-publication-began")
+
+    @discardableResult
+    private static func beginClipboardPublication() -> UUID {
+        let token = UUID()
+        NotificationCenter.default.post(name: publicationBegan, object: token)
+        return token
+    }
+
+    @discardableResult
     public static func copyImageToClipboard(
         _ image: CGImage, backingScale: Double = 2.0, config: AirSnipConfig? = nil,
         to pasteboard: NSPasteboard = .general, onPublished: (() -> Void)? = nil
-    ) {
+    ) -> ClipboardPublication? {
         copyImageToClipboard(image, backingScale: backingScale, config: config, to: pasteboard,
                              encodePNG: { try ImageEncoder.encode($0, format: .png, scale: $1) },
                              write: { $0.writeObjects([$1]) }, onPublished: onPublished)
@@ -515,6 +541,7 @@ public enum OutputService {
         width > 0 && height > 0 && width <= 6_000_000 / height
     }
 
+    @discardableResult
     static func copyImageToClipboard(
         _ image: CGImage, backingScale: Double, config: AirSnipConfig?, to pasteboard: NSPasteboard,
         encodePNG: (CGImage, Double) throws -> Data,
@@ -524,7 +551,9 @@ public enum OutputService {
         validateCandidate: (Data, Data) -> Bool = PngSmartCompressor.isCompleteClipboardPNG,
         prepareItem: (NSPasteboardItem, Data) -> Bool = { $0.setData($1, forType: .png) },
         write: (NSPasteboard, NSPasteboardWriting) -> Bool, onPublished: (() -> Void)?
-    ) {
+    ) -> ClipboardPublication? {
+        let token = beginClipboardPublication()
+        var allowsAnnotationHandoff = true
         let scale = ImageEncoder.effectiveScale(backingScale)
         let object: NSPasteboardWriting
         if let raw = try? encodePNG(image, scale), !raw.isEmpty {
@@ -532,21 +561,27 @@ public enum OutputService {
             let png = compress && allowsClipboardQuantization(width: image.width, height: image.height)
                 ? PngSmartCompressor.clipboardPNG(raw, quality: config?.pngCompressionQuality ?? .visuallyLossless,
                                                   pngquant: resolveQuantizer(), workspace: clipboardWorkspace, readCandidate: readCandidate,
-                                                  validateCandidate: validateCandidate)
+                                                  validateCandidate: validateCandidate, didSelectCandidate: { executable in
+                                                      allowsAnnotationHandoff = executable == PngSmartCompressor.bundledHelper(named: "pngquant")
+                                                  })
                 : raw
             let item = NSPasteboardItem()
-            guard prepareItem(item, png) else { return }
+            guard prepareItem(item, png) else { return nil }
             object = item
         } else {
             let size = NSSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
             object = NSImage(cgImage: image, size: size)
         }
-        pasteboard.clearContents()
-        if write(pasteboard, object) { onPublished?() }
+        let version = ClipboardVersion(pasteboard, changeCount: pasteboard.clearContents())
+        guard write(pasteboard, object) else { return nil }
+        onPublished?()
+        guard pasteboard.changeCount == version.changeCount else { return nil }
+        return ClipboardPublication(version: version, token: token, allowsAnnotationHandoff: allowsAnnotationHandoff)
     }
 
     @discardableResult
     public static func copyStringToClipboard(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
+        beginClipboardPublication()
         pasteboard.clearContents()
         return pasteboard.setString(text, forType: .string)
     }
@@ -565,34 +600,35 @@ public enum OutputService {
 
     @MainActor struct ClipboardOffer {
         let copyID: ClipboardCopyID
+        let version: ClipboardVersion
         let estimatedBytes: Int?
-        private let materialize: () -> ClipboardPin?
+        let prepare: () -> ClipboardPin?
+    }
 
-        init?(from board: NSPasteboard, excluding previous: ClipboardCopyID?) {
-            let revision = board.changeCount
-            let id = OutputService.clipboardCopyID(for: board, currentRevision: revision)
-            guard id != previous else { return nil }
-            copyID = id
-            // Freeze the offered representation, not a display bitmap. Only the accepted F3
-            // request renders it; another writer cannot change the pixels under its copy ID.
-            let types = NSImage.imageTypes.map(NSPasteboard.PasteboardType.init(rawValue:))
-            let data = board.availableType(from: types).flatMap { board.data(forType: $0) }
-            let text = board.string(forType: .string)
-            guard board.changeCount == revision, data != nil || text?.isEmpty == false else { return nil }
-            estimatedBytes = data.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }.flatMap(PixelCost.decodedEstimate)
-            materialize = {
-                if let data, let image = NSImage(data: data).flatMap(OutputService.pinImage) {
-                    return (image.cgImage, image.pointSize, id, nil, false)
-                }
-                guard let text, !text.isEmpty, let image = OutputService.renderPinText(text) else { return nil }
-                return (image.cgImage, image.pointSize, id, text, image.isClipped)
+    static func clipboardOffer(from board: NSPasteboard, version: ClipboardVersion, excluding previous: ClipboardCopyID?) -> ClipboardOffer? {
+        let revision = board.changeCount
+        guard ClipboardVersion(board, changeCount: revision) == version else { return nil }
+        let id = OutputService.clipboardCopyID(for: board, currentRevision: revision)
+        guard id != previous else { return nil }
+        // Freeze the offered representation, not a display bitmap. Only the accepted F3
+        // request renders it; another writer cannot change the pixels under its copy ID.
+        let types = NSImage.imageTypes.map(NSPasteboard.PasteboardType.init(rawValue:))
+        let data = board.availableType(from: types).flatMap { board.data(forType: $0) }
+        let text = board.string(forType: .string)
+        guard board.changeCount == revision, data != nil || text?.isEmpty == false else { return nil }
+        let estimatedBytes = data.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }.flatMap(PixelCost.decodedEstimate)
+        return ClipboardOffer(copyID: id, version: version, estimatedBytes: estimatedBytes) {
+            if let data, let image = NSImage(data: data).flatMap(OutputService.pinImage) {
+                return (image.cgImage, image.pointSize, id, nil, false)
             }
+            guard let text, !text.isEmpty, let image = OutputService.renderPinText(text) else { return nil }
+            return (image.cgImage, image.pointSize, id, text, image.isClipped)
         }
-        func prepare() -> ClipboardPin? { materialize() }
     }
 
     static func readPinFromClipboard(from pasteboard: NSPasteboard, excluding previousCopy: ClipboardCopyID?) -> ClipboardPin? {
-        ClipboardOffer(from: pasteboard, excluding: previousCopy)?.prepare()
+        let version = ClipboardVersion(pasteboard, changeCount: pasteboard.changeCount)
+        return clipboardOffer(from: pasteboard, version: version, excluding: previousCopy)?.prepare()
     }
 
     static func clipboardCopyID(for pasteboard: NSPasteboard, currentRevision: Int) -> ClipboardCopyID {

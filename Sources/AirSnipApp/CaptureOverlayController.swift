@@ -333,7 +333,11 @@ public final class CaptureSessionCoordinator: NSObject {
     public private(set) var mode: SessionMode
 
     private(set) var outputDisplayID: CGDirectDisplayID?
-    public var onCompleteCopy: ((CGImage, Double) -> Void)?
+    var copyOutput: ((PinAnnotationOutput, Double) -> Void)?
+    public var onCompleteCopy: ((CGImage, Double) -> Void)? {
+        get { copyOutput.map { deliver in { image, scale in deliver(PinAnnotationOutput(image: image, state: nil), scale) } } }
+        set { copyOutput = newValue.map { deliver in { output, scale in deliver(output.image, scale) } } }
+    }
     var saveImage: ((CGImage, Double, Bool, AirSnipConfig, SaveCommitPermit, @escaping (OutputService.SaveResult) -> Void) -> Void)?
     var canPrepareNewPin: ((_ pixelBytes: Int) -> Bool)?
     var reservePin: ((PinAnnotationOutput, Double, CGPoint?) -> PinWindowController?)?
@@ -384,6 +388,7 @@ public final class CaptureSessionCoordinator: NSObject {
         return { x, y in pixels?.pixel(x: x - request.x, y: y - request.y) }
     }
     var bakeAnnotations = AnnotationRenderer.bakeOutput(rawSelection:objects:selectionOrigin:pixelsPerPoint:)
+    var copyCropPixels = OverlayCanvasView.copyCropPixels
     var addWindowShadow = AnnotationRenderer.applyWindowDropShadow(to:scale:)
     var hasWindowCapturePermission = ScreenCaptureService.hasScreenCapturePermission
     var captureIsolatedWindow = ScreenCaptureService.captureSingleWindow(windowID:fallbackScale:)
@@ -815,7 +820,7 @@ public final class CaptureSessionCoordinator: NSObject {
         if let pin = edited {
             applyAnnotation(output, to: pin)
         } else {
-            onCompleteCopy?(output.image, scale)
+            copyOutput?(output, scale)
         }
         onSessionEnded?()
     }
@@ -5158,6 +5163,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         if let snapshot = screenSnapshot, crop.width == snapshot.cgImage.width && crop.height == snapshot.cgImage.height {
             return crop
         }
+        return coordinator?.copyCropPixels(crop)
+    }
+
+    fileprivate static func copyCropPixels(_ crop: CGImage) -> CGImage? {
         // A cropped CGImage keeps the source screenshot alive. Draw just the crop into its own bitmap.
         let colorSpace = crop.colorSpace ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = crop.bitmapInfo.intersection(.floatComponents).rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
@@ -5174,13 +5183,22 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         ToastHUD.show(L10n.tr("无法生成选区图像，可重试", "Could not prepare selection. Try again."), kind: .warning, above: window)
     }
 
+    private enum SelectionOutput {
+        case flatImage, clipboard
+    }
+
     private func bakeCurrentSelectionOutput() -> CGImage? {
+        prepareSelectionOutput(for: .flatImage)?.image
+    }
+
+    private func prepareSelectionOutput(for destination: SelectionOutput) -> PinAnnotationOutput? {
         document.endNudge()
         guard let coordinator, coordinator.phase == .editing else { return nil }
         commitInlineEditorsIfNeeded()
         guard let sel = drawableSelection else { return nil }
         let raw = cropRawSelectionImage()
         let image = annotationImage
+        var state: PinAnnotationState?
         let output: CGImage
         if document.isEmpty, !coordinator.isPinAnnotation {
             guard let raw, let prepared = image == nil ? independentPinCrop(raw) : raw else {
@@ -5199,11 +5217,19 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             }
             guard let raw, let baked = bakeAnnotations(on: raw, objects: document.objects, origin: origin, pixelsPerPoint: scale) else { return nil }
             output = baked
+            if destination == .clipboard, !document.isEmpty, image?.window?.includeShadow != true,
+               let base = image == nil ? independentPinCrop(raw) : raw {
+                state = PinAnnotationState(baseImage: base, pixelsPerPoint: scale, document: snapshot(relativeTo: origin))
+            }
         }
         if let image, image.window?.includeShadow == true {
-            return coordinator.addWindowShadow(output, image.outputScale) ?? output
+            return PinAnnotationOutput(image: coordinator.addWindowShadow(output, image.outputScale) ?? output, state: nil)
         }
-        return output
+        return PinAnnotationOutput(image: output, state: state)
+    }
+
+    private func snapshot(relativeTo origin: ASPoint) -> AnnotationDocument.Snapshot {
+        document.snapshot.translated(by: ASPoint(-origin.x, -origin.y))
     }
 
     private func bakeAnnotations(on raw: CGImage, objects: [AnnotationObject], origin: ASPoint, pixelsPerPoint: CGSize) -> CGImage? {
@@ -5237,11 +5263,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         guard !document.isEmpty else { return PinAnnotationOutput(image: base, state: nil) }
 
         let pixelsPerPoint = fixed?.pixelsPerPoint ?? CGSize(width: canvasBackingScale, height: canvasBackingScale)
-        var snapshot = document.snapshot
-        if entryState == nil {
-            let origin = fixed == nil ? selectionPixelOrigin : ASPoint(sel.minX, sel.minY)
-            snapshot = snapshot.translated(by: ASPoint(-origin.x, -origin.y))
-        }
+        let origin = fixed == nil ? selectionPixelOrigin : ASPoint(sel.minX, sel.minY)
+        let snapshot = entryState == nil ? snapshot(relativeTo: origin) : document.snapshot
         let committed = coordinator.pinBeingAnnotated
         let image: CGImage
         if let committed, snapshot.objects == entryState?.document.objects {
@@ -5269,8 +5292,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             coordinator?.finishPrimaryAction(output, scale: outputBackingScale, source: ownerController?.sourceID)
             return
         }
-        guard let out = bakeCurrentSelectionOutput() else { return }
-        coordinator?.finishPrimaryAction(image: out, scale: outputBackingScale, source: ownerController?.sourceID)
+        guard let output = prepareSelectionOutput(for: .clipboard) else { return }
+        coordinator?.finishPrimaryAction(output, scale: outputBackingScale, source: ownerController?.sourceID)
     }
 
     private func triggerSaveOutput(forceDialog: Bool = false) {

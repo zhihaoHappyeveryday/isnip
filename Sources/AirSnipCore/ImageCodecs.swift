@@ -368,6 +368,10 @@ public enum PngSmartCompressor {
         }
     }
 
+    package static func bundledHelper(named name: String) -> URL {
+        Bundle.main.bundleURL.resolvingSymlinksInPath().appendingPathComponent("Contents/Helpers").appendingPathComponent(name)
+    }
+
     public static func resolveHelperBinary(named name: String) -> URL? {
         let fm = FileManager.default
         var candidates: [URL] = []
@@ -376,11 +380,7 @@ public enum PngSmartCompressor {
             candidates.append(URL(fileURLWithPath: envDir, isDirectory: true).appendingPathComponent(name))
         }
 
-        let bundleHelpers = Bundle.main.bundleURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("Helpers", isDirectory: true)
-            .appendingPathComponent(name)
-        candidates.append(bundleHelpers)
+        candidates.append(bundledHelper(named: name))
 
         // Source-tree fallback (used during `swift test` and local CLI development):
         // #filePath = .../Sources/AirSnipCore/ImageCodecs.swift -> .../Vendor/Helpers/<name>
@@ -438,9 +438,11 @@ public enum PngSmartCompressor {
         _ raw: Data, quality: PngCompressionQualityPreset, pngquant: URL? = resolveHelperBinary(named: "pngquant"),
         workspace makeWorkspace: () throws -> ResourceWorkspace = makeClipboardWorkspace,
         readCandidate: (URL) throws -> Data = { try Data(contentsOf: $0) },
-        validateCandidate: (Data, Data) -> Bool = isCompleteClipboardPNG
+        validateCandidate: (Data, Data) -> Bool = isCompleteClipboardPNG,
+        didSelectCandidate: (URL) -> Void = { _ in }
     ) -> Data {
-        guard let pngquant else { return raw }
+        // Launch the resolved executable so provenance cannot change while reading the candidate.
+        guard let executable = pngquant?.resolvingSymlinksInPath() else { return raw }
         guard let ticket = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture) else { return raw }
         do {
             let workspace = try makeWorkspace()
@@ -449,11 +451,12 @@ public enum PngSmartCompressor {
             let output = workspace.url.appendingPathComponent("quant.png")
             try raw.write(to: input)
             let args = quantizeArguments(speed: 11, quality: quality, input: input, output: output)
-            guard HelperSupervisor.shared.run(pngquant, arguments: args, ticket: ticket, until: .now() + .milliseconds(500)),
+            guard HelperSupervisor.shared.run(executable, arguments: args, ticket: ticket, until: .now() + .milliseconds(500)),
                   let info = try? output.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   info.isRegularFile == true, let size = info.fileSize, size > 0, size < raw.count,
                   let candidate = try? readCandidate(output), candidate.count == size,
                   validateCandidate(candidate, raw), ticket.valid else { return raw }
+            didSelectCandidate(executable)
             return candidate
         } catch {
             return raw

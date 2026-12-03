@@ -791,7 +791,8 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func runLegacyClipboardRewriteAfterRelaunchCheck(image: CGImage, configURL: URL) -> Bool {
+    private static func runLegacyClipboardRewriteAfterRelaunchCheck(output: PinAnnotationOutput, configURL: URL) -> Bool {
+        let image = output.image
         guard let historyImage = image.cropping(to: CGRect(x: 0, y: 0, width: 96, height: 48)) else { return false }
         let pasteboard = NSPasteboard.withUniqueName()
         var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
@@ -802,12 +803,21 @@ public enum SmokeTestRunner {
             app.settingsController = nil
             pasteboard.releaseGlobally()
         }
-        OutputService.copyImageToClipboard(image, config: app.config, to: pasteboard)
+        let session = app.makeSessionCoordinator(mode: .normalCapture)
+        session.copyOutput?(output, 2)
         let originalRevision = pasteboard.changeCount
-        guard let originalPNG = pasteboard.data(forType: .png),
-              let copyID = OutputService.readPinFromClipboard(from: pasteboard, excluding: nil)?.copyID else { return false }
+        guard let raw = try? ImageEncoder.encode(image, format: .png, scale: 2),
+              let originalPNG = pasteboard.data(forType: .png),
+              let clip = OutputService.readPinFromClipboard(from: pasteboard, excluding: nil) else { return false }
+        let copyID = clip.copyID
+        let packaged = Bundle.main.bundleURL.resolvingSymlinksInPath().appendingPathComponent("Contents/Helpers/pngquant")
+        let helper = PngSmartCompressor.resolveHelperBinary(named: "pngquant")?.resolvingSymlinksInPath()
+        let expectedAsset = originalPNG == raw || helper == packaged ? output.state?.assetID : nil
+        print("[smoke] Clipboard publication: original \(raw.count) bytes, published \(originalPNG.count) bytes")
         triggerPinAndWait(app)
-        guard let opened = app.pinManager.windows.last, opened.cgImage.width == image.width else { return false }
+        guard let opened = app.pinManager.windows.last, opened.cgImage.width == image.width,
+              opened.pinAnnotationState?.assetID == expectedAsset,
+              PixelBufferRGBA(cgImage: opened.cgImage) == PixelBufferRGBA(cgImage: clip.cgImage) else { return false }
         opened.closeSelf()
         guard app.pinManager.createPin(cgImage: historyImage, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config)
         else { return false }
@@ -3113,7 +3123,8 @@ public enum SmokeTestRunner {
                         configURL: tempDir.appendingPathComponent("used-clipboard-image/config.json")
                     )
                     && runLegacyClipboardRewriteAfterRelaunchCheck(
-                        image: baked,
+                        output: PinAnnotationOutput(image: baked, state: PinAnnotationState(baseImage: baseCG,
+                            pixelsPerPoint: CGSize(width: 2, height: 2), document: doc.snapshot)),
                         configURL: tempDir.appendingPathComponent("used-clipboard-compression/config.json")
                     )
                     && runUsedClipboardTextAfterRelaunchCheck(

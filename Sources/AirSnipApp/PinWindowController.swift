@@ -8,6 +8,16 @@ public final class PinManager: ObservableObject {
     let annotationCompressionQueue = DispatchQueue(label: "io.zzusec.isnip.pin-base-png", qos: .background)
     var encodeAnnotationBase = PinBaseImagePNG.encode
     var decodeAnnotationBase = PinBaseImagePNG.decode
+
+    func compressAnnotationBase(_ job: PinBaseImageCompression, completion: @escaping @MainActor (Data?) -> Void) {
+        let encode = encodeAnnotationBase
+        annotationCompressionQueue.async {
+            let data = autoreleasepool { job.encode(using: encode) }
+            guard !job.isCancelled else { return }
+            DispatchQueue.main.async { completion(data) }
+        }
+    }
+
     enum VisibilityAction {
         case hideAll
         case showAll
@@ -44,6 +54,7 @@ public final class PinManager: ObservableObject {
         NSScreen.screens.map { PinDisplay(id: $0.captureID, frame: $0.frame, visibleFrame: $0.visibleFrame) }
     }
     let pasteboard: NSPasteboard
+    var copyAnnotationOutput: ((PinAnnotationOutput, Double, CGDirectDisplayID?) -> Void)?
     var writeOriginalText: (String) -> Bool
     let history: ClosedPinHistory
     private let historyCloseTime: () -> Date
@@ -931,11 +942,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
               case .raw(let image) = state.baseImage else { return }
         let job = PinBaseImageCompression(assetID: state.assetID, image: image)
         baseImageCompression = job
-        let encode = manager.encodeAnnotationBase
-        manager.annotationCompressionQueue.async { [weak self] in
-            let data = autoreleasepool { job.encode(using: encode) }
-            guard !job.isCancelled else { return }
-            DispatchQueue.main.async { [weak self] in self?.finishBaseImageCompression(job, data: data) }
+        manager.compressAnnotationBase(job) { [weak self] data in
+            self?.finishBaseImageCompression(job, data: data)
         }
     }
 
@@ -1051,6 +1059,10 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     public func copyToClipboard() {
         let source = window.screen?.captureID
+        if let copy = manager?.copyAnnotationOutput {
+            copy(PinAnnotationOutput(image: cgImage, state: pinAnnotationState), backingScale, source)
+            return
+        }
         let cfg = manager?.getConfig?()
         OutputService.copyImageToClipboard(
             cgImage, backingScale: backingScale, config: cfg, to: manager?.pasteboard ?? .general

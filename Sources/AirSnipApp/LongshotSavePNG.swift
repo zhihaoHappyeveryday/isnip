@@ -49,7 +49,7 @@ final class LongshotSavePNG: @unchecked Sendable {
 
     @MainActor func publish(config: AirSnipConfig, to board: NSPasteboard) {
         autoreleasepool {
-            OutputService.copyImageToClipboard(image, backingScale: scale, config: config, to: board, encodePNG: { _, _ in
+            _ = OutputService.copyImageToClipboard(image, backingScale: scale, config: config, to: board, encodePNG: { _, _ in
                 let (url, stamp) = try self.preparedFile()
                 let data = try self.files.read(url)
                 guard data.count == stamp.size else { throw CocoaError(.fileReadCorruptFile) }

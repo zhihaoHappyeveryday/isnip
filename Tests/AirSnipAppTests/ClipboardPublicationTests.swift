@@ -287,10 +287,12 @@ extension ClipboardPublicationTests {
         func publish(expected: Data, label: String) {
             let baseline = board.changeCount
             var callbacks = 0
-            OutputService.copyImageToClipboard(image, backingScale: 2, config: config, to: board) {
+            let receipt = OutputService.copyImageToClipboard(image, backingScale: 2, config: config, to: board) {
                 callbacks += 1
                 XCTAssertEqual(board.data(forType: .png), expected, label)
             }
+            XCTAssertEqual(receipt?.allowsAnnotationHandoff, expected == raw, label)
+            XCTAssertEqual(receipt?.version.changeCount, baseline + 1, label)
             XCTAssertEqual(callbacks, 1, label)
             XCTAssertEqual(board.changeCount, baseline + 1, label)
             XCTAssertEqual(board.pasteboardItems?.count, 1, label)
@@ -324,6 +326,29 @@ extension ClipboardPublicationTests {
             XCTAssertEqual(Array(args.prefix(4 + quality.count)), ["--speed", "11"] + quality + ["--force", "--output"])
             XCTAssertEqual(try String(contentsOf: calls), "pngquant\n")
             try assertImage(on: board, width: 16, height: 12)
+        }
+        // A valid black substitute for the white source: geometry and DPI cannot establish provenance.
+        let black = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAIAAADkharWAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAD0lEQVR4nGNgGAWjgDoAAAJMAAF39xgkAAAAAElFTkSuQmCC"))
+        try black.write(to: output)
+        publish(expected: black, label: "same-size different pixels")
+        let decoded = try XCTUnwrap(OutputService.readPinFromClipboard(from: board, excluding: nil))
+        XCTAssertEqual(try XCTUnwrap(PixelBufferRGBA(cgImage: decoded.cgImage)).pixel(x: 0, y: 0).r, 0)
+        let fixture = try PinAnnotationFixture { $0.smartPngCompression = true; $0.compressClipboardPng = true }
+        defer { fixture.cleanUp() }
+        let object = AnnotationObject(style: .init(color: .init(r: 255, g: 255, b: 255)),
+                                      kind: .rect(a: ASPoint(0, 0), b: ASPoint(8, 6), cornerRadius: 0, filled: true))
+        let state = PinAnnotationState(baseImage: decoded.cgImage, pixelsPerPoint: CGSize(width: 2, height: 2),
+                                      document: .init(objects: [object], undoStack: [[]]))
+        let session = fixture.app.makeSessionCoordinator(mode: .normalCapture)
+        let copy = try XCTUnwrap(session.copyOutput)
+        for accepted in [true, false] {
+            try (accepted ? black : Data("invalid PNG".utf8)).write(to: output)
+            copy(PinAnnotationOutput(image: image, state: state), 2)
+            await fixture.pressF3()
+            let pin = try XCTUnwrap(fixture.app.pinManager.windows.last)
+            XCTAssertEqual(try XCTUnwrap(PixelBufferRGBA(cgImage: pin.cgImage)).pixel(x: 0, y: 0).r, accepted ? 0 : 255)
+            XCTAssertEqual(pin.pinAnnotationState?.assetID, accepted ? nil : state.assetID)
+            pin.closeSelf()
         }
         let reference = try Data(contentsOf: dir.appendingPathComponent("reference.png"))
         XCTAssertLessThan(reference.count, raw.count)
