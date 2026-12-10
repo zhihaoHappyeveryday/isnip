@@ -1168,7 +1168,6 @@ final class OverlayScreenController {
     func show() {
         guard available else { return }
         panel.orderFrontRegardless()
-        canvasView.displayCursorHitRegions()
     }
 
     func focusWindow() {
@@ -1184,6 +1183,1519 @@ final class OverlayScreenController {
 }
 
 // MARK: - Interactive Overlay Canvas (Top-Down Flipped Coordinates)
+
+// Layout is independent of the responder and the drawing context. In particular,
+// presenting a panel never needs to paint it before its controls can receive input.
+enum ChromeAction: Equatable {
+    case none, tool(AnnotationTool), pin, undo, ocr, cancel, longshot, save, copy
+    case stroke(Double), blur(Double), fill, swatch(Int), openPicker(Int)
+    case font, bold, italic, fontSize(Double)
+    case saturationValue, hue, quickColor(RGBAColor)
+}
+
+enum ChromeCursor: Equatable {
+    case pointingHand, crosshair
+
+    @MainActor var appKitCursor: NSCursor {
+        self == .pointingHand ? .pointingHand : .crosshair
+    }
+}
+
+enum ToolbarGlyph {
+    case rect, ellipse, line, arrow, pen, mosaic, text, number, spotlight, pin
+    case undo, ocr, cancel, longshot, save, copy, highlight
+}
+
+struct ChromeHitItem: Equatable {
+    enum Paint: Equatable {
+        case none
+        case glyph(ToolbarGlyph, enabled: Bool, selected: Bool)
+        case preset(radius: CGFloat, halo: CGFloat, selected: Bool)
+        case fill(Bool)
+        case swatch(RGBAColor, selected: Bool)
+        case family(String)
+        case trait(String, selected: Bool)
+        case stepper(Int)
+    }
+
+    let id: String
+    let rect: CGRect
+    var tooltip = ""
+    var cursor = ChromeCursor.pointingHand
+    var action: ChromeAction? = nil
+    var doubleClickAction: ChromeAction? = nil
+    var paint = Paint.none
+    var hovered = false
+    var pressed = false
+}
+
+struct ChromeColorPicker: Equatable {
+    let swatchIndex: Int
+    var hue: Double
+    var sat: Double
+    var val: Double
+
+    var color: RGBAColor { ColorPalette.hsvToRGB(h: hue, s: sat, v: val) }
+}
+
+struct ChromeLabel: Equatable {
+    let text: String
+    let anchor: CGRect
+}
+
+struct ChromeMagnifier: Equatable {
+    let point: ASPoint
+    let pixelX: Int
+    let pixelY: Int
+    let label: String
+    let copied: Bool
+
+    static let cells = 11
+    static let cellSize: CGFloat = 10.5
+    static let gridSide = (CGFloat(cells) * cellSize).rounded()
+    static let padding: CGFloat = 8.5
+}
+
+struct OverlayChromeState: Equatable {
+    var bounds: CGRect
+    var toolbarArea: CGRect
+    var config: AirSnipConfig? = AirSnipConfig()
+    var backingScale: CGFloat = 1
+    var windowedToolbarScale: CGFloat? = nil
+    var dark = false
+    var selection: ASRect? = nil
+    var dimension: ChromeLabel? = nil
+    var magnifier: ChromeMagnifier? = nil
+    var banner: String? = nil
+    var tooltip: ChromeLabel? = nil
+    var picker: ChromeColorPicker? = nil
+    var activeTool: AnnotationTool? = nil
+    var selectedTool: AnnotationTool? = nil
+    var selectedWidth: Double = 2
+    var selectedBlur: Double = 16
+    var selectedFill = false
+    var swatchIndex = 1
+    var fontFamily = ""
+    var fontSize: Double = 24
+    var bold = false
+    var italic = false
+    var canUndo = false
+    var pinEditor = false
+    var selectionLocked = false
+    var hoveredID: String? = nil
+    var pressedID: String? = nil
+}
+
+struct ChromeCard: Equatable {
+    enum Kind: CaseIterable {
+        case dimension, toolbar, style, picker, tooltip, magnifier, banner
+
+        // Radius, arrow width/height, shadow offset/blur, light and dark opacity.
+        var material: (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) {
+            switch self {
+            case .dimension: return (5.5, 0, 0, 1.5, 6, 0.14, 0.28)
+            case .toolbar:   return (8.5, 0, 0, 4, 16, 0.18, 0.36)
+            case .style:     return (6.5, 10.5, 5.0, 3, 12, 0.18, 0.32)
+            case .picker:    return (10.5, 12, 5.5, 5, 18, 0.24, 0.38)
+            case .tooltip:   return (6, 8.5, 4, 2, 8, 0.14, 0.30)
+            case .magnifier: return (11, 0, 0, 5, 18, 0.34, 0.34)
+            case .banner:    return (8.5, 0, 0, 3, 12, 0.16, 0.32)
+            }
+        }
+
+        var ownsPointer: Bool { self == .toolbar || self == .style || self == .picker }
+    }
+
+    let kind: Kind
+    let frame: CGRect
+    var scale: CGFloat = 1
+    var arrowX: CGFloat? = nil
+    var arrowOnTop = false
+    var items: [ChromeHitItem] = []
+    var dividers: [CGRect] = []
+    var label: String? = nil
+
+    func dirtyFrame(windowed: Bool) -> CGRect {
+        let (_, _, arrowHeight, offset, blur, _, _) = kind.material
+        let margin = windowed ? 1 : 3 * blur + offset
+        return frame.insetBy(dx: -margin, dy: -margin - arrowHeight * scale)
+    }
+}
+
+struct ChromePickerGeometry: Equatable {
+    let svRect: CGRect
+    let hueRect: CGRect
+    let quickRects: [CGRect]
+
+    init(panel: CGRect) {
+        svRect = CGRect(x: panel.minX + 14, y: panel.minY + 14, width: panel.width - 28, height: 100)
+        hueRect = CGRect(x: svRect.minX, y: svRect.maxY + 11, width: svRect.width, height: 10)
+        let start = CGPoint(x: svRect.minX, y: hueRect.maxY + 12)
+        let pitch = 18 + (svRect.width - 18 * 6) / 5
+        quickRects = ColorPalette.quickColors.indices.map { index in
+            CGRect(x: start.x + CGFloat(index % 6) * pitch, y: start.y + CGFloat(index / 6) * 24,
+                   width: 18, height: 18)
+        }
+    }
+}
+
+struct OverlayChromeLayout: Equatable {
+    let bounds: CGRect
+    let backingScale: CGFloat
+    let dark: Bool
+    let windowed: Bool
+    var cards: [ChromeCard] = []
+    var magnifier: ChromeMagnifier? = nil
+    var picker: ChromeColorPicker? = nil
+
+    var toolbarItems: [ChromeHitItem] {
+        cards.filter { $0.kind == .toolbar || $0.kind == .style }.flatMap(\.items).filter { $0.action != nil }
+    }
+
+    func frame(_ kind: ChromeCard.Kind) -> CGRect {
+        cards.first { $0.kind == kind }?.frame ?? .zero
+    }
+
+    var colorPickerGeometry: ChromePickerGeometry? {
+        picker.map { _ in ChromePickerGeometry(panel: frame(.picker)) }
+    }
+
+    func hitItem(at point: CGPoint) -> ChromeHitItem? {
+        if frame(.picker).contains(point) {
+            return cards.first { $0.kind == .picker }?.items.first { $0.rect.contains(point) }
+        }
+        return toolbarItems.first { $0.rect.contains(point) }
+    }
+
+    func item(id: String) -> ChromeHitItem? {
+        toolbarItems.first { $0.id == id }
+    }
+
+    func itemRect(id: String) -> CGRect? { item(id: id)?.rect }
+
+    func ownsPointer(at point: CGPoint) -> Bool {
+        cards.contains { $0.kind.ownsPointer && $0.frame.contains(point) }
+    }
+
+    func cursor(at point: CGPoint) -> ChromeCursor? {
+        hitItem(at: point)?.cursor ?? (frame(.picker).contains(point) ? .crosshair : nil)
+    }
+
+    func dirtyRect(diffFrom old: Self) -> CGRect {
+        guard bounds == old.bounds, backingScale == old.backingScale else { return bounds }
+        var dirty = CGRect.null
+        for kind in ChromeCard.Kind.allCases {
+            let before = old.cards.first { $0.kind == kind }
+            let after = cards.first { $0.kind == kind }
+            if let before, let after, kind == .toolbar || kind == .style,
+               before.frame == after.frame, before.scale == after.scale,
+               before.arrowX == after.arrowX, before.arrowOnTop == after.arrowOnTop,
+               before.dividers == after.dividers, before.items.count == after.items.count,
+               dark == old.dark, windowed == old.windowed {
+                for (a, b) in zip(before.items, after.items) where a != b {
+                    dirty = dirty.union(a.rect.union(b.rect).insetBy(dx: -4, dy: -4))
+                }
+            } else if before != after || dark != old.dark || windowed != old.windowed
+                        || (kind == .magnifier && magnifier != old.magnifier)
+                        || (kind == .picker && picker != old.picker) {
+                dirty = dirty.union(before?.dirtyFrame(windowed: old.windowed) ?? .null)
+                             .union(after?.dirtyFrame(windowed: windowed) ?? .null)
+            }
+        }
+        return dirty.intersection(bounds)
+    }
+}
+
+private struct OverlayPixelGrid {
+    let scale: CGFloat
+
+    func snap(_ value: CGFloat, lineWidth: CGFloat) -> CGFloat {
+        let s = max(1, scale)
+        let pxW = max(1, Int((lineWidth * s).rounded()))
+        return pxW % 2 == 0 ? (value * s).rounded() / s : (floor(value * s) + 0.5) / s
+    }
+
+    func snap(_ rect: CGRect, lineWidth: CGFloat) -> CGRect {
+        let x = snap(rect.minX, lineWidth: lineWidth)
+        let y = snap(rect.minY, lineWidth: lineWidth)
+        return CGRect(x: x, y: y, width: max(1, snap(rect.maxX, lineWidth: lineWidth) - x),
+                      height: max(1, snap(rect.maxY, lineWidth: lineWidth) - y))
+    }
+}
+
+@MainActor
+struct OverlayChromeEngine {
+    static func layout(_ state: OverlayChromeState) -> OverlayChromeLayout {
+        var layout = OverlayChromeLayout(bounds: state.bounds, backingScale: state.backingScale,
+                                         dark: state.dark, windowed: state.windowedToolbarScale != nil)
+        if let label = state.dimension {
+            layout.cards.append(labelCard(.dimension, label, state: state))
+        }
+        if let config = state.config, let selection = state.selection, !config.toolbar.isEntireToolbarHidden {
+            layout.cards += toolbar(state, config, selection)
+        }
+        // A picker can outlive the style row (e.g. while the selected object changes).
+        if let picker = state.picker {
+            let card = pickerCard(picker, layout: layout, area: state.toolbarArea)
+            layout.picker = picker
+            layout.cards.append(card)
+        }
+        if let tooltip = state.tooltip {
+            layout.cards.append(labelCard(.tooltip, tooltip, state: state))
+        }
+        if let mag = state.magnifier {
+            let pad = ChromeMagnifier.padding
+            let w = ChromeMagnifier.gridSide + pad * 2
+            let h = ChromeMagnifier.gridSide + pad + 54
+            let pt = mag.point
+            let x = pt.x + 22 + w > state.bounds.width - 8 ? pt.x - w - 22 : pt.x + 22
+            let y = pt.y + 22 + h > state.bounds.height - 8 ? pt.y - h - 22 : pt.y + 22
+            layout.cards.append(ChromeCard(kind: .magnifier, frame: CGRect(x: x.rounded(), y: y.rounded(), width: w, height: h)))
+            layout.magnifier = mag
+        }
+        if let banner = state.banner {
+            layout.cards.append(labelCard(.banner, ChromeLabel(text: banner, anchor: .zero), state: state))
+        }
+        return layout
+    }
+
+    private static func labelFont(_ kind: ChromeCard.Kind, scale: CGFloat) -> NSFont {
+        if kind == .dimension { return .monospacedDigitSystemFont(ofSize: 11 * scale, weight: .medium) }
+        return .systemFont(ofSize: kind == .banner ? 12.5 : 11, weight: .medium)
+    }
+
+    private static func labelCard(_ kind: ChromeCard.Kind, _ label: ChromeLabel, state: OverlayChromeState) -> ChromeCard {
+        let scale = kind == .dimension ? CGFloat(state.config?.uiScale.factor ?? 1) : 1
+        var attrs: [NSAttributedString.Key: Any] = [.font: labelFont(kind, scale: scale)]
+        if kind == .dimension { attrs[.kern] = 0.2 }
+        let size = (label.text as NSString).size(withAttributes: attrs)
+        let w = (size.width + (kind == .banner ? 28 : 14 * scale)).rounded()
+        let h = (size.height + (kind == .banner ? 14 : kind == .tooltip ? 8 : 6 * scale)).rounded()
+        let area = state.toolbarArea
+        let anchor = label.anchor
+        let origin: CGPoint
+        var arrowOnTop = false
+        switch kind {
+        case .dimension:
+            let x = max(6, min(state.bounds.width - w - 6, anchor.minX))
+            let y = anchor.minY >= h + 10 ? anchor.minY - h - 6 : anchor.minY + 7
+            origin = CGPoint(x: x, y: y)
+        case .tooltip:
+            let x = max(area.minX + 6, min(area.maxX - w - 6, (anchor.midX - w * 0.5).rounded()))
+            let below = (anchor.maxY + 7).rounded()
+            arrowOnTop = below + h <= area.maxY - 6
+            origin = CGPoint(x: x, y: arrowOnTop ? below : (anchor.minY - h - 7).rounded())
+        default:
+            origin = CGPoint(x: (area.midX - w * 0.5).rounded(), y: area.minY + 32)
+        }
+        return ChromeCard(kind: kind, frame: CGRect(origin: origin, size: CGSize(width: w, height: h)),
+                          scale: scale, arrowX: kind == .tooltip ? anchor.midX : nil,
+                          arrowOnTop: arrowOnTop, label: label.text)
+    }
+
+    private static func glyph(for tool: AnnotationTool) -> ToolbarGlyph {
+        switch tool {
+        case .rect: return .rect
+        case .ellipse: return .ellipse
+        case .line: return .line
+        case .arrow: return .arrow
+        case .freehand: return .pen
+        case .blur: return .mosaic
+        case .text: return .text
+        case .number: return .number
+        case .glow: return .spotlight
+        case .highlight: return .highlight
+        }
+    }
+
+    private struct MainButton {
+        let slot: ToolbarSlot
+        let zone: Int
+        let glyph: ToolbarGlyph
+        let tooltip: String
+        let action: ChromeAction
+        var enabled = true
+        var selected = false
+    }
+
+    private static func mainButtons(_ state: OverlayChromeState, _ cfg: AirSnipConfig) -> [MainButton] {
+        let lang = cfg.language
+        func keyText(_ key: HotkeyBinding) -> String { key.isUnbound ? "" : " · \(key.displayString(in: lang))" }
+        return cfg.toolbar.mainOrder.compactMap { slot in
+            guard cfg.toolbar.isVisible(slot) else { return nil }
+            switch slot {
+            case .tool(let tool):
+                return MainButton(slot: slot, zone: 0, glyph: glyph(for: tool),
+                                  tooltip: tool.displayName(in: lang) + keyText(cfg.toolKeys.binding(for: tool)),
+                                  action: .tool(tool), selected: state.activeTool == tool)
+            case .pin where !state.pinEditor:
+                let key = keyText(cfg.hotkeys.pin)
+                return MainButton(slot: slot, zone: 1, glyph: .pin, tooltip: L10n.tr("贴图\(key)", "Pin\(key)", in: lang), action: .pin)
+            case .undo:
+                return MainButton(slot: slot, zone: 1, glyph: .undo, tooltip: L10n.tr("撤销 · ⌘Z", "Undo · ⌘Z", in: lang),
+                                  action: .undo, enabled: state.canUndo)
+            case .ocr:
+                let key = keyText(cfg.hotkeys.ocr)
+                return MainButton(slot: slot, zone: 1, glyph: .ocr, tooltip: L10n.tr("识字\(key)", "OCR\(key)", in: lang), action: .ocr)
+            case .cancel:
+                return MainButton(slot: slot, zone: 2, glyph: .cancel, tooltip: L10n.tr("取消 · Esc", "Cancel · Esc", in: lang), action: .cancel)
+            case .longshot where !state.selectionLocked:
+                let key = keyText(cfg.hotkeys.longshot)
+                return MainButton(slot: slot, zone: 2, glyph: .longshot, tooltip: L10n.tr("长截图\(key)", "Longshot\(key)", in: lang), action: .longshot)
+            case .save:
+                return MainButton(slot: slot, zone: 2, glyph: .save, tooltip: L10n.tr("保存 · ⌘S", "Save · ⌘S", in: lang), action: .save)
+            case .copy:
+                return MainButton(slot: slot, zone: 2, glyph: .copy, tooltip: L10n.tr("完成 · Enter", "Done · Enter", in: lang), action: .copy)
+            default: return nil
+            }
+        }
+    }
+
+    private enum StyleMode: Equatable {
+        case stroke(showFill: Bool), blur, text
+
+        init?(_ state: OverlayChromeState, _ vis: ToolbarConfig) {
+            switch state.selectedTool ?? state.activeTool {
+            case nil, .glow: return nil
+            case .text where vis.isVisible(.textRow): self = .text
+            case .text where state.selectedTool != nil: return nil
+            case .blur: self = .blur
+            case .rect, .ellipse: self = .stroke(showFill: vis.isVisible(.fill))
+            default: self = .stroke(showFill: false)
+            }
+        }
+    }
+
+    private static func toolbar(_ state: OverlayChromeState, _ cfg: AirSnipConfig, _ selection: ASRect) -> [ChromeCard] {
+        let buttons = mainButtons(state, cfg)
+        guard !buttons.isEmpty else { return [] }
+        let uis = state.windowedToolbarScale ?? CGFloat(cfg.uiScale.factor)
+        let side = 28 * uis, padX = 9.5 * uis, padY = 4.5 * uis, gap = 3.5 * uis, extra = 8 * uis
+        let dividerIndices = cfg.toolbar.hasCustomMainOrder ? [] : buttons.indices.dropFirst().filter { i in
+            buttons[i].zone != buttons[i - 1].zone
+        }
+        let w = (padX * 2 + CGFloat(buttons.count) * side + CGFloat(buttons.count - 1) * gap
+            + CGFloat(dividerIndices.count) * extra).rounded()
+        let h = (side + padY * 2).rounded()
+        let area = state.toolbarArea
+        let x = max(area.minX + 8, min(area.maxX - w - 8, (selection.maxX - w).rounded()))
+        let mode = StyleMode(state, cfg.toolbar)
+        let rowH = (33 * uis).rounded()
+        let stackH = h + (mode == nil ? 0 : rowH + 7.5 * uis)
+        var y = (selection.maxY + 8.5).rounded()
+        if y + stackH > area.maxY - 8 {
+            let above = (selection.minY - stackH - 8.5).rounded()
+            y = above >= area.minY + 8 ? above : (selection.maxY - stackH - 8.5).rounded()
+        }
+        y = max(area.minY + 8, min(area.maxY - h - 8, y))
+
+        let frame = CGRect(x: x, y: y, width: w, height: h)
+        var card = ChromeCard(kind: .toolbar, frame: frame, scale: uis)
+        let grid = OverlayPixelGrid(scale: state.backingScale)
+        var curX = frame.minX + padX
+        var anchorX: CGFloat?
+        for (index, button) in buttons.enumerated() {
+            if dividerIndices.contains(index) {
+                let divX = grid.snap(curX - gap * 0.5 + extra * 0.5, lineWidth: 1)
+                let height = 14 * uis
+                card.dividers.append(CGRect(x: divX, y: (frame.midY - height * 0.5).rounded(), width: 0, height: height))
+                curX += extra
+            }
+            let rect = CGRect(x: curX, y: y + padY, width: side, height: side)
+            let id = button.slot.key
+            card.items.append(ChromeHitItem(id: id, rect: rect, tooltip: button.tooltip,
+                                            action: button.enabled ? button.action : ChromeAction.none,
+                                            paint: .glyph(button.glyph, enabled: button.enabled, selected: button.selected),
+                                            hovered: button.enabled && state.hoveredID == id,
+                                            pressed: button.enabled && state.pressedID == id))
+            if button.selected || (anchorX == nil && state.selectedTool.map(ToolbarSlot.tool) == button.slot) {
+                anchorX = rect.midX
+            }
+            curX += side + gap
+        }
+        guard let mode else { return [card] }
+        return [card, styleCard(mode, state, cfg, main: card, anchorX: anchorX, height: rowH)]
+    }
+
+    private static func styleCard(_ mode: StyleMode, _ state: OverlayChromeState, _ cfg: AirSnipConfig,
+                                  main: ChromeCard, anchorX: CGFloat?, height: CGFloat) -> ChromeCard {
+        let uis = main.scale
+        let bar = main.frame
+        let indices = (0..<ColorPalette.swatchCount).filter { cfg.toolbar.isVisible(.color($0)) }
+        let slot = 23 * uis, gap = 2.5 * uis
+        let swatchesW = indices.isEmpty ? 0 : CGFloat(indices.count) * slot + CGFloat(indices.count - 1) * gap
+        let w: CGFloat
+        switch mode {
+        case .blur: w = (104 * uis).rounded()
+        case .stroke(let fill):
+            let leftW = (3 * 24 + 2 * 3 + (fill ? 29.0 : 0)) * uis
+            w = (14 * uis + leftW + (swatchesW > 0 ? 13 * uis + swatchesW : 0)).rounded()
+        case .text: w = (swatchesW > 0 ? 273 * uis + swatchesW : 261 * uis).rounded()
+        }
+        let target = anchorX ?? (bar.minX + min(bar.width * 0.5, w * 0.5))
+        let area = state.toolbarArea
+        let minConnected = max(area.minX + 8, bar.minX - 24 * uis)
+        let maxConnected = min(area.maxX - w - 8, max(minConnected, bar.maxX - w + 24 * uis))
+        let connected = max(minConnected, min(maxConnected, (target - w * 0.5).rounded()))
+        let x = max(area.minX + 8, min(area.maxX - w - 8, connected))
+        let below = bar.maxY + height + 7 * uis <= area.maxY - 6
+        let y = (below ? bar.maxY + 7 * uis : bar.minY - height - 7 * uis).rounded()
+        let row = CGRect(x: x, y: y, width: w, height: height)
+        var card = ChromeCard(kind: .style, frame: row, scale: uis, arrowX: anchorX, arrowOnTop: below)
+        let lang = cfg.language
+        var curX = x + 7 * uis
+        func lane(_ x: CGFloat, _ width: CGFloat) -> CGRect {
+            CGRect(x: x, y: y + 4 * uis, width: width * uis, height: height - 8 * uis)
+        }
+        func add(_ id: String, _ rect: CGRect, _ tip: String, _ action: ChromeAction, _ paint: ChromeHitItem.Paint) {
+            card.items.append(ChromeHitItem(id: id, rect: rect, tooltip: tip, action: action,
+                                            paint: paint, hovered: state.hoveredID == id))
+        }
+
+        if mode == .text {
+            let family = lane(curX, 112)
+            add("text.family", family, L10n.tr("字体", "Font", in: lang), .font, .family(state.fontFamily))
+            let bold = lane(family.maxX + 4 * uis, 24)
+            add("text.bold", bold, L10n.tr("粗体", "Bold", in: lang), .bold, .trait("bold", selected: state.bold))
+            let italic = lane(bold.maxX + 2 * uis, 24)
+            add("text.italic", italic, L10n.tr("斜体", "Italic", in: lang), .italic, .trait("italic", selected: state.italic))
+            let stepper = lane(italic.maxX + 5 * uis, 76)
+            card.items.append(ChromeHitItem(id: "text.size", rect: stepper, paint: .stepper(Int(state.fontSize.rounded()))))
+            add("text.size.down", lane(stepper.minX, 22), L10n.tr("减小字号", "Smaller Font", in: lang), .fontSize(-2), .none)
+            add("text.size.up", lane(stepper.maxX - 22 * uis, 22), L10n.tr("增大字号", "Larger Font", in: lang), .fontSize(2), .none)
+            curX = stepper.maxX + 6 * uis
+        } else {
+            let blur = mode == .blur
+            let values: [Double] = blur ? [8, 16, 28] : [2, 4, 8]
+            let radii: [CGFloat] = blur ? [2.6, 4.1, 5.7] : [2, 3.4, 5]
+            let tips = blur ? [L10n.tr("轻", "Light", in: lang), L10n.tr("中", "Medium", in: lang), L10n.tr("强", "Strong", in: lang)]
+                            : [L10n.tr("细", "Thin", in: lang), L10n.tr("中", "Medium", in: lang), L10n.tr("粗", "Thick", in: lang)]
+            let value = blur ? state.selectedBlur : state.selectedWidth
+            for i in values.indices {
+                let id = "\(blur ? "blur" : "stroke").preset.\(i)"
+                add(id, lane(curX, blur ? 28 : 24), tips[i], blur ? .blur(values[i]) : .stroke(values[i]),
+                    .preset(radius: radii[i], halo: blur ? 10 : 9.5, selected: abs(value - values[i]) < (blur ? 3.5 : 1.2)))
+                curX += (blur ? 31 : 27) * uis
+            }
+            if blur { return card }
+            if mode == .stroke(showFill: true) {
+                let rect = lane(curX + 2 * uis, 24)
+                add("edit.fill", rect, L10n.tr("填充", "Fill", in: lang), .fill, .fill(state.selectedFill))
+                curX = rect.maxX + 3 * uis
+            }
+            curX += 4 * uis
+        }
+
+        if !indices.isEmpty {
+            let sepX = OverlayPixelGrid(scale: state.backingScale).snap(curX, lineWidth: 1)
+            card.dividers.append(CGRect(x: sepX, y: row.minY + 7 * uis, width: 0, height: row.height - 14 * uis))
+            var sx = sepX + 6 * uis
+            let sy = row.midY - slot * 0.5
+            for i in indices {
+                let id = "swatch.\(i)"
+                card.items.append(ChromeHitItem(id: id, rect: CGRect(x: sx, y: sy, width: slot, height: slot),
+                                                tooltip: L10n.tr("双击自定义颜色", "Double-click to customize color", in: lang),
+                                                action: .swatch(i), doubleClickAction: .openPicker(i),
+                                                paint: .swatch(cfg.swatchColors[i], selected: state.swatchIndex == i),
+                                                hovered: state.hoveredID == id))
+                sx += slot + gap
+            }
+        }
+        return card
+    }
+
+    private static func pickerCard(_ picker: ChromeColorPicker, layout: OverlayChromeLayout, area: CGRect) -> ChromeCard {
+        let main = layout.frame(.toolbar), style = layout.frame(.style)
+        let anchor = layout.itemRect(id: "swatch.\(picker.swatchIndex)") ?? (style != .zero ? style : main)
+        let w: CGFloat = 220, h: CGFloat = 202
+        let x = max(area.minX + 8, min(area.maxX - w - 8, (anchor.midX - w * 0.5).rounded()))
+        let top = style != .zero ? min(main.minY, style.minY) : main.minY
+        let below = (max(main.maxY, style.maxY) + 8).rounded()
+        let arrowOnTop = below + h <= area.maxY - 8
+        let y = arrowOnTop ? below : max(area.minY + 8, (top - h - 8).rounded())
+        let frame = CGRect(x: x, y: y, width: w, height: h)
+        let geometry = ChromePickerGeometry(panel: frame)
+        var items = [
+            ChromeHitItem(id: "picker.sv", rect: geometry.svRect, cursor: .crosshair, action: .saturationValue),
+            ChromeHitItem(id: "picker.hue", rect: geometry.hueRect, cursor: .crosshair, action: .hue),
+        ]
+        for (i, rect) in geometry.quickRects.enumerated() {
+            items.append(ChromeHitItem(id: "picker.quick.\(i)", rect: rect, action: .quickColor(ColorPalette.quickColors[i])))
+        }
+        return ChromeCard(kind: .picker, frame: frame, arrowX: anchor.midX, arrowOnTop: arrowOnTop, items: items)
+    }
+
+    static func draw(_ layout: OverlayChromeLayout, in ctx: CGContext, dirtyRect: CGRect,
+                     backdrop: () -> CGImage?, sample: (Int, Int) -> RGBAColor?) {
+        let engine = Self(layout: layout)
+        for card in layout.cards where card.dirtyFrame(windowed: layout.windowed).intersects(dirtyRect) {
+            let (radius, arrowW, arrowH, offset, blur, lightAlpha, darkAlpha) = card.kind.material
+            let dark = card.kind == .magnifier || layout.dark
+            let path = engine.makeCalloutBubblePath(rect: card.frame, cornerRadius: radius * card.scale,
+                                                   arrowX: card.arrowX, arrowOnTop: card.arrowOnTop,
+                                                   arrowWidth: arrowW * card.scale, arrowHeight: arrowH * card.scale)
+            engine.drawFrostedMaterial(in: ctx, path: path, dark: dark, backdrop: backdrop,
+                                       shadowOffsetY: offset, shadowBlur: blur, shadowAlpha: dark ? darkAlpha : lightAlpha)
+            switch card.kind {
+            case .toolbar, .style:
+                engine.drawControls(card, in: ctx, dirtyRect: dirtyRect)
+            case .picker:
+                if let picker = layout.picker, let geometry = layout.colorPickerGeometry {
+                    engine.drawColorPicker(in: ctx, picker: picker, geometry: geometry)
+                }
+            case .magnifier:
+                if let magnifier = layout.magnifier {
+                    engine.drawMagnifierHUD(in: ctx, magnifier: magnifier, cardRect: card.frame, sample: sample)
+                }
+            case .dimension, .tooltip, .banner:
+                if let label = card.label { engine.drawLabel(label, card: card) }
+            }
+        }
+    }
+
+    private let layout: OverlayChromeLayout
+    private var bounds: CGRect { layout.bounds }
+    private var isWindowedPinAnnotation: Bool { layout.windowed }
+    private var grid: OverlayPixelGrid { OverlayPixelGrid(scale: layout.backingScale) }
+
+
+    private func drawLabel(_ text: String, card: ChromeCard) {
+        let dark = layout.dark
+        let dimension = card.kind == .dimension
+        let fg = dark
+            ? NSColor(srgbRed: 0.957, green: 0.957, blue: 0.965, alpha: 1)
+            : dimension ? NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 1)
+                        : NSColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1)
+        var attrs: [NSAttributedString.Key: Any] = [.font: Self.labelFont(card.kind, scale: card.scale), .foregroundColor: fg]
+        if dimension { attrs[.kern] = 0.2 }
+        let size = (text as NSString).size(withAttributes: attrs)
+        (text as NSString).draw(at: CGPoint(x: card.frame.midX - size.width * 0.5,
+                                           y: card.frame.midY - size.height * 0.5), withAttributes: attrs)
+    }
+
+    private func drawControls(_ card: ChromeCard, in ctx: CGContext, dirtyRect: CGRect) {
+        let dark = layout.dark
+        let uis = card.scale
+        let bar = card.kind == .toolbar
+        let alpha = dark ? (bar ? 0.11 : 0.13) : (bar ? 0.085 : 0.10)
+        ctx.setStrokeColor(CGColor(srgbRed: dark ? 1 : 0, green: dark ? 1 : 0, blue: dark ? 1 : 0, alpha: alpha))
+        ctx.setLineWidth(1)
+        for div in card.dividers {
+            ctx.move(to: CGPoint(x: div.minX, y: div.minY))
+            ctx.addLine(to: CGPoint(x: div.minX, y: div.maxY))
+        }
+        ctx.strokePath()
+
+        let textColor = dark ? NSColor(srgbRed: 0.94, green: 0.94, blue: 0.95, alpha: 1)
+                             : NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 1)
+        let hoverCircle = dark ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.09)
+                               : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.06)
+        let halo = dark ? CGColor(srgbRed: 0.212, green: 0.212, blue: 0.243, alpha: 1.0)
+                        : CGColor(srgbRed: 0.918, green: 0.918, blue: 0.937, alpha: 1.0)
+        let dot = dark ? CGColor(srgbRed: 0.97, green: 0.97, blue: 0.98, alpha: 1.0)
+                       : CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1.0)
+        let capsuleFill = dark ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.07)
+                                : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.045)
+        let capsuleBorder = dark ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)
+                                  : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.09)
+        for item in card.items where item.rect.insetBy(dx: -4, dy: -4).intersects(dirtyRect) {
+            let r = item.rect
+            func capsule(_ fill: CGColor, border: CGColor? = nil) {
+                let p = CGPath(roundedRect: r, cornerWidth: 5 * uis, cornerHeight: 5 * uis, transform: nil)
+                ctx.addPath(p)
+                ctx.setFillColor(fill)
+                if let border {
+                    ctx.setStrokeColor(border)
+                    ctx.setLineWidth(0.75)
+                    ctx.fillPath()
+                    ctx.addPath(p)
+                    ctx.strokePath()
+                } else {
+                    ctx.fillPath()
+                }
+            }
+            switch item.paint {
+            case .none:
+                break
+            case .glyph(let glyph, let enabled, let selected):
+                drawMainButton(item, glyph: glyph, enabled: enabled, selected: selected, in: ctx, uis: uis, normal: textColor)
+            case .preset(let radius, let haloRadius, let selected):
+                if selected || item.hovered {
+                    ctx.setFillColor(selected ? halo : hoverCircle)
+                    ctx.fillEllipse(in: circle(r, radius: haloRadius * uis))
+                }
+                ctx.setFillColor(selected ? dot : textColor.cgColor)
+                ctx.fillEllipse(in: circle(r, radius: radius * uis))
+            case .fill(let filled):
+                if filled || item.hovered { capsule(filled ? halo : hoverCircle) }
+                let chip = grid.snap(circle(r, radius: 5.7 * uis), lineWidth: 1)
+                let path = CGPath(roundedRect: chip, cornerWidth: 2 * uis, cornerHeight: 2 * uis, transform: nil)
+                ctx.addPath(path)
+                if filled {
+                    ctx.setFillColor(dot)
+                    ctx.fillPath()
+                } else {
+                    ctx.saveGState()
+                    ctx.setStrokeColor(textColor.cgColor)
+                    ctx.setLineWidth(1)
+                    ctx.setLineDash(phase: 0, lengths: [2.2 * uis, 1.8 * uis])
+                    ctx.strokePath()
+                    ctx.restoreGState()
+                }
+            case .swatch(let c, let selected):
+                drawSwatch(c, selected: selected, hovered: item.hovered, in: ctx, rect: r, uis: uis, dark: dark)
+            case .family(let family):
+                capsule(item.hovered ? hoverCircle : capsuleFill, border: capsuleBorder)
+                let short = family.count > 13 ? String(family.prefix(12)) + "…" : family
+                let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11 * uis, weight: .medium),
+                                                           .foregroundColor: textColor]
+                let size = (short as NSString).size(withAttributes: attrs)
+                (short as NSString).draw(at: CGPoint(x: r.minX + 7 * uis, y: r.midY - size.height * 0.5), withAttributes: attrs)
+                let x = r.maxX - 9 * uis, y = r.midY
+                ctx.setStrokeColor(textColor.withAlphaComponent(0.7).cgColor)
+                ctx.setLineWidth(1.1 * uis)
+                ctx.move(to: CGPoint(x: x - 2.6 * uis, y: y - 1.2 * uis))
+                ctx.addLine(to: CGPoint(x: x, y: y + 1.6 * uis))
+                ctx.addLine(to: CGPoint(x: x + 2.6 * uis, y: y - 1.2 * uis))
+                ctx.strokePath()
+            case .trait(let symbol, let selected):
+                if selected || item.hovered { capsule(selected ? halo : hoverCircle) }
+                let color = selected ? (dark ? NSColor.white : NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1)) : textColor
+                drawSymbol(symbol, in: r, pointSize: 11 * uis, color: color)
+            case .stepper(let value):
+                capsule(capsuleFill, border: capsuleBorder)
+                let inset = 3.6 * uis
+                let y = r.midY, minus = r.minX + 11 * uis, plus = r.maxX - 11 * uis
+                ctx.setStrokeColor(textColor.cgColor)
+                ctx.setLineWidth(1.15 * uis)
+                for x in [minus, plus] {
+                    ctx.move(to: CGPoint(x: x - inset, y: y))
+                    ctx.addLine(to: CGPoint(x: x + inset, y: y))
+                }
+                ctx.move(to: CGPoint(x: plus, y: y - inset))
+                ctx.addLine(to: CGPoint(x: plus, y: y + inset))
+                ctx.strokePath()
+                let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11 * uis, weight: .medium),
+                                                           .foregroundColor: textColor]
+                let label = "\(value)" as NSString
+                let size = label.size(withAttributes: attrs)
+                label.draw(at: CGPoint(x: r.midX - size.width * 0.5, y: y - size.height * 0.5), withAttributes: attrs)
+            }
+        }
+    }
+
+    private func circle(_ rect: CGRect, radius: CGFloat) -> CGRect {
+        CGRect(x: rect.midX - radius, y: rect.midY - radius, width: 2 * radius, height: 2 * radius)
+    }
+
+    private func drawMainButton(_ item: ChromeHitItem, glyph: ToolbarGlyph, enabled: Bool, selected: Bool,
+                                in ctx: CGContext, uis: CGFloat, normal: NSColor) {
+        let dark = layout.dark
+        let rect = item.rect
+        let highlighted = item.hovered || item.pressed
+        if selected || highlighted {
+            let pill = rect.insetBy(dx: 0.8 * uis, dy: 0.8 * uis)
+            let path = CGPath(roundedRect: pill, cornerWidth: 6 * uis, cornerHeight: 6 * uis, transform: nil)
+            let background: CGColor
+            if selected {
+                background = dark ? CGColor(srgbRed: 0.212, green: 0.212, blue: 0.243, alpha: 1)
+                                  : CGColor(srgbRed: 0.925, green: 0.925, blue: 0.941, alpha: 1)
+            } else if glyph == .cancel {
+                background = dark ? CGColor(srgbRed: 0.92, green: 0.28, blue: 0.28, alpha: 0.18)
+                                  : CGColor(srgbRed: 0.90, green: 0.22, blue: 0.22, alpha: 0.10)
+            } else if glyph == .copy {
+                background = dark ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.14)
+                                  : CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.10)
+            } else {
+                let v: CGFloat = dark ? 1 : 0
+                let alpha = dark ? (item.pressed ? 0.14 : 0.08) : (item.pressed ? 0.09 : 0.05)
+                background = CGColor(srgbRed: v, green: v, blue: v, alpha: alpha)
+            }
+            ctx.addPath(path)
+            ctx.setFillColor(background)
+            ctx.fillPath()
+            if selected {
+                ctx.addPath(path)
+                ctx.setStrokeColor(dark ? CGColor(srgbRed: 0.295, green: 0.295, blue: 0.335, alpha: 1)
+                                        : CGColor(srgbRed: 0.835, green: 0.835, blue: 0.865, alpha: 1))
+                ctx.setLineWidth(0.75)
+                ctx.strokePath()
+            }
+        }
+
+        let tint: NSColor
+        if !enabled {
+            tint = dark ? NSColor(srgbRed: 0.40, green: 0.40, blue: 0.44, alpha: 1)
+                        : NSColor(srgbRed: 0.65, green: 0.65, blue: 0.69, alpha: 1)
+        } else if selected || glyph == .copy {
+            tint = dark ? NSColor(srgbRed: 0.98, green: 0.98, blue: 0.99, alpha: 1)
+                        : NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1)
+        } else if glyph == .cancel && highlighted {
+            tint = dark ? NSColor(srgbRed: 0.98, green: 0.44, blue: 0.44, alpha: 1)
+                        : NSColor(srgbRed: 0.82, green: 0.20, blue: 0.22, alpha: 1)
+        } else {
+            tint = normal
+        }
+        let knockout = dark ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.125, alpha: 1)
+                            : NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        ctx.saveGState()
+        if item.pressed {
+            ctx.translateBy(x: rect.midX, y: rect.midY)
+            ctx.scaleBy(x: 0.92, y: 0.92)
+            ctx.translateBy(x: -rect.midX, y: -rect.midY)
+        }
+        drawToolbarGlyph(glyph, in: ctx, rect: rect, uis: uis, color: tint, knockoutColor: knockout)
+        ctx.restoreGState()
+    }
+
+    private func makeCalloutBubblePath(
+        rect: CGRect,
+        cornerRadius r0: CGFloat,
+        arrowX: CGFloat?,
+        arrowOnTop: Bool,
+        arrowWidth: CGFloat = 11.0,
+        arrowHeight: CGFloat = 5.5
+    ) -> CGPath {
+        let r = min(r0, min(rect.width, rect.height) * 0.5)
+        guard let rawAX = arrowX else {
+            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        }
+        let halfW = arrowWidth * 0.5
+        let minAX = rect.minX + r + halfW + 2
+        let maxAX = rect.maxX - r - halfW - 2
+        guard maxAX >= minAX else {
+            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        }
+        let cx = max(minAX, min(maxAX, rawAX))
+
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+        if arrowOnTop {
+            p.addLine(to: CGPoint(x: cx - halfW, y: rect.minY))
+            p.addLine(to: CGPoint(x: cx - 0.8, y: rect.minY - arrowHeight + 0.8))
+            p.addQuadCurve(
+                to: CGPoint(x: cx + 0.8, y: rect.minY - arrowHeight + 0.8),
+                control: CGPoint(x: cx, y: rect.minY - arrowHeight)
+            )
+            p.addLine(to: CGPoint(x: cx + halfW, y: rect.minY))
+        }
+        p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+        p.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.minY + r), radius: r)
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        p.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY), tangent2End: CGPoint(x: rect.maxX - r, y: rect.maxY), radius: r)
+        if !arrowOnTop {
+            p.addLine(to: CGPoint(x: cx + halfW, y: rect.maxY))
+            p.addLine(to: CGPoint(x: cx + 0.8, y: rect.maxY + arrowHeight - 0.8))
+            p.addQuadCurve(
+                to: CGPoint(x: cx - 0.8, y: rect.maxY + arrowHeight - 0.8),
+                control: CGPoint(x: cx, y: rect.maxY + arrowHeight)
+            )
+            p.addLine(to: CGPoint(x: cx - halfW, y: rect.maxY))
+        }
+        p.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        p.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.maxY), tangent2End: CGPoint(x: rect.minX, y: rect.maxY - r), radius: r)
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        p.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY), tangent2End: CGPoint(x: rect.minX + r, y: rect.minY), radius: r)
+        p.closeSubpath()
+        return p
+    }
+
+    private func drawFrostedMaterial(
+        in ctx: CGContext,
+        path: CGPath,
+        dark: Bool,
+        backdrop: () -> CGImage?,
+        shadowOffsetY: CGFloat = 3.5,
+        shadowBlur: CGFloat = 16.0,
+        shadowAlpha: CGFloat = 0.22
+    ) {
+        let bbox = path.boundingBoxOfPath
+        let solidShadowFill = dark
+            ? CGColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 1.0)
+            : CGColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 1.0)
+
+        // A shadow drawn into the pin panel would intercept clicks outside the toolbar.
+        if !isWindowedPinAnnotation {
+            // 1. Dual physical shadow (ambient + crisp contact shadow) clipped OUTSIDE the glass body
+            ctx.saveGState()
+            let outside = CGMutablePath()
+            outside.addRect(bounds)
+            outside.addPath(path)
+            ctx.addPath(outside)
+            ctx.clip(using: .evenOdd)
+
+            ctx.saveGState()
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: shadowOffsetY),
+                blur: shadowBlur,
+                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: shadowAlpha)
+            )
+            ctx.addPath(path)
+            ctx.setFillColor(solidShadowFill)
+            ctx.fillPath()
+            ctx.restoreGState()
+
+            ctx.saveGState()
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: 1.0),
+                blur: 2.5,
+                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: dark ? 0.28 : 0.12)
+            )
+            ctx.addPath(path)
+            ctx.setFillColor(solidShadowFill)
+            ctx.fillPath()
+            ctx.restoreGState()
+            ctx.restoreGState()
+        }
+
+        // 2. Real underlying screen optical blur + vertical Liquid Glass tint wash
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.clip()
+
+        if let blurCG = backdrop() {
+            ctx.saveGState()
+            ctx.interpolationQuality = .high
+            ctx.translateBy(x: 0, y: bounds.height)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(blurCG, in: CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height))
+            ctx.restoreGState()
+        }
+
+        let glassFill = dark
+            ? CGColor(srgbRed: 0.110, green: 0.110, blue: 0.125, alpha: 0.95)
+            : CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)
+        ctx.setFillColor(glassFill)
+        ctx.fill(bbox)
+        ctx.restoreGState()
+
+        // 3. Crisp Magpie 1px outer card hairline border
+        let outerRim = dark
+            ? CGColor(srgbRed: 0.185, green: 0.185, blue: 0.212, alpha: 1.0)
+            : CGColor(srgbRed: 0.886, green: 0.886, blue: 0.906, alpha: 1.0)
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.setStrokeColor(outerRim)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private func drawToolbarGlyph(
+        _ glyph: ToolbarGlyph,
+        in ctx: CGContext,
+        rect: CGRect,
+        uis: CGFloat,
+        color: NSColor,
+        knockoutColor: NSColor
+    ) {
+        let cx = rect.midX
+        let cy = rect.midY
+        let backing = max(1.0, layout.backingScale)
+        // Snap stroke weight to exact integer physical pixels (2px on 2x Retina at 1.0x scale)
+        let lw = max(1.0, (1.0 * uis * backing).rounded()) / backing
+
+        ctx.saveGState()
+        ctx.setStrokeColor(color.cgColor)
+        ctx.setFillColor(color.cgColor)
+        ctx.setLineWidth(lw)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        switch glyph {
+        case .rect:
+            let s = 13.0 * uis
+            let r = grid.snap(CGRect(x: cx - s * 0.5, y: cy - s * 0.5, width: s, height: s), lineWidth: lw)
+            ctx.setLineJoin(.miter)
+            ctx.stroke(r)
+
+        case .ellipse:
+            let s = 13.6 * uis
+            ctx.strokeEllipse(in: CGRect(x: cx - s * 0.5, y: cy - s * 0.5, width: s, height: s))
+
+        case .line:
+            let d = 5.8 * uis
+            ctx.move(to: CGPoint(x: cx - d, y: cy + d))
+            ctx.addLine(to: CGPoint(x: cx + d, y: cy - d))
+            ctx.strokePath()
+
+        case .arrow:
+            let d = 5.9 * uis
+            ctx.move(to: CGPoint(x: cx - d, y: cy + d))
+            ctx.addLine(to: CGPoint(x: cx + 3.4 * uis, y: cy - 3.4 * uis))
+            ctx.strokePath()
+            // Crisp solid triangular arrowhead at top-right
+            let tip = CGPoint(x: cx + 6.0 * uis, y: cy - 6.0 * uis)
+            let leftWing = CGPoint(x: cx + 1.2 * uis, y: cy - 5.6 * uis)
+            let rightWing = CGPoint(x: cx + 5.6 * uis, y: cy - 1.2 * uis)
+            ctx.move(to: tip)
+            ctx.addLine(to: leftWing)
+            ctx.addLine(to: rightWing)
+            ctx.closePath()
+            ctx.fillPath()
+
+        case .pen:
+            // Slender 45° marker/pencil silhouette with crisp 1px stroke
+            let pNib = CGPoint(x: cx - 6.0 * uis, y: cy + 6.0 * uis)
+            let pLeft = CGPoint(x: cx - 5.6 * uis, y: cy + 2.8 * uis)
+            let pTopLeft = CGPoint(x: cx + 3.1 * uis, y: cy - 5.9 * uis)
+            let pTopRight = CGPoint(x: cx + 5.9 * uis, y: cy - 3.1 * uis)
+            let pBottom = CGPoint(x: cx - 2.8 * uis, y: cy + 5.6 * uis)
+            ctx.move(to: pNib)
+            ctx.addLine(to: pLeft)
+            ctx.addLine(to: pTopLeft)
+            ctx.addLine(to: pTopRight)
+            ctx.addLine(to: pBottom)
+            ctx.closePath()
+            ctx.strokePath()
+
+        case .mosaic:
+            // Pixel-snapped 2×2 checkerboard inside 1px square frame
+            let s = 13.0 * uis
+            let outer = grid.snap(CGRect(x: cx - s * 0.5, y: cy - s * 0.5, width: s, height: s), lineWidth: lw)
+            let xm = (outer.midX * backing).rounded() / backing
+            let ym = (outer.midY * backing).rounded() / backing
+            ctx.setLineJoin(.miter)
+            ctx.stroke(outer)
+            ctx.fill(CGRect(x: outer.minX, y: outer.minY, width: xm - outer.minX, height: ym - outer.minY))
+            ctx.fill(CGRect(x: xm, y: ym, width: outer.maxX - xm, height: outer.maxY - ym))
+
+        case .text:
+            let top = CGPoint(x: cx, y: cy - 6.4 * uis)
+            let bl = CGPoint(x: cx - 5.2 * uis, y: cy + 6.2 * uis)
+            let br = CGPoint(x: cx + 5.2 * uis, y: cy + 6.2 * uis)
+            ctx.move(to: bl)
+            ctx.addLine(to: top)
+            ctx.addLine(to: br)
+            let barY = grid.snap(cy + 1.9 * uis, lineWidth: lw)
+            ctx.move(to: CGPoint(x: cx - 3.3 * uis, y: barY))
+            ctx.addLine(to: CGPoint(x: cx + 3.3 * uis, y: barY))
+            ctx.strokePath()
+
+        case .number:
+            let s = 14.6 * uis
+            ctx.strokeEllipse(in: CGRect(x: cx - s * 0.5, y: cy - s * 0.5, width: s, height: s))
+            let font = NSFont(name: "TimesNewRomanPS-BoldMT", size: 10.6 * uis)
+                ?? NSFont.systemFont(ofSize: 10.2 * uis, weight: .semibold)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            let str: NSString = "1"
+            let sz = str.size(withAttributes: attrs)
+            str.draw(at: NSPoint(x: cx - sz.width * 0.5, y: cy - sz.height * 0.5), withAttributes: attrs)
+
+        case .spotlight:
+            let outerS = 13.2 * uis
+            let innerS = 5.8 * uis
+            let outerR = grid.snap(CGRect(x: cx - outerS * 0.5, y: cy - outerS * 0.5, width: outerS, height: outerS), lineWidth: lw)
+            let innerR = grid.snap(CGRect(x: cx - innerS * 0.5, y: cy - innerS * 0.5, width: innerS, height: innerS), lineWidth: lw)
+            ctx.setLineJoin(.miter)
+            ctx.stroke(outerR)
+            ctx.stroke(innerR)
+
+        case .pin:
+            // Classic curved bell-collar thumbtack rotated +45° with tapered sharp needle
+            ctx.translateBy(x: cx, y: cy)
+            ctx.rotate(by: .pi / 4.0)
+            let head = CGMutablePath()
+            // Top cap rim
+            head.move(to: CGPoint(x: -3.2 * uis, y: -6.3 * uis))
+            head.addLine(to: CGPoint(x: 3.2 * uis, y: -6.3 * uis))
+            head.addLine(to: CGPoint(x: 3.2 * uis, y: -4.9 * uis))
+            // Concave waist flaring smoothly into bell collar
+            head.addLine(to: CGPoint(x: 1.85 * uis, y: -4.5 * uis))
+            head.addQuadCurve(
+                to: CGPoint(x: 4.35 * uis, y: 0.95 * uis),
+                control: CGPoint(x: 2.15 * uis, y: -1.1 * uis)
+            )
+            head.addLine(to: CGPoint(x: -4.35 * uis, y: 0.95 * uis))
+            head.addQuadCurve(
+                to: CGPoint(x: -1.85 * uis, y: -4.5 * uis),
+                control: CGPoint(x: -2.15 * uis, y: -1.1 * uis)
+            )
+            head.addLine(to: CGPoint(x: -3.2 * uis, y: -4.9 * uis))
+            head.closeSubpath()
+            ctx.addPath(head)
+            ctx.fillPath()
+
+            // Sharp tapered filled needle
+            let needle = CGMutablePath()
+            needle.move(to: CGPoint(x: -0.72 * uis, y: 0.9 * uis))
+            needle.addLine(to: CGPoint(x: 0.72 * uis, y: 0.9 * uis))
+            needle.addLine(to: CGPoint(x: 0, y: 7.1 * uis))
+            needle.closeSubpath()
+            ctx.addPath(needle)
+            ctx.fillPath()
+
+        case .undo:
+            // Crisp circular arc starting at 9 o'clock curving over top/right/bottom + solid downward triangle at 9 o'clock
+            let r = 5.5 * uis
+            let arcCenterX = cx + 0.5 * uis
+            ctx.addArc(
+                center: CGPoint(x: arcCenterX, y: cy),
+                radius: r,
+                startAngle: -.pi,
+                endAngle: 0.52 * .pi,
+                clockwise: false
+            )
+            ctx.strokePath()
+
+            let ax = arcCenterX - r
+            let ay = cy
+            ctx.move(to: CGPoint(x: ax - 2.2 * uis, y: ay - 0.6 * uis))
+            ctx.addLine(to: CGPoint(x: ax + 2.2 * uis, y: ay - 0.6 * uis))
+            ctx.addLine(to: CGPoint(x: ax, y: ay + 2.5 * uis))
+            ctx.closePath()
+            ctx.fillPath()
+
+        case .ocr:
+            // Compact rounded-rect badge with bold slanted knocked-out "OCR"
+            let bw = 19.6 * uis
+            let bh = 13.0 * uis
+            let rawBadge = CGRect(x: cx - bw * 0.5, y: cy - bh * 0.5, width: bw, height: bh)
+            let badgeRect = CGRect(
+                x: (rawBadge.minX * backing).rounded() / backing,
+                y: (rawBadge.minY * backing).rounded() / backing,
+                width: (rawBadge.width * backing).rounded() / backing,
+                height: (rawBadge.height * backing).rounded() / backing
+            )
+            let bp = CGPath(roundedRect: badgeRect, cornerWidth: 2.5 * uis, cornerHeight: 2.5 * uis, transform: nil)
+            ctx.addPath(bp)
+            ctx.fillPath()
+            let font = NSFont.systemFont(ofSize: 7.5 * uis, weight: .black)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: knockoutColor,
+                .obliqueness: 0.14,
+                .kern: -0.25 * uis
+            ]
+            let str: NSString = "OCR"
+            let sz = str.size(withAttributes: attrs)
+            str.draw(
+                at: NSPoint(x: badgeRect.midX - sz.width * 0.5 - 0.25 * uis, y: badgeRect.midY - sz.height * 0.5),
+                withAttributes: attrs
+            )
+
+        case .cancel:
+            let d = 5.3 * uis
+            ctx.move(to: CGPoint(x: cx - d, y: cy - d))
+            ctx.addLine(to: CGPoint(x: cx + d, y: cy + d))
+            ctx.move(to: CGPoint(x: cx + d, y: cy - d))
+            ctx.addLine(to: CGPoint(x: cx - d, y: cy + d))
+            ctx.strokePath()
+
+        case .longshot:
+            let bw = 6.8 * uis
+            let bh = 8.2 * uis
+            let box = grid.snap(CGRect(x: cx - bw * 0.5, y: cy - bh * 0.5, width: bw, height: bh), lineWidth: lw)
+            ctx.addPath(CGPath(roundedRect: box, cornerWidth: 1.0 * uis, cornerHeight: 1.0 * uis, transform: nil))
+            ctx.strokePath()
+            // Flatter, wider top & bottom chevrons
+            ctx.move(to: CGPoint(x: cx - 2.7 * uis, y: cy - 6.0 * uis))
+            ctx.addLine(to: CGPoint(x: cx, y: cy - 8.0 * uis))
+            ctx.addLine(to: CGPoint(x: cx + 2.7 * uis, y: cy - 6.0 * uis))
+            ctx.move(to: CGPoint(x: cx - 2.7 * uis, y: cy + 6.0 * uis))
+            ctx.addLine(to: CGPoint(x: cx, y: cy + 8.0 * uis))
+            ctx.addLine(to: CGPoint(x: cx + 2.7 * uis, y: cy + 6.0 * uis))
+            ctx.strokePath()
+
+        case .save:
+            // Shallow pixel-snapped tray [ _ ]
+            let xL = grid.snap(cx - 6.2 * uis, lineWidth: lw)
+            let xR = grid.snap(cx + 6.2 * uis, lineWidth: lw)
+            let yBot = grid.snap(cy + 6.0 * uis, lineWidth: lw)
+            let yLip = grid.snap(cy + 3.4 * uis, lineWidth: lw)
+            let xMid = grid.snap(cx, lineWidth: lw)
+            ctx.setLineJoin(.miter)
+            ctx.move(to: CGPoint(x: xL, y: yLip))
+            ctx.addLine(to: CGPoint(x: xL, y: yBot))
+            ctx.addLine(to: CGPoint(x: xR, y: yBot))
+            ctx.addLine(to: CGPoint(x: xR, y: yLip))
+            ctx.strokePath()
+
+            // Vertical arrow stem + compact solid triangle head
+            ctx.setLineJoin(.round)
+            ctx.move(to: CGPoint(x: xMid, y: cy - 6.2 * uis))
+            ctx.addLine(to: CGPoint(x: xMid, y: cy + 1.4 * uis))
+            ctx.strokePath()
+
+            ctx.move(to: CGPoint(x: xMid - 2.9 * uis, y: cy + 0.5 * uis))
+            ctx.addLine(to: CGPoint(x: xMid + 2.9 * uis, y: cy + 0.5 * uis))
+            ctx.addLine(to: CGPoint(x: xMid, y: cy + 3.9 * uis))
+            ctx.closePath()
+            ctx.fillPath()
+
+        case .copy:
+            let checkLW = max(1.0, (1.15 * uis * backing).rounded()) / backing
+            ctx.setLineWidth(checkLW)
+            ctx.move(to: CGPoint(x: cx - 6.0 * uis, y: cy + 0.6 * uis))
+            ctx.addLine(to: CGPoint(x: cx - 1.8 * uis, y: cy + 5.2 * uis))
+            ctx.addLine(to: CGPoint(x: cx + 6.4 * uis, y: cy - 5.0 * uis))
+            ctx.strokePath()
+
+        case .highlight:
+            drawSymbol("highlighter", in: rect, pointSize: 13.0 * uis, color: color)
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func drawSwatch(_ col: RGBAColor, selected isActive: Bool, hovered isHovered: Bool,
+                            in ctx: CGContext, rect: CGRect, uis: CGFloat, dark: Bool) {
+        let swRect = circle(rect, radius: (isHovered ? 16.6 : 15.2) * uis * 0.5)
+        // Circular color dot
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: 1),
+            blur: 2.0,
+            color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.16)
+        )
+        ctx.setFillColor(col.cgColor)
+        ctx.fillEllipse(in: swRect)
+        ctx.restoreGState()
+
+        // Crisp perimeter hairline so pure white / black swatches never vanish into glass
+        let lum = (0.299 * Double(col.r) + 0.587 * Double(col.g) + 0.114 * Double(col.b)) / 255.0
+        let rimColor = (dark && lum < 0.22)
+            ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.28)
+            : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.18)
+        ctx.setStrokeColor(rimColor)
+        ctx.setLineWidth(0.8)
+        ctx.strokeEllipse(in: swRect)
+
+        if isActive {
+            let ring = swRect.insetBy(dx: -2.4 * uis, dy: -2.4 * uis)
+            ctx.setStrokeColor(dark ? CGColor(srgbRed: 0.94, green: 0.94, blue: 0.96, alpha: 0.92) : CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.90))
+            ctx.setLineWidth(1.4 * uis)
+            ctx.strokeEllipse(in: ring)
+
+            // Contrast-aware inner checkmark ✓
+            let checkColor = lum > 0.68
+                ? CGColor(srgbRed: 0.10, green: 0.12, blue: 0.15, alpha: 0.92)
+                : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.96)
+            ctx.saveGState()
+            ctx.setStrokeColor(checkColor)
+            ctx.setLineWidth(1.35 * uis)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            let cx = swRect.midX
+            let cy = swRect.midY
+            ctx.move(to: CGPoint(x: cx - 3.3 * uis, y: cy + 0.2 * uis))
+            ctx.addLine(to: CGPoint(x: cx - 0.8 * uis, y: cy + 2.7 * uis))
+            ctx.addLine(to: CGPoint(x: cx + 3.6 * uis, y: cy - 2.4 * uis))
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+    }
+
+    private func drawColorPicker(in ctx: CGContext, picker: ChromeColorPicker, geometry: ChromePickerGeometry) {
+        let dark = layout.dark
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let pureHue = ColorPalette.hsvToRGB(h: picker.hue, s: 1.0, v: 1.0)
+        let liveColor = ColorPalette.hsvToRGB(h: picker.hue, s: picker.sat, v: picker.val)
+
+        // 1. Smooth continuous 2D Saturation-Value gradient square
+        let svRect = geometry.svRect
+        let svClip = CGPath(roundedRect: svRect, cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
+
+        ctx.saveGState()
+        ctx.addPath(svClip)
+        ctx.clip()
+        if let satGrad = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), pureHue.cgColor] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                satGrad,
+                start: CGPoint(x: svRect.minX, y: svRect.midY),
+                end: CGPoint(x: svRect.maxX, y: svRect.midY),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+        if let valGrad = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0), CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                valGrad,
+                start: CGPoint(x: svRect.midX, y: svRect.minY),
+                end: CGPoint(x: svRect.midX, y: svRect.maxY),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+        ctx.restoreGState()
+
+        ctx.addPath(svClip)
+        ctx.setStrokeColor(dark ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.16) : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14))
+        ctx.setLineWidth(0.8)
+        ctx.strokePath()
+
+        // SV live-filled loupe ring (kept cleanly inside svRect even at 100% corner saturation/brightness)
+        let rawKnobX = svRect.minX + CGFloat(picker.sat) * svRect.width
+        let rawKnobY = svRect.minY + CGFloat(1.0 - picker.val) * svRect.height
+        let knobX = max(svRect.minX + 5.5, min(svRect.maxX - 5.5, rawKnobX))
+        let knobY = max(svRect.minY + 5.5, min(svRect.maxY - 5.5, rawKnobY))
+        let svKnobRect = CGRect(x: knobX - 5.5, y: knobY - 5.5, width: 11, height: 11)
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.42))
+        ctx.setFillColor(liveColor.cgColor)
+        ctx.fillEllipse(in: svKnobRect)
+        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        ctx.setLineWidth(2.0)
+        ctx.strokeEllipse(in: svKnobRect)
+        ctx.restoreGState()
+
+        // 2. Smooth 7-stop Rainbow Hue pill slider
+        let hueRect = geometry.hueRect
+        let hueClip = CGPath(roundedRect: hueRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+        ctx.saveGState()
+        ctx.addPath(hueClip)
+        ctx.clip()
+        let hueStops: [CGColor] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0, 360.0].map {
+            ColorPalette.hsvToRGB(h: $0, s: 1.0, v: 1.0).cgColor
+        }
+        let hueLocs: [CGFloat] = [0.0, 1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0, 4.0 / 6.0, 5.0 / 6.0, 1.0]
+        if let hueGrad = CGGradient(colorsSpace: colorSpace, colors: hueStops as CFArray, locations: hueLocs) {
+            ctx.drawLinearGradient(
+                hueGrad,
+                start: CGPoint(x: hueRect.minX, y: hueRect.midY),
+                end: CGPoint(x: hueRect.maxX, y: hueRect.midY),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+        ctx.restoreGState()
+
+        ctx.addPath(hueClip)
+        ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14))
+        ctx.setLineWidth(0.6)
+        ctx.strokePath()
+
+        let rawHueX = hueRect.minX + CGFloat(picker.hue / 360.0) * hueRect.width
+        let hueKnobX = max(hueRect.minX + 5.0, min(hueRect.maxX - 5.0, rawHueX))
+        let hueThumb = CGRect(x: hueKnobX - 6.5, y: hueRect.midY - 6.5, width: 13, height: 13)
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2.5, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.36))
+        ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fillEllipse(in: hueThumb)
+        ctx.restoreGState()
+        ctx.setFillColor(pureHue.cgColor)
+        ctx.fillEllipse(in: hueThumb.insetBy(dx: 3.0, dy: 3.0))
+
+        // 3. Circular quick swatches (2 rows x 6 cols)
+        for (qr, qc) in zip(geometry.quickRects, ColorPalette.quickColors) {
+            let qLum = (0.299 * Double(qc.r) + 0.587 * Double(qc.g) + 0.114 * Double(qc.b)) / 255.0
+            ctx.setFillColor(qc.cgColor)
+            ctx.fillEllipse(in: qr)
+            ctx.setStrokeColor(
+                (dark && qLum < 0.22)
+                    ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.28)
+                    : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.18)
+            )
+            ctx.setLineWidth(0.8)
+            ctx.strokeEllipse(in: qr)
+            if qc == liveColor {
+                let ring = qr.insetBy(dx: -1.8, dy: -1.8)
+                ctx.setStrokeColor(dark ? CGColor(srgbRed: 0.94, green: 0.94, blue: 0.96, alpha: 0.90) : CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.88))
+                ctx.setLineWidth(1.3)
+                ctx.strokeEllipse(in: ring)
+            }
+        }
+    }
+
+    private static let colorCopyCheckmark = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [
+                NSColor(cgColor: RGBAColor(hex: 0xB4F8CB).cgColor) ?? .white
+            ])))
+
+    private func drawMagnifierHUD(in ctx: CGContext, magnifier: ChromeMagnifier, cardRect: CGRect,
+                                  sample: (Int, Int) -> RGBAColor?) {
+        let pxX = magnifier.pixelX, pxY = magnifier.pixelY
+        let centerColor = sample(pxX, pxY)
+        let gridCells = ChromeMagnifier.cells
+        let cellSize = ChromeMagnifier.cellSize
+        let gridSide = ChromeMagnifier.gridSide
+        let pad = ChromeMagnifier.padding
+        ctx.saveGState()
+        let gx0 = cardRect.minX + pad
+        let gy0 = cardRect.minY + pad
+        let gridRect = CGRect(x: gx0, y: gy0, width: gridSide, height: gridSide)
+        let gridClip = CGPath(roundedRect: gridRect, cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
+
+        ctx.saveGState()
+        ctx.addPath(gridClip)
+        ctx.clip()
+        let half = gridCells / 2
+        for dy in -half...half {
+            for dx in -half...half {
+                let c = sample(pxX + dx, pxY + dy)
+                let r = CGRect(
+                    x: gx0 + CGFloat(dx + half) * cellSize,
+                    y: gy0 + CGFloat(dy + half) * cellSize,
+                    width: cellSize,
+                    height: cellSize
+                )
+                ctx.setFillColor(c?.cgColor ?? CGColor(gray: 0.35, alpha: 1))
+                ctx.fill(r)
+                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.05))
+                ctx.setLineWidth(0.5)
+                ctx.stroke(r)
+            }
+        }
+        // Subtle optical crosshair bands + crisp center pixel reticle
+        let centerRect = CGRect(
+            x: gx0 + CGFloat(half) * cellSize,
+            y: gy0 + CGFloat(half) * cellSize,
+            width: cellSize,
+            height: cellSize
+        )
+        ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.14))
+        ctx.fill(CGRect(x: centerRect.minX, y: gy0, width: cellSize, height: gridSide))
+        ctx.fill(CGRect(x: gx0, y: centerRect.minY, width: gridSide, height: cellSize))
+
+        ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.62))
+        ctx.setLineWidth(2.2)
+        ctx.stroke(centerRect)
+        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.98))
+        ctx.setLineWidth(1.2)
+        ctx.stroke(centerRect)
+        ctx.restoreGState()
+
+        ctx.addPath(gridClip)
+        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18))
+        ctx.setLineWidth(0.8)
+        ctx.strokePath()
+
+        // Color dot + HEX + mini [C] keycap + live size or pixel coordinate
+        let infoY = gy0 + gridSide + 7
+        let swatchRect = CGRect(x: gx0, y: infoY + 1.5, width: 12.5, height: 12.5)
+        ctx.setFillColor(centerColor?.cgColor ?? CGColor(gray: 0.35, alpha: 1))
+        ctx.fillEllipse(in: swatchRect)
+        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.72))
+        ctx.setLineWidth(1.0)
+        ctx.strokeEllipse(in: swatchRect)
+
+        let monoFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+        let coordFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+        let keycapFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
+
+        drawMagnifierLabel(
+            centerColor?.hexString ?? "—", at: CGPoint(x: gx0 + 17.5, y: infoY),
+            font: monoFont, color: CGColor(gray: 1, alpha: 1), in: ctx
+        )
+
+        // Mini [C] keycap pill on the right of HEX
+        let capRect = CGRect(x: cardRect.maxX - pad - 18, y: infoY + 0.5, width: 18, height: 14)
+        let capPath = CGPath(roundedRect: capRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+        ctx.addPath(capPath)
+        let fill = magnifier.copied
+            ? RGBAColor(hex: 0x244938).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)
+        ctx.setFillColor(fill)
+        ctx.fillPath()
+        ctx.addPath(capPath)
+        let stroke = magnifier.copied
+            ? RGBAColor(hex: 0x579875).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22)
+        ctx.setStrokeColor(stroke)
+        ctx.setLineWidth(0.6)
+        ctx.strokePath()
+        if magnifier.copied, let mark = Self.colorCopyCheckmark {
+            let markRect = CGRect(x: capRect.midX - mark.size.width / 2, y: capRect.midY - mark.size.height / 2,
+                                  width: mark.size.width, height: mark.size.height)
+            mark.draw(in: markRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        } else {
+            drawMagnifierLabel(
+                "C", at: CGPoint(x: capRect.minX + 5.5, y: capRect.minY + 1.5),
+                font: keycapFont, color: CGColor(gray: 0.88, alpha: 1), in: ctx
+            )
+        }
+
+        drawMagnifierLabel(
+            magnifier.label, at: CGPoint(x: gx0, y: infoY + 19.5),
+            font: coordFont, color: CGColor(gray: 0.74, alpha: 1), in: ctx
+        )
+        ctx.restoreGState()
+
+    }
+
+    /// The magnifier only shows fixed-format labels, so it can draw glyphs without a typesetter.
+    private func drawMagnifierLabel(
+        _ text: String, at point: CGPoint, font: NSFont, color: CGColor, in ctx: CGContext
+    ) {
+        let font = font as CTFont
+        let characters = Array(text.utf16)
+        guard !characters.isEmpty else { return }
+        var glyphs = [CGGlyph](repeating: 0, count: characters.count)
+        guard CTFontGetGlyphsForCharacters(font, characters, &glyphs, characters.count) else { return }
+
+        var advances = [CGSize](repeating: .zero, count: glyphs.count)
+        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
+        var x: CGFloat = 0
+        let positions = advances.map { advance in
+            let position = CGPoint(x: x, y: 0)
+            x += advance.width
+            return position
+        }
+
+        let previousTextMatrix = ctx.textMatrix
+        let previousTextPosition = ctx.textPosition
+        ctx.saveGState()
+        defer {
+            ctx.restoreGState()
+            ctx.textMatrix = previousTextMatrix
+            ctx.textPosition = previousTextPosition
+        }
+        ctx.translateBy(x: point.x, y: point.y + CTFontGetAscent(font))
+        ctx.scaleBy(x: 1, y: -1) // The overlay view is flipped.
+        ctx.textMatrix = .identity
+        ctx.textPosition = .zero
+        ctx.setTextDrawingMode(.fill)
+        ctx.setFillColor(color)
+        CTFontDrawGlyphs(font, glyphs, positions, glyphs.count, ctx)
+    }
+
+    private func drawSymbol(_ name: String, in rect: CGRect, pointSize: CGFloat, color: NSColor) {
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+        guard let baseImg = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config) else {
+            return
+        }
+        let img = (baseImg.copy() as? NSImage) ?? baseImg
+        img.isTemplate = false
+        let imgSize = img.size
+        let drawRect = CGRect(
+            x: rect.midX - imgSize.width * 0.5,
+            y: rect.midY - imgSize.height * 0.5,
+            width: imgSize.width,
+            height: imgSize.height
+        )
+        // Tint symbol cleanly
+        let tinted = NSImage(size: imgSize, flipped: false) { r in
+            baseImg.draw(in: r)
+            color.set()
+            r.fill(using: .sourceAtop)
+            return true
+        }
+        tinted.draw(in: drawRect)
+    }
+
+}
+
+private extension AnnotationKind {
+    var toolbarTool: AnnotationTool {
+        switch self {
+        case .rect: return .rect
+        case .ellipse: return .ellipse
+        case .line: return .line
+        case .arrow: return .arrow
+        case .freehand: return .freehand
+        case .blur: return .blur
+        case .text: return .text
+        case .number: return .number
+        case .glow: return .glow
+        case .highlight: return .highlight
+        }
+    }
+}
 
 @MainActor
 final class OverlayCanvasView: NSView, NSTextFieldDelegate {
@@ -1259,9 +2771,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private var hitKey: HitKey?
     private var windowHits: [WindowSnapCandidate] = []
     private var windowDepthIndex = 0
-    private var effectiveDepth: Int {
-        guard !windowHits.isEmpty else { return 0 }
-        return (windowDepthIndex % windowHits.count + windowHits.count) % windowHits.count
+    private var effectiveDepth: Int { effectiveDepth(in: windowHits) }
+
+    private func effectiveDepth(in hits: [WindowSnapCandidate]) -> Int {
+        guard !hits.isEmpty else { return 0 }
+        return (windowDepthIndex % hits.count + hits.count) % hits.count
     }
     private var resolvedWindowCandidate: WindowSnapCandidate? {
         windowHits.isEmpty ? nil : windowHits[effectiveDepth]
@@ -1277,7 +2791,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     var isCapturingIsolatedWindow: Bool { coordinator?.isCapturing(on: self) == true }
     private var cursorPoint: ASPoint = ASPoint(200, 200)
     fileprivate private(set) var hasPointerHover = false
-    private var hoverPreviewDrawRect = CGRect.null
     fileprivate var showsColorCopyConfirmation = false {
         didSet { if showsColorCopyConfirmation != oldValue { needsDisplay = true } }
     }
@@ -1321,18 +2834,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private var dragOp: DragOperation = .none
     private var spacePressed: Bool { coordinator?.spacePressed == true }
 
-    // Toolbar hit regions (recomputed each draw)
-    struct ToolbarHitItem {
-        let id: String
-        let rect: CGRect
-        let tooltip: String
-        let action: () -> Void
-        let doubleClickAction: (() -> Void)?
-    }
-    private var toolbarHitItems: [ToolbarHitItem] = []
-    private var mainToolbarRect: CGRect = .zero
-    private var secondRowRect: CGRect = .zero
-
     private var toolbarBounds: CGRect {
         guard isWindowedPinAnnotation else { return bounds }
         guard let window else { return bounds }
@@ -1344,23 +2845,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private var hoveredItemID: String?
     private var pressedItemID: String?
     private var hoveredResizeHandle: ResizeHandle?
-    private var tooltipDrawRect = CGRect.null
-    private var activeTooltip: (text: String, anchorRect: CGRect)?
+    private var activeTooltip: ChromeLabel?
     private var tooltipTask: Task<Void, Never>?
 
-    // Custom HSV Color Picker Popover (EDT-7: double-click swatch)
-    private struct ColorPickerState {
-        var swatchIndex: Int
-        var hue: Double
-        var sat: Double
-        var val: Double
-        var panelRect: CGRect = .zero
-        var svRect: CGRect = .zero
-        var hueRect: CGRect = .zero
-        var quickRects: [(CGRect, RGBAColor)] = []
-    }
     fileprivate var hasOpenColorPicker: Bool { colorPicker != nil }
-    private var colorPicker: ColorPickerState?
+    private var colorPicker: ChromeColorPicker?
 
     private struct TextEdit {
         let editor: InlineAnnotationTextEditor
@@ -1512,7 +3001,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         let hit = super.hitTest(point)
         if let textEdit, hit === textEdit.editor.textView {
             let local = convert(point, from: superview)
-            if toolbarHitItems.contains(where: { $0.rect.contains(local) }) { return self }
+            if chromeLayout.hitItem(at: local) != nil || chromeLayout.frame(.picker).contains(local) { return self }
         }
         return hit
     }
@@ -1520,8 +3009,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     fileprivate func ownsCursor(at point: ASPoint) -> Bool {
         let location = point.cgPoint
         if isWindowedPinAnnotation, selection?.contains(point) != true,
-           !mainToolbarRect.contains(location), !secondRowRect.contains(location),
-           colorPicker?.panelRect.contains(location) != true {
+           !chromeLayout.ownsPointer(at: location) {
             // The margin around the pin image and its controls is transparent
             // and lets mouse input pass through to whatever is underneath.
             return false
@@ -1544,15 +3032,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             pressedItemID = nil
             needsDisplay = true
         }
-    }
-
-    fileprivate func displayCursorHitRegions() {
-        // Toolbar and color-picker hit regions are produced by the draw pass.
-        // Finish it at interaction boundaries that can change their layout.
-        guard selection != nil, let window, window.isVisible else { return }
-        window.displayIfNeeded()
-        // Layer-backed AppKit views can defer draw(_:) even after the window's display pass.
-        layer?.displayIfNeeded()
     }
 
     fileprivate func releaseResources() {
@@ -1584,7 +3063,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         activeTool = nil
         pressedItemID = nil
         hoveredResizeHandle = nil
-        toolbarHitItems.removeAll()
         document.clearAll()
         colorPicker = nil
         needsDisplay = true
@@ -1609,7 +3087,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     func toolbarItemRect(id: String) -> CGRect? {
-        toolbarHitItems.first { $0.id == id }?.rect
+        chromeLayout.itemRect(id: id)
     }
 
     func renderIsolatedWindowVerificationSample(windowImage: CGImage, rect: ASRect, includeShadow: Bool) -> CGImage? {
@@ -1649,12 +3127,9 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         self.activeTool = nil
         self.colorPicker = nil
         self.needsDisplay = true
-        guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
-        cacheDisplay(in: bounds, to: rep)
-        return ToolbarVerificationSample(
-            buttons: toolbarHitItems.map { (id: $0.id, rect: $0.rect) },
-            hasSecondaryBar: secondRowRect != .zero
-        )
+        let layout = chromeLayout
+        return ToolbarVerificationSample(buttons: layout.toolbarItems.map { ($0.id, $0.rect) },
+                                         hasSecondaryBar: layout.frame(.style) != .zero)
     }
 
     func exportVerificationPreviews() {
@@ -1677,9 +3152,9 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 try? png.write(to: url)
             }
         }
-        if let path = environment["AIRSNIP_SMOKE_PREVIEW_PNG"], mainToolbarRect != .zero {
+        if let path = environment["AIRSNIP_SMOKE_PREVIEW_PNG"], chromeLayout.frame(.toolbar) != .zero {
             writePreview(to: URL(fileURLWithPath: path)) {
-                mainToolbarRect.insetBy(dx: -18, dy: -26)
+                chromeLayout.frame(.toolbar).insetBy(dx: -18, dy: -26)
             }
         }
         guard let dirPath = environment["AIRSNIP_SMOKE_PREVIEW_DIR"] else { return }
@@ -1691,27 +3166,27 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
         // 1. Selection corner + dimension pill + main bar
         dumpRegion("01_selection_and_toolbar_light.png") {
-            selection.cgRect.union(mainToolbarRect).insetBy(dx: -24, dy: -32)
+            selection.cgRect.union(chromeLayout.frame(.toolbar)).insetBy(dx: -24, dy: -32)
         }
 
         // 2. Rect tool active -> callout popover with stroke dots + fill + circular swatches
         selectTool(.rect)
         dumpRegion("02_rect_subbar_light.png") {
-            mainToolbarRect.union(secondRowRect).insetBy(dx: -18, dy: -16)
+            chromeLayout.frame(.toolbar).union(chromeLayout.frame(.style)).insetBy(dx: -18, dy: -16)
         }
 
         // 3. Double-click swatch -> smooth HSV color picker popover
-        openColorPicker(for: activeColorIndex, anchorRect: secondRowRect)
+        openColorPicker(for: activeColorIndex)
         dumpRegion("03_color_picker_light.png") {
-            let pRect = colorPicker?.panelRect ?? .zero
-            return mainToolbarRect.union(secondRowRect).union(pRect).insetBy(dx: -18, dy: -16)
+            let pRect = chromeLayout.frame(.picker)
+            return chromeLayout.frame(.toolbar).union(chromeLayout.frame(.style)).union(pRect).insetBy(dx: -18, dy: -16)
         }
         colorPicker = nil
 
         // 4. Text tool active -> typography callout popover
         selectTool(.text)
         dumpRegion("04_text_subbar_light.png") {
-            mainToolbarRect.union(secondRowRect).insetBy(dx: -18, dy: -16)
+            chromeLayout.frame(.toolbar).union(chromeLayout.frame(.style)).insetBy(dx: -18, dy: -16)
         }
 
         // 5. Dark mode toolbar
@@ -1720,7 +3195,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         activeTool = nil
         needsDisplay = true
         dumpRegion("05_toolbar_dark.png") {
-            mainToolbarRect.insetBy(dx: -18, dy: -22)
+            chromeLayout.frame(.toolbar).insetBy(dx: -18, dy: -22)
         }
         coordinator?.mutateConfig { $0.theme = prevTheme }
     }
@@ -1742,165 +3217,103 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         }
     }
 
-    // MARK: - Pixel Snapping & Frosted Glass Material Helpers
+    private var grid: OverlayPixelGrid { OverlayPixelGrid(scale: canvasBackingScale) }
 
-    private func pixelSnap(_ value: CGFloat, lineWidth: CGFloat) -> CGFloat {
-        let s = CGFloat(max(1.0, canvasBackingScale))
-        let pxW = max(1, Int((lineWidth * s).rounded()))
-        if pxW % 2 == 0 {
-            return (value * s).rounded() / s
-        } else {
-            return (floor(value * s) + 0.5) / s
+    private var chromeLayout: OverlayChromeLayout { OverlayChromeEngine.layout(chromeState) }
+
+    private var chromeState: OverlayChromeState {
+        var state = OverlayChromeState(bounds: bounds, toolbarArea: toolbarBounds, config: coordinator?.config,
+                                       backingScale: canvasBackingScale, windowedToolbarScale: presentation.windowedToolbarScale,
+                                       dark: isDarkTheme)
+        let snapshot = screenSnapshot
+        let resizing: Bool
+        let creating: Bool
+        let moved: Bool
+        if case .creatingSelection(_, let wasMoved) = dragOp { creating = true; moved = wasMoved }
+        else { creating = false; moved = false }
+        if case .resizingSelection = dragOp { resizing = true } else { resizing = false }
+
+        if let sel = drawableSelection {
+            if let image = annotationImage {
+                if !isWindowedPinAnnotation {
+                    let shadow = image.window?.includeShadow == false ? L10n.tr(" · 无阴影", " · No Shadow") : ""
+                    let prefix = (image.window?.ownerName).flatMap { $0.isEmpty ? nil : "\($0) · " } ?? ""
+                    state.dimension = ChromeLabel(text: "\(prefix)\(image.cgImage.width) × \(image.cgImage.height)\(shadow)",
+                                                  anchor: sel.cgRect)
+                }
+            } else if let snapshot {
+                state.dimension = ChromeLabel(text: selectionDimensions(sel, scale: snapshot.backingScale), anchor: sel.cgRect)
+            }
+            if !creating && !resizing {
+                state.selection = sel
+                state.picker = colorPicker
+                state.tooltip = activeTooltip
+            }
+        } else if let snapshot {
+            if let cand = highlightedWindow {
+                let size = windowPickerMode ? cand.unclippedRect : cand.rect
+                let w = Int((size.width * snapshot.backingScale).rounded())
+                let h = Int((size.height * snapshot.backingScale).rounded())
+                let name = cand.ownerName.isEmpty ? "" : "\(cand.ownerName) · "
+                let prefix = windowPickerMode ? windowLayerLabel + name : ""
+                state.dimension = ChromeLabel(text: "\(prefix)\(w) × \(h)", anchor: cand.rect.cgRect)
+            }
+            if coordinator?.noticeCanvas !== self {
+                if windowPickerMode {
+                    state.banner = L10n.tr("点击窗口截图 · Space 切换框选", "Click a window to capture · Space for area")
+                } else if coordinator?.isDirectOCRCapture == true {
+                    state.banner = L10n.tr("框选或点击窗口识字", "Select an area or click a window for OCR")
+                } else if coordinator?.isDirectLongshotCapture == true {
+                    state.banner = L10n.tr("框选区域或点击窗口长截图", "Select an area or click a window for Longshot")
+                }
+            }
         }
+
+        if let snapshot, drawableSelection != nil ? (creating || resizing) : (moved || hasPointerHover && !windowPickerMode) {
+            let (x, y) = magnifierPixel(at: cursorPoint, in: snapshot)
+            let label = selection.flatMap { sel in
+                sel.width >= 2 && sel.height >= 2 ? selectionDimensions(sel, scale: snapshot.backingScale) + " px" : nil
+            } ?? "(\(x), \(y))"
+            state.magnifier = ChromeMagnifier(point: cursorPoint, pixelX: x, pixelY: y, label: label,
+                                              copied: showsColorCopyConfirmation)
+        }
+
+        if state.selection != nil {
+            let selected = document.selectedObject
+            let typography = currentEffectiveTextAttributes
+            state.activeTool = activeTool
+            state.selectedTool = selected?.kind.toolbarTool
+            state.selectedWidth = selected?.style.lineWidth ?? currentLineWidth
+            if case .blur(_, _, let radius, _) = selected?.kind { state.selectedBlur = radius }
+            else { state.selectedBlur = currentBlurRadius }
+            switch selected?.kind {
+            case .rect(_, _, _, let filled), .ellipse(_, _, let filled): state.selectedFill = filled
+            default: state.selectedFill = fillEnabled
+            }
+            state.swatchIndex = activeColorIndex
+            state.fontFamily = typography.family
+            state.fontSize = typography.size
+            state.bold = typography.bold
+            state.italic = typography.italic
+            state.canUndo = document.canUndo
+            state.pinEditor = coordinator?.isPinAnnotation == true
+            state.selectionLocked = selectionLocked
+            state.hoveredID = hoveredItemID
+            state.pressedID = pressedItemID
+        }
+        return state
     }
 
-    private func pixelSnapRect(_ rect: CGRect, lineWidth: CGFloat) -> CGRect {
-        let x0 = pixelSnap(rect.minX, lineWidth: lineWidth)
-        let y0 = pixelSnap(rect.minY, lineWidth: lineWidth)
-        let x1 = pixelSnap(rect.maxX, lineWidth: lineWidth)
-        let y1 = pixelSnap(rect.maxY, lineWidth: lineWidth)
-        return CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
+    private var highlightedWindow: WindowSnapCandidate? {
+        windowPickerMode || coordinator?.config.windowSnap == true ? hoveredWindowCandidate : nil
     }
 
-    private func makeCalloutBubblePath(
-        rect: CGRect,
-        cornerRadius r0: CGFloat,
-        arrowX: CGFloat?,
-        arrowOnTop: Bool,
-        arrowWidth: CGFloat = 11.0,
-        arrowHeight: CGFloat = 5.5
-    ) -> CGPath {
-        let r = min(r0, min(rect.width, rect.height) * 0.5)
-        guard let rawAX = arrowX else {
-            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
-        }
-        let halfW = arrowWidth * 0.5
-        let minAX = rect.minX + r + halfW + 2
-        let maxAX = rect.maxX - r - halfW - 2
-        guard maxAX >= minAX else {
-            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
-        }
-        let cx = max(minAX, min(maxAX, rawAX))
-
-        let p = CGMutablePath()
-        p.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
-        if arrowOnTop {
-            p.addLine(to: CGPoint(x: cx - halfW, y: rect.minY))
-            p.addLine(to: CGPoint(x: cx - 0.8, y: rect.minY - arrowHeight + 0.8))
-            p.addQuadCurve(
-                to: CGPoint(x: cx + 0.8, y: rect.minY - arrowHeight + 0.8),
-                control: CGPoint(x: cx, y: rect.minY - arrowHeight)
-            )
-            p.addLine(to: CGPoint(x: cx + halfW, y: rect.minY))
-        }
-        p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
-        p.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.minY + r), radius: r)
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
-        p.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY), tangent2End: CGPoint(x: rect.maxX - r, y: rect.maxY), radius: r)
-        if !arrowOnTop {
-            p.addLine(to: CGPoint(x: cx + halfW, y: rect.maxY))
-            p.addLine(to: CGPoint(x: cx + 0.8, y: rect.maxY + arrowHeight - 0.8))
-            p.addQuadCurve(
-                to: CGPoint(x: cx - 0.8, y: rect.maxY + arrowHeight - 0.8),
-                control: CGPoint(x: cx, y: rect.maxY + arrowHeight)
-            )
-            p.addLine(to: CGPoint(x: cx - halfW, y: rect.maxY))
-        }
-        p.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
-        p.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.maxY), tangent2End: CGPoint(x: rect.minX, y: rect.maxY - r), radius: r)
-        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
-        p.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY), tangent2End: CGPoint(x: rect.minX + r, y: rect.minY), radius: r)
-        p.closeSubpath()
-        return p
+    private func selectionDimensions(_ rect: ASRect, scale: Double) -> String {
+        "\(max(1, Int((rect.width * scale).rounded()))) × \(max(1, Int((rect.height * scale).rounded())))"
     }
-
-    private func drawFrostedMaterial(
-        in ctx: CGContext,
-        path: CGPath,
-        sampleRect: CGRect,
-        dark: Bool,
-        shadowOffsetY: CGFloat = 3.5,
-        shadowBlur: CGFloat = 16.0,
-        shadowAlpha: CGFloat = 0.22
-    ) {
-        let _ = sampleRect
-        let bbox = path.boundingBoxOfPath
-        let solidShadowFill = dark
-            ? CGColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 1.0)
-            : CGColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 1.0)
-
-        // A shadow drawn into the pin panel would intercept clicks outside the toolbar.
-        if !isWindowedPinAnnotation {
-            // 1. Dual physical shadow (ambient + crisp contact shadow) clipped OUTSIDE the glass body
-            ctx.saveGState()
-            let outside = CGMutablePath()
-            outside.addRect(bounds)
-            outside.addPath(path)
-            ctx.addPath(outside)
-            ctx.clip(using: .evenOdd)
-
-            ctx.saveGState()
-            ctx.setShadow(
-                offset: CGSize(width: 0, height: shadowOffsetY),
-                blur: shadowBlur,
-                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: shadowAlpha)
-            )
-            ctx.addPath(path)
-            ctx.setFillColor(solidShadowFill)
-            ctx.fillPath()
-            ctx.restoreGState()
-
-            ctx.saveGState()
-            ctx.setShadow(
-                offset: CGSize(width: 0, height: 1.0),
-                blur: 2.5,
-                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: dark ? 0.28 : 0.12)
-            )
-            ctx.addPath(path)
-            ctx.setFillColor(solidShadowFill)
-            ctx.fillPath()
-            ctx.restoreGState()
-            ctx.restoreGState()
-        }
-
-        // 2. Real underlying screen optical blur + vertical Liquid Glass tint wash
-        ctx.saveGState()
-        ctx.addPath(path)
-        ctx.clip()
-
-        if let blurCG = backdrop() {
-            ctx.saveGState()
-            ctx.interpolationQuality = .high
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(blurCG, in: CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height))
-            ctx.restoreGState()
-        }
-
-        let glassFill = dark
-            ? CGColor(srgbRed: 0.110, green: 0.110, blue: 0.125, alpha: 0.95)
-            : CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)
-        ctx.setFillColor(glassFill)
-        ctx.fill(bbox)
-        ctx.restoreGState()
-
-        // 3. Crisp Magpie 1px outer card hairline border
-        let outerRim = dark
-            ? CGColor(srgbRed: 0.185, green: 0.185, blue: 0.212, alpha: 1.0)
-            : CGColor(srgbRed: 0.886, green: 0.886, blue: 0.906, alpha: 1.0)
-        ctx.saveGState()
-        ctx.addPath(path)
-        ctx.setStrokeColor(outerRim)
-        ctx.setLineWidth(1.0)
-        ctx.strokePath()
-        ctx.restoreGState()
-    }
-
-    // MARK: - Drawing
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        if dirtyRect.contains(hoverPreviewDrawRect) { hoverPreviewDrawRect = .null }
 
         if let snapshot = screenSnapshot {
             // 1. Draw frozen full-screen background upright in flipped coordinates
@@ -1975,13 +3388,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 drawSelectionFrameAndHandles(in: ctx, selection: sel)
                 drawSelectedAnnotationFrame(in: ctx, selection: sel)
 
-                if !isWindowedPinAnnotation {
-                    let shadowTag = image.window?.includeShadow == false ? L10n.tr(" · 无阴影", " · No Shadow") : ""
-                    let ownerName = image.window?.ownerName ?? ""
-                    let dimensions = "\(image.cgImage.width) × \(image.cgImage.height)\(shadowTag)"
-                    let pillText = ownerName.isEmpty ? dimensions : "\(ownerName) · \(dimensions)"
-                    drawDimensionPill(in: ctx, selection: sel, text: pillText)
-                }
             } else if let snapshot = screenSnapshot {
                 // 2. Dim outside selection
                 ctx.saveGState()
@@ -2011,100 +3417,48 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 // 5. Selected annotation gizmos
                 drawSelectedAnnotationFrame(in: ctx, selection: sel)
 
-                // 6. Frosted pixel dimension pill at top-left of selection
-                let pxW = max(1, Int((sel.width * snapshot.backingScale).rounded()))
-                let pxH = max(1, Int((sel.height * snapshot.backingScale).rounded()))
-                drawDimensionPill(in: ctx, selection: sel, text: "\(pxW) × \(pxH)")
             }
+        } else if let cand = highlightedWindow {
+            let winRect = cand.rect
+            let radius: CGFloat = windowPickerMode ? 10.0 : 0.0
+            let highlightPath = radius > 0
+                ? CGPath(roundedRect: winRect.cgRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                : CGPath(rect: winRect.cgRect, transform: nil)
 
-            // 7. Floating annotation toolbar + optional style sub-bar + color picker + tooltip
-            if case .creatingSelection = dragOp {
-                toolbarHitItems.removeAll()
-                // Show precision pixel loupe while actively dragging/resizing selection!
-                drawMagnifierHUD(in: ctx, at: cursorPoint)
-            } else if case .resizingSelection = dragOp {
-                toolbarHitItems.removeAll()
-                drawMagnifierHUD(in: ctx, at: cursorPoint)
-            } else {
-                drawFloatingToolbar(in: ctx, selection: sel)
-                if colorPicker != nil {
-                    drawColorPickerPopover(in: ctx)
-                }
-                if let tip = activeTooltip {
-                    drawTooltipBubble(in: ctx, text: tip.text, anchor: tip.anchorRect)
-                }
-            }
-        } else if let snapshot = screenSnapshot {
-            toolbarHitItems.removeAll()
-            // Unselected state: keep frozen screen completely still at 100% original brightness;
-            // only dim outside a hovered window when window-snap or windowPickerMode highlights one.
-            if let cand = hoveredWindowCandidate, (windowPickerMode || coordinator?.config.windowSnap == true) {
-                hoverPreviewDrawRect = bounds
-                let winRect = cand.rect
-                let radius: CGFloat = windowPickerMode ? 10.0 : 0.0
-                let highlightPath = radius > 0
-                    ? CGPath(roundedRect: winRect.cgRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-                    : CGPath(rect: winRect.cgRect, transform: nil)
+            ctx.saveGState()
+            let dimPath = CGMutablePath()
+            dimPath.addRect(bounds)
+            dimPath.addPath(highlightPath)
+            ctx.addPath(dimPath)
+            ctx.clip(using: .evenOdd)
+            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: windowPickerMode ? 0.36 : 0.26))
+            ctx.fill(bounds)
+            ctx.restoreGState()
 
-                ctx.saveGState()
-                let dimPath = CGMutablePath()
-                dimPath.addRect(bounds)
-                dimPath.addPath(highlightPath)
-                ctx.addPath(dimPath)
-                ctx.clip(using: .evenOdd)
-                ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: windowPickerMode ? 0.36 : 0.26))
-                ctx.fill(bounds)
-                ctx.restoreGState()
-
-                let snapped = pixelSnapRect(winRect.cgRect, lineWidth: windowPickerMode ? 2.0 : 1.5)
-                let strokePath = radius > 0
-                    ? CGPath(roundedRect: snapped, cornerWidth: radius, cornerHeight: radius, transform: nil)
-                    : CGPath(rect: snapped, transform: nil)
-                ctx.saveGState()
-                ctx.addPath(strokePath)
-                ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: windowPickerMode ? 0.04 : 0.02))
-                ctx.fillPath()
-                ctx.addPath(strokePath)
-                ctx.setStrokeColor(CGColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.55))
-                ctx.setLineWidth(windowPickerMode ? 3.0 : 2.5)
-                ctx.strokePath()
-                ctx.addPath(strokePath)
-                ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96))
-                ctx.setLineWidth(windowPickerMode ? 1.6 : 1.2)
-                ctx.strokePath()
-                ctx.restoreGState()
-
-                let rawW = windowPickerMode ? cand.unclippedRect.width : winRect.width
-                let rawH = windowPickerMode ? cand.unclippedRect.height : winRect.height
-                let pxW = Int((rawW * snapshot.backingScale).rounded())
-                let pxH = Int((rawH * snapshot.backingScale).rounded())
-                let pillLabel: String
-                if windowPickerMode {
-                    let namePart = cand.ownerName.isEmpty ? "" : "\(cand.ownerName) · "
-                    pillLabel = "\(windowLayerLabel)\(namePart)\(pxW) × \(pxH)"
-                } else {
-                    pillLabel = "\(pxW) × \(pxH)"
-                }
-                drawDimensionPill(in: ctx, selection: winRect, text: pillLabel)
-            }
-
-            if case .creatingSelection(_, true) = dragOp {
-                // A purely horizontal or vertical drag can still have no drawable selection.
-                drawMagnifierHUD(in: ctx, at: cursorPoint)
-            } else if hasPointerHover && !windowPickerMode {
-                let magnifierRect = drawMagnifierHUD(in: ctx, at: cursorPoint).intersection(bounds)
-                hoverPreviewDrawRect = hoverPreviewDrawRect.union(magnifierRect)
-            }
-
-            guard coordinator?.noticeCanvas !== self else { return }
-            if windowPickerMode {
-                drawBanner(in: ctx, message: L10n.tr("点击窗口截图 · Space 切换框选", "Click a window to capture · Space for area"))
-            } else if coordinator?.isDirectOCRCapture == true {
-                drawBanner(in: ctx, message: L10n.tr("框选或点击窗口识字", "Select an area or click a window for OCR"))
-            } else if coordinator?.isDirectLongshotCapture == true {
-                drawBanner(in: ctx, message: L10n.tr("框选区域或点击窗口长截图", "Select an area or click a window for Longshot"))
-            }
+            let snapped = grid.snap(winRect.cgRect, lineWidth: windowPickerMode ? 2.0 : 1.5)
+            let strokePath = radius > 0
+                ? CGPath(roundedRect: snapped, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                : CGPath(rect: snapped, transform: nil)
+            ctx.saveGState()
+            ctx.addPath(strokePath)
+            ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: windowPickerMode ? 0.04 : 0.02))
+            ctx.fillPath()
+            ctx.addPath(strokePath)
+            ctx.setStrokeColor(CGColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.55))
+            ctx.setLineWidth(windowPickerMode ? 3.0 : 2.5)
+            ctx.strokePath()
+            ctx.addPath(strokePath)
+            ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96))
+            ctx.setLineWidth(windowPickerMode ? 1.6 : 1.2)
+            ctx.strokePath()
+            ctx.restoreGState()
         }
+        let layout = chromeLayout
+        let sample = screenSnapshot.flatMap { snapshot in
+            layout.magnifier.map { coordinator?.colorSample(snapshot.cgImage, x: $0.pixelX, y: $0.pixelY) }
+        } ?? nil
+        OverlayChromeEngine.draw(layout, in: ctx, dirtyRect: dirtyRect, backdrop: backdrop,
+                                 sample: { x, y in sample?(x, y) })
     }
 
     private func visibleSelectionHandles(for sel: ASRect) -> [ResizeHandle] {
@@ -2155,7 +3509,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         if case .fixedImage = source, !isWindowedPinAnnotation, min(sel.width, sel.height) < 1 { return }
         let charcoalRim = CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.88)
         let crispWhite = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.98)
-        let frameRect = pixelSnapRect(sel.cgRect, lineWidth: 1.0)
+        let frameRect = grid.snap(sel.cgRect, lineWidth: 1.0)
 
         ctx.saveGState()
         // Outer charcoal contrast hairline + inner crisp white hairline (high contrast on all backgrounds)
@@ -2197,1581 +3551,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
     }
 
-    private func drawDimensionPill(in ctx: CGContext, selection: ASRect, text: String) {
-        let scaleFactor = CGFloat(coordinator?.config.uiScale.factor ?? 1.0)
-        let dark = isDarkTheme
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 11.0 * scaleFactor, weight: .medium)
-        let fg = dark
-            ? NSColor(srgbRed: 0.957, green: 0.957, blue: 0.965, alpha: 1)
-            : NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 1)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: fg,
-            .kern: 0.2
-        ]
-        let sz = (text as NSString).size(withAttributes: attrs)
-        let w = (sz.width + 14 * scaleFactor).rounded()
-        let h = (sz.height + 6 * scaleFactor).rounded()
-        let x = max(6, min(bounds.width - w - 6, CGFloat(selection.minX)))
-        let y = selection.minY >= Double(h + 10)
-            ? CGFloat(selection.minY) - h - 6
-            : CGFloat(selection.minY) + 7
-        let pillRect = CGRect(x: x, y: y, width: w, height: h)
-
-        let path = CGPath(roundedRect: pillRect, cornerWidth: 5.5 * scaleFactor, cornerHeight: 5.5 * scaleFactor, transform: nil)
-        drawFrostedMaterial(
-            in: ctx,
-            path: path,
-            sampleRect: pillRect,
-            dark: dark,
-            shadowOffsetY: 1.5,
-            shadowBlur: 6,
-            shadowAlpha: dark ? 0.28 : 0.14
-        )
-        (text as NSString).draw(
-            at: NSPoint(x: pillRect.minX + (w - sz.width) * 0.5, y: pillRect.minY + (h - sz.height) * 0.5),
-            withAttributes: attrs
-        )
-    }
-
     private func magnifierPixel(at point: ASPoint, in snapshot: CapturedScreenSnapshot) -> (x: Int, y: Int) {
         let x = max(0, min(snapshot.cgImage.width - 1, Int((point.x * snapshot.backingScale).rounded())))
         let y = max(0, min(snapshot.cgImage.height - 1, Int((point.y * snapshot.backingScale).rounded())))
         return (x, y)
-    }
-
-    private static let colorCopyCheckmark = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [
-                NSColor(cgColor: RGBAColor(hex: 0xB4F8CB).cgColor) ?? .white
-            ])))
-
-    @discardableResult
-    private func drawMagnifierHUD(in ctx: CGContext, at point: ASPoint) -> CGRect {
-        guard let snapshot = screenSnapshot else { return .null }
-        let (pxX, pxY) = magnifierPixel(at: point, in: snapshot)
-        let sample = coordinator?.colorSample(snapshot.cgImage, x: pxX, y: pxY)
-        let centerColor = sample?(pxX, pxY)
-
-        let gridCells = 11
-        let cellSize: CGFloat = 10.5
-        let gridSide = (CGFloat(gridCells) * cellSize).rounded()
-        let pad: CGFloat = 8.5
-        let cardW = gridSide + pad * 2
-        let cardH = gridSide + pad + 54
-
-        var ox = CGFloat(point.x) + 22
-        var oy = CGFloat(point.y) + 22
-        if ox + cardW > bounds.width - 8 { ox = CGFloat(point.x) - cardW - 22 }
-        if oy + cardH > bounds.height - 8 { oy = CGFloat(point.y) - cardH - 22 }
-
-        let cardRect = CGRect(x: ox.rounded(), y: oy.rounded(), width: cardW, height: cardH)
-        let bgPath = CGPath(roundedRect: cardRect, cornerWidth: 11.0, cornerHeight: 11.0, transform: nil)
-        let shadowOffsetY: CGFloat = 5
-        let shadowBlur: CGFloat = 18
-        drawFrostedMaterial(
-            in: ctx,
-            path: bgPath,
-            sampleRect: cardRect,
-            dark: true,
-            shadowOffsetY: shadowOffsetY,
-            shadowBlur: shadowBlur,
-            shadowAlpha: 0.34
-        )
-
-        ctx.saveGState()
-        let gx0 = cardRect.minX + pad
-        let gy0 = cardRect.minY + pad
-        let gridRect = CGRect(x: gx0, y: gy0, width: gridSide, height: gridSide)
-        let gridClip = CGPath(roundedRect: gridRect, cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
-
-        ctx.saveGState()
-        ctx.addPath(gridClip)
-        ctx.clip()
-        let half = gridCells / 2
-        for dy in -half...half {
-            for dx in -half...half {
-                let c = sample?(pxX + dx, pxY + dy)
-                let r = CGRect(
-                    x: gx0 + CGFloat(dx + half) * cellSize,
-                    y: gy0 + CGFloat(dy + half) * cellSize,
-                    width: cellSize,
-                    height: cellSize
-                )
-                ctx.setFillColor(c?.cgColor ?? CGColor(gray: 0.35, alpha: 1))
-                ctx.fill(r)
-                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.05))
-                ctx.setLineWidth(0.5)
-                ctx.stroke(r)
-            }
-        }
-        // Subtle optical crosshair bands + crisp center pixel reticle
-        let centerRect = CGRect(
-            x: gx0 + CGFloat(half) * cellSize,
-            y: gy0 + CGFloat(half) * cellSize,
-            width: cellSize,
-            height: cellSize
-        )
-        ctx.setFillColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.14))
-        ctx.fill(CGRect(x: centerRect.minX, y: gy0, width: cellSize, height: gridSide))
-        ctx.fill(CGRect(x: gx0, y: centerRect.minY, width: gridSide, height: cellSize))
-
-        ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.62))
-        ctx.setLineWidth(2.2)
-        ctx.stroke(centerRect)
-        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.98))
-        ctx.setLineWidth(1.2)
-        ctx.stroke(centerRect)
-        ctx.restoreGState()
-
-        ctx.addPath(gridClip)
-        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18))
-        ctx.setLineWidth(0.8)
-        ctx.strokePath()
-
-        // Color dot + HEX + mini [C] keycap + live size or pixel coordinate
-        let infoY = gy0 + gridSide + 7
-        let swatchRect = CGRect(x: gx0, y: infoY + 1.5, width: 12.5, height: 12.5)
-        ctx.setFillColor(centerColor?.cgColor ?? CGColor(gray: 0.35, alpha: 1))
-        ctx.fillEllipse(in: swatchRect)
-        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.72))
-        ctx.setLineWidth(1.0)
-        ctx.strokeEllipse(in: swatchRect)
-
-        let monoFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
-        let coordFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
-        let keycapFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
-
-        drawMagnifierLabel(
-            centerColor?.hexString ?? "—", at: CGPoint(x: gx0 + 17.5, y: infoY),
-            font: monoFont, color: CGColor(gray: 1, alpha: 1), in: ctx
-        )
-
-        // Mini [C] keycap pill on the right of HEX
-        let capRect = CGRect(x: cardRect.maxX - pad - 18, y: infoY + 0.5, width: 18, height: 14)
-        let capPath = CGPath(roundedRect: capRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
-        ctx.addPath(capPath)
-        let fill = showsColorCopyConfirmation
-            ? RGBAColor(hex: 0x244938).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)
-        ctx.setFillColor(fill)
-        ctx.fillPath()
-        ctx.addPath(capPath)
-        let stroke = showsColorCopyConfirmation
-            ? RGBAColor(hex: 0x579875).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22)
-        ctx.setStrokeColor(stroke)
-        ctx.setLineWidth(0.6)
-        ctx.strokePath()
-        if showsColorCopyConfirmation, let mark = Self.colorCopyCheckmark {
-            let markRect = CGRect(x: capRect.midX - mark.size.width / 2, y: capRect.midY - mark.size.height / 2,
-                                  width: mark.size.width, height: mark.size.height)
-            mark.draw(in: markRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-        } else {
-            drawMagnifierLabel(
-                "C", at: CGPoint(x: capRect.minX + 5.5, y: capRect.minY + 1.5),
-                font: keycapFont, color: CGColor(gray: 0.88, alpha: 1), in: ctx
-            )
-        }
-
-        let secondLine: String
-        if let sel = selection, sel.width >= 2 && sel.height >= 2 {
-            let sw = max(1, Int((sel.width * snapshot.backingScale).rounded()))
-            let sh = max(1, Int((sel.height * snapshot.backingScale).rounded()))
-            secondLine = "\(sw) × \(sh) px"
-        } else {
-            secondLine = "(\(pxX), \(pxY))"
-        }
-        drawMagnifierLabel(
-            secondLine, at: CGPoint(x: gx0, y: infoY + 19.5),
-            font: coordFont, color: CGColor(gray: 0.74, alpha: 1), in: ctx
-        )
-        ctx.restoreGState()
-
-        // Invalidate the card and its shadow together when hover ends.
-        let shadowMargin = 3 * shadowBlur + shadowOffsetY
-        return cardRect.insetBy(dx: -shadowMargin, dy: -shadowMargin)
-    }
-
-    /// The magnifier only shows fixed-format labels, so it can draw glyphs without a typesetter.
-    private func drawMagnifierLabel(
-        _ text: String, at point: CGPoint, font: NSFont, color: CGColor, in ctx: CGContext
-    ) {
-        let font = font as CTFont
-        let characters = Array(text.utf16)
-        guard !characters.isEmpty else { return }
-        var glyphs = [CGGlyph](repeating: 0, count: characters.count)
-        guard CTFontGetGlyphsForCharacters(font, characters, &glyphs, characters.count) else { return }
-
-        var advances = [CGSize](repeating: .zero, count: glyphs.count)
-        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
-        var x: CGFloat = 0
-        let positions = advances.map { advance in
-            let position = CGPoint(x: x, y: 0)
-            x += advance.width
-            return position
-        }
-
-        let previousTextMatrix = ctx.textMatrix
-        let previousTextPosition = ctx.textPosition
-        ctx.saveGState()
-        defer {
-            ctx.restoreGState()
-            ctx.textMatrix = previousTextMatrix
-            ctx.textPosition = previousTextPosition
-        }
-        ctx.translateBy(x: point.x, y: point.y + CTFontGetAscent(font))
-        ctx.scaleBy(x: 1, y: -1) // The overlay view is flipped.
-        ctx.textMatrix = .identity
-        ctx.textPosition = .zero
-        ctx.setTextDrawingMode(.fill)
-        ctx.setFillColor(color)
-        CTFontDrawGlyphs(font, glyphs, positions, glyphs.count, ctx)
-    }
-
-    // MARK: - Floating Toolbar & HSV Color Picker
-
-    private enum ToolbarGlyph {
-        case rect
-        case ellipse
-        case line
-        case arrow
-        case pen
-        case mosaic
-        case text
-        case number
-        case spotlight
-        case pin
-        case undo
-        case ocr
-        case cancel
-        case longshot
-        case save
-        case copy
-        case highlight
-    }
-
-    private func glyph(for tool: AnnotationTool) -> ToolbarGlyph {
-        switch tool {
-        case .rect:      return .rect
-        case .ellipse:   return .ellipse
-        case .line:      return .line
-        case .arrow:     return .arrow
-        case .freehand:  return .pen
-        case .blur:      return .mosaic
-        case .text:      return .text
-        case .number:    return .number
-        case .glow:      return .spotlight
-        case .highlight: return .highlight
-        }
-    }
-
-    private func drawFloatingToolbar(in ctx: CGContext, selection: ASRect) {
-        toolbarHitItems.removeAll()
-        mainToolbarRect = .zero
-        secondRowRect = .zero
-
-        guard let cfg = coordinator?.config else { return }
-        let vis = cfg.toolbar
-        if vis.isEntireToolbarHidden { return }
-
-        let uis = presentation.windowedToolbarScale ?? CGFloat(cfg.uiScale.factor)
-        let btnSide: CGFloat = 28 * uis
-        let padX: CGFloat = 9.5 * uis
-        let padY: CGFloat = 4.5 * uis
-        let gap: CGFloat = 3.5 * uis
-        let groupDividerExtra: CGFloat = 8.0 * uis
-        let barH = (btnSide + padY * 2).rounded()
-        let cornerRadius: CGFloat = 8.5 * uis
-
-        let dark = isDarkTheme
-        let iconNormal = dark
-            ? NSColor(srgbRed: 0.94, green: 0.94, blue: 0.95, alpha: 1)
-            : NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 1)
-        let iconDisabled = dark
-            ? NSColor(srgbRed: 0.40, green: 0.40, blue: 0.44, alpha: 1)
-            : NSColor(srgbRed: 0.65, green: 0.65, blue: 0.69, alpha: 1)
-        let badgeKnockout = dark
-            ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.125, alpha: 1)
-            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1)
-        let hoverBg = dark
-            ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.08)
-            : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.05)
-        let pressBg = dark
-            ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.14)
-            : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.09)
-        let cancelHoverBg = dark
-            ? CGColor(srgbRed: 0.92, green: 0.28, blue: 0.28, alpha: 0.18)
-            : CGColor(srgbRed: 0.90, green: 0.22, blue: 0.22, alpha: 0.10)
-        let copyHoverBg = dark
-            ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.14)
-            : CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.10)
-        let activeBg = dark
-            ? CGColor(srgbRed: 0.212, green: 0.212, blue: 0.243, alpha: 1.0)
-            : CGColor(srgbRed: 0.925, green: 0.925, blue: 0.941, alpha: 1.0)
-        let activeBorder = dark
-            ? CGColor(srgbRed: 0.295, green: 0.295, blue: 0.335, alpha: 1.0)
-            : CGColor(srgbRed: 0.835, green: 0.835, blue: 0.865, alpha: 1.0)
-        let activeAccent = dark
-            ? NSColor(srgbRed: 0.98, green: 0.98, blue: 0.99, alpha: 1)
-            : NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1)
-        let cancelHoverTint = dark
-            ? NSColor(srgbRed: 0.98, green: 0.44, blue: 0.44, alpha: 1)
-            : NSColor(srgbRed: 0.82, green: 0.20, blue: 0.22, alpha: 1)
-        let copyTint = dark
-            ? NSColor(srgbRed: 0.98, green: 0.98, blue: 0.99, alpha: 1)
-            : NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1)
-        let dividerStroke = dark
-            ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.11)
-            : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.085)
-
-        struct BarButtonSpec {
-            let defaultZone: Int // 0 = tools, 1 = pin/undo/ocr, 2 = cancel/longshot/save/copy
-            let glyph: ToolbarGlyph
-            let selected: Bool
-            let enabled: Bool
-            let tooltip: String
-            let action: () -> Void
-        }
-
-        var buttonsBySlot: [ToolbarSlot: BarButtonSpec] = [:]
-        let lang = cfg.language
-        for case .tool(let tool) in ToolbarSlot.defaultMainOrder where vis.isVisible(.tool(tool)) {
-            let keyText = cfg.toolKeys.binding(for: tool).isUnbound ? "" : " · \(cfg.toolKeys.binding(for: tool).displayString(in: lang))"
-            buttonsBySlot[.tool(tool)] = BarButtonSpec(
-                defaultZone: 0,
-                glyph: glyph(for: tool),
-                selected: activeTool == tool,
-                enabled: true,
-                tooltip: "\(tool.displayName(in: lang))\(keyText)",
-                action: { [weak self] in self?.selectTool(tool) }
-            )
-        }
-
-        if vis.isVisible(.pin), !(coordinator?.isPinAnnotation ?? false) {
-            let pinKey = cfg.hotkeys.pin.isUnbound ? "" : " · \(cfg.hotkeys.pin.displayString(in: lang))"
-            buttonsBySlot[.pin] = BarButtonSpec(
-                defaultZone: 1,
-                glyph: .pin,
-                selected: false,
-                enabled: true,
-                tooltip: L10n.tr("贴图\(pinKey)", "Pin\(pinKey)", in: lang),
-                action: { [weak self] in self?.triggerPinOutput() }
-            )
-        }
-
-        if vis.isVisible(.undo) {
-            buttonsBySlot[.undo] = BarButtonSpec(
-                defaultZone: 1,
-                glyph: .undo,
-                selected: false,
-                enabled: document.canUndo,
-                tooltip: L10n.tr("撤销 · ⌘Z", "Undo · ⌘Z", in: lang),
-                action: { [weak self] in self?.performUndo() }
-            )
-        }
-
-        if vis.isVisible(.ocr) {
-            let ocrKey = cfg.hotkeys.ocr.isUnbound ? "" : " · \(cfg.hotkeys.ocr.displayString(in: lang))"
-            buttonsBySlot[.ocr] = BarButtonSpec(
-                defaultZone: 1,
-                glyph: .ocr,
-                selected: false,
-                enabled: true,
-                tooltip: L10n.tr("识字\(ocrKey)", "OCR\(ocrKey)", in: lang),
-                action: { [weak self] in self?.triggerOCR() }
-            )
-        }
-
-        buttonsBySlot[.cancel] = BarButtonSpec(
-            defaultZone: 2,
-            glyph: .cancel,
-            selected: false,
-            enabled: true,
-            tooltip: L10n.tr("取消 · Esc", "Cancel · Esc", in: lang),
-            action: { [weak self] in self?.attemptCancel() }
-        )
-
-        if vis.isVisible(.longshot), !selectionLocked {
-            let lsKey = cfg.hotkeys.longshot.isUnbound ? "" : " · \(cfg.hotkeys.longshot.displayString(in: lang))"
-            buttonsBySlot[.longshot] = BarButtonSpec(
-                defaultZone: 2,
-                glyph: .longshot,
-                selected: false,
-                enabled: true,
-                tooltip: L10n.tr("长截图\(lsKey)", "Longshot\(lsKey)", in: lang),
-                action: { [weak self] in self?.triggerLongshot() }
-            )
-        }
-
-        if vis.isVisible(.save) {
-            buttonsBySlot[.save] = BarButtonSpec(
-                defaultZone: 2,
-                glyph: .save,
-                selected: false,
-                enabled: true,
-                tooltip: L10n.tr("保存 · ⌘S", "Save · ⌘S", in: lang),
-                action: { [weak self] in self?.triggerSaveOutput(forceDialog: NSEvent.modifierFlags.contains(.option)) }
-            )
-        }
-
-        if vis.isVisible(.copy) {
-            buttonsBySlot[.copy] = BarButtonSpec(
-                defaultZone: 2,
-                glyph: .copy,
-                selected: false,
-                enabled: true,
-                tooltip: L10n.tr("完成 · Enter", "Done · Enter", in: lang),
-                action: { [weak self] in self?.finishPrimaryAction() }
-            )
-        }
-
-        let items = vis.mainOrder.compactMap { slot in
-            buttonsBySlot[slot].map { (slot: slot, spec: $0) }
-        }
-        guard !items.isEmpty else { return }
-
-        let dividerIndices = vis.hasCustomMainOrder ? [] : items.indices.dropFirst().filter { index in
-            items[index].spec.defaultZone != items[index - 1].spec.defaultZone
-        }
-        let totalWidth = (padX * 2 + CGFloat(items.count) * btnSide + CGFloat(items.count - 1) * gap
-            + CGFloat(dividerIndices.count) * groupDividerExtra).rounded()
-        let area = toolbarBounds
-        var barX = (CGFloat(selection.maxX) - totalWidth).rounded()
-        barX = max(area.minX + 8, min(area.maxX - totalWidth - 8, barX))
-
-        let subMode = currentStyleSubBarMode(vis: vis)
-        let secondRowH: CGFloat = (subMode == .none) ? 0 : (33 * uis).rounded()
-        let calloutGap: CGFloat = 7.5 * uis
-        let totalStackH = barH + ((subMode == .none) ? 0 : (secondRowH + calloutGap))
-
-        var barY = (CGFloat(selection.maxY) + 8.5).rounded()
-        if barY + totalStackH > area.maxY - 8 {
-            let aboveY = (CGFloat(selection.minY) - totalStackH - 8.5).rounded()
-            if aboveY >= area.minY + 8 {
-                barY = aboveY
-            } else {
-                barY = (CGFloat(selection.maxY) - totalStackH - 8.5).rounded()
-            }
-        }
-        barY = max(area.minY + 8, min(area.maxY - barH - 8, barY))
-
-        let barRect = CGRect(x: barX, y: barY, width: totalWidth, height: barH)
-        mainToolbarRect = barRect
-
-        let barPath = CGPath(roundedRect: barRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
-        drawFrostedMaterial(
-            in: ctx,
-            path: barPath,
-            sampleRect: barRect,
-            dark: dark,
-            shadowOffsetY: 4.0,
-            shadowBlur: 16,
-            shadowAlpha: dark ? 0.36 : 0.18
-        )
-
-        let selectedObjectToolSlot: ToolbarSlot? = {
-            guard let selObj = document.selectedObject else { return nil }
-            switch selObj.kind {
-            case .rect: return .tool(.rect)
-            case .ellipse: return .tool(.ellipse)
-            case .line: return .tool(.line)
-            case .arrow: return .tool(.arrow)
-            case .freehand: return .tool(.freehand)
-            case .blur: return .tool(.blur)
-            case .text: return .tool(.text)
-            case .number: return .tool(.number)
-            case .glow: return .tool(.glow)
-            case .highlight: return .tool(.highlight)
-            }
-        }()
-
-        var activeToolAnchorX: CGFloat?
-        var curX = barRect.minX + padX
-        let itemY = barRect.minY + padY
-
-        for (index, (slot, item)) in items.enumerated() {
-            if dividerIndices.contains(index) {
-                let divX = pixelSnap(curX - gap * 0.5 + groupDividerExtra * 0.5, lineWidth: 1.0)
-                let divH = 14.0 * uis
-                let divY0 = (barRect.midY - divH * 0.5).rounded()
-                ctx.saveGState()
-                ctx.setStrokeColor(dividerStroke)
-                ctx.setLineWidth(1.0)
-                ctx.move(to: CGPoint(x: divX, y: divY0))
-                ctx.addLine(to: CGPoint(x: divX, y: divY0 + divH))
-                ctx.strokePath()
-                ctx.restoreGState()
-                curX += groupDividerExtra
-            }
-
-            let id = slot.key
-            let itemRect = CGRect(x: curX, y: itemY, width: btnSide, height: btnSide)
-            let isPressed = (pressedItemID == id && item.enabled)
-            let isHovered = (hoveredItemID == id && item.enabled)
-            let pillRect = itemRect.insetBy(dx: 0.8 * uis, dy: 0.8 * uis)
-
-            if item.selected {
-                activeToolAnchorX = itemRect.midX
-                let p = CGPath(roundedRect: pillRect, cornerWidth: 6.0 * uis, cornerHeight: 6.0 * uis, transform: nil)
-                ctx.addPath(p)
-                ctx.setFillColor(activeBg)
-                ctx.fillPath()
-                ctx.addPath(p)
-                ctx.setStrokeColor(activeBorder)
-                ctx.setLineWidth(0.75)
-                ctx.strokePath()
-            } else if isPressed || isHovered {
-                let background: CGColor
-                switch slot {
-                case .cancel: background = cancelHoverBg
-                case .copy: background = copyHoverBg
-                default: background = isPressed ? pressBg : hoverBg
-                }
-                let p = CGPath(roundedRect: pillRect, cornerWidth: 6.0 * uis, cornerHeight: 6.0 * uis, transform: nil)
-                ctx.addPath(p)
-                ctx.setFillColor(background)
-                ctx.fillPath()
-            }
-
-            if activeToolAnchorX == nil, slot == selectedObjectToolSlot {
-                activeToolAnchorX = itemRect.midX
-            }
-
-            let tint: NSColor
-            if !item.enabled {
-                tint = iconDisabled
-            } else if item.selected {
-                tint = activeAccent
-            } else if slot == .cancel && (isHovered || isPressed) {
-                tint = cancelHoverTint
-            } else if slot == .copy {
-                tint = copyTint
-            } else {
-                tint = iconNormal
-            }
-
-            if isPressed {
-                ctx.saveGState()
-                ctx.translateBy(x: itemRect.midX, y: itemRect.midY)
-                ctx.scaleBy(x: 0.92, y: 0.92)
-                ctx.translateBy(x: -itemRect.midX, y: -itemRect.midY)
-                drawToolbarGlyph(item.glyph, in: ctx, rect: itemRect, uis: uis, color: tint, knockoutColor: badgeKnockout)
-                ctx.restoreGState()
-            } else {
-                drawToolbarGlyph(item.glyph, in: ctx, rect: itemRect, uis: uis, color: tint, knockoutColor: badgeKnockout)
-            }
-
-            let action = item.action
-            let enabled = item.enabled
-            toolbarHitItems.append(ToolbarHitItem(
-                id: id,
-                rect: itemRect,
-                tooltip: item.tooltip,
-                action: { if enabled { action() } },
-                doubleClickAction: nil
-            ))
-            curX += btnSide + gap
-        }
-
-        if subMode != .none {
-            drawStyleSubBar(
-                in: ctx,
-                mode: subMode,
-                mainBar: barRect,
-                anchorX: activeToolAnchorX,
-                height: secondRowH,
-                uis: uis,
-                dark: dark,
-                textColor: iconNormal,
-                cfg: cfg
-            )
-        }
-    }
-
-    private enum StyleSubBarMode: Equatable {
-        case none
-        case stroke(showFill: Bool)
-        case blur
-        case text
-    }
-
-    private func currentStyleSubBarMode(vis: ToolbarConfig) -> StyleSubBarMode {
-        if let selObj = document.selectedObject {
-            switch selObj.kind {
-            case .text:
-                return vis.isVisible(.textRow) ? .text : .none
-            case .blur:
-                return .blur
-            case .glow:
-                return .none
-            case .rect, .ellipse:
-                return .stroke(showFill: vis.isVisible(.fill))
-            default:
-                return .stroke(showFill: false)
-            }
-        }
-        guard let tool = activeTool else { return .none }
-        switch tool {
-        case .glow:
-            return .none
-        case .blur:
-            return .blur
-        case .text:
-            return vis.isVisible(.textRow) ? .text : .stroke(showFill: false)
-        case .rect, .ellipse:
-            return .stroke(showFill: vis.isVisible(.fill))
-        case .line, .arrow, .freehand, .number, .highlight:
-            return .stroke(showFill: false)
-        }
-    }
-
-    private func drawToolbarGlyph(
-        _ glyph: ToolbarGlyph,
-        in ctx: CGContext,
-        rect: CGRect,
-        uis: CGFloat,
-        color: NSColor,
-        knockoutColor: NSColor
-    ) {
-        let cx = rect.midX
-        let cy = rect.midY
-        let backing = CGFloat(max(1.0, canvasBackingScale))
-        // Snap stroke weight to exact integer physical pixels (2px on 2x Retina at 1.0x scale)
-        let lw = max(1.0, (1.0 * uis * backing).rounded()) / backing
-
-        ctx.saveGState()
-        ctx.setStrokeColor(color.cgColor)
-        ctx.setFillColor(color.cgColor)
-        ctx.setLineWidth(lw)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-
-        switch glyph {
-        case .rect:
-            let s = 13.0 * uis
-            let r = pixelSnapRect(CGRect(x: cx - s * 0.5, y: cy - s * 0.5, width: s, height: s), lineWidth: lw)
-            ctx.setLineJoin(.miter)
-            ctx.stroke(r)
-
-        case .ellipse:
-            let s = 13.6 * uis
-            ctx.strokeEllipse(in: CGRect(x: cx - s * 0.5, y: cy - s * 0.5, width: s, height: s))
-
-        case .line:
-            let d = 5.8 * uis
-            ctx.move(to: CGPoint(x: cx - d, y: cy + d))
-            ctx.addLine(to: CGPoint(x: cx + d, y: cy - d))
-            ctx.strokePath()
-
-        case .arrow:
-            let d = 5.9 * uis
-            ctx.move(to: CGPoint(x: cx - d, y: cy + d))
-            ctx.addLine(to: CGPoint(x: cx + 3.4 * uis, y: cy - 3.4 * uis))
-            ctx.strokePath()
-            // Crisp solid triangular arrowhead at top-right
-            let tip = CGPoint(x: cx + 6.0 * uis, y: cy - 6.0 * uis)
-            let leftWing = CGPoint(x: cx + 1.2 * uis, y: cy - 5.6 * uis)
-            let rightWing = CGPoint(x: cx + 5.6 * uis, y: cy - 1.2 * uis)
-            ctx.move(to: tip)
-            ctx.addLine(to: leftWing)
-            ctx.addLine(to: rightWing)
-            ctx.closePath()
-            ctx.fillPath()
-
-        case .pen:
-            // Slender 45° marker/pencil silhouette with crisp 1px stroke
-            let pNib = CGPoint(x: cx - 6.0 * uis, y: cy + 6.0 * uis)
-            let pLeft = CGPoint(x: cx - 5.6 * uis, y: cy + 2.8 * uis)
-            let pTopLeft = CGPoint(x: cx + 3.1 * uis, y: cy - 5.9 * uis)
-            let pTopRight = CGPoint(x: cx + 5.9 * uis, y: cy - 3.1 * uis)
-            let pBottom = CGPoint(x: cx - 2.8 * uis, y: cy + 5.6 * uis)
-            ctx.move(to: pNib)
-            ctx.addLine(to: pLeft)
-            ctx.addLine(to: pTopLeft)
-            ctx.addLine(to: pTopRight)
-            ctx.addLine(to: pBottom)
-            ctx.closePath()
-            ctx.strokePath()
-
-        case .mosaic:
-            // Pixel-snapped 2×2 checkerboard inside 1px square frame
-            let s = 13.0 * uis
-            let outer = pixelSnapRect(CGRect(x: cx - s * 0.5, y: cy - s * 0.5, width: s, height: s), lineWidth: lw)
-            let xm = (outer.midX * backing).rounded() / backing
-            let ym = (outer.midY * backing).rounded() / backing
-            ctx.setLineJoin(.miter)
-            ctx.stroke(outer)
-            ctx.fill(CGRect(x: outer.minX, y: outer.minY, width: xm - outer.minX, height: ym - outer.minY))
-            ctx.fill(CGRect(x: xm, y: ym, width: outer.maxX - xm, height: outer.maxY - ym))
-
-        case .text:
-            let top = CGPoint(x: cx, y: cy - 6.4 * uis)
-            let bl = CGPoint(x: cx - 5.2 * uis, y: cy + 6.2 * uis)
-            let br = CGPoint(x: cx + 5.2 * uis, y: cy + 6.2 * uis)
-            ctx.move(to: bl)
-            ctx.addLine(to: top)
-            ctx.addLine(to: br)
-            let barY = pixelSnap(cy + 1.9 * uis, lineWidth: lw)
-            ctx.move(to: CGPoint(x: cx - 3.3 * uis, y: barY))
-            ctx.addLine(to: CGPoint(x: cx + 3.3 * uis, y: barY))
-            ctx.strokePath()
-
-        case .number:
-            let s = 14.6 * uis
-            ctx.strokeEllipse(in: CGRect(x: cx - s * 0.5, y: cy - s * 0.5, width: s, height: s))
-            let font = NSFont(name: "TimesNewRomanPS-BoldMT", size: 10.6 * uis)
-                ?? NSFont.systemFont(ofSize: 10.2 * uis, weight: .semibold)
-            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-            let str: NSString = "1"
-            let sz = str.size(withAttributes: attrs)
-            str.draw(at: NSPoint(x: cx - sz.width * 0.5, y: cy - sz.height * 0.5), withAttributes: attrs)
-
-        case .spotlight:
-            let outerS = 13.2 * uis
-            let innerS = 5.8 * uis
-            let outerR = pixelSnapRect(CGRect(x: cx - outerS * 0.5, y: cy - outerS * 0.5, width: outerS, height: outerS), lineWidth: lw)
-            let innerR = pixelSnapRect(CGRect(x: cx - innerS * 0.5, y: cy - innerS * 0.5, width: innerS, height: innerS), lineWidth: lw)
-            ctx.setLineJoin(.miter)
-            ctx.stroke(outerR)
-            ctx.stroke(innerR)
-
-        case .pin:
-            // Classic curved bell-collar thumbtack rotated +45° with tapered sharp needle
-            ctx.translateBy(x: cx, y: cy)
-            ctx.rotate(by: .pi / 4.0)
-            let head = CGMutablePath()
-            // Top cap rim
-            head.move(to: CGPoint(x: -3.2 * uis, y: -6.3 * uis))
-            head.addLine(to: CGPoint(x: 3.2 * uis, y: -6.3 * uis))
-            head.addLine(to: CGPoint(x: 3.2 * uis, y: -4.9 * uis))
-            // Concave waist flaring smoothly into bell collar
-            head.addLine(to: CGPoint(x: 1.85 * uis, y: -4.5 * uis))
-            head.addQuadCurve(
-                to: CGPoint(x: 4.35 * uis, y: 0.95 * uis),
-                control: CGPoint(x: 2.15 * uis, y: -1.1 * uis)
-            )
-            head.addLine(to: CGPoint(x: -4.35 * uis, y: 0.95 * uis))
-            head.addQuadCurve(
-                to: CGPoint(x: -1.85 * uis, y: -4.5 * uis),
-                control: CGPoint(x: -2.15 * uis, y: -1.1 * uis)
-            )
-            head.addLine(to: CGPoint(x: -3.2 * uis, y: -4.9 * uis))
-            head.closeSubpath()
-            ctx.addPath(head)
-            ctx.fillPath()
-
-            // Sharp tapered filled needle
-            let needle = CGMutablePath()
-            needle.move(to: CGPoint(x: -0.72 * uis, y: 0.9 * uis))
-            needle.addLine(to: CGPoint(x: 0.72 * uis, y: 0.9 * uis))
-            needle.addLine(to: CGPoint(x: 0, y: 7.1 * uis))
-            needle.closeSubpath()
-            ctx.addPath(needle)
-            ctx.fillPath()
-
-        case .undo:
-            // Crisp circular arc starting at 9 o'clock curving over top/right/bottom + solid downward triangle at 9 o'clock
-            let r = 5.5 * uis
-            let arcCenterX = cx + 0.5 * uis
-            ctx.addArc(
-                center: CGPoint(x: arcCenterX, y: cy),
-                radius: r,
-                startAngle: -.pi,
-                endAngle: 0.52 * .pi,
-                clockwise: false
-            )
-            ctx.strokePath()
-
-            let ax = arcCenterX - r
-            let ay = cy
-            ctx.move(to: CGPoint(x: ax - 2.2 * uis, y: ay - 0.6 * uis))
-            ctx.addLine(to: CGPoint(x: ax + 2.2 * uis, y: ay - 0.6 * uis))
-            ctx.addLine(to: CGPoint(x: ax, y: ay + 2.5 * uis))
-            ctx.closePath()
-            ctx.fillPath()
-
-        case .ocr:
-            // Compact rounded-rect badge with bold slanted knocked-out "OCR"
-            let bw = 19.6 * uis
-            let bh = 13.0 * uis
-            let rawBadge = CGRect(x: cx - bw * 0.5, y: cy - bh * 0.5, width: bw, height: bh)
-            let badgeRect = CGRect(
-                x: (rawBadge.minX * backing).rounded() / backing,
-                y: (rawBadge.minY * backing).rounded() / backing,
-                width: (rawBadge.width * backing).rounded() / backing,
-                height: (rawBadge.height * backing).rounded() / backing
-            )
-            let bp = CGPath(roundedRect: badgeRect, cornerWidth: 2.5 * uis, cornerHeight: 2.5 * uis, transform: nil)
-            ctx.addPath(bp)
-            ctx.fillPath()
-            let font = NSFont.systemFont(ofSize: 7.5 * uis, weight: .black)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: knockoutColor,
-                .obliqueness: 0.14,
-                .kern: -0.25 * uis
-            ]
-            let str: NSString = "OCR"
-            let sz = str.size(withAttributes: attrs)
-            str.draw(
-                at: NSPoint(x: badgeRect.midX - sz.width * 0.5 - 0.25 * uis, y: badgeRect.midY - sz.height * 0.5),
-                withAttributes: attrs
-            )
-
-        case .cancel:
-            let d = 5.3 * uis
-            ctx.move(to: CGPoint(x: cx - d, y: cy - d))
-            ctx.addLine(to: CGPoint(x: cx + d, y: cy + d))
-            ctx.move(to: CGPoint(x: cx + d, y: cy - d))
-            ctx.addLine(to: CGPoint(x: cx - d, y: cy + d))
-            ctx.strokePath()
-
-        case .longshot:
-            let bw = 6.8 * uis
-            let bh = 8.2 * uis
-            let box = pixelSnapRect(CGRect(x: cx - bw * 0.5, y: cy - bh * 0.5, width: bw, height: bh), lineWidth: lw)
-            ctx.addPath(CGPath(roundedRect: box, cornerWidth: 1.0 * uis, cornerHeight: 1.0 * uis, transform: nil))
-            ctx.strokePath()
-            // Flatter, wider top & bottom chevrons
-            ctx.move(to: CGPoint(x: cx - 2.7 * uis, y: cy - 6.0 * uis))
-            ctx.addLine(to: CGPoint(x: cx, y: cy - 8.0 * uis))
-            ctx.addLine(to: CGPoint(x: cx + 2.7 * uis, y: cy - 6.0 * uis))
-            ctx.move(to: CGPoint(x: cx - 2.7 * uis, y: cy + 6.0 * uis))
-            ctx.addLine(to: CGPoint(x: cx, y: cy + 8.0 * uis))
-            ctx.addLine(to: CGPoint(x: cx + 2.7 * uis, y: cy + 6.0 * uis))
-            ctx.strokePath()
-
-        case .save:
-            // Shallow pixel-snapped tray [ _ ]
-            let xL = pixelSnap(cx - 6.2 * uis, lineWidth: lw)
-            let xR = pixelSnap(cx + 6.2 * uis, lineWidth: lw)
-            let yBot = pixelSnap(cy + 6.0 * uis, lineWidth: lw)
-            let yLip = pixelSnap(cy + 3.4 * uis, lineWidth: lw)
-            let xMid = pixelSnap(cx, lineWidth: lw)
-            ctx.setLineJoin(.miter)
-            ctx.move(to: CGPoint(x: xL, y: yLip))
-            ctx.addLine(to: CGPoint(x: xL, y: yBot))
-            ctx.addLine(to: CGPoint(x: xR, y: yBot))
-            ctx.addLine(to: CGPoint(x: xR, y: yLip))
-            ctx.strokePath()
-
-            // Vertical arrow stem + compact solid triangle head
-            ctx.setLineJoin(.round)
-            ctx.move(to: CGPoint(x: xMid, y: cy - 6.2 * uis))
-            ctx.addLine(to: CGPoint(x: xMid, y: cy + 1.4 * uis))
-            ctx.strokePath()
-
-            ctx.move(to: CGPoint(x: xMid - 2.9 * uis, y: cy + 0.5 * uis))
-            ctx.addLine(to: CGPoint(x: xMid + 2.9 * uis, y: cy + 0.5 * uis))
-            ctx.addLine(to: CGPoint(x: xMid, y: cy + 3.9 * uis))
-            ctx.closePath()
-            ctx.fillPath()
-
-        case .copy:
-            let checkLW = max(1.0, (1.15 * uis * backing).rounded()) / backing
-            ctx.setLineWidth(checkLW)
-            ctx.move(to: CGPoint(x: cx - 6.0 * uis, y: cy + 0.6 * uis))
-            ctx.addLine(to: CGPoint(x: cx - 1.8 * uis, y: cy + 5.2 * uis))
-            ctx.addLine(to: CGPoint(x: cx + 6.4 * uis, y: cy - 5.0 * uis))
-            ctx.strokePath()
-
-        case .highlight:
-            drawSymbol("highlighter", in: rect, pointSize: 13.0 * uis, color: color)
-        }
-
-        ctx.restoreGState()
-    }
-
-    private var isTextObjectSelected: Bool {
-        if let obj = document.selectedObject, case .text = obj.kind { return true }
-        return false
-    }
-
-    private func drawStyleSubBar(
-        in ctx: CGContext,
-        mode: StyleSubBarMode,
-        mainBar: CGRect,
-        anchorX: CGFloat?,
-        height: CGFloat,
-        uis: CGFloat,
-        dark: Bool,
-        textColor: NSColor,
-        cfg: AirSnipConfig
-    ) {
-        let vis = cfg.toolbar
-        let visibleSwatchIndices = (0..<ColorPalette.swatchCount).filter { vis.isVisible(.color($0)) }
-        let swatchSlot: CGFloat = 23 * uis
-        let swatchGap: CGFloat = 2.5 * uis
-        let swatchesW: CGFloat = visibleSwatchIndices.isEmpty
-            ? 0
-            : (CGFloat(visibleSwatchIndices.count) * swatchSlot + CGFloat(visibleSwatchIndices.count - 1) * swatchGap)
-
-        let rowW: CGFloat
-        switch mode {
-        case .none:
-            return
-        case .blur:
-            rowW = (104 * uis).rounded()
-        case .stroke(let showFill):
-            let leftW: CGFloat = (3 * 24 + 2 * 3 + (showFill ? 29 : 0)) * uis
-            rowW = (14 * uis + leftW + (swatchesW > 0 ? (13 * uis + swatchesW) : 0)).rounded()
-        case .text:
-            rowW = (swatchesW > 0 ? (273 * uis + swatchesW) : (261 * uis)).rounded()
-        }
-
-        let targetCenter = anchorX ?? (mainBar.minX + min(mainBar.width * 0.5, rowW * 0.5))
-        var rowX = (targetCenter - rowW * 0.5).rounded()
-        // Keep sub-bar comfortably within horizontal bounds and visually connected to mainBar
-        let area = toolbarBounds
-        let minConnectedX = max(area.minX + 8, mainBar.minX - 24 * uis)
-        let maxConnectedX = min(area.maxX - rowW - 8, max(minConnectedX, mainBar.maxX - rowW + 24 * uis))
-        rowX = max(minConnectedX, min(maxConnectedX, rowX))
-        rowX = max(area.minX + 8, min(area.maxX - rowW - 8, rowX))
-
-        let calloutGap: CGFloat = 7 * uis
-        let placedBelow = (mainBar.maxY + height + calloutGap <= area.maxY - 6)
-        let rowY = (placedBelow ? (mainBar.maxY + calloutGap) : (mainBar.minY - height - calloutGap)).rounded()
-        let rect = CGRect(x: rowX, y: rowY, width: rowW, height: height)
-        secondRowRect = rect
-
-        let bubblePath = makeCalloutBubblePath(
-            rect: rect,
-            cornerRadius: 6.5 * uis,
-            arrowX: anchorX,
-            arrowOnTop: placedBelow,
-            arrowWidth: 10.5 * uis,
-            arrowHeight: 5.0 * uis
-        )
-        drawFrostedMaterial(
-            in: ctx,
-            path: bubblePath,
-            sampleRect: rect,
-            dark: dark,
-            shadowOffsetY: 3.0,
-            shadowBlur: 12,
-            shadowAlpha: dark ? 0.32 : 0.18
-        )
-
-        let dividerColor = dark
-            ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.13)
-            : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.10)
-        let hoverCircle = dark
-            ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.09)
-            : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.06)
-        let activeHalo = dark
-            ? CGColor(srgbRed: 0.212, green: 0.212, blue: 0.243, alpha: 1.0)
-            : CGColor(srgbRed: 0.918, green: 0.918, blue: 0.937, alpha: 1.0)
-        let activeDot = dark
-            ? CGColor(srgbRed: 0.97, green: 0.97, blue: 0.98, alpha: 1.0)
-            : CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1.0)
-        var curX = rect.minX + 7 * uis
-
-        switch mode {
-        case .none:
-            break
-
-        case .blur:
-            let presets: [(Double, CGFloat, String)] = [
-                (8, 2.6, L10n.tr("轻", "Light", in: cfg.language)),
-                (16, 4.1, L10n.tr("中", "Medium", in: cfg.language)),
-                (28, 5.7, L10n.tr("强", "Strong", in: cfg.language)),
-            ]
-            let activeBlur: Double = {
-                if let obj = document.selectedObject, case .blur(_, _, let br, _) = obj.kind { return br }
-                return currentBlurRadius
-            }()
-            for (idx, preset) in presets.enumerated() {
-                let itemID = "blur.preset.\(idx)"
-                let bRect = CGRect(x: curX, y: rect.minY + 4 * uis, width: 28 * uis, height: height - 8 * uis)
-                let isSel = abs(activeBlur - preset.0) < 3.5
-                if isSel || hoveredItemID == itemID {
-                    let hr: CGFloat = 10.0 * uis
-                    ctx.setFillColor(isSel ? activeHalo : hoverCircle)
-                    ctx.fillEllipse(in: CGRect(x: bRect.midX - hr, y: bRect.midY - hr, width: hr * 2, height: hr * 2))
-                }
-                let r = preset.1 * uis
-                ctx.setFillColor(isSel ? activeDot : textColor.cgColor)
-                ctx.fillEllipse(in: CGRect(x: bRect.midX - r, y: bRect.midY - r, width: r * 2, height: r * 2))
-                let val = preset.0
-                toolbarHitItems.append(ToolbarHitItem(
-                    id: itemID,
-                    rect: bRect,
-                    tooltip: preset.2,
-                    action: { [weak self] in self?.selectBlurRadiusPreset(val) },
-                    doubleClickAction: nil
-                ))
-                curX += 31 * uis
-            }
-
-        case .stroke(let showFill):
-            let presets: [(Double, CGFloat, String)] = [
-                (2, 2.0, L10n.tr("细", "Thin", in: cfg.language)),
-                (4, 3.4, L10n.tr("中", "Medium", in: cfg.language)),
-                (8, 5.0, L10n.tr("粗", "Thick", in: cfg.language)),
-            ]
-            let activeWidth: Double = document.selectedObject?.style.lineWidth ?? currentLineWidth
-            for (idx, preset) in presets.enumerated() {
-                let itemID = "stroke.preset.\(idx)"
-                let bRect = CGRect(x: curX, y: rect.minY + 4 * uis, width: 24 * uis, height: height - 8 * uis)
-                let isSel = abs(activeWidth - preset.0) < 1.2
-                if isSel || hoveredItemID == itemID {
-                    let hr: CGFloat = 9.5 * uis
-                    ctx.setFillColor(isSel ? activeHalo : hoverCircle)
-                    ctx.fillEllipse(in: CGRect(x: bRect.midX - hr, y: bRect.midY - hr, width: hr * 2, height: hr * 2))
-                }
-                let r = preset.1 * uis
-                ctx.setFillColor(isSel ? activeDot : textColor.cgColor)
-                ctx.fillEllipse(in: CGRect(x: bRect.midX - r, y: bRect.midY - r, width: r * 2, height: r * 2))
-                let val = preset.0
-                toolbarHitItems.append(ToolbarHitItem(
-                    id: itemID,
-                    rect: bRect,
-                    tooltip: preset.2,
-                    action: { [weak self] in self?.selectLineWidthPreset(val) },
-                    doubleClickAction: nil
-                ))
-                curX += 27 * uis
-            }
-
-            if showFill {
-                let isFilledNow: Bool = {
-                    if let selObj = document.selectedObject {
-                        switch selObj.kind {
-                        case .rect(_, _, _, let f), .ellipse(_, _, let f): return f
-                        default: break
-                        }
-                    }
-                    return fillEnabled
-                }()
-                let fRect = CGRect(x: curX + 2 * uis, y: rect.minY + 4 * uis, width: 24 * uis, height: height - 8 * uis)
-                if isFilledNow || hoveredItemID == "edit.fill" {
-                    ctx.addPath(CGPath(roundedRect: fRect, cornerWidth: 5 * uis, cornerHeight: 5 * uis, transform: nil))
-                    ctx.setFillColor(isFilledNow ? activeHalo : hoverCircle)
-                    ctx.fillPath()
-                }
-                // Crisp custom 1px fill-toggle glyph
-                let chipSide = 11.4 * uis
-                let chipRect = pixelSnapRect(
-                    CGRect(x: fRect.midX - chipSide * 0.5, y: fRect.midY - chipSide * 0.5, width: chipSide, height: chipSide),
-                    lineWidth: 1.0
-                )
-                let chipPath = CGPath(roundedRect: chipRect, cornerWidth: 2.0 * uis, cornerHeight: 2.0 * uis, transform: nil)
-                if isFilledNow {
-                    ctx.addPath(chipPath)
-                    ctx.setFillColor(activeDot)
-                    ctx.fillPath()
-                } else {
-                    ctx.saveGState()
-                    ctx.addPath(chipPath)
-                    ctx.setStrokeColor(textColor.cgColor)
-                    ctx.setLineWidth(1.0)
-                    ctx.setLineDash(phase: 0, lengths: [2.2 * uis, 1.8 * uis])
-                    ctx.strokePath()
-                    ctx.restoreGState()
-                }
-                toolbarHitItems.append(ToolbarHitItem(
-                    id: "edit.fill",
-                    rect: fRect,
-                    tooltip: L10n.tr("填充", "Fill", in: cfg.language),
-                    action: { [weak self] in self?.toggleFill() },
-                    doubleClickAction: nil
-                ))
-                curX = fRect.maxX + 3 * uis
-            }
-
-            if !visibleSwatchIndices.isEmpty {
-                let sepX = pixelSnap(curX + 4 * uis, lineWidth: 1.0)
-                ctx.setStrokeColor(dividerColor)
-                ctx.setLineWidth(1.0)
-                ctx.move(to: CGPoint(x: sepX, y: rect.minY + 7 * uis))
-                ctx.addLine(to: CGPoint(x: sepX, y: rect.maxY - 7 * uis))
-                ctx.strokePath()
-                curX = sepX + 6 * uis
-                drawInlineSwatches(
-                    in: ctx,
-                    indices: visibleSwatchIndices,
-                    startX: curX,
-                    rowRect: rect,
-                    slotSide: swatchSlot,
-                    gap: swatchGap,
-                    uis: uis,
-                    dark: dark,
-                    cfg: cfg
-                )
-            }
-
-        case .text:
-            let effectiveState = currentEffectiveTextAttributes
-            let capsuleFill = dark
-                ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.07)
-                : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.045)
-            let capsuleBorder = dark
-                ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)
-                : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.09)
-
-            // 1. Font family selector capsule
-            let fontBtnRect = CGRect(x: rect.minX + 7 * uis, y: rect.minY + 4 * uis, width: 112 * uis, height: height - 8 * uis)
-            let fp = CGPath(roundedRect: fontBtnRect, cornerWidth: 5 * uis, cornerHeight: 5 * uis, transform: nil)
-            ctx.addPath(fp)
-            ctx.setFillColor(hoveredItemID == "text.family" ? hoverCircle : capsuleFill)
-            ctx.fillPath()
-            ctx.addPath(fp)
-            ctx.setStrokeColor(capsuleBorder)
-            ctx.setLineWidth(0.75)
-            ctx.strokePath()
-
-            let labelFont = NSFont.systemFont(ofSize: 11.0 * uis, weight: .medium)
-            let attrs: [NSAttributedString.Key: Any] = [.font: labelFont, .foregroundColor: textColor]
-            let shortFam = effectiveState.family.count > 13 ? String(effectiveState.family.prefix(12)) + "…" : effectiveState.family
-            let famSz = (shortFam as NSString).size(withAttributes: attrs)
-            (shortFam as NSString).draw(
-                at: NSPoint(x: fontBtnRect.minX + 7 * uis, y: fontBtnRect.midY - famSz.height * 0.5),
-                withAttributes: attrs
-            )
-            // Crisp vector downward chevron
-            let chevX = fontBtnRect.maxX - 9 * uis
-            let chevY = fontBtnRect.midY
-            ctx.setStrokeColor(textColor.withAlphaComponent(0.7).cgColor)
-            ctx.setLineWidth(1.1 * uis)
-            ctx.move(to: CGPoint(x: chevX - 2.6 * uis, y: chevY - 1.2 * uis))
-            ctx.addLine(to: CGPoint(x: chevX, y: chevY + 1.6 * uis))
-            ctx.addLine(to: CGPoint(x: chevX + 2.6 * uis, y: chevY - 1.2 * uis))
-            ctx.strokePath()
-
-            toolbarHitItems.append(ToolbarHitItem(
-                id: "text.family",
-                rect: fontBtnRect,
-                tooltip: L10n.tr("字体", "Font", in: cfg.language),
-                action: { [weak self] in self?.popFontMenu(from: fontBtnRect) },
-                doubleClickAction: nil
-            ))
-
-            // 2. Bold & Italic toggles
-            let bRect = CGRect(x: fontBtnRect.maxX + 4 * uis, y: rect.minY + 4 * uis, width: 24 * uis, height: height - 8 * uis)
-            if effectiveState.bold || hoveredItemID == "text.bold" {
-                ctx.setFillColor(effectiveState.bold ? activeHalo : hoverCircle)
-                ctx.addPath(CGPath(roundedRect: bRect, cornerWidth: 5 * uis, cornerHeight: 5 * uis, transform: nil))
-                ctx.fillPath()
-            }
-            drawSymbol("bold", in: bRect, pointSize: 11.0 * uis, color: effectiveState.bold ? (dark ? .white : NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1)) : textColor)
-            toolbarHitItems.append(ToolbarHitItem(id: "text.bold", rect: bRect, tooltip: L10n.tr("粗体", "Bold", in: cfg.language), action: { [weak self] in self?.toggleBold() }, doubleClickAction: nil))
-
-            let iRect = CGRect(x: bRect.maxX + 2 * uis, y: rect.minY + 4 * uis, width: 24 * uis, height: height - 8 * uis)
-            if effectiveState.italic || hoveredItemID == "text.italic" {
-                ctx.setFillColor(effectiveState.italic ? activeHalo : hoverCircle)
-                ctx.addPath(CGPath(roundedRect: iRect, cornerWidth: 5 * uis, cornerHeight: 5 * uis, transform: nil))
-                ctx.fillPath()
-            }
-            drawSymbol("italic", in: iRect, pointSize: 11.0 * uis, color: effectiveState.italic ? (dark ? .white : NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 1)) : textColor)
-            toolbarHitItems.append(ToolbarHitItem(id: "text.italic", rect: iRect, tooltip: L10n.tr("斜体", "Italic", in: cfg.language), action: { [weak self] in self?.toggleItalic() }, doubleClickAction: nil))
-
-            // 3. Unified `- 24 +` stepper capsule
-            let stepperRect = CGRect(x: iRect.maxX + 5 * uis, y: rect.minY + 4 * uis, width: 76 * uis, height: height - 8 * uis)
-            let spPath = CGPath(roundedRect: stepperRect, cornerWidth: 5 * uis, cornerHeight: 5 * uis, transform: nil)
-            ctx.addPath(spPath)
-            ctx.setFillColor(capsuleFill)
-            ctx.fillPath()
-            ctx.addPath(spPath)
-            ctx.setStrokeColor(capsuleBorder)
-            ctx.setLineWidth(0.75)
-            ctx.strokePath()
-
-            let minusRect = CGRect(x: stepperRect.minX, y: stepperRect.minY, width: 22 * uis, height: stepperRect.height)
-            let plusRect = CGRect(x: stepperRect.maxX - 22 * uis, y: stepperRect.minY, width: 22 * uis, height: stepperRect.height)
-            let midRect = CGRect(x: minusRect.maxX, y: stepperRect.minY, width: stepperRect.width - 44 * uis, height: stepperRect.height)
-
-            // Crisp vector minus / plus
-            ctx.setStrokeColor(textColor.cgColor)
-            ctx.setLineWidth(1.15 * uis)
-            ctx.move(to: CGPoint(x: minusRect.midX - 3.6 * uis, y: minusRect.midY))
-            ctx.addLine(to: CGPoint(x: minusRect.midX + 3.6 * uis, y: minusRect.midY))
-            ctx.move(to: CGPoint(x: plusRect.midX - 3.6 * uis, y: plusRect.midY))
-            ctx.addLine(to: CGPoint(x: plusRect.midX + 3.6 * uis, y: plusRect.midY))
-            ctx.move(to: CGPoint(x: plusRect.midX, y: plusRect.midY - 3.6 * uis))
-            ctx.addLine(to: CGPoint(x: plusRect.midX, y: plusRect.midY + 3.6 * uis))
-            ctx.strokePath()
-
-            let numFont = NSFont.monospacedDigitSystemFont(ofSize: 11.0 * uis, weight: .medium)
-            let numAttrs: [NSAttributedString.Key: Any] = [.font: numFont, .foregroundColor: textColor]
-            let sizeStr = "\(Int(effectiveState.size.rounded()))"
-            let numSz = (sizeStr as NSString).size(withAttributes: numAttrs)
-            (sizeStr as NSString).draw(
-                at: NSPoint(x: midRect.midX - numSz.width * 0.5, y: midRect.midY - numSz.height * 0.5),
-                withAttributes: numAttrs
-            )
-
-            toolbarHitItems.append(ToolbarHitItem(id: "text.size.down", rect: minusRect, tooltip: L10n.tr("减小字号", "Smaller Font", in: cfg.language), action: { [weak self] in self?.stepFontSize(-2) }, doubleClickAction: nil))
-            toolbarHitItems.append(ToolbarHitItem(id: "text.size.up", rect: plusRect, tooltip: L10n.tr("增大字号", "Larger Font", in: cfg.language), action: { [weak self] in self?.stepFontSize(2) }, doubleClickAction: nil))
-
-            if !visibleSwatchIndices.isEmpty {
-                let sepX = pixelSnap(stepperRect.maxX + 6 * uis, lineWidth: 1.0)
-                ctx.setStrokeColor(dividerColor)
-                ctx.setLineWidth(1.0)
-                ctx.move(to: CGPoint(x: sepX, y: rect.minY + 7 * uis))
-                ctx.addLine(to: CGPoint(x: sepX, y: rect.maxY - 7 * uis))
-                ctx.strokePath()
-                drawInlineSwatches(
-                    in: ctx,
-                    indices: visibleSwatchIndices,
-                    startX: sepX + 6 * uis,
-                    rowRect: rect,
-                    slotSide: swatchSlot,
-                    gap: swatchGap,
-                    uis: uis,
-                    dark: dark,
-                    cfg: cfg
-                )
-            }
-        }
-    }
-
-    private func drawInlineSwatches(
-        in ctx: CGContext,
-        indices: [Int],
-        startX: CGFloat,
-        rowRect: CGRect,
-        slotSide: CGFloat,
-        gap: CGFloat,
-        uis: CGFloat,
-        dark: Bool,
-        cfg: AirSnipConfig
-    ) {
-        var sx = startX
-        let slotY = rowRect.midY - slotSide * 0.5
-        for idx in indices {
-            let itemID = "swatch.\(idx)"
-            let itemRect = CGRect(x: sx, y: slotY, width: slotSide, height: slotSide)
-            let isHovered = (hoveredItemID == itemID)
-            let isActive = (activeColorIndex == idx)
-            let swSide = (isHovered ? 16.6 : 15.2) * uis
-            let swRect = CGRect(
-                x: itemRect.midX - swSide * 0.5,
-                y: itemRect.midY - swSide * 0.5,
-                width: swSide,
-                height: swSide
-            )
-            let col = cfg.swatchColors[idx]
-
-            // Circular color dot
-            ctx.saveGState()
-            ctx.setShadow(
-                offset: CGSize(width: 0, height: 1),
-                blur: 2.0,
-                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.16)
-            )
-            ctx.setFillColor(col.cgColor)
-            ctx.fillEllipse(in: swRect)
-            ctx.restoreGState()
-
-            // Crisp perimeter hairline so pure white / black swatches never vanish into glass
-            let lum = (0.299 * Double(col.r) + 0.587 * Double(col.g) + 0.114 * Double(col.b)) / 255.0
-            let rimColor = (dark && lum < 0.22)
-                ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.28)
-                : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.18)
-            ctx.setStrokeColor(rimColor)
-            ctx.setLineWidth(0.8)
-            ctx.strokeEllipse(in: swRect)
-
-            if isActive {
-                let ring = swRect.insetBy(dx: -2.4 * uis, dy: -2.4 * uis)
-                ctx.setStrokeColor(dark ? CGColor(srgbRed: 0.94, green: 0.94, blue: 0.96, alpha: 0.92) : CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.90))
-                ctx.setLineWidth(1.4 * uis)
-                ctx.strokeEllipse(in: ring)
-
-                // Contrast-aware inner checkmark ✓
-                let checkColor = lum > 0.68
-                    ? CGColor(srgbRed: 0.10, green: 0.12, blue: 0.15, alpha: 0.92)
-                    : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.96)
-                ctx.saveGState()
-                ctx.setStrokeColor(checkColor)
-                ctx.setLineWidth(1.35 * uis)
-                ctx.setLineCap(.round)
-                ctx.setLineJoin(.round)
-                let cx = swRect.midX
-                let cy = swRect.midY
-                ctx.move(to: CGPoint(x: cx - 3.3 * uis, y: cy + 0.2 * uis))
-                ctx.addLine(to: CGPoint(x: cx - 0.8 * uis, y: cy + 2.7 * uis))
-                ctx.addLine(to: CGPoint(x: cx + 3.6 * uis, y: cy - 2.4 * uis))
-                ctx.strokePath()
-                ctx.restoreGState()
-            }
-
-            toolbarHitItems.append(ToolbarHitItem(
-                id: itemID,
-                rect: itemRect,
-                tooltip: L10n.tr("双击自定义颜色", "Double-click to customize color", in: cfg.language),
-                action: { [weak self] in self?.selectColorSwatch(idx) },
-                doubleClickAction: { [weak self] in self?.openColorPicker(for: idx, anchorRect: itemRect) }
-            ))
-            sx += slotSide + gap
-        }
-    }
-
-    private func drawColorPickerPopover(in ctx: CGContext) {
-        guard var picker = colorPicker else { return }
-        let pw: CGFloat = 220
-        let ph: CGFloat = 202
-        let anchorBar = (secondRowRect != .zero) ? secondRowRect : mainToolbarRect
-        let swatchItem = toolbarHitItems.first(where: { $0.id == "swatch.\(picker.swatchIndex)" })?.rect ?? anchorBar
-        let area = toolbarBounds
-        var px = (swatchItem.midX - pw * 0.5).rounded()
-        px = max(area.minX + 8, min(area.maxX - pw - 8, px))
-
-        let stackBottom = max(mainToolbarRect.maxY, secondRowRect.maxY)
-        let stackTop = (secondRowRect != .zero) ? min(mainToolbarRect.minY, secondRowRect.minY) : mainToolbarRect.minY
-        let calloutGap: CGFloat = 8
-        var placedBelow = true
-        var py = (stackBottom + calloutGap).rounded()
-        if py + ph > area.maxY - 8 {
-            py = max(area.minY + 8, (stackTop - ph - calloutGap).rounded())
-            placedBelow = false
-        }
-
-        let panelRect = CGRect(x: px, y: py, width: pw, height: ph)
-        picker.panelRect = panelRect
-
-        let dark = isDarkTheme
-        let bubblePath = makeCalloutBubblePath(
-            rect: panelRect,
-            cornerRadius: 10.5,
-            arrowX: swatchItem.midX,
-            arrowOnTop: placedBelow,
-            arrowWidth: 12.0,
-            arrowHeight: 5.5
-        )
-        drawFrostedMaterial(
-            in: ctx,
-            path: bubblePath,
-            sampleRect: panelRect,
-            dark: dark,
-            shadowOffsetY: 5,
-            shadowBlur: 18,
-            shadowAlpha: dark ? 0.38 : 0.24
-        )
-
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let pureHue = ColorPalette.hsvToRGB(h: picker.hue, s: 1.0, v: 1.0)
-        let liveColor = ColorPalette.hsvToRGB(h: picker.hue, s: picker.sat, v: picker.val)
-
-        // 1. Smooth continuous 2D Saturation-Value gradient square
-        let svRect = CGRect(x: panelRect.minX + 14, y: panelRect.minY + 14, width: pw - 28, height: 100)
-        picker.svRect = svRect
-        let svClip = CGPath(roundedRect: svRect, cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
-
-        ctx.saveGState()
-        ctx.addPath(svClip)
-        ctx.clip()
-        if let satGrad = CGGradient(
-            colorsSpace: colorSpace,
-            colors: [CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), pureHue.cgColor] as CFArray,
-            locations: [0.0, 1.0]
-        ) {
-            ctx.drawLinearGradient(
-                satGrad,
-                start: CGPoint(x: svRect.minX, y: svRect.midY),
-                end: CGPoint(x: svRect.maxX, y: svRect.midY),
-                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-            )
-        }
-        if let valGrad = CGGradient(
-            colorsSpace: colorSpace,
-            colors: [CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0), CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)] as CFArray,
-            locations: [0.0, 1.0]
-        ) {
-            ctx.drawLinearGradient(
-                valGrad,
-                start: CGPoint(x: svRect.midX, y: svRect.minY),
-                end: CGPoint(x: svRect.midX, y: svRect.maxY),
-                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-            )
-        }
-        ctx.restoreGState()
-
-        ctx.addPath(svClip)
-        ctx.setStrokeColor(dark ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.16) : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14))
-        ctx.setLineWidth(0.8)
-        ctx.strokePath()
-
-        // SV live-filled loupe ring (kept cleanly inside svRect even at 100% corner saturation/brightness)
-        let rawKnobX = svRect.minX + CGFloat(picker.sat) * svRect.width
-        let rawKnobY = svRect.minY + CGFloat(1.0 - picker.val) * svRect.height
-        let knobX = max(svRect.minX + 5.5, min(svRect.maxX - 5.5, rawKnobX))
-        let knobY = max(svRect.minY + 5.5, min(svRect.maxY - 5.5, rawKnobY))
-        let svKnobRect = CGRect(x: knobX - 5.5, y: knobY - 5.5, width: 11, height: 11)
-        ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.42))
-        ctx.setFillColor(liveColor.cgColor)
-        ctx.fillEllipse(in: svKnobRect)
-        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-        ctx.setLineWidth(2.0)
-        ctx.strokeEllipse(in: svKnobRect)
-        ctx.restoreGState()
-
-        // 2. Smooth 7-stop Rainbow Hue pill slider
-        let hueRect = CGRect(x: svRect.minX, y: svRect.maxY + 11, width: svRect.width, height: 10)
-        picker.hueRect = hueRect
-        let hueClip = CGPath(roundedRect: hueRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
-        ctx.saveGState()
-        ctx.addPath(hueClip)
-        ctx.clip()
-        let hueStops: [CGColor] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0, 360.0].map {
-            ColorPalette.hsvToRGB(h: $0, s: 1.0, v: 1.0).cgColor
-        }
-        let hueLocs: [CGFloat] = [0.0, 1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0, 4.0 / 6.0, 5.0 / 6.0, 1.0]
-        if let hueGrad = CGGradient(colorsSpace: colorSpace, colors: hueStops as CFArray, locations: hueLocs) {
-            ctx.drawLinearGradient(
-                hueGrad,
-                start: CGPoint(x: hueRect.minX, y: hueRect.midY),
-                end: CGPoint(x: hueRect.maxX, y: hueRect.midY),
-                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-            )
-        }
-        ctx.restoreGState()
-
-        ctx.addPath(hueClip)
-        ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14))
-        ctx.setLineWidth(0.6)
-        ctx.strokePath()
-
-        let rawHueX = hueRect.minX + CGFloat(picker.hue / 360.0) * hueRect.width
-        let hueKnobX = max(hueRect.minX + 5.0, min(hueRect.maxX - 5.0, rawHueX))
-        let hueThumb = CGRect(x: hueKnobX - 6.5, y: hueRect.midY - 6.5, width: 13, height: 13)
-        ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2.5, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.36))
-        ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fillEllipse(in: hueThumb)
-        ctx.restoreGState()
-        ctx.setFillColor(pureHue.cgColor)
-        ctx.fillEllipse(in: hueThumb.insetBy(dx: 3.0, dy: 3.0))
-
-        // 3. Circular quick swatches (2 rows x 6 cols)
-        var quickRects: [(CGRect, RGBAColor)] = []
-        let qTop = hueRect.maxY + 12
-        let qSide: CGFloat = 18
-        let qGapX = (svRect.width - qSide * 6) / 5.0
-        for (idx, qc) in ColorPalette.quickColors.enumerated() {
-            let r = idx / 6
-            let c = idx % 6
-            let qr = CGRect(
-                x: svRect.minX + CGFloat(c) * (qSide + qGapX),
-                y: qTop + CGFloat(r) * (qSide + 6),
-                width: qSide,
-                height: qSide
-            )
-            let qLum = (0.299 * Double(qc.r) + 0.587 * Double(qc.g) + 0.114 * Double(qc.b)) / 255.0
-            ctx.setFillColor(qc.cgColor)
-            ctx.fillEllipse(in: qr)
-            ctx.setStrokeColor(
-                (dark && qLum < 0.22)
-                    ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.28)
-                    : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.18)
-            )
-            ctx.setLineWidth(0.8)
-            ctx.strokeEllipse(in: qr)
-            if qc == liveColor {
-                let ring = qr.insetBy(dx: -1.8, dy: -1.8)
-                ctx.setStrokeColor(dark ? CGColor(srgbRed: 0.94, green: 0.94, blue: 0.96, alpha: 0.90) : CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.88))
-                ctx.setLineWidth(1.3)
-                ctx.strokeEllipse(in: ring)
-            }
-            quickRects.append((qr, qc))
-        }
-        picker.quickRects = quickRects
-        self.colorPicker = picker
-    }
-
-    private func drawTooltipBubble(in ctx: CGContext, text: String, anchor: CGRect) {
-        let dark = isDarkTheme
-        let font = NSFont.systemFont(ofSize: 11.0, weight: .medium)
-        let fg = dark
-            ? NSColor(srgbRed: 0.957, green: 0.957, blue: 0.965, alpha: 1)
-            : NSColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
-        let sz = (text as NSString).size(withAttributes: attrs)
-        let w = (sz.width + 14).rounded()
-        let h = (sz.height + 8).rounded()
-        let area = toolbarBounds
-        let x = max(area.minX + 6, min(area.maxX - w - 6, (anchor.midX - w * 0.5).rounded()))
-        var placedBelow = true
-        var y = (anchor.maxY + 7).rounded()
-        if y + h > area.maxY - 6 {
-            y = (anchor.minY - h - 7).rounded()
-            placedBelow = false
-        }
-        let rect = CGRect(x: x, y: y, width: w, height: h)
-        tooltipDrawRect = rect
-        let path = makeCalloutBubblePath(
-            rect: rect,
-            cornerRadius: 6.0,
-            arrowX: anchor.midX,
-            arrowOnTop: placedBelow,
-            arrowWidth: 8.5,
-            arrowHeight: 4.0
-        )
-        drawFrostedMaterial(
-            in: ctx,
-            path: path,
-            sampleRect: rect,
-            dark: dark,
-            shadowOffsetY: 2.0,
-            shadowBlur: 8.0,
-            shadowAlpha: dark ? 0.30 : 0.14
-        )
-        (text as NSString).draw(
-            at: NSPoint(x: rect.minX + (w - sz.width) * 0.5, y: rect.minY + (h - sz.height) * 0.5),
-            withAttributes: attrs
-        )
-    }
-
-    private func drawBanner(in ctx: CGContext, message: String) {
-        let dark = isDarkTheme
-        let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        let fg = dark
-            ? NSColor(srgbRed: 0.957, green: 0.957, blue: 0.965, alpha: 1)
-            : NSColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
-        let sz = (message as NSString).size(withAttributes: attrs)
-        let w = (sz.width + 28).rounded()
-        let h = (sz.height + 14).rounded()
-        let area = toolbarBounds
-        let rect = CGRect(x: (area.midX - w * 0.5).rounded(), y: area.minY + 32, width: w, height: h)
-        let path = CGPath(roundedRect: rect, cornerWidth: 8.5, cornerHeight: 8.5, transform: nil)
-        drawFrostedMaterial(
-            in: ctx,
-            path: path,
-            sampleRect: rect,
-            dark: dark,
-            shadowOffsetY: 3.0,
-            shadowBlur: 12.0,
-            shadowAlpha: dark ? 0.32 : 0.16
-        )
-        (message as NSString).draw(
-            at: NSPoint(x: rect.minX + (w - sz.width) * 0.5, y: rect.minY + (h - sz.height) * 0.5),
-            withAttributes: attrs
-        )
-    }
-
-    private func drawSymbol(_ name: String, in rect: CGRect, pointSize: CGFloat, color: NSColor) {
-        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
-        guard let baseImg = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config) else {
-            return
-        }
-        let img = (baseImg.copy() as? NSImage) ?? baseImg
-        img.isTemplate = false
-        let imgSize = img.size
-        let drawRect = CGRect(
-            x: rect.midX - imgSize.width * 0.5,
-            y: rect.midY - imgSize.height * 0.5,
-            width: imgSize.width,
-            height: imgSize.height
-        )
-        // Tint symbol cleanly
-        let tinted = NSImage(size: imgSize, flipped: false) { r in
-            baseImg.draw(in: r)
-            color.set()
-            r.fill(using: .sourceAtop)
-            return true
-        }
-        tinted.draw(in: drawRect)
     }
 
     // MARK: - Mouse Events & Direct Manipulation
@@ -3843,27 +3626,46 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
-    private func updateWindowHits(at point: ASPoint, forClick: Bool = false) {
+    private func windowHitKey(at point: ASPoint, forClick: Bool = false) -> HitKey {
         let mode: HitMode
         if screenSnapshot?.windowsLocalTopDown.isEmpty != false || (!forClick && selection != nil) { mode = .disabled }
         else if windowPickerMode { mode = .picker }
         else if coordinator?.config.windowSnap == true { mode = .first(allowMaximized: coordinator?.isDirectLongshotCapture == true) }
         else { mode = .disabled }
-        let key = HitKey(point: point, mode: mode, bounds: bounds)
+        return HitKey(point: point, mode: mode, bounds: bounds)
+    }
+
+    private func resolveWindowHits(for key: HitKey) -> [WindowSnapCandidate] {
+        switch key.mode {
+        case .disabled: return []
+        case .picker:
+            return WindowSnapResolver.candidatesContaining(at: key.point, candidatesFrontToBack: windowCandidates,
+                                                           allowMaximizedSnap: true)
+        case .first(let allowMaximized):
+            let front = WindowSnapResolver.resolveCandidate(at: key.point, candidatesFrontToBack: windowCandidates,
+                                                           allowMaximizedSnap: allowMaximized)
+            return front.map { [$0] } ?? []
+        }
+    }
+
+    private func updateWindowHits(at point: ASPoint) {
+        let key = windowHitKey(at: point)
         guard key != hitKey else { return }
         let previous = windowHits.first?.windowID
-        switch mode {
-        case .disabled: windowHits = []
-        case .picker:
-            windowHits = WindowSnapResolver.candidatesContaining(at: point, candidatesFrontToBack: windowCandidates,
-                                                                allowMaximizedSnap: true)
-        case .first(let allowMaximized):
-            let front = WindowSnapResolver.resolveCandidate(at: point, candidatesFrontToBack: windowCandidates,
-                                                           allowMaximizedSnap: allowMaximized)
-            windowHits = front.map { [$0] } ?? []
-        }
-        if hitKey?.mode != mode || previous != windowHits.first?.windowID { windowDepthIndex = 0 }
+        windowHits = resolveWindowHits(for: key)
+        if hitKey?.mode != key.mode || previous != windowHits.first?.windowID { windowDepthIndex = 0 }
         hitKey = key
+    }
+
+    private func windowCandidateForPress(at point: ASPoint) -> WindowSnapCandidate? {
+        // A press resolves at its own position without replacing the painted hover.
+        let key = windowHitKey(at: point, forClick: true)
+        if key == hitKey { return resolvedWindowCandidate }
+        let hits = resolveWindowHits(for: key)
+        guard hitKey?.mode == key.mode, hits.first?.windowID == windowHits.first?.windowID, !hits.isEmpty else {
+            return hits.first
+        }
+        return hits[effectiveDepth(in: hits)]
     }
 
     fileprivate func trackPointer(at pt: ASPoint) {
@@ -3879,66 +3681,40 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // Toolbar hover & 400ms tooltip (EDT-10)
-        var shouldRedraw = false
-        if let hit = toolbarHitItems.first(where: { $0.rect.contains(pt.cgPoint) }) {
-            if hoveredResizeHandle != nil {
-                hoveredResizeHandle = nil
-                shouldRedraw = true
-            }
-            if hoveredItemID != hit.id {
-                hoveredItemID = hit.id
-                activeTooltip = nil
-                tooltipTask?.cancel()
-                let tipText = hit.tooltip
-                let anchor = hit.rect
-                tooltipTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 400_000_000)
-                    guard !Task.isCancelled else { return }
-                    self?.activeTooltip = (tipText, anchor)
-                    self?.needsDisplay = true
-                }
-                shouldRedraw = true
-            }
+        let previousItem = hoveredItemID
+        let previousHandle = hoveredResizeHandle
+        let layout = chromeLayout
+        if let hit = layout.hitItem(at: pt.cgPoint), !hit.tooltip.isEmpty {
+            hoveredResizeHandle = nil
+            scheduleTooltip(id: hit.id, text: hit.tooltip, anchor: hit.rect)
+        } else if layout.frame(.picker).contains(pt.cgPoint) {
+            hoveredResizeHandle = nil
+            scheduleTooltip()
         } else {
-            if let selObj = document.selectedObject,
-               let cp = cornerHandleOnCanvas(for: selObj),
-               pt.distance(to: cp) <= 8.0 {
-                if hoveredItemID != "gizmo.corner" {
-                    activeTooltip = nil
-                    shouldRedraw = true
-                    hoveredItemID = "gizmo.corner"
-                    tooltipTask?.cancel()
-                    let anchor = CGRect(x: cp.x - 5, y: cp.y - 5, width: 10, height: 10)
-                    tooltipTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        guard !Task.isCancelled else { return }
-                        self?.activeTooltip = (L10n.tr("圆角", "Corner Radius"), anchor)
-                        self?.needsDisplay = true
-                    }
-                }
-            } else if hoveredItemID != nil {
-                hoveredItemID = nil
-                activeTooltip = nil
-                tooltipTask?.cancel()
-                shouldRedraw = true
+            if let selected = document.selectedObject, let cp = cornerHandleOnCanvas(for: selected), pt.distance(to: cp) <= 8 {
+                let anchor = CGRect(x: cp.x - 5, y: cp.y - 5, width: 10, height: 10)
+                scheduleTooltip(id: "gizmo.corner", text: L10n.tr("圆角", "Corner Radius"), anchor: anchor)
+            } else {
+                scheduleTooltip()
             }
-
-            let nextKnot: ResizeHandle? = {
-                guard !selectionLocked, !canPlaceText(at: pt, in: sel) else { return nil }
-                for h in visibleSelectionHandles(for: sel) where pt.distance(to: h.position(in: sel)) <= 8.5 {
-                    return h
-                }
-                return nil
-            }()
-            if hoveredResizeHandle != nextKnot {
-                hoveredResizeHandle = nextKnot
-                shouldRedraw = true
-            }
+            hoveredResizeHandle = !selectionLocked && !canPlaceText(at: pt, in: sel)
+                ? visibleSelectionHandles(for: sel).first { pt.distance(to: $0.position(in: sel)) <= 8.5 } : nil
         }
+        if previousItem != hoveredItemID || previousHandle != hoveredResizeHandle { needsDisplay = true }
+    }
 
-        if shouldRedraw {
-            needsDisplay = true
+    private func scheduleTooltip(id: String? = nil, text: String = "", anchor: CGRect = .zero) {
+        guard id != hoveredItemID else { return }
+        hoveredItemID = id
+        activeTooltip = nil
+        tooltipTask?.cancel()
+        tooltipTask = nil
+        guard id != nil else { return }
+        tooltipTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            self?.activeTooltip = ChromeLabel(text: text, anchor: anchor)
+            self?.needsDisplay = true
         }
     }
 
@@ -3951,28 +3727,23 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     fileprivate func clearTransientHover() {
-        // A press can replace the hit stack before the pixels it produced have been repainted.
-        var dirty = hoverPreviewDrawRect
-        hoverPreviewDrawRect = .null
+        let old = chromeLayout
+        let maskWasVisible = drawableSelection == nil && highlightedWindow != nil
+        let oldHandle = hoveredResizeHandle
         // Keep the last hit stack for Tab depth and leave any in-flight click alone.
         hasPointerHover = false
-        tooltipTask?.cancel()
-        tooltipTask = nil
-        if let id = hoveredItemID, let item = toolbarHitItems.first(where: { $0.id == id }) {
-            dirty = dirty.union(item.rect)
-        }
-        if hoveredItemID == "gizmo.corner", let selected = document.selectedObject, let point = cornerHandleOnCanvas(for: selected) {
-            dirty = dirty.union(CGRect(origin: point.cgPoint, size: .zero).insetBy(dx: -10, dy: -10))
-        }
-        if let handle = hoveredResizeHandle, let selection {
-            dirty = dirty.union(CGRect(origin: handle.position(in: selection).cgPoint, size: .zero).insetBy(dx: -12, dy: -12))
-        }
-        if activeTooltip != nil { dirty = dirty.union(tooltipDrawRect) }
+        scheduleTooltip()
         activeTooltip = nil
-        hoveredItemID = nil
         hoveredResizeHandle = nil
-        if dirty.contains(bounds) { needsDisplay = true }
-        else if !dirty.isNull { setNeedsDisplay(dirty.insetBy(dx: -8, dy: -8)) }
+        if maskWasVisible {
+            needsDisplay = true
+        } else {
+            var dirty = chromeLayout.dirtyRect(diffFrom: old)
+            if let oldHandle, let selection {
+                dirty = dirty.union(CGRect(origin: oldHandle.position(in: selection).cgPoint, size: .zero).insetBy(dx: -12, dy: -12))
+            }
+            if !dirty.isNull { setNeedsDisplay(dirty) }
+        }
     }
 
     override func cursorUpdate(with event: NSEvent) {
@@ -4000,12 +3771,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     fileprivate func hoverCursor(at pt: ASPoint, flags: NSEvent.ModifierFlags) -> NSCursor {
-        if selection != nil, toolbarHitItems.contains(where: { $0.rect.contains(pt.cgPoint) }) {
-            return .pointingHand
-        }
-        if let picker = colorPicker, picker.panelRect.contains(pt.cgPoint) {
-            return picker.quickRects.contains(where: { $0.0.contains(pt.cgPoint) }) ? .pointingHand : .crosshair
-        }
+        if let cursor = chromeLayout.cursor(at: pt.cgPoint) { return cursor.appKitCursor }
         guard let sel = selection else {
             return windowPickerMode && hoveredWindowCandidate != nil ? .pointingHand : .crosshair
         }
@@ -4052,58 +3818,50 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
         var pt = ASPoint(convert(event.locationInWindow, from: nil))
         let editedTextID = textEdit?.object.id
-        if entryState != nil, !toolbarHitItems.contains(where: { $0.id == ToolbarSlot.cancel.key && $0.rect.contains(pt.cgPoint) }) {
+        let layout = chromeLayout
+        if entryState != nil, layout.hitItem(at: pt.cgPoint)?.id != ToolbarSlot.cancel.key {
             coordinator?.draftInputChanged()
         }
 
-        // 1. Color picker popover interaction
         if let picker = colorPicker {
-            if picker.panelRect.contains(pt.cgPoint) {
+            if layout.frame(.picker).contains(pt.cgPoint) {
                 commitInlineEditorsIfNeeded()
                 ownerController?.focusWindow()
-                if picker.svRect.contains(pt.cgPoint) {
+                switch layout.hitItem(at: pt.cgPoint)?.action {
+                case .saturationValue:
                     document.recordSnapshotForMutation()
                     dragOp = .adjustingColorSV(swatchIndex: picker.swatchIndex)
                     applyColorPickerSV(at: pt.cgPoint, swatchIndex: picker.swatchIndex)
-                    return
-                }
-                if picker.hueRect.contains(pt.cgPoint) {
+                case .hue:
                     document.recordSnapshotForMutation()
                     dragOp = .adjustingColorHue(swatchIndex: picker.swatchIndex)
                     applyColorPickerHue(at: pt.cgPoint, swatchIndex: picker.swatchIndex)
-                    return
-                }
-                for (qr, qc) in picker.quickRects where qr.contains(pt.cgPoint) {
+                case .quickColor(let color):
                     document.recordSnapshotForMutation()
-                    applySwatchColor(qc, at: picker.swatchIndex)
-                    let hsv = ColorPalette.rgbToHSV(qc)
-                    colorPicker?.hue = hsv.h
-                    colorPicker?.sat = hsv.s
-                    colorPicker?.val = hsv.v
+                    applySwatchColor(color, at: picker.swatchIndex)
+                    let hsv = ColorPalette.rgbToHSV(color)
+                    colorPicker = ChromeColorPicker(swatchIndex: picker.swatchIndex, hue: hsv.h, sat: hsv.s, val: hsv.v)
                     needsDisplay = true
-                    return
+                default:
+                    break
                 }
                 return
-            } else {
-                colorPicker = nil
-                needsDisplay = true
             }
+            colorPicker = nil
+            needsDisplay = true
         }
 
-        // 2. Toolbar hit check (with tactile press state & drag-out cancellation)
-        if let hit = toolbarHitItems.first(where: { $0.rect.contains(pt.cgPoint) }) {
+        // Toolbar controls take precedence over annotation handles and the image.
+        if let hit = layout.hitItem(at: pt.cgPoint) {
             if coordinator?.isScreenCapture != true { commitInlineEditorsIfNeeded() }
             ownerController?.focusWindow()
-            if event.clickCount == 2, let dbl = hit.doubleClickAction {
+            let immediateAction = event.clickCount == 2 && hit.doubleClickAction != nil
+                ? hit.doubleClickAction : (hit.action == .font ? hit.action : nil)
+            if let immediateAction {
                 pressedItemID = nil
                 dragOp = .none
                 commitInlineEditorsIfNeeded()
-                dbl()
-            } else if hit.id == "text.family" {
-                pressedItemID = nil
-                dragOp = .none
-                commitInlineEditorsIfNeeded()
-                hit.action()
+                performChromeAction(immediateAction, from: hit.rect)
             } else {
                 pressedItemID = hit.id
                 dragOp = .pressingToolbarItem(id: hit.id)
@@ -4300,8 +4058,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private func beginSelection(at point: ASPoint) {
         let start = SelectionStart(point: point, selection: selection, windowPickerMode: windowPickerMode)
         dragOp = .creatingSelection(start, moved: false)
-        updateWindowHits(at: point, forClick: true)
-        clickCandidate = resolvedWindowCandidate
+        clickCandidate = windowCandidateForPress(at: point)
         clickVersion = coordinator?.selectionVersion
     }
 
@@ -4322,9 +4079,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             break
 
         case .pressingToolbarItem(let id):
-            let inside = toolbarHitItems
-                .first(where: { $0.id == id })?
-                .rect
+            let inside = chromeLayout.itemRect(id: id)?
                 .insetBy(dx: -8, dy: -8)
                 .contains(rawPt.cgPoint) ?? false
             let nextPressed = inside ? id : nil
@@ -4466,7 +4221,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         document.endGesture()
         dragOp = .none
         defer {
-            displayCursorHitRegions()
             if case .pressingToolbarItem = finishedDrag {
                 // An action can run a native menu or save dialog. The pointer
                 // may have moved while that nested event loop was in control.
@@ -4481,8 +4235,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             let wasActivePress = (pressedItemID == id)
             pressedItemID = nil
             commitInlineEditorsIfNeeded()
-            if wasActivePress, let hit = toolbarHitItems.first(where: { $0.id == id }) {
-                hit.action()
+            if wasActivePress, let hit = chromeLayout.item(id: id), let action = hit.action {
+                performChromeAction(action, from: hit.rect)
             }
             needsDisplay = true
 
@@ -4562,9 +4316,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             endDrag()
             selection = start.selection
             windowPickerMode = start.windowPickerMode
-            toolbarHitItems.removeAll()
             needsDisplay = true
-            displayCursorHitRegions()
         default:
             break // The left button still owns the edit.
         }
@@ -4738,7 +4490,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         let cmdOrCtrl = flags.contains(.command) || flags.contains(.control)
         let shift = flags.contains(.shift)
         defer {
-            displayCursorHitRegions()
             coordinator?.refreshCursor(from: self, flags: flags)
         }
 
@@ -4823,6 +4574,29 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     // MARK: - Tool, Color, Inline Text/Number & Output Actions
 
+    private func performChromeAction(_ action: ChromeAction, from rect: CGRect) {
+        switch action {
+        case .tool(let tool): selectTool(tool)
+        case .pin: triggerPinOutput()
+        case .undo: performUndo()
+        case .ocr: triggerOCR()
+        case .cancel: attemptCancel()
+        case .longshot: triggerLongshot()
+        case .save: triggerSaveOutput(forceDialog: NSEvent.modifierFlags.contains(.option))
+        case .copy: finishPrimaryAction()
+        case .stroke(let width): selectLineWidthPreset(width)
+        case .blur(let radius): selectBlurRadiusPreset(radius)
+        case .fill: toggleFill()
+        case .swatch(let index): selectColorSwatch(index)
+        case .openPicker(let index): openColorPicker(for: index)
+        case .font: popFontMenu(from: rect)
+        case .bold: toggleBold()
+        case .italic: toggleItalic()
+        case .fontSize(let delta): stepFontSize(delta)
+        case .none, .saturationValue, .hue, .quickColor: break
+        }
+    }
+
     private func selectTool(_ tool: AnnotationTool) {
         coordinator?.invalidateSelection()
         commitInlineEditorsIfNeeded()
@@ -4865,18 +4639,18 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
-    private func openColorPicker(for index: Int, anchorRect: CGRect) {
+    private func openColorPicker(for index: Int) {
         selectColorSwatch(index)
         let col = currentSwatchColor
         let hsv = ColorPalette.rgbToHSV(col)
-        colorPicker = ColorPickerState(swatchIndex: index, hue: hsv.h, sat: hsv.s, val: hsv.v)
+        colorPicker = ChromeColorPicker(swatchIndex: index, hue: hsv.h, sat: hsv.s, val: hsv.v)
         needsDisplay = true
     }
 
     private func applyColorPickerSV(at pt: CGPoint, swatchIndex: Int) {
-        guard var picker = colorPicker else { return }
-        let s = max(0.0, min(1.0, Double((pt.x - picker.svRect.minX) / max(1, picker.svRect.width))))
-        let v = max(0.0, min(1.0, 1.0 - Double((pt.y - picker.svRect.minY) / max(1, picker.svRect.height))))
+        guard var picker = colorPicker, let rect = chromeLayout.colorPickerGeometry?.svRect else { return }
+        let s = max(0.0, min(1.0, Double((pt.x - rect.minX) / max(1, rect.width))))
+        let v = max(0.0, min(1.0, 1.0 - Double((pt.y - rect.minY) / max(1, rect.height))))
         picker.sat = s
         picker.val = v
         colorPicker = picker
@@ -4886,8 +4660,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func applyColorPickerHue(at pt: CGPoint, swatchIndex: Int) {
-        guard var picker = colorPicker else { return }
-        let h = max(0.0, min(359.9, Double((pt.x - picker.hueRect.minX) / max(1, picker.hueRect.width)) * 360.0))
+        guard var picker = colorPicker, let rect = chromeLayout.colorPickerGeometry?.hueRect else { return }
+        let h = max(0.0, min(359.9, Double((pt.x - rect.minX) / max(1, rect.width)) * 360.0))
         picker.hue = h
         colorPicker = picker
         let rgb = ColorPalette.hsvToRGB(h: h, s: picker.sat, v: picker.val)
@@ -5263,7 +5037,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             self.selection = displayRect
             self.selectionLocked = true
             self.needsDisplay = true
-            self.displayCursorHitRegions()
             self.coordinator?.refreshCursor(from: self)
         }
     }
