@@ -25,20 +25,22 @@ struct PreviewTile: Hashable {
         let haloX = Int(ceil(rx)) * 3, haloY = Int(ceil(ry)) * 3
         let window = PixelRect(x: core.x - haloX, y: core.y - haloY, width: core.width + 2 * haloX,
                                height: core.height + 2 * haloY).clamped(toWidth: grid.width, height: grid.height)
-        let filtered: PixelBufferRGBA
+        guard BoxBlurEngine.fitsTile(window) else { return nil }
+        let coreInWindow = PixelRect(x: core.x - window.x, y: core.y - window.y, width: core.width, height: core.height)
+        let filtered: PixelBufferRGBA?
         if grid.fitted {
             let sample = CGRect(x: Double(grid.region.x) + Double(window.x) / sx,
                                 y: Double(grid.region.y) + Double(window.y) / sy,
                                 width: Double(window.width) / sx, height: Double(window.height) / sy)
             guard let pixels = read.take()?.sample(sample, width: window.width, height: window.height), read.current else { return nil }
-            filtered = BoxBlurEngine.preview(pixels, radiusX: rx, radiusY: ry)
+            filtered = BoxBlurEngine.preview(pixels, radiusX: rx, radiusY: ry).cropped(to: coreInWindow)
         } else {
             let sample = PixelRect(x: grid.region.x + window.x, y: grid.region.y + window.y, width: window.width, height: window.height)
             guard let pixels = read.take()?.pixels(in: sample), read.current else { return nil }
-            filtered = BoxBlurEngine.blur(pixels, radius: grid.radius)
+            filtered = BoxBlurEngine.annotationTile(pixels, radius: grid.radius, core: coreInWindow)
         }
         // Detach the halo before caching, rather than charging only the visible part of its provider.
-        return filtered.cropped(to: PixelRect(x: core.x - window.x, y: core.y - window.y, width: core.width, height: core.height))?.makeCGImage()
+        return filtered?.makeCGImage()
     }
 }
 

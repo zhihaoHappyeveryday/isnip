@@ -1,3 +1,4 @@
+import Accelerate
 import Darwin
 import Foundation
 import CoreGraphics
@@ -194,6 +195,80 @@ public struct PixelBufferRGBA: Equatable, Sendable {
 
 /// Three-pass O(1)-per-pixel separable box blur approximating a true Gaussian kernel on CPU.
 public enum BoxBlurEngine {
+    static let tileWorkingBudget = 32 * 1024 * 1024
+
+    // A tile's packed input plus at most three more rasters (sampling, scalar
+    // passes or encoding a detached core). The final output canvas isn't a tile.
+    static func fitsTile(_ window: PixelRect) -> Bool {
+        window.width * window.height * 4 <= tileWorkingBudget / 4
+    }
+
+    static func annotationTile(_ source: PixelBufferRGBA, radius: Int, core: PixelRect) -> PixelBufferRGBA? {
+        accelerated(source, radius: radius, core: core) ?? blur(source, radius: radius).cropped(to: core)
+    }
+
+    // vImage rounds each 1-D pass to the nearest byte, just like the scalar
+    // passes. A single 2-D box would lose that intermediate rounding.
+    static func accelerated(_ source: PixelBufferRGBA, radius: Int, core: PixelRect? = nil) -> PixelBufferRGBA? {
+        #if arch(arm64)
+        let radius = max(1, min(96, radius))
+        let kernel = UInt32(radius * 2 + 1)
+        let bytes = source.rgba.count
+        let full = PixelRect(x: 0, y: 0, width: source.width, height: source.height)
+        let core = core?.clamped(toWidth: full.width, height: full.height) ?? full
+        guard fitsTile(full), !core.isEmpty else { return nil }
+
+        // After each pass, keep only the halo the *remaining* passes can read.
+        // Offsets are relative to the preceding window, so a true image edge
+        // still clamps to the same pixel as the full scalar convolution.
+        typealias Pass = (input: PixelRect, output: PixelRect, horizontal: Bool)
+        var window = full
+        let passes: [Pass] = (0..<6).map { axis in
+            let x = radius * ((5 - axis) / 2), y = radius * ((6 - axis) / 2)
+            let next = PixelRect(x: core.x - x, y: core.y - y, width: core.width + 2 * x, height: core.height + 2 * y)
+                .clamped(toWidth: source.width, height: source.height)
+            defer { window = next }
+            return (window, next, axis.isMultiple(of: 2))
+        }
+        let flags = vImage_Flags(kvImageEdgeExtend | kvImageDoNotTile)
+        func convolve(_ pass: Pass, from input: UnsafeMutableRawPointer?, to output: UnsafeMutableRawPointer?,
+                      scratch: UnsafeMutableRawPointer?, flags: vImage_Flags) -> vImage_Error {
+            var src = vImage_Buffer(data: input, height: vImagePixelCount(pass.input.height),
+                                    width: vImagePixelCount(pass.input.width), rowBytes: pass.input.width * 4)
+            var dst = vImage_Buffer(data: output, height: vImagePixelCount(pass.output.height),
+                                    width: vImagePixelCount(pass.output.width), rowBytes: pass.output.width * 4)
+            return vImageBoxConvolve_ARGB8888(&src, &dst, scratch, vImagePixelCount(pass.output.x - pass.input.x),
+                                               vImagePixelCount(pass.output.y - pass.input.y),
+                                               pass.horizontal ? 1 : kernel, pass.horizontal ? kernel : 1, nil, flags)
+        }
+        let scratchSizes = passes.map { convolve($0, from: nil, to: nil, scratch: nil, flags: flags | vImage_Flags(kvImageGetTempBufferSize)) }
+        guard scratchSizes.allSatisfy({ $0 >= 0 }), let scratchBytes = scratchSizes.max(), scratchBytes <= tileWorkingBudget - 3 * bytes,
+              let scratch = malloc(max(1, scratchBytes)) else { return nil }
+        defer { free(scratch) }
+
+        var ping = [UInt8](repeating: 0, count: bytes)
+        var pong = ping
+        let success = source.rgba.withUnsafeBytes { original in
+            ping.withUnsafeMutableBytes { between in
+                pong.withUnsafeMutableBytes { result in
+                    var input = UnsafeMutableRawPointer(mutating: original.baseAddress)
+                    for pass in passes {
+                        let output = pass.horizontal ? between.baseAddress : result.baseAddress
+                        guard convolve(pass, from: input, to: output, scratch: scratch, flags: flags) == kvImageNoError else { return false }
+                        input = output
+                    }
+                    return true
+                }
+            }
+        }
+        guard success else { return nil }
+        pong.removeLast(bytes - core.width * core.height * 4)
+        return PixelBufferRGBA(width: core.width, height: core.height, rgba: pong)
+        #else
+        return nil
+        #endif
+    }
+
     public static func blur(_ source: PixelBufferRGBA, radius: Int) -> PixelBufferRGBA {
         let r = max(1, min(96, radius))
         var src = source.rgba
