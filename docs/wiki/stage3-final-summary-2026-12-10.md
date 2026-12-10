@@ -37,11 +37,18 @@ Executed in isolated temporary `HOME`/`CFFIXED_USER_HOME`/`TMPDIR`/`XDG_*` under
 | **Clipboard PNG Validation Peak** (9 MB) | ~11.4 MiB | **~1.0 MiB** | **~11.4×** peak drop |
 | **Menu Capture Entry Delay** | 150 ms fixed sleep | **11–30 ms** | **5×–13.7×** faster, 0 fixed sleep |
 | **Blur Core (`vImage`, radii 8/32/96)** | Old scalar blur | **4.63× / 7.05× / 11.77×** | Full strict bake P95 `72.2 → 22.2 ms` (**3.26×**), **0 pixel diff** inside & outside |
-| **Longshot Auto-Scroll & Stitch** | 388.6 ms (28-step), 102.6 ms ROI settle | **207.6 ms** (1.87×) + SIMD **1.25–3.63×** sig / **1.03–1.45×** push; ROI **22.5 ms (4.5×)** | Verified across 3 random seeds (192 random + 93 extreme rects, `1–8191 px`, 0 diff) + 240 random ROI rects |
+| **Longshot Auto-Scroll & Stitch** | 388.6 ms (28-step) | **207.6 ms** (1.87×) + SIMD **1.25–3.63×** sig / **1.03–1.45×** push | Verified across 3 random seeds (192 random + 93 extreme rects, `1–8191 px`, 0 diff) + 240 random ROI rects; ROI wake retained for probing while stitching waits for original stable-frame timing (earlier 4.5× early-stitch claim revoked at `fe4e787` to prevent unpainted placeholder rows) |
 | **Pending `copy -> F3` Draft Memory** | 43.0 MiB | **13.0 MiB** | **~3.3×** reduction (−30 MiB) |
 | **Sparse Long Image OCR** | 838–868 ms | **330–351 ms** | **2.4–2.6×** speedup (solid-tile skip + bounded parallel; startup warmup retained for 56–63 ms small image) |
 
-## 4. Architecture Decisions & Preserved Invariants
+## 4. Post-Beta Live-Rendering & Full Parity Audit (`21f5fac` & `fe4e787`)
+
+Following real-device testing of `1.0.16-beta-1` and a full differential audit against `ba740d6` across all 26 modified source files:
+- **`21f5fac` (Live `CALayer` double-flip fix)**: Removed 4 redundant `isGeometryFlipped = true` assignments in `LayeredOverlaySurface` (`CaptureOverlayController.swift`) so sublayers inherit `OverlayCanvasView.isFlipped == true` cleanly without XOR-inverting `root`, `backing`, `dim`, `committed`, or layer masks.
+- **`fe4e787` (8 behavioral parity fixes + live-`CALayer` regression suite)**: Fixed color-picker quick-swatch dirty rect clipping adjacent toolbar icons, `hideAll` cancelling an open pin Save As panel, closing a pin after confirming Save As dropping completion toast/format persistence, OCR on pin B blocked while editing pin A, copying during F3 cold-read dropping the pending F3 pin, ROI early-stitch risking grey placeholder rows, settings search inheriting category disabled rules for compression options, and stale clipboard wording in quit-failure alerts. Also calibrated 1× drag-handle anti-aliasing threshold in `SettingsInteractionTests`.
+- **Updated Final SLOC (`fe4e787`)**: `Sources/` = **25,083 SLOC** (**−3,307 / −11.6%** vs `ba740d6`); `Tests/` = **24,131 SLOC** (**+6,740**); `swift test -j 4` = **505 passed, 22 skipped, 0 failures** (reported on `2bd77c5`), plus direct packaged smoke & strict codesign verification on `fe4e787`.
+
+## 5. Architecture Decisions & Preserved Invariants
 
 - **Added**: [ADR 0005](../adr/0005-spill-cold-pins-and-drafts-to-disk.md) — Cold-state disk spill for hidden pins & pending F3 drafts + `1×1` transparent, click-through, non-activating backing refresh.
 - **Preserved**: `ADR 0001`–`0004` (including `ADR 0004` single synchronous clipboard publication — deferred clipboard was empirically rejected due to slower cross-process first paste), `GLOSSARY.md` (zero implementation leakage), 100% pixel-identical custom UI, macOS 14+ (translation 15+), `arm64 + amd64` support, bundled `Vendor/` `oxipng`/`pngquant`, WebP `16,383 px` PNG fallback, and zero external SwiftPM dependencies.
