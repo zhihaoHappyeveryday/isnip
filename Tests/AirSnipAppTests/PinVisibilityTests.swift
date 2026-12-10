@@ -518,6 +518,32 @@ final class PinVisibilityTests: XCTestCase {
         }
     }
 
+    func testFirstStatusMenuAndTextPinKeepTheirActionOrderAndModifiers() throws {
+        let fixture = try makeFixture()
+        let status = try XCTUnwrap(fixture.installStatusItem().menu)
+        XCTAssertEqual(status.items.map { $0.isSeparatorItem ? "—" : $0.title }, [
+            "Capture Area", "Capture Window", "Scrolling Capture", "Capture & OCR", "Translate Selection",
+            "Capture & Translate", "Pin or Restore", "—", "OCR from Clipboard", "OCR from Image File…",
+            "—", "Settings…", "Quit iSnip"
+        ])
+        XCTAssertEqual(status.item(withTitle: "Pin or Restore")?.keyEquivalent, String(UnicodeScalar(NSF3FunctionKey)!))
+        XCTAssertEqual(status.item(withTitle: "Settings…")?.keyEquivalentModifierMask, .command)
+        XCTAssertTrue(status.items.filter { !$0.isSeparatorItem }.allSatisfy { $0.target === fixture.app })
+
+        let pin = try fixture.openPin(text: "Original text")
+        let menu = try fixture.pinMenu(for: pin)
+        XCTAssertEqual(menu.items.map { $0.isSeparatorItem ? "—" : $0.title }, [
+            "Annotate", "Extract Text (OCR)", "Copy", "Copy Original Text", "Save", "Save As…", "—",
+            "Hide Border", "Click-Through", "Reset Size & Opacity", "—", "Close", "Hide All Pins", "Close All"
+        ])
+        XCTAssertEqual(menu.item(withTitle: "Annotate")?.keyEquivalentModifierMask, [])
+        XCTAssertEqual(menu.item(withTitle: "Copy")?.keyEquivalentModifierMask, .command)
+        XCTAssertEqual(menu.item(withTitle: "Copy Original Text")?.keyEquivalentModifierMask, [.command, .shift])
+        XCTAssertEqual(menu.item(withTitle: "Save As…")?.keyEquivalentModifierMask, [.command, .shift])
+        XCTAssertEqual(menu.item(withTitle: "Close")?.keyEquivalent, "\u{1b}")
+        XCTAssertTrue(menu.items.filter { !$0.isSeparatorItem }.allSatisfy { $0.target === pin.window.contentView })
+    }
+
     func testBilingualStatusAndContextMenusUseLiteralActionsAndOnlyOneHotkeyHint() throws {
         for language in [AppLanguage.en, .zhHans] {
             let fixture = try makeFixture(configure: { config in

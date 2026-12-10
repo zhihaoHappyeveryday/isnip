@@ -1449,98 +1449,54 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let owner, let manager = owner.manager else { return nil }
         let menu = NSMenu(title: L10n.tr("贴图", "Pin"))
-        let editItem = NSMenuItem(title: L10n.tr("标注", "Annotate"), action: #selector(onEdit), keyEquivalent: " ")
-        editItem.keyEquivalentModifierMask = []
-        editItem.image = pinMenuIcon("paintbrush.pointed")
-        editItem.target = self
-        menu.addItem(editItem)
-
-        let ocrItem = NSMenuItem(title: L10n.tr("识字", "Extract Text (OCR)"), action: #selector(onOCR), keyEquivalent: "t")
-        ocrItem.keyEquivalentModifierMask = []
-        ocrItem.image = pinMenuIcon("text.viewfinder")
-        ocrItem.target = self
-        menu.addItem(ocrItem)
-
-        let copyItem = NSMenuItem(title: L10n.tr("复制", "Copy"), action: #selector(onCopy), keyEquivalent: "c")
-        copyItem.image = pinMenuIcon("doc.on.doc")
-        copyItem.target = self
-        menu.addItem(copyItem)
-
-        if owner.originalText != nil {
-            let originalTextItem = NSMenuItem(
-                title: L10n.tr("复制原文", "Copy Original Text"), action: #selector(onCopyOriginalText), keyEquivalent: "c"
-            )
-            originalTextItem.keyEquivalentModifierMask = [.command, .shift]
-            originalTextItem.image = pinMenuIcon("doc.plaintext")
-            originalTextItem.target = self
-            menu.addItem(originalTextItem)
+        func add(_ title: String, _ action: Selector, _ symbol: String, key: String = "",
+                 modifiers: NSEvent.ModifierFlags = .command, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            item.image = pinMenuIcon(symbol)
+            item.target = self
+            item.isEnabled = enabled
+            menu.addItem(item)
         }
 
-        let saveItem = NSMenuItem(title: L10n.tr("保存", "Save"), action: #selector(onSave), keyEquivalent: "s")
-        saveItem.image = pinMenuIcon("square.and.arrow.down")
-        saveItem.target = self
-        menu.addItem(saveItem)
-
-        let saveAsItem = NSMenuItem(title: L10n.tr("另存为…", "Save As…"), action: #selector(onSaveAs), keyEquivalent: "s")
-        saveAsItem.keyEquivalentModifierMask = [.command, .shift]
-        saveAsItem.image = pinMenuIcon("folder")
-        saveAsItem.target = self
-        menu.addItem(saveAsItem)
-
-        menu.addItem(.separator())
-
-        let borderItem = NSMenuItem(
-            title: owner.showBorder ? L10n.tr("隐藏边框", "Hide Border") : L10n.tr("显示边框", "Show Border"),
-            action: #selector(onToggleBorder),
-            keyEquivalent: ""
-        )
-        borderItem.image = pinMenuIcon("rectangle.inset.filled")
-        borderItem.target = self
-        menu.addItem(borderItem)
-
-        let throughItem = NSMenuItem(title: L10n.tr("鼠标穿透", "Click-Through"), action: #selector(onClickThrough), keyEquivalent: "")
-        throughItem.image = pinMenuIcon("cursorarrow.rays")
-        throughItem.target = self
-        menu.addItem(throughItem)
-
-        let resetItem = NSMenuItem(title: L10n.tr("重置大小与透明度", "Reset Size & Opacity"), action: #selector(onReset), keyEquivalent: "")
-        resetItem.image = pinMenuIcon("arrow.counterclockwise")
-        resetItem.target = self
-        menu.addItem(resetItem)
+        let editActions: [(String, String, Selector, String, String, NSEvent.ModifierFlags)] = [
+            ("标注", "Annotate", #selector(onEdit), "paintbrush.pointed", " ", []),
+            ("识字", "Extract Text (OCR)", #selector(onOCR), "text.viewfinder", "t", []),
+            ("复制", "Copy", #selector(onCopy), "doc.on.doc", "c", .command)
+        ]
+        for (zh, en, action, symbol, key, modifiers) in editActions {
+            add(L10n.tr(zh, en), action, symbol, key: key, modifiers: modifiers)
+        }
+        if owner.originalText != nil {
+            add(L10n.tr("复制原文", "Copy Original Text"), #selector(onCopyOriginalText), "doc.plaintext",
+                key: "c", modifiers: [.command, .shift])
+        }
+        add(L10n.tr("保存", "Save"), #selector(onSave), "square.and.arrow.down", key: "s")
+        add(L10n.tr("另存为…", "Save As…"), #selector(onSaveAs), "folder", key: "s", modifiers: [.command, .shift])
 
         menu.addItem(.separator())
+        let borderTitle = owner.showBorder ? L10n.tr("隐藏边框", "Hide Border") : L10n.tr("显示边框", "Show Border")
+        add(borderTitle, #selector(onToggleBorder), "rectangle.inset.filled")
+        add(L10n.tr("鼠标穿透", "Click-Through"), #selector(onClickThrough), "cursorarrow.rays")
+        add(L10n.tr("重置大小与透明度", "Reset Size & Opacity"), #selector(onReset), "arrow.counterclockwise")
 
-        let closeItem = NSMenuItem(title: L10n.tr("关闭", "Close"), action: #selector(onClose), keyEquivalent: "\u{1b}")
-        closeItem.keyEquivalentModifierMask = []
-        closeItem.image = pinMenuIcon("xmark")
-        closeItem.target = self
-        menu.addItem(closeItem)
-
+        menu.addItem(.separator())
+        add(L10n.tr("关闭", "Close"), #selector(onClose), "xmark", key: "\u{1b}", modifiers: [])
         let hiddenCount = manager.hiddenCount
         let language = manager.getConfig?().language
+        let canChangeVisibility = manager.allowsVisibilityChanges
         if hiddenCount > 0 {
             let title = L10n.tr("显示全部贴图（恢复 \(hiddenCount) 张）", "Show All Pins (\(hiddenCount) Hidden)", in: language)
-            addVisibilityItem(title, action: #selector(onShowAllPins), symbol: "eye", to: menu)
+            add(title, #selector(onShowAllPins), "eye", enabled: canChangeVisibility)
         }
-        let hideTitle = L10n.tr("隐藏全部贴图", "Hide All Pins", in: language)
-        addVisibilityItem(hideTitle, action: #selector(onHideAllPins), symbol: "eye.slash", to: menu)
+        add(L10n.tr("隐藏全部贴图", "Hide All Pins", in: language), #selector(onHideAllPins), "eye.slash",
+            enabled: canChangeVisibility)
 
         let closeTitle = hiddenCount > 0
             ? L10n.tr("关闭全部（含 \(hiddenCount) 张已隐藏）", "Close All (including \(hiddenCount) Hidden)", in: language)
             : L10n.tr("关闭全部", "Close All", in: language)
-        let closeAllItem = NSMenuItem(title: closeTitle, action: #selector(onCloseAll), keyEquivalent: "")
-        closeAllItem.image = pinMenuIcon("xmark.circle")
-        closeAllItem.target = self
-        menu.addItem(closeAllItem)
+        add(closeTitle, #selector(onCloseAll), "xmark.circle")
         return menu
-    }
-
-    private func addVisibilityItem(_ title: String, action: Selector, symbol: String, to menu: NSMenu) {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.image = pinMenuIcon(symbol)
-        item.target = self
-        item.isEnabled = owner?.manager?.allowsVisibilityChanges == true
-        menu.addItem(item)
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

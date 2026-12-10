@@ -423,136 +423,71 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     private func populateStatusMenu(_ menu: NSMenu) {
         let l = config.language
+        @discardableResult
+        func add(_ title: String, _ action: Selector, _ symbol: String? = nil,
+                 key: String = "", shortcut: HotkeyBinding? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = self
+            item.image = symbol.flatMap(menuIcon)
+            if let shortcut { applyMenuShortcut(shortcut, to: item, baseTitle: title) }
+            menu.addItem(item)
+            return item
+        }
+
         if isCapturingSnapshots {
-            let cancel = menu.addItem(withTitle: L10n.tr("取消抓屏", "Cancel Capture", in: l),
-                                      action: #selector(cancelSnapshotAttempt), keyEquivalent: "")
-            cancel.target = self
+            add(L10n.tr("取消抓屏", "Cancel Capture", in: l), #selector(cancelSnapshotAttempt))
             menu.addItem(.separator())
         }
-        let capTitle = L10n.tr("截图", "Capture Area", in: l)
-        let capItem = NSMenuItem(title: capTitle, action: #selector(menuCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.screenshot, to: capItem, baseTitle: capTitle)
-        capItem.image = menuIcon("viewfinder")
-        capItem.target = self
-        menu.addItem(capItem)
 
-        let winTitle = L10n.tr("窗体截图", "Capture Window", in: l)
-        let winCapItem = NSMenuItem(title: winTitle, action: #selector(menuDirectWindowCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.windowCapture, to: winCapItem, baseTitle: winTitle)
-        winCapItem.image = menuIcon("macwindow")
-        winCapItem.target = self
-        menu.addItem(winCapItem)
+        let keys = config.hotkeys
+        let captureAndPin: [(String, String, Selector, String, HotkeyBinding)] = [
+            ("截图", "Capture Area", #selector(menuCapture), "viewfinder", keys.screenshot),
+            ("窗体截图", "Capture Window", #selector(menuDirectWindowCapture), "macwindow", keys.windowCapture),
+            ("页面长截图", "Scrolling Capture", #selector(menuDirectLongshotCapture), "arrow.up.and.down.text.horizontal", keys.longshotCapture),
+            ("截图识字", "Capture & OCR", #selector(menuDirectOCRCapture), "text.viewfinder", keys.ocrCapture),
+            ("划词翻译", "Translate Selection", #selector(menuTranslateSelection), "character.bubble", keys.translateSelection),
+            ("截图翻译", "Capture & Translate", #selector(menuTranslateCapture), "character.viewfinder", keys.translateCapture),
+            ("贴图或恢复", "Pin or Restore", #selector(menuPinOrRestore), "pin", keys.pin)
+        ]
+        for (zh, en, action, symbol, shortcut) in captureAndPin {
+            add(L10n.tr(zh, en, in: l), action, symbol, shortcut: shortcut)
+        }
 
-        let lsTitle = L10n.tr("页面长截图", "Scrolling Capture", in: l)
-        let lsCapItem = NSMenuItem(title: lsTitle, action: #selector(menuDirectLongshotCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.longshotCapture, to: lsCapItem, baseTitle: lsTitle)
-        lsCapItem.image = menuIcon("arrow.up.and.down.text.horizontal")
-        lsCapItem.target = self
-        menu.addItem(lsCapItem)
-
-        let ocrTitle = L10n.tr("截图识字", "Capture & OCR", in: l)
-        let ocrCapItem = NSMenuItem(title: ocrTitle, action: #selector(menuDirectOCRCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.ocrCapture, to: ocrCapItem, baseTitle: ocrTitle)
-        ocrCapItem.image = menuIcon("text.viewfinder")
-        ocrCapItem.target = self
-        menu.addItem(ocrCapItem)
-
-        let selTitle = L10n.tr("划词翻译", "Translate Selection", in: l)
-        let selectionItem = NSMenuItem(title: selTitle, action: #selector(menuTranslateSelection), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.translateSelection, to: selectionItem, baseTitle: selTitle)
-        selectionItem.image = menuIcon("character.bubble")
-        selectionItem.target = self
-        menu.addItem(selectionItem)
-
-        let trCapTitle = L10n.tr("截图翻译", "Capture & Translate", in: l)
-        let translateCaptureItem = NSMenuItem(title: trCapTitle, action: #selector(menuTranslateCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.translateCapture, to: translateCaptureItem, baseTitle: trCapTitle)
-        translateCaptureItem.image = menuIcon("character.viewfinder")
-        translateCaptureItem.target = self
-        menu.addItem(translateCaptureItem)
-
-        let pinTitle = L10n.tr("贴图或恢复", "Pin or Restore", in: l)
-        let pinItem = NSMenuItem(title: pinTitle, action: #selector(menuPinOrRestore), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.pin, to: pinItem, baseTitle: pinTitle)
-        pinItem.image = menuIcon("pin")
-        pinItem.target = self
-        menu.addItem(pinItem)
-        addPinVisibilityItems(to: menu)
+        let hidden = pinManager.hiddenCount
+        let toggle = pinManager.toggleVisibilityAction
+        let canChangeVisibility = pinManager.allowsVisibilityChanges
+        if pinManager.visibleCount > 0 {
+            add(L10n.tr("隐藏全部贴图", "Hide All Pins", in: l), #selector(menuHideAllPins), "eye.slash",
+                shortcut: toggle == .hideAll ? keys.togglePinsVisibility : nil).isEnabled = canChangeVisibility
+        }
+        if hidden > 0 {
+            add(L10n.tr("显示全部贴图（\(hidden) 张）", "Show All Pins (\(hidden))", in: l), #selector(menuShowAllPins), "eye",
+                shortcut: toggle == .showAll ? keys.togglePinsVisibility : nil).isEnabled = canChangeVisibility
+        }
 
         menu.addItem(.separator())
-
-        let ocrClipItem = NSMenuItem(title: L10n.tr("识别剪贴板文字", "OCR from Clipboard", in: l), action: #selector(menuOCRClipboard), keyEquivalent: "")
-        ocrClipItem.image = menuIcon("doc.text.viewfinder")
-        ocrClipItem.target = self
-        menu.addItem(ocrClipItem)
-
-        let ocrFileItem = NSMenuItem(title: L10n.tr("识别图片文字…", "OCR from Image File…", in: l), action: #selector(menuOCRFile), keyEquivalent: "")
-        ocrFileItem.image = menuIcon("photo.badge.magnifyingglass")
-        ocrFileItem.target = self
-        menu.addItem(ocrFileItem)
+        add(L10n.tr("识别剪贴板文字", "OCR from Clipboard", in: l), #selector(menuOCRClipboard), "doc.text.viewfinder")
+        add(L10n.tr("识别图片文字…", "OCR from Image File…", in: l), #selector(menuOCRFile), "photo.badge.magnifyingglass")
 
         if pinManager.count > 0 {
             menu.addItem(.separator())
             if pinManager.hasClickThroughPins {
-                let restoreItem = NSMenuItem(title: L10n.tr("取消贴图穿透", "Disable Click-Through", in: l), action: #selector(menuRestoreClickThrough), keyEquivalent: "")
-                restoreItem.image = menuIcon("cursorarrow.click.2")
-                restoreItem.target = self
-                menu.addItem(restoreItem)
+                add(L10n.tr("取消贴图穿透", "Disable Click-Through", in: l), #selector(menuRestoreClickThrough), "cursorarrow.click.2")
             }
-            let hidden = pinManager.hiddenCount
             let closeTitle = hidden > 0
                 ? L10n.tr("关闭全部贴图（含 \(hidden) 张已隐藏）", "Close All Pins (including \(hidden) Hidden)", in: l)
                 : L10n.tr("关闭全部贴图", "Close All Pins", in: l)
-            let closePins = NSMenuItem(title: closeTitle, action: #selector(menuCloseAllPins), keyEquivalent: "")
-            closePins.image = menuIcon("xmark.circle")
-            closePins.target = self
-            menu.addItem(closePins)
+            add(closeTitle, #selector(menuCloseAllPins), "xmark.circle")
         }
 
         menu.addItem(.separator())
-
-        let settingsItem = NSMenuItem(title: L10n.tr("设置…", "Settings…", in: l), action: #selector(menuSettings), keyEquivalent: ",")
-        settingsItem.image = menuIcon("gearshape")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
+        add(L10n.tr("设置…", "Settings…", in: l), #selector(menuSettings), "gearshape", key: ",")
 
         for id in saves.failedIDs(excluding: activeCaptureSession?.savePermit) {
-            for (title, selector) in [(L10n.tr("重新选择保存位置…", "Retry Save As…", in: l), #selector(retryFile(_:))),
-                                      (L10n.tr("放弃这次保存", "Discard Failed Save", in: l), #selector(discardFile(_:)))] {
-                let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
-                item.target = self
-                item.representedObject = id
-                menu.addItem(item)
-            }
+            add(L10n.tr("重新选择保存位置…", "Retry Save As…", in: l), #selector(retryFile(_:))).representedObject = id
+            add(L10n.tr("放弃这次保存", "Discard Failed Save", in: l), #selector(discardFile(_:))).representedObject = id
         }
-        let quitItem = NSMenuItem(title: L10n.tr("退出", "Quit iSnip", in: l), action: #selector(menuQuit), keyEquivalent: "q")
-        quitItem.image = menuIcon("power")
-        quitItem.target = self
-        menu.addItem(quitItem)
-    }
-
-    private func addPinVisibilityItems(to menu: NSMenu) {
-        let language = config.language
-        let hiddenCount = pinManager.hiddenCount
-        func add(_ action: PinManager.VisibilityAction, title: String, selector: Selector, symbol: String) {
-            let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
-            if action == pinManager.toggleVisibilityAction {
-                applyMenuShortcut(config.hotkeys.togglePinsVisibility, to: item, baseTitle: title)
-            }
-            item.image = menuIcon(symbol)
-            item.target = self
-            item.isEnabled = pinManager.allowsVisibilityChanges
-            menu.addItem(item)
-        }
-
-        if pinManager.visibleCount > 0 {
-            add(.hideAll, title: L10n.tr("隐藏全部贴图", "Hide All Pins", in: language),
-                selector: #selector(menuHideAllPins), symbol: "eye.slash")
-        }
-        if hiddenCount > 0 {
-            add(.showAll, title: L10n.tr("显示全部贴图（\(hiddenCount) 张）", "Show All Pins (\(hiddenCount))", in: language),
-                selector: #selector(menuShowAllPins), symbol: "eye")
-        }
+        add(L10n.tr("退出", "Quit iSnip", in: l), #selector(menuQuit), "power", key: "q")
     }
 
     public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
