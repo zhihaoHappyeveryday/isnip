@@ -1619,10 +1619,10 @@ private enum OverlayShadowSpace {
     }
 }
 
-// On integral device pixels, a moved loupe can reuse its fixed shadow.
-// The screen-dependent glass is still painted by Quartz at its real position.
+// Only the loupe's fixed shadow and a small neighborhood of its glass are cached.
+// The foreground pixels and labels still follow the live pointer.
 @MainActor
-private final class LoupeShadowCache {
+private final class LoupeMaterialCache {
     struct Grid: Equatable {
         let scale: CGFloat
         let colorSpace: CGColorSpace
@@ -1636,19 +1636,26 @@ private final class LoupeShadowCache {
             self.scale = transform.a
             self.colorSpace = colorSpace
         }
+
+        func isAligned(_ rect: CGRect) -> Bool {
+            let pixels = rect.applying(CGAffineTransform(scaleX: scale, y: scale))
+            return pixels == pixels.integral
+        }
     }
 
     private struct Tile {
+        static let shadowFormat = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
         let image: CGImage
         let rect: CGRect
 
-        init?(_ rect: CGRect, grid: Grid, render: (CGContext, CGRect) -> Void) {
+        init?(_ rect: CGRect, grid: Grid, format: UInt32 = Tile.shadowFormat,
+              render: (CGContext, CGRect) -> Void) {
             let factor = CGAffineTransform(scaleX: grid.scale, y: grid.scale)
             let pixels = rect.applying(factor).integral
-            let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
             guard let raster = CGContext(data: nil, width: Int(pixels.width), height: Int(pixels.height),
                                          bitsPerComponent: 8, bytesPerRow: 0, space: grid.colorSpace,
-                                         bitmapInfo: info) else { return nil }
+                                         bitmapInfo: format) else { return nil }
             raster.translateBy(x: -pixels.minX, y: pixels.maxY)
             raster.scaleBy(x: grid.scale, y: -grid.scale)
             self.rect = pixels.applying(factor.inverted())
@@ -1657,9 +1664,10 @@ private final class LoupeShadowCache {
             self.image = image
         }
 
-        func draw(in ctx: CGContext, offset: CGPoint = .zero) {
+        func draw(in ctx: CGContext, offset: CGPoint = .zero, copying: Bool = false) {
             ctx.saveGState()
             ctx.interpolationQuality = .none
+            if copying { ctx.setBlendMode(.copy) }
             ctx.translateBy(x: rect.minX + offset.x, y: rect.maxY + offset.y)
             ctx.scaleBy(x: 1, y: -1)
             ctx.draw(image, in: CGRect(origin: .zero, size: rect.size))
@@ -1668,6 +1676,9 @@ private final class LoupeShadowCache {
     }
 
     private var shadow: (grid: Grid, size: CGSize, tile: Tile)?
+    private var glass: (grid: Grid, format: UInt32, source: CGImage, projection: CGSize, tile: Tile)?
+
+    func clearGlass() { glass = nil }
 
     func drawShadow(in ctx: CGContext, grid: Grid, frame: CGRect, margin: CGFloat,
                     render: (CGContext, CGRect, CGPath) -> Void) -> Bool {
@@ -1680,10 +1691,51 @@ private final class LoupeShadowCache {
             }.map { (grid, frame.size, $0) }
         }
         guard let shadow else { return false }
-        shadow.tile.draw(in: ctx, offset: frame.origin)
+        shadow.tile.draw(in: ctx, offset: frame.origin, copying: grid.isAligned(frame))
         return true
     }
 
+    func drawGlass(_ path: CGPath, in ctx: CGContext, grid: Grid, source: CGImage, projection: CGSize,
+                   paint: (CGContext, CGPath, CGRect?) -> Void) -> Bool {
+        let frame = path.boundingBoxOfPath
+        let texelX = projection.width * grid.scale / CGFloat(source.width)
+        let texelY = projection.height * grid.scale / CGFloat(source.height)
+        guard grid.isAligned(frame), texelX == texelX.rounded(), texelY == texelY.rounded(),
+              ctx.bitsPerComponent == 8,
+              ctx.alphaInfo == .premultipliedFirst || ctx.alphaInfo == .premultipliedLast else { return false }
+
+        let format = ctx.bitmapInfo.rawValue
+        let clipRadius: CGFloat = 8
+        if glass?.grid != grid || glass?.format != format || glass?.source !== source || glass?.projection != projection
+            || glass?.tile.rect.insetBy(dx: clipRadius, dy: clipRadius).contains(frame) != true {
+            let neighborhood = frame.insetBy(dx: -40, dy: -40)
+            // Near the source edge there is no complete sampling neighborhood;
+            // leave Quartz's original image-edge path in place there.
+            guard CGRect(origin: .zero, size: projection).contains(neighborhood) else { return false }
+            glass = Tile(neighborhood, grid: grid, format: format) { raster, rect in
+                // A rectangular clip selects a different Quartz resampling/blending path
+                // and can shift channels by one. Keep an AA clip beyond the usable tile.
+                paint(raster, CGPath(roundedRect: rect, cornerWidth: clipRadius, cornerHeight: clipRadius, transform: nil), nil)
+            }.map { (grid, format, source, projection, $0) }
+        }
+        guard let glass else { return false }
+
+        // Copy only complete scanlines inside the shape. Drawing just the
+        // corners in isolation can change Quartz's rounding within a scanline.
+        let edgeHeight = ChromeCard.Kind.magnifier.material.0 + 1 / grid.scale
+        let interior = frame.insetBy(dx: 0, dy: edgeHeight)
+        ctx.saveGState()
+        ctx.clip(to: interior)
+        glass.tile.draw(in: ctx, copying: true)
+        ctx.restoreGState()
+
+        let dirty = ctx.boundingBoxOfClipPath
+        for y in [frame.minY, interior.maxY] {
+            let edge = CGRect(x: frame.minX, y: y, width: frame.width, height: edgeHeight)
+            if dirty.intersects(edge) { paint(ctx, path, edge) }
+        }
+        return true
+    }
 }
 
 @MainActor
@@ -1975,7 +2027,7 @@ struct OverlayChromeEngine {
     }
 
     fileprivate static func draw(_ layout: OverlayChromeLayout, in ctx: CGContext, dirtyRect: CGRect,
-                                 shadows: OverlayShadowSpace, loupeCache: LoupeShadowCache?,
+                                 shadows: OverlayShadowSpace, loupeCache: LoupeMaterialCache?,
                                  backdrop: () -> CGImage?, sample: (Int, Int) -> RGBAColor?) {
         let engine = Self(layout: layout, shadows: shadows)
         var painted = CGRect.null
@@ -2271,14 +2323,15 @@ struct OverlayChromeEngine {
 
     private func drawFrostedMaterial(in ctx: CGContext, path: CGPath, dark: Bool, backdrop: () -> CGImage?,
                                      shadowOffsetY: CGFloat, shadowBlur: CGFloat, shadowAlpha: CGFloat,
-                                     loupeCache: LoupeShadowCache?) {
+                                     loupeCache: LoupeMaterialCache?) {
         let bbox = path.boundingBoxOfPath
+        let grid = loupeCache.flatMap { _ in LoupeMaterialCache.Grid(ctx) }
         // Shadows must not extend the hit region of a windowed pin editor.
         if !isWindowedPinAnnotation {
-            // The combined raster is exact over a clear chrome plane. An
-            // earlier card underneath must see the two shadow passes separately.
+            // Only copy onto clear chrome. An overlapping earlier card
+            // must see the original shadow passes and glass blending.
             let cached: Bool
-            if let cache = loupeCache, let grid = LoupeShadowCache.Grid(ctx) {
+            if let cache = loupeCache, let grid {
                 cached = cache.drawShadow(in: ctx, grid: grid, frame: bbox, margin: 3 * shadowBlur + shadowOffsetY) { tile, rect, shape in
                     drawCardShadows(in: tile, path: shape, bounds: rect, dark: dark, offset: shadowOffsetY,
                                     blur: shadowBlur, alpha: shadowAlpha, space: .detachedBitmap, deviceScale: grid.scale)
@@ -2293,19 +2346,27 @@ struct OverlayChromeEngine {
         let glassFill = dark
             ? CGColor(srgbRed: 0.110, green: 0.110, blue: 0.125, alpha: 0.95)
             : CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)
-        ctx.saveGState()
-        ctx.addPath(path)
-        ctx.clip()
-        if let image = backdrop() {
+        let image = backdrop()
+        func paintGlass(_ ctx: CGContext, _ shape: CGPath, _ rows: CGRect?) {
             ctx.saveGState()
-            ctx.interpolationQuality = .high
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(image, in: CGRect(origin: .zero, size: bounds.size))
+            ctx.addPath(shape)
+            ctx.clip()
+            if let rows { ctx.clip(to: rows) }
+            if let image {
+                ctx.saveGState()
+                ctx.interpolationQuality = .high
+                ctx.translateBy(x: 0, y: bounds.height)
+                ctx.scaleBy(x: 1, y: -1)
+                ctx.draw(image, in: CGRect(origin: .zero, size: bounds.size))
+                ctx.restoreGState()
+            }
+            ctx.fill(shape.boundingBoxOfPath, color: glassFill)
             ctx.restoreGState()
         }
-        ctx.fill(bbox, color: glassFill)
-        ctx.restoreGState()
+        let cachedGlass = if let image, let loupeCache, let grid {
+            loupeCache.drawGlass(path, in: ctx, grid: grid, source: image, projection: bounds.size, paint: paintGlass)
+        } else { false }
+        if !cachedGlass { paintGlass(ctx, path, nil) }
 
         // 3. Crisp Magpie 1px outer card hairline border
         let outerRim = dark
@@ -3397,6 +3458,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         firstBlurFrame = nil
         document.clearAll()
         blurredBackdropCGImage = nil
+        loupeCache.clearGlass()
         coordinator = nil
     }
 
@@ -3672,7 +3734,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private let surface = LayeredOverlaySurface()
-    private let loupeCache = LoupeShadowCache()
+    private let loupeCache = LoupeMaterialCache()
     private var displayedMask: OverlayMask?
     private var displayedBacking: BackingState?
     private var displayedChrome: OverlayChromeLayout?
@@ -3844,7 +3906,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func drawChrome(_ layout: OverlayChromeLayout, in ctx: CGContext, dirty: CGRect,
-                            shadows: OverlayShadowSpace = .window, loupeCache: LoupeShadowCache? = nil) {
+                            shadows: OverlayShadowSpace = .window, loupeCache: LoupeMaterialCache? = nil) {
         let sample: ((Int, Int) -> RGBAColor?)?
         if let snapshot = screenSnapshot, let loupe = layout.magnifier, layout.frame(.magnifier).intersects(dirty) {
             sample = coordinator?.colorSample(snapshot.cgImage, x: loupe.pixelX, y: loupe.pixelY)
@@ -5482,6 +5544,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         }
         let frame = frameInGlobalAppKit
         blurredBackdropCGImage = nil
+        loupeCache.clearGlass()
         coordinator?.clearPixelCache()
         source = .screen(CapturedScreenSnapshot(
             screen: screen,
