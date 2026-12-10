@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import zlib
 
 public struct LongshotParams: Equatable, Sendable {
     public var minRatio: Double
@@ -1084,40 +1085,169 @@ struct StitchedRows {
     }
 }
 
-/// The provider retains this single finished backing; no second full-size Data/premultiply copy.
-package final class LongshotOutput {
-    private let bytes: NSMutableData
-    private let width: Int
-    private let height: Int
-    fileprivate init?(width: Int, height: Int, row: (Int) -> ArraySlice<UInt8>) {
-        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
-        guard !overflow, pixels > 0, pixels <= Int.max / 4, let storage = NSMutableData(length: pixels * 4) else { return nil }
-        self.width = width
-        self.height = height
-        self.bytes = storage
-        let dest = storage.mutableBytes.assumingMemoryBound(to: UInt8.self)
-        for y in 0..<height {
-            row(y).withUnsafeBufferPointer { source in
-                let start = y * width * 4
-                for x in 0..<width {
-                    let i = x * 4
-                    let alpha = Int(source[i + 3])
-                    for c in 0..<3 { dest[start + i + c] = UInt8((Int(source[i + c]) * alpha + 127) / 255) }
-                    dest[start + i + 3] = UInt8(alpha)
+/// Only output rows are frozen. The previous capture, matching features and undo history stay with the canvas.
+fileprivate struct LongshotRaster {
+    let width: Int
+    let height: Int
+    let seed: PixelView?
+    let seedHeight: Int
+    let header: [[UInt8]]
+    let body: StitchedRows
+    let bodyHeight: Int
+    let footer: [[UInt8]]
+
+    func row(_ y: Int) -> ArraySlice<UInt8> {
+        if let seed {
+            return y < seedHeight ? seed.row(y) : body.row(y - seedHeight)
+        }
+        if y < header.count { return header[y][...] }
+        let index = y - header.count
+        return index < bodyHeight ? body.row(body.first + index) : footer[index - bodyHeight][...]
+    }
+}
+
+/// The provider owns an immutable snapshot; canvas writes detach shared pages.
+package final class LongshotOutput: @unchecked Sendable {
+    private let raster: LongshotRaster
+    private let byteCount: Int
+
+    fileprivate init?(_ raster: LongshotRaster) {
+        let (pixels, overflow) = raster.width.multipliedReportingOverflow(by: raster.height)
+        guard !overflow, pixels > 0, pixels <= Int.max / 4 else { return nil }
+        self.raster = raster
+        byteCount = pixels * 4
+    }
+
+    func readBytes(into buffer: UnsafeMutableRawPointer, at position: Int, count: Int) -> Int {
+        guard position >= 0, position < byteCount, count > 0 else { return 0 }
+        let stride = raster.width * 4
+        let count = min(count, byteCount - position)
+        let dest = buffer.assumingMemoryBound(to: UInt8.self)
+        var copied = 0
+        while copied < count {
+            let start = position + copied
+            let offset = start % stride
+            let length = min(stride - offset, count - copied)
+            raster.row(start / stride).withUnsafeBufferPointer { row in
+                let end = offset + length
+                let alpha = Swift.stride(from: (offset / 4) * 4 + 3, to: ((end - 1) / 4) * 4 + 4, by: 4)
+                if alpha.allSatisfy({ row[$0] == 255 }) {
+                    memcpy(dest + copied, row.baseAddress! + offset, length)
+                } else {
+                    // A provider read can begin or end partway through a pixel.
+                    for i in offset..<end {
+                        let a = Int(row[i | 3])
+                        dest[copied + (i - offset)] = i % 4 == 3 ? row[i] : UInt8((Int(row[i]) * a + 127) / 255)
+                    }
                 }
             }
+            copied += length
         }
+        return count
     }
+
     package func makeCGImage() -> CGImage? {
-        let owner = Unmanaged.passRetained(bytes)
-        guard let provider = CGDataProvider(dataInfo: owner.toOpaque(), data: bytes.bytes, size: bytes.length, releaseData: { info, _, _ in
-            if let info { Unmanaged<NSMutableData>.fromOpaque(info).release() }
-        }) else { owner.release(); return nil }
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-                       space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+        var callbacks = CGDataProviderDirectCallbacks(
+            version: 0, getBytePointer: nil, releaseBytePointer: nil,
+            getBytesAtPosition: { info, buffer, offset, count in
+                let output = Unmanaged<LongshotOutput>.fromOpaque(info!).takeUnretainedValue()
+                return output.readBytes(into: buffer, at: Int(offset), count: count)
+            },
+            releaseInfo: { info in Unmanaged<LongshotOutput>.fromOpaque(info!).release() }
+        )
+        let owner = Unmanaged.passRetained(self)
+        guard let provider = CGDataProvider(directInfo: owner.toOpaque(), size: off_t(byteCount), callbacks: &callbacks) else {
+            owner.release()
+            return nil
+        }
+        return CGImage(width: raster.width, height: raster.height, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: raster.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider,
                        decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
+}
+
+extension LongshotOutput {
+    /// ImageIO expands a tall provider image into a full raster for PNG. Write the
+    /// same sRGB pixels and physical scale from short bands instead.
+    package static func writePNG(_ image: CGImage, scale: Double, to url: URL) throws {
+        guard image.colorSpace?.name == CGColorSpace.sRGB else {
+            try ImageEncoder.writeOriginalPNG(image, scale: scale, to: url)
+            return
+        }
+
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+
+        func writeChunk(_ type: String, _ payload: ArraySlice<UInt8> = []) throws {
+            var chunk = Data()
+            chunk.append(contentsOf: UInt32(payload.count).bigEndianBytes)
+            chunk.append(contentsOf: type.utf8)
+            chunk.append(contentsOf: payload)
+            let checksum = chunk.withUnsafeBytes {
+                crc32(0, $0.bindMemory(to: UInt8.self).baseAddress! + 4, uInt($0.count - 4))
+            }
+            chunk.append(contentsOf: UInt32(checksum).bigEndianBytes)
+            try file.write(contentsOf: chunk)
+        }
+
+        var stream = z_stream()
+        guard deflateInit_(&stream, Z_DEFAULT_COMPRESSION, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK
+        else { throw ImageEncodingError.finalizeFailed }
+        defer { deflateEnd(&stream) }
+
+        var compressed = [UInt8](repeating: 0, count: 64 * 1024)
+        func deflateBand(_ band: inout [UInt8], flush: Int32) throws {
+            try band.withUnsafeMutableBufferPointer { input in
+                stream.next_in = input.baseAddress
+                stream.avail_in = uInt(input.count)
+                var status = Z_OK
+                repeat {
+                    let written = compressed.withUnsafeMutableBufferPointer { output in
+                        stream.next_out = output.baseAddress
+                        stream.avail_out = uInt(output.count)
+                        status = deflate(&stream, flush)
+                        return output.count - Int(stream.avail_out)
+                    }
+                    guard status == Z_OK || status == Z_STREAM_END else { throw ImageEncodingError.finalizeFailed }
+                    if written > 0 { try writeChunk("IDAT", compressed.prefix(written)) }
+                } while stream.avail_in > 0 || (flush == Z_FINISH && status != Z_STREAM_END)
+            }
+        }
+
+        let width = image.width, height = image.height
+        let density = UInt32((ImageEncoder.dpiForBackingScale(scale) / 0.0254).rounded()).bigEndianBytes
+        try file.write(contentsOf: Data([137, 80, 78, 71, 13, 10, 26, 10]))
+        try writeChunk("IHDR", (UInt32(width).bigEndianBytes + UInt32(height).bigEndianBytes + [8, 6, 0, 0, 0])[...])
+        try writeChunk("sRGB", [0])
+        try writeChunk("pHYs", (density + density + [1])[...])
+
+        let source = ImagePixelSource(image)
+        let stride = width * 4
+        for top in Swift.stride(from: 0, to: height, by: 32) {
+            try autoreleasepool {
+                let rows = min(32, height - top)
+                guard let pixels = source.pixels(in: PixelRect(x: 0, y: top, width: width, height: rows))
+                else { throw ImageEncodingError.finalizeFailed }
+                var band = [UInt8](repeating: 0, count: rows * (stride + 1))
+                for row in 0..<rows {
+                    let input = row * stride
+                    let output = row * (stride + 1)
+                    band[output] = 1 // PNG Sub filter; the left pixel predicts each subsequent pixel.
+                    for i in 0..<stride {
+                        let left = i < 4 ? 0 : pixels.rgba[input + i - 4]
+                        band[output + i + 1] = pixels.rgba[input + i] &- left
+                    }
+                }
+                try deflateBand(&band, flush: top + rows == height ? Z_FINISH : Z_NO_FLUSH)
+            }
+        }
+        try writeChunk("IEND")
+    }
+}
+
+private extension UInt32 {
+    var bigEndianBytes: [UInt8] { withUnsafeBytes(of: bigEndian) { Array($0) } }
 }
 
 public final class LongshotCanvas {
@@ -1149,10 +1279,8 @@ public final class LongshotCanvas {
         var furthestOffset = 0
         var lockedActiveBins: [Int]?
         var sidebars: [SidebarFill] = []
-        var headerBytes: [UInt8] = []
-        var headerHeight = 0
+        var headerRows: [[UInt8]] = []
         var footerRows: [[UInt8]] = []
-        var footerHeight = 0
         var bodyRows: StitchedRows
         var topRowCount = 0
         var bottomRowCount = 0
@@ -1165,8 +1293,8 @@ public final class LongshotCanvas {
 
     private var state: CanvasState
 
-    public var headerHeight: Int { state.headerHeight }
-    public var footerHeight: Int { state.footerHeight }
+    public var headerHeight: Int { state.headerRows.count }
+    public var footerHeight: Int { state.footerRows.count }
     public var unstitchedOffset: Int? { state.unstitchedOffset }
 
     public init(width: Int, frameHeight: Int, params: LongshotParams = LongshotParams(), maxHeight: Int = 30000) {
@@ -1757,10 +1885,7 @@ public final class LongshotCanvas {
         state.firstFrame = nil
         state.lockedActiveBins = bins
         state.sidebars = sidebars
-        state.headerHeight = body.lowerBound
-        state.footerHeight = frameHeight - body.upperBound
-        state.headerBytes.reserveCapacity(headerHeight * width * 4)
-        for y in 0..<headerHeight { state.headerBytes.append(contentsOf: first.row(y)) }
+        state.headerRows = (0..<body.lowerBound).map { Array(first.row($0)) }
         state.footerRows = (body.upperBound..<frameHeight).map { Array(first.row($0)) }
 
         if let sidebar = sidebars.first(where: \.smoothsFirstSeam),
@@ -1948,33 +2073,27 @@ public final class LongshotCanvas {
         return true
     }
 
-    private func outputRow(_ y: Int) -> ArraySlice<UInt8> {
-        let stride = width * 4
-        if let firstFrame = state.firstFrame {
-            let seedHeight = min(frameHeight, maxHeight)
-            if y < seedHeight { return firstFrame.row(y) }
-            return state.bodyRows.row(y - seedHeight)
-        }
-        if y < headerHeight { return state.headerBytes[y * stride..<(y + 1) * stride] }
-        let index = y - headerHeight
-        if index < contentHeight { return state.bodyRows.row(state.bodyRows.first + index) }
-        return state.footerRows[index - contentHeight][...]
+    private var raster: LongshotRaster {
+        LongshotRaster(width: width, height: totalHeight, seed: state.firstFrame, seedHeight: min(frameHeight, maxHeight),
+                       header: state.headerRows, body: state.bodyRows, bodyHeight: contentHeight, footer: state.footerRows)
     }
 
     package func makeOutput() -> LongshotOutput? {
-        LongshotOutput(width: width, height: totalHeight, row: outputRow)
+        LongshotOutput(raster)
     }
 
     public func exportBuffer() -> PixelBufferRGBA? {
-        guard totalHeight > 0 else { return nil }
+        let image = raster
+        guard image.height > 0 else { return nil }
         var bytes: [UInt8] = []
-        bytes.reserveCapacity(totalHeight * width * 4)
-        for y in 0..<totalHeight { bytes.append(contentsOf: outputRow(y)) }
-        return PixelBufferRGBA(width: width, height: totalHeight, rgba: bytes)
+        bytes.reserveCapacity(image.height * width * 4)
+        for y in 0..<image.height { bytes.append(contentsOf: image.row(y)) }
+        return PixelBufferRGBA(width: width, height: image.height, rgba: bytes)
     }
 
     public func makeThumbnail(maxWidth: Int, maxHeight: Int) -> CGImage? {
-        let totalH = totalHeight
+        let image = raster
+        let totalH = image.height
         guard width > 0, totalH > 0, maxWidth > 0, maxHeight > 0 else { return nil }
         let scale = min(1, Double(maxWidth) / Double(width), Double(maxHeight) / Double(totalH))
         let tw = max(1, min(maxWidth, Int((Double(width) * scale).rounded())))
@@ -1982,7 +2101,7 @@ public final class LongshotCanvas {
         var thumb = [UInt8](repeating: 0, count: tw * th * 4)
         for ty in 0..<th {
             let sy = (ty * totalH) / th
-            let row = outputRow(sy)
+            let row = image.row(sy)
             let rowStart = row.startIndex
             for tx in 0..<tw {
                 let sx = ((tx * width) / tw) * 4

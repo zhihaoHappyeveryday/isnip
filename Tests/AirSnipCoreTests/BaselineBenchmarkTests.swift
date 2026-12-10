@@ -137,6 +137,24 @@ final class BaselineBenchmarkTests: XCTestCase {
                           "seed_ms": milliseconds(seedTime), "stitch_ms": milliseconds(seedTime + samples.reduce(0, +)),
                           "wall_ms": milliseconds(wallTime), "step": timings(samples),
                           "export_ms": milliseconds(exportTime)])
+
+        let png = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-a3-\(UUID()).png")
+        defer { try? FileManager.default.removeItem(at: png) }
+        XCTAssertTrue(FileManager.default.createFile(atPath: png.path, contents: nil))
+        let nativePNG = ProcessInfo.processInfo.environment["ISNIP_A3_NATIVE_PNG"] == "1"
+        let beforePNG = try footprint()
+        let (_, pngTime) = try timed {
+            try autoreleasepool {
+                if nativePNG { try ImageEncoder.writeOriginalPNG(image, scale: 2, to: png) }
+                else { try LongshotOutput.writePNG(image, scale: 2, to: png) }
+            }
+        }
+        let afterPNG = try footprint()
+        try report(nativePNG ? "A3-PNG-ImageIO" : "A3-PNG", ["before_bytes": beforePNG.current, "before_process_peak_bytes": beforePNG.peak,
+                              "after_bytes": afterPNG.current, "after_process_peak_bytes": afterPNG.peak,
+                              "write_ms": milliseconds(pngTime),
+                              "file_bytes": try XCTUnwrap(png.resourceValues(forKeys: [.fileSizeKey]).fileSize)])
+
     }
 
     func testA4ImageEncoding() throws {
