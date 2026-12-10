@@ -3187,8 +3187,10 @@ private final class LayeredOverlaySurface {
     private var footprintRects: [CGRect] = []
 
     init() {
+        // OverlayCanvasView isFlipped == true, so AppKit's host layer already sets
+        // isGeometryFlipped = true; keeping sublayers unflipped lets every layer
+        // inherit one consistent top-down coordinate space without XOR-inverting.
         root.masksToBounds = true
-        root.isGeometryFlipped = true
         backing.addSublayer(foreground)
         dim.fillRule = .evenOdd
         dim.addSublayer(outerRim)
@@ -3206,7 +3208,6 @@ private final class LayeredOverlaySurface {
             layer.frame = bounds
             layer.bounds = bounds
             layer.contentsScale = scale
-            layer.isGeometryFlipped = true
         }
         committed.contentsScale = scale
         committedMask.contentsScale = scale
@@ -3217,12 +3218,10 @@ private final class LayeredOverlaySurface {
         guard committed.bounds != frame else { return false }
         committed.frame = frame
         committed.bounds = frame
-        committed.isGeometryFlipped = true
         committed.isHidden = frame.isEmpty
         committed.contents = nil
         committedMask.frame = frame
         committedMask.bounds = frame
-        committedMask.isGeometryFlipped = true
         return true
     }
 

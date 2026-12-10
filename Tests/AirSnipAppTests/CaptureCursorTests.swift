@@ -4284,6 +4284,89 @@ extension CaptureCursorTests {
         }
     }
 
+    func testLiveLayerTreeAlignsMaskAndCommittedAnnotationsWithSnapshot() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (session1, overlay) = try fixture.start()
+        // Asymmetric top-band selection so any vertical mirror is disjoint from the real box.
+        let selection = CGRect(x: 40, y: 40, width: 320, height: 150)
+        try overlay.select(selection)
+        try overlay.click(at: overlay.button("tool.number").center)
+        try overlay.click(at: CGPoint(x: 120, y: 115))
+        overlay.canvas.displayPendingCanvasLayers()
+
+        let host = try XCTUnwrap(overlay.canvas.layer)
+        XCTAssertTrue(host.contentsAreFlipped())
+        func assertAllSublayersFlipped(_ layer: CALayer) {
+            XCTAssertTrue(layer.contentsAreFlipped(), "Layer \(type(of: layer)) must stay top-down under flipped NSView")
+            if let mask = layer.mask { assertAllSublayersFlipped(mask) }
+            for child in layer.sublayers ?? [] { assertAllSublayersFlipped(child) }
+        }
+        assertAllSublayersFlipped(host)
+
+        let bounds = overlay.canvas.bounds
+        let width = Int(bounds.width), height = Int(bounds.height)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: width * 4, space: cs, bitmapInfo: bitmapInfo))
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 1, y: -1)
+        host.render(in: ctx)
+        let live = try XCTUnwrap(PixelBufferRGBA(cgImage: XCTUnwrap(ctx.makeImage())))
+
+        // Inside selection (away from badge) must be bright white desktop; vertically mirrored spot must stay dimmed.
+        let inside = live.pixel(x: 280, y: 115)
+        let mirrored = live.pixel(x: 280, y: height - 115)
+        XCTAssertGreaterThan(inside.r, 240, "Selection interior must not be dimmed")
+        XCTAssertLessThan(mirrored.r, 170, "Mirrored bottom area must remain dimmed (no duplicate cutout)")
+
+        // Committed number badge at (120, 115) must remain visible in the live CALayer tree after mouse-up.
+        var redBadgePixels = 0
+        for y in 95...135 {
+            for x in 100...140 {
+                let p = live.pixel(x: x, y: y)
+                if p.r > 180 && p.g < 90 && p.b < 90 { redBadgePixels += 1 }
+            }
+        }
+        XCTAssertGreaterThan(redBadgePixels, 100, "Committed annotation must stay visible inside selection on live layer tree")
+
+        // Also test bottom-half selection + committed annotation + spotlight mask (underpaintMask / committedMask).
+        session1.cancelSession()
+        let (_, overlay2) = try fixture.start()
+        let bounds2 = overlay2.canvas.bounds
+        let bottomSelection = CGRect(x: 40, y: bounds2.height - 190, width: 320, height: 150)
+        try overlay2.select(bottomSelection)
+        try overlay2.click(at: overlay2.button("tool.number").center)
+        let bottomBadge = CGPoint(x: 120, y: bottomSelection.midY)
+        try overlay2.click(at: bottomBadge)
+        try overlay2.click(at: overlay2.button("tool.glow").center)
+        try overlay2.stroke(from: CGPoint(x: 200, y: bottomSelection.minY + 30),
+                            to: CGPoint(x: 310, y: bottomSelection.minY + 110))
+        overlay2.canvas.displayPendingCanvasLayers()
+        let host2 = try XCTUnwrap(overlay2.canvas.layer)
+        assertAllSublayersFlipped(host2)
+
+        let w2 = Int(bounds2.width), h2 = Int(bounds2.height)
+        let ctx2 = try XCTUnwrap(CGContext(data: nil, width: w2, height: h2, bitsPerComponent: 8,
+                                           bytesPerRow: w2 * 4, space: cs, bitmapInfo: bitmapInfo))
+        ctx2.translateBy(x: 0, y: CGFloat(h2))
+        ctx2.scaleBy(x: 1, y: -1)
+        host2.render(in: ctx2)
+        let live2 = try XCTUnwrap(PixelBufferRGBA(cgImage: XCTUnwrap(ctx2.makeImage())))
+        let topMirrored = live2.pixel(x: 255, y: Int(bounds2.height - bottomBadge.y))
+        XCTAssertLessThan(topMirrored.r, 170, "Top mirrored area must stay dimmed when selecting bottom half")
+        var bottomRed = 0
+        let by = Int(bottomBadge.y)
+        for y in (by - 20)...(by + 20) {
+            for x in 100...140 {
+                let p = live2.pixel(x: x, y: y)
+                if p.r > 180 && p.g < 90 && p.b < 90 { bottomRed += 1 }
+            }
+        }
+        XCTAssertGreaterThan(bottomRed, 100, "Bottom-half committed annotation must stay in bottom half, not jump to top")
+    }
+
     private func seedLayeredAnnotations(_ overlay: CursorOverlay) throws {
         try overlay.click(at: overlay.button("tool.rect").center)
         for i in 0..<24 {
