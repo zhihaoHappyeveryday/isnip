@@ -40,6 +40,18 @@ public final class PinManager: ObservableObject {
         let displays: [PinDisplay]
     }
 
+    private final class RevealBatch {
+        let order: [HiddenPin]
+        var remaining: ArraySlice<HiddenPin>
+        var reading = 0
+        var failed = false
+
+        init(_ order: [HiddenPin]) {
+            self.order = order
+            remaining = order[...]
+        }
+    }
+
     private enum AdmissionLimit {
         case count
         case oversizedImage
@@ -49,7 +61,16 @@ public final class PinManager: ObservableObject {
     // Front to back, independent of temporary window ordering or occlusion.
     private var hiddenPins: [HiddenPin] = []
     private var hideAllGeneration = UUID()
-    private var revealAttempt: UUID?
+    private var revealBatch: RevealBatch?
+    private(set) var pendingRevealReads = 0
+    private var pendingRevealBytes = 0
+    private var revealPressure: DispatchSourceMemoryPressure?
+    private var revealUnderPressure = false
+    // Keep the proven serial path unless this host's reveal gate admits more lanes.
+    var coldRevealParallelism = 1
+    var readColdPinForReveal: (PinColdStore.Original) -> PinAnnotationOutput? = { $0.loadPin() }
+    // Nil until original-image actions and clipboard ownership are wired together.
+    var scheduleVisibleSpill: (@MainActor (DispatchTimeInterval, DispatchWorkItem) -> Void)?
     var isCaptureBlockingPinVisibility: () -> Bool = { false }
     var onHiddenPinCountChanged: (() -> Void)?
     var visibilityDisplays: () -> [PinDisplay] = {
@@ -164,7 +185,7 @@ public final class PinManager: ObservableObject {
         return windowNumbers.compactMap { byNumber[$0.intValue] }
     }
 
-    func cancelShowingHiddenPins() { revealAttempt = nil }
+    func cancelShowingHiddenPins() { revealBatch = nil }
 
     private func hideAllPins() {
         cancelShowingHiddenPins()
@@ -184,51 +205,84 @@ public final class PinManager: ObservableObject {
     }
 
     private func showAllPins() {
-        guard hiddenCount > 0, revealAttempt == nil else { return }
-        let attempt = UUID()
-        revealAttempt = attempt
-        let order = hiddenPins
+        guard hiddenCount > 0, revealBatch == nil else { return }
+        let batch = RevealBatch(hiddenPins)
+        revealBatch = batch
         let byID = Dictionary(uniqueKeysWithValues: windows.map { (ObjectIdentifier($0), $0) })
         let displays = visibilityDisplays()
         var windowAbove = orderedVisiblePins().last?.window.windowNumber
-        for hidden in order {
+        for hidden in batch.order {
             guard let pin = byID[hidden.id], pin.residentImage != nil else { continue }
             pin.cancelColdWrite()
             reveal(pin, hidden: hidden, displays: displays, relativeTo: windowAbove)
             windowAbove = pin.window.windowNumber
         }
         onHiddenPinCountChanged?()
-        revealCold(order[...], order: order, attempt: attempt, failed: false)
+        revealCold()
     }
 
-    private func revealCold(_ remaining: ArraySlice<HiddenPin>, order: [HiddenPin], attempt: UUID, failed: Bool) {
-        guard revealAttempt == attempt else { return }
+    private func revealCold() {
+        guard let batch = revealBatch else { return }
         guard allowsVisibilityChanges else { cancelShowingHiddenPins(); return }
-        for index in remaining.indices {
-            let hidden = remaining[index]
+        let limit = revealReadLimit()
+        while pendingRevealReads < limit, let hidden = batch.remaining.first {
             guard let pin = windows.first(where: { ObjectIdentifier($0) == hidden.id }),
-                  let cold = pin.coldAssets, let raster = cold.raster else { continue }
-            coldStore.read(cold.loadPin) { [weak self, weak pin] output in
-                guard let self, self.revealAttempt == attempt else { return }
-                guard self.allowsVisibilityChanges else { self.cancelShowingHiddenPins(); return }
-                var unreadable = failed
-                if let pin, pin.coldAssets?.raster === raster, self.isUserHidden(pin) {
-                    if let output {
-                        pin.warm(output)
-                        self.revealDecoded(pin, hidden: hidden, order: order)
-                        self.onHiddenPinCountChanged?()
-                    } else {
-                        unreadable = true
+                  isUserHidden(pin), let original = pin.originalLease else {
+                batch.remaining.removeFirst()
+                continue
+            }
+            // Oversized or unknown costs take the entire lane. Do not skip a
+            // waiting large item to admit cheaper work behind it.
+            let cost = min(original.revealCost, PixelCost.budget)
+            guard cost <= PixelCost.budget - pendingRevealBytes else { break }
+            batch.remaining.removeFirst()
+            batch.reading += 1
+            pendingRevealReads += 1
+            pendingRevealBytes += cost
+            let read = readColdPinForReveal
+            coldStore.readForReveal(parallel: limit > 1, { read(original) }) { [weak self, weak pin] output in
+                guard let self else { return }
+                // Keep the reservation until this delivery no longer retains
+                // an uninstalled output, even after the batch was cancelled.
+                defer {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        batch.reading -= 1
+                        self.pendingRevealReads -= 1
+                        self.pendingRevealBytes -= cost
+                        self.revealCold()
                     }
                 }
-                self.revealCold(remaining[(index + 1)...], order: order, attempt: attempt, failed: unreadable)
+                guard self.revealBatch === batch else { return }
+                guard self.allowsVisibilityChanges else { self.cancelShowingHiddenPins(); return }
+                guard let pin, pin.originalLease?.raster === original.raster, self.isUserHidden(pin) else { return }
+                guard let output else { batch.failed = true; return }
+                pin.warm(output)
+                self.revealDecoded(pin, hidden: hidden, order: batch.order)
+                self.onHiddenPinCountChanged?()
             }
-            return
         }
+        guard batch.remaining.isEmpty, batch.reading == 0 else { return }
         cancelShowingHiddenPins()
-        if failed {
+        if batch.failed {
             showHistoryWarning("部分隐藏贴图无法读取，可重试", "Some hidden pins could not be read. Try again.")
         }
+    }
+
+    private func revealReadLimit() -> Int {
+        let limit = min(coldRevealParallelism, 4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+        guard limit > 1 else { return 1 }
+        if revealPressure == nil {
+            let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+            revealPressure = source
+            source.setEventHandler { [weak self] in
+                guard let self, let pressure = self.revealPressure?.data else { return }
+                self.revealUnderPressure = !pressure.intersection([.warning, .critical]).isEmpty
+                self.revealCold()
+            }
+            source.resume()
+        }
+        return revealUnderPressure ? 1 : limit
     }
 
     private func revealDecoded(_ pin: PinWindowController, hidden: HiddenPin, order: [HiddenPin]) {
@@ -252,6 +306,7 @@ public final class PinManager: ObservableObject {
         }
         hiddenPins.remove(at: hiddenIndex)
         pin.scheduleBaseImageCompression()
+        pin.scheduleShrunkenPinSpill()
     }
 
     @discardableResult
@@ -513,7 +568,7 @@ public final class PinManager: ObservableObject {
     func stopAdmission() {
         isQuitting = true
         cancelShowingHiddenPins()
-        for pin in windows { pin.cancelColdWrite() }
+        for pin in windows { pin.cancelPinWork() }
     }
 
     func saveOpenPinsOnQuit(completion: @escaping () -> Void) {
@@ -548,6 +603,7 @@ public final class PinManager: ObservableObject {
             }
         } else {
             isQuitting = false
+            for pin in windows { pin.scheduleShrunkenPinSpill() }
         }
     }
 
@@ -663,11 +719,19 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     private var fileSave: SaveCommitPermit?
     public let window: NSPanel
     public var cgImage: CGImage {
-        precondition(coldAssets == nil, "A cold pin has no drawable image until it is revealed")
-        return residentImage ?? Self.retiredImage
+        precondition(originalLease == nil || visiblePreview != nil, "A hidden cold pin must be revealed first")
+        return residentImage ?? visiblePreview?.originalImage ?? Self.retiredImage
     }
     fileprivate private(set) var residentImage: CGImage?
-    fileprivate private(set) var coldAssets: PinColdStore.Assets?
+    private(set) var originalLease: PinColdStore.Original?
+    fileprivate var drawableImage: CGImage? { residentImage ?? visiblePreview?.image }
+    private var visiblePreview: PinColdStore.Preview?
+    private var idleSpill: DispatchWorkItem?
+    private struct OriginalRead {
+        let id = UUID()
+        var completions: [(Bool) -> Void] = []
+    }
+    private var originalRead: OriginalRead?
     fileprivate private(set) var hasOversizedImage: Bool
     private var coldWrite: PinColdStore.Write?
     private(set) var pinAnnotationState: PinAnnotationState?
@@ -857,12 +921,16 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         isFitToWindow = fitted
         viewport = next
         setPinFrame(frame)
+        pictureMappingChanged()
     }
 
     fileprivate func panImage(to origin: NSPoint) {
         let previousOrigin = viewport.imageRect.origin
         viewport.pan(to: origin)
-        if viewport.imageRect.origin != previousOrigin { contentView.needsDisplay = true }
+        if viewport.imageRect.origin != previousOrigin {
+            contentView.needsDisplay = true
+            pictureMappingChanged()
+        }
     }
 
     fileprivate func browseVertically(by distance: CGFloat) {
@@ -877,6 +945,16 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     public func windowDidChangeScreen(_ notification: Notification) {
         guard !contentView.isMovingWindow else { return }
         refreshDisplayBounds()
+        pictureMappingChanged()
+    }
+
+    public func windowDidChangeScreenProfile(_ notification: Notification) { pictureMappingChanged() }
+
+    public func windowDidChangeBackingProperties(_ notification: Notification) { pictureMappingChanged() }
+
+    public func windowDidMove(_ notification: Notification) {
+        cancelShrunkenPinSpill()
+        scheduleShrunkenPinSpill()
     }
 
     fileprivate func refreshDisplayBounds(dropPoint: NSPoint? = nil) {
@@ -891,32 +969,88 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func show() {
-        guard let manager, !manager.isUserHidden(self), residentImage != nil else { return }
+        guard let manager, !manager.isUserHidden(self), drawableImage != nil else { return }
+        cancelShrunkenPinSpill()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(contentView)
+        scheduleShrunkenPinSpill()
     }
 
     func hide() {
+        cancelShrunkenPinSpill()
+        cancelOriginalRead()
+        contentView.endInteractions()
         if let browsingHint { ToastHUD.dismiss(browsingHint) }
         window.orderOut(nil)
     }
 
+    fileprivate func cancelShrunkenPinSpill() {
+        idleSpill?.cancel()
+        idleSpill = nil
+        if coldWrite?.projection != nil { cancelColdWrite() }
+    }
+
+    fileprivate func scheduleShrunkenPinSpill() {
+        guard let schedule = manager?.scheduleVisibleSpill, idleSpill == nil, coldWrite == nil,
+              let projection = shrunkenProjection() else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.idleSpill = nil
+            guard self.shrunkenProjection() == projection, let image = self.residentImage else { return }
+            self.writeCold(image, projection: projection)
+        }
+        idleSpill = work
+        schedule(.milliseconds(2_500), work)
+    }
+
+    private func shrunkenProjection() -> PinColdStore.PreviewProjection? {
+        guard let manager, manager.scheduleVisibleSpill != nil, manager.allowsVisibilityChanges,
+              !manager.isUserHidden(self), window.isVisible, !viewport.isClipped, !contentView.isInteracting,
+              annotationSession == nil, manager.saves.state(of: fileSave) == nil, let image = residentImage,
+              let space = (window.colorSpace ?? window.screen?.colorSpace)?.cgColorSpace else { return nil }
+        return PinColdStore.PreviewProjection(pixels: contentView.convertToBacking(viewport.imageRect),
+                                               colorSpace: space, image: image)
+    }
+
+    private func pictureMappingChanged() {
+        cancelShrunkenPinSpill()
+        if visiblePreview != nil { restoreOriginal() }
+        scheduleShrunkenPinSpill()
+    }
+
     fileprivate func spillIfHidden() {
-        guard let manager, manager.isUserHidden(self), !manager.isQuitting, coldWrite == nil,
-              let image = residentImage, annotationSession == nil,
+        guard let manager, manager.isUserHidden(self), !manager.isQuitting, coldWrite == nil, annotationSession == nil,
               manager.saves.state(of: fileSave) == nil else { return }
+        if visiblePreview != nil {
+            visiblePreview = nil
+            releaseHiddenBacking()
+        } else if let image = residentImage {
+            writeCold(image)
+        }
+    }
+
+    private func writeCold(_ image: CGImage, projection: PinColdStore.PreviewProjection? = nil) {
+        guard let manager else { return }
         baseImageCompression?.cancel()
         baseImageCompression = nil
-        let job = PinColdStore.Write(raster: image, annotation: pinAnnotationState)
+        let job = PinColdStore.Write(raster: image, annotation: pinAnnotationState, projection: projection)
         coldWrite = job
         manager.coldStore.write(job, encodeBase: manager.encodeAnnotationBase) { [weak self] assets in
             guard let self, self.coldWrite === job else { return }
             self.coldWrite = nil
-            guard let assets else { return }
-            self.coldAssets = assets
+            guard let original = assets?.original else { return }
+            if let projection {
+                guard self.shrunkenProjection() == projection, let preview = assets?.preview else { return }
+                self.visiblePreview = preview
+            }
+            self.originalLease = original
             self.residentImage = nil
             self.pinAnnotationState = nil
-            self.releaseHiddenBacking()
+            if projection == nil {
+                self.releaseHiddenBacking()
+            } else {
+                self.contentView.needsDisplay = true
+            }
         }
     }
 
@@ -949,13 +1083,66 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         coldWrite = nil
     }
 
+    fileprivate func cancelPinWork() {
+        cancelShrunkenPinSpill()
+        cancelColdWrite()
+        cancelOriginalRead()
+    }
+
+    /// Coalesces zoom and callers needing this generation's full image and
+    /// draft. False means the window changed, or the original can be retried.
+    func restoreOriginal(then completion: ((Bool) -> Void)? = nil) {
+        guard let manager, !manager.isQuitting, !manager.isUserHidden(self), window.isVisible else {
+            completion?(false)
+            return
+        }
+        if residentImage != nil {
+            completion?(true)
+            return
+        }
+        guard let originalLease, visiblePreview != nil else {
+            completion?(false)
+            return
+        }
+        if originalRead != nil {
+            if let completion { originalRead?.completions.append(completion) }
+            return
+        }
+        let read = OriginalRead(completions: completion.map { [$0] } ?? [])
+        originalRead = read
+        let id = read.id
+        manager.coldStore.read(originalLease.loadPin) { [weak self] output in
+            guard let self, let pending = self.originalRead, pending.id == id else { return }
+            self.originalRead = nil
+            guard self.originalLease?.raster === originalLease.raster, self.window.isVisible,
+                  let manager = self.manager, !manager.isQuitting, !manager.isUserHidden(self) else {
+                pending.completions.forEach { $0(false) }
+                return
+            }
+            if let output {
+                self.warm(output)
+                self.scheduleShrunkenPinSpill()
+            } else {
+                ToastHUD.show(L10n.tr("无法读取贴图原件，可重试", "Could not read the original pin. Try again."), kind: .warning)
+            }
+            for completion in pending.completions { completion(output != nil) }
+        }
+    }
+
+    private func cancelOriginalRead() {
+        let pending = originalRead
+        originalRead = nil
+        pending?.completions.forEach { $0(false) }
+    }
+
     fileprivate func warm(_ output: PinAnnotationOutput) {
         residentImage = output.image
-        if coldAssets != nil {
+        if window.contentView == nil {
             window.contentView = contentView
             window.makeFirstResponder(contentView)
         }
-        coldAssets = nil
+        originalLease = nil
+        visiblePreview = nil
         acceptAnnotationState(output.state)
         contentView.needsDisplay = true
     }
@@ -990,14 +1177,15 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         annotationSession?.closeWithAllPins()
         annotationSession = nil
         acceptAnnotationState(nil)
-        cancelColdWrite()
+        cancelPinWork()
         hide()
         contentView.detach()
         window.delegate = nil
         window.contentView = nil
         if !alreadyClosing { window.close() }
         residentImage = nil
-        coldAssets = nil
+        originalLease = nil
+        visiblePreview = nil
         backup = nil
         originalText = nil
         manager = nil
@@ -1012,7 +1200,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     fileprivate func historyTransfer(ledger: ClosedPinHistory.Ledger? = nil) -> ClosedPinHistory.Transfer {
         ClosedPinHistory.Transfer(
-            image: residentImage, cold: coldAssets?.raster, text: originalText,
+            image: residentImage, cold: originalLease?.raster, text: originalText,
             displayState: PinDisplayState(
                 frame: manager?.frameBeforeHiding(self) ?? window.frame,
                 baseSize: baseSize, backingScale: backingScale, zoomScale: zoomScale,
@@ -1041,13 +1229,14 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         }
         if !window.isVisible { show() }
         if changed { scheduleBaseImageCompression() }
+        scheduleShrunkenPinSpill()
     }
 
     @discardableResult
     private func applyAnnotatedImage(_ output: PinAnnotationOutput) -> Bool {
         if output.image === residentImage, output.state?.assetID == pinAnnotationState?.assetID,
            output.state?.document == pinAnnotationState?.document { return false }
-        cancelColdWrite()
+        cancelPinWork()
         if output.image !== residentImage { backup = nil }
         warm(output)
         hasOversizedImage = PinManager.oversized(output.image)
@@ -1107,6 +1296,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     func attachAnnotation(_ session: CaptureSessionCoordinator) {
+        cancelShrunkenPinSpill()
         annotationSession = session
     }
 
@@ -1171,6 +1361,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func adjustOpacity(delta: CGFloat) {
+        cancelShrunkenPinSpill()
+        defer { scheduleShrunkenPinSpill() }
         let step: CGFloat = delta > 0 ? 0.06 : -0.06
         opacity = max(0.15, min(1.0, opacity + step))
         window.alphaValue = opacity
@@ -1195,7 +1387,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     var canStartAnnotation: Bool {
         guard let manager, !manager.isQuitting, !manager.isUserHidden(self), annotationSession == nil else { return false }
-        return window.isVisible
+        return window.isVisible && residentImage != nil
     }
 
     public func requestOCR() {
@@ -1235,11 +1427,13 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         guard let manager, let config = manager.getConfig?(), let image = residentImage else { return }
         let source = window.screen?.captureID
         guard !manager.saves.resumeIfPending(fileSave) else { return }
+        cancelShrunkenPinSpill()
         let permit = SaveCommitPermit()
         fileSave = permit
         manager.saves.save(image: image, scale: backingScale, config: config, forceDialog: forceDialog, permit: permit) { [weak self] result in
             if case .saved(let outcome) = result { self?.manager?.didSave(outcome, source: source) }
             self?.spillIfHidden()
+            self?.scheduleShrunkenPinSpill()
         }
     }
 
@@ -1261,6 +1455,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
 
     weak var owner: PinWindowController?
     private var drag: Drag?
+    private var isScrolling = false
     private var badgeText: String?
     private var badgeClearTask: Task<Void, Never>?
 
@@ -1268,8 +1463,15 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         owner = nil
         badgeClearTask?.cancel()
         badgeClearTask = nil
-        drag = nil
+        endInteractions()
     }
+
+    func endInteractions() {
+        drag = nil
+        isScrolling = false
+    }
+
+    var isInteracting: Bool { drag != nil || isScrolling }
 
     var isMovingWindow: Bool {
         if case .window = drag { return true }
@@ -1304,7 +1506,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let owner, let image = owner.residentImage, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        guard let owner, let image = owner.drawableImage, let ctx = NSGraphicsContext.current?.cgContext else { return }
         let r: CGFloat = 6.5
         let clipPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
 
@@ -1370,6 +1572,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
 
     override func mouseDown(with event: NSEvent) {
         guard let owner, let window else { return }
+        owner.cancelShrunkenPinSpill()
         window.makeKey()
         window.makeFirstResponder(self)
         if event.clickCount == 2 {
@@ -1402,6 +1605,13 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         if case .window(_, let origin) = endedDrag, let window, window.frame.origin != origin {
             owner?.refreshDisplayBounds(dropPoint: NSEvent.mouseLocation)
         }
+        owner?.scheduleShrunkenPinSpill()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        owner?.cancelShrunkenPinSpill()
+        defer { owner?.scheduleShrunkenPinSpill() }
+        super.rightMouseDown(with: event)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -1410,6 +1620,11 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         let vertical = abs(event.scrollingDeltaY) > 0.01 ? event.scrollingDeltaY : event.deltaY
         // Some mice report Shift-wheel as horizontal scrolling.
         let delta = flags.contains(.shift) && abs(vertical) <= 0.01 ? event.scrollingDeltaX : vertical
+        let phase = event.momentumPhase.isEmpty ? event.phase : event.momentumPhase
+        guard abs(delta) > 0.01 || !phase.isEmpty else { return }
+        isScrolling = !phase.isEmpty && phase.intersection([.ended, .cancelled]).isEmpty
+        owner.cancelShrunkenPinSpill()
+        defer { owner.scheduleShrunkenPinSpill() }
         guard abs(delta) > 0.01 else { return }
         if flags.contains(.control) || flags.contains(.command) {
             owner.adjustOpacity(delta: delta)
@@ -1426,6 +1641,8 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
 
     override func keyDown(with event: NSEvent) {
         guard let owner, let win = window else { return }
+        owner.cancelShrunkenPinSpill()
+        defer { owner.scheduleShrunkenPinSpill() }
         let step: CGFloat = event.modifierFlags.contains(.shift) ? 5.0 : 1.0
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
