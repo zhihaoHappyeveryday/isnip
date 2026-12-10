@@ -93,10 +93,10 @@ package enum PNGSource {
     case formatted(CGImage, ExportImageFormat, scale: Double)
     case encoded(URL, width: Int, height: Int, stride: Int, scale: Double, original: FileFingerprint? = nil)
 
-    fileprivate var dimensions: (width: Int, height: Int, stride: Int, scale: Double) {
+    fileprivate var dimensions: (width: Int, height: Int, stride: Int) {
         switch self {
-        case .image(let image, let scale), .formatted(let image, _, let scale): return (image.width, image.height, image.bytesPerRow, scale)
-        case .encoded(_, let width, let height, let stride, let scale, _): return (width, height, stride, scale)
+        case .image(let image, _), .formatted(let image, _, _): return (image.width, image.height, image.bytesPerRow)
+        case .encoded(_, let width, let height, let stride, _, _): return (width, height, stride)
         }
     }
 
@@ -227,21 +227,25 @@ package final class PNGFileDelivery: @unchecked Sendable {
                         }
                         withExtendedLifetime(work) {}
                         let (url, identity) = delivered
-                        let size = source.dimensions
-                        guard optimize, let pixels = PixelCost.bytes(width: size.width, height: size.height, stride: size.stride),
-                              let weight = Self.weight(pixels, identity.size),
-                              let ticket = self.supervisor.admit(.file(weight), deadline: self.deadline()) else {
-                            original(.success(url))
-                            if optimize { finished?(.keptOriginal) }
-                            return
-                        }
+                        let ticket = optimize ? self.optimizationTicket(for: source, pngBytes: identity.size) : nil
                         original(.success(url))
-                        self.dispatchOptimization(target: url, directory: directory, identity: identity, gate: gate,
-                                                  version: version, ticket: ticket, quality: quality, finished: finished)
+                        if let ticket {
+                            self.dispatchOptimization(target: url, directory: directory, identity: identity, gate: gate,
+                                                      version: version, ticket: ticket, quality: quality, finished: finished)
+                        } else if optimize {
+                            finished?(.keptOriginal)
+                        }
                     } catch { original(.failure(error)) }
                 }
             } catch { original(.failure(error)) }
         }
+    }
+
+    private func optimizationTicket(for source: PNGSource, pngBytes: Int) -> HelperSupervisor.Ticket? {
+        let size = source.dimensions
+        guard let pixels = PixelCost.bytes(width: size.width, height: size.height, stride: size.stride),
+              let weight = Self.weight(pixels, pngBytes) else { return nil }
+        return supervisor.admit(.file(weight), deadline: deadline())
     }
 
     static func weight(_ bitmapBytes: Int, _ pngBytes: Int) -> Int? {
@@ -275,7 +279,7 @@ package final class PNGFileDelivery: @unchecked Sendable {
                    self.supervisor.run(tool, arguments: PngSmartCompressor.quantizeArguments(speed: 1, quality: quality, input: input, output: quant),
                                        ticket: ticket, until: ticket.deadline), acceptable(quant) { best = quant }
                 guard current(), let tool = self.helper("oxipng"),
-                      self.supervisor.run(tool, arguments: ["-o", "max", "--strip", "safe", "--out", oxi.path, best.path],
+                      self.supervisor.run(tool, arguments: PngSmartCompressor.optimizeArguments(input: best, output: oxi),
                                           ticket: ticket, until: ticket.deadline),
                       acceptable(oxi), let candidate = FileFingerprint(at: oxi) else { return }
                 self.beforeFinalCommit?()

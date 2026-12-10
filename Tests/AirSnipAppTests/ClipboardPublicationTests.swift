@@ -89,6 +89,20 @@ extension ClipboardPublicationTests {
         XCTAssertEqual(size.height, Double(height) / scale, accuracy: 0.5)
     }
 
+    func testClipboardPNGValidatesAdam7AndZlibAcrossIDATChunks() throws {
+        let original = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAABEAAAANCAYAAABPeYUaAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAGElEQVR4nGM4rGyzhVLMMGrIqCGjhpCFAQ0rlc56SBx8AAAAAElFTkSuQmCC"))
+        // 17×13 RGBA, at 144 DPI. Includes an empty IDAT after the zlib end marker.
+        let cases = [
+            ("Adam7", "iVBORw0KGgoAAAANSUhEUgAAABEAAAANCAYAAAE4frWMAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAD0lEQVR4nGM4rGyzBYYZsHIwGTgZIbGJAAAAD0lEQVT14BSkhgDRttNG0QhRQLXd5DV8AAAAC0lEQVQAHTWEdAwA3/OVztsU+0oAAAAASURBVDWvBh4AAAAASUVORK5CYII=", true),
+            ("truncated checksum", "iVBORw0KGgoAAAANSUhEUgAAABEAAAANCAYAAABPeYUaAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAD0lEQVR4nGM4rGyzhVLMMGrIqCFRTEQqAAAABklEQVSjhpCFAQ2szEqBAAAAAElEQVQ1rwYeAAAAAElFTkSuQmCC", false),
+            ("extra compressed bytes", "iVBORw0KGgoAAAANSUhEUgAAABEAAAANCAYAAABPeYUaAAAACXBIWXMAABYlAAAWJQFJUiTwAAAAD0lEQVR4nGM4rGyzhVLMMGrIqCFRTEQqAAAADklEQVSjhpCFAQ0rlc4AanVua9yExzgAAAAASURBVDWvBh4AAAAASUVORK5CYII=", false),
+        ]
+        for (name, png, complete) in cases {
+            let candidate = try XCTUnwrap(Data(base64Encoded: png))
+            XCTAssertEqual(PngSmartCompressor.isCompleteClipboardPNG(candidate, matching: original), complete, name)
+        }
+    }
+
     func testClipboardPNGToleratesSubpixelDensityRoundingButRejectsDPILoss() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)

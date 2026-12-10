@@ -13,8 +13,7 @@ public enum SmokeTestRunner {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         guard CGPreflightScreenCaptureAccess(), let screen = NSScreen.main else {
-            fputs("FAIL: Window capture self-test requires screen recording permission\n", stderr)
-            return false
+            return fail("Window capture self-test requires screen recording permission")
         }
         let sourceWindow = NSWindow(
             contentRect: NSRect(x: screen.visibleFrame.minX + 100, y: screen.visibleFrame.minY + 100, width: 260, height: 180),
@@ -54,17 +53,14 @@ public enum SmokeTestRunner {
             let canvas = overlay.canvasView
             let startPoint = NSPoint(x: candidateRect.midX, y: candidateRect.midY)
             func mouseEvent(_ type: NSEvent.EventType, point: NSPoint) -> NSEvent {
-                NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil), modifierFlags: option ? [.option] : [], timestamp: 0,
-                                   windowNumber: overlay.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                Self.mouseEvent(type, at: canvas.convert(point, to: nil), in: overlay.panel,
+                                modifiers: option ? [.option] : [])!
             }
             canvas.mouseDown(with: mouseEvent(.leftMouseDown, point: startPoint))
             let endPoint = drag ? NSPoint(x: startPoint.x + 60, y: startPoint.y + 40) : startPoint
             if drag { canvas.mouseDragged(with: mouseEvent(.leftMouseDragged, point: endPoint)) }
             canvas.mouseUp(with: mouseEvent(.leftMouseUp, point: endPoint))
-            let deadline = Date().addingTimeInterval(15)
-            while canvas.isCapturingIsolatedWindow && Date() < deadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
+            _ = waitForSmokeWork(timeout: 15) { !canvas.isCapturingIsolatedWindow }
             canvas.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                                  windowNumber: overlay.panel.windowNumber, context: nil, characters: "\r",
                                                  charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!)
@@ -83,38 +79,32 @@ public enum SmokeTestRunner {
                   let png = try? ImageEncoder.encode(image, format: .png, smartPngCompression: true),
                   let source = CGImageSourceCreateWithData(png as CFData, nil),
                   let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil), hasTransparentCorners(decoded) else {
-                fputs("FAIL: Window click or compressed PNG lost native transparent corners\n", stderr)
-                return false
+                return fail("Window click or compressed PNG lost native transparent corners")
             }
             let shadowed = capture(mode: mode, windowID: windowID, shadow: true)
             let toggled = capture(mode: mode, windowID: windowID, shadow: true, option: true)
             guard let shadowImage = shadowed.image, hasTransparentCorners(shadowImage), shadowImage.width > image.width,
                   let toggledImage = toggled.image, hasTransparentCorners(toggledImage), toggledImage.width == image.width else {
-                fputs("FAIL: Window shadow setting or Option override changed\n", stderr)
-                return false
+                return fail("Window shadow setting or Option override changed")
             }
             let failed = capture(mode: mode, windowID: 0)
             guard failed.completed, failed.image == nil else {
-                fputs("FAIL: Failed window capture silently exported the desktop crop\n", stderr)
-                return false
+                return fail("Failed window capture silently exported the desktop crop")
             }
             let dragged = capture(mode: mode, windowID: 0, drag: true)
             guard let region = dragged.image, region.width == 60, region.height == 40,
                   PixelBufferRGBA(cgImage: region)?.pixel(x: 0, y: 0).a == 255 else {
-                fputs("FAIL: Manual region capture changed\n", stderr)
-                return false
+                return fail("Manual region capture changed")
             }
         }
         for mode: CaptureSessionCoordinator.SessionMode in [.directOCRCapture, .directLongshotCapture] {
             guard let image = capture(mode: mode, windowID: 0).image,
                   image.width == Int(candidateRect.width), PixelBufferRGBA(cgImage: image)?.pixel(x: 0, y: 0).a == 255 else {
-                fputs("FAIL: Direct OCR or longshot no longer uses its original screen region\n", stderr)
-                return false
+                return fail("Direct OCR or longshot no longer uses its original screen region")
             }
         }
         guard capture(mode: .normalCapture, windowID: windowID, snapEnabled: false).image == nil else {
-            fputs("FAIL: Disabled window snap still captured a window\n", stderr)
-            return false
+            return fail("Disabled window snap still captured a window")
         }
         print("[window-capture] PASS: 原生透明四角、PNG 压缩、窗口吸附、独立捕获、阴影切换、失败不回退及手动框选/OCR/长截图边界")
         return true
@@ -145,20 +135,21 @@ public enum SmokeTestRunner {
         ] {
             let request = TextTranslationRequest(text: input, sourceLanguage: "auto", targetLanguage: "en")
             guard request.sourceLanguage == expectedLanguage, request.text == input else {
-                fputs("FAIL: Translation language detection: expected=\(expectedLanguage), actual=\(request.sourceLanguage)\n", stderr)
-                return false
+                return fail("Translation language detection: expected=\(expectedLanguage), actual=\(request.sourceLanguage)")
             }
         }
         let manualRequest = TextTranslationRequest(text: mixedText, sourceLanguage: "ja", targetLanguage: "en")
         guard manualRequest.sourceLanguage == "ja", manualRequest.text == mixedText else {
-            fputs("FAIL: Translation must preserve explicit source language and original text\n", stderr)
-            return false
+            return fail("Translation must preserve explicit source language and original text")
         }
         print("[translation] PASS: 中英混排、网址、路径、空文本和手选源语言")
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         let clipboardCount = pasteboard.changeCount
         let previousWindows = Set(app.windows.map(\.windowNumber))
+        func resultPanel() -> NSWindow? {
+            app.windows.first { $0.isVisible && !previousWindows.contains($0.windowNumber) }
+        }
         let manager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
             OutputService.copyStringToClipboard($0, to: pasteboard)
         }, usesSystemTranslation: true)
@@ -166,20 +157,15 @@ public enum SmokeTestRunner {
         var config = AirSnipConfig()
         config.translation.targetLanguage = "en"
         manager.presentSelectedText("Hello world", anchorScreenPoint: nil, config: config)
-        let deadline = Date().addingTimeInterval(20)
-        while manager.isTranslating && Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-        }
+        _ = waitForSmokeWork(timeout: 20) { !manager.isTranslating }
         guard manager.translatedText == "Hello world", !manager.isTranslating,
               pasteboard.changeCount == clipboardCount else {
-            fputs("FAIL: Same-language translation or clipboard preservation failed\n", stderr)
-            return false
+            return fail("Same-language translation or clipboard preservation failed")
         }
-        guard let panel = app.windows.first(where: { !previousWindows.contains($0.windowNumber) }),
+        guard let panel = resultPanel(),
               panel.frame.height < 420,
               !(panel.firstResponder is NSTextView) else {
-            fputs("FAIL: Short selection should open compactly without focusing the source editor\n", stderr)
-            return false
+            return fail("Short selection should open compactly without focusing the source editor")
         }
         for screen in [
             NSRect(x: 0, y: 0, width: 1440, height: 900),
@@ -193,8 +179,7 @@ public enum SmokeTestRunner {
             ] {
                 let frame = OCRBubbleManager.panelFrame(size: NSSize(width: 440, height: 560), near: anchor, visibleFrame: screen)
                 guard screen.insetBy(dx: 12, dy: 12).contains(frame), !frame.contains(anchor) else {
-                    fputs("FAIL: Translation panel obscures anchor or escapes visible screen\n", stderr)
-                    return false
+                    return fail("Translation panel obscures anchor or escapes visible screen")
                 }
             }
         }
@@ -209,8 +194,7 @@ public enum SmokeTestRunner {
         panel.contentView?.layoutSubtreeIfNeeded()
         guard let contentView = panel.contentView, let split = findSplitView(in: contentView),
               !split.isVertical, split.arrangedSubviews.count == 2 else {
-            fputs("FAIL: Translation requires a native horizontal split view\n", stderr)
-            return false
+            return fail("Translation requires a native horizontal split view")
         }
         let panes = split.arrangedSubviews
         let sourceHeight = panes[0].frame.height
@@ -218,39 +202,31 @@ public enum SmokeTestRunner {
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         guard abs(panes[0].frame.height - 300) < 2,
               abs(panes[0].frame.height - sourceHeight) > 10 else {
-            fputs("FAIL: Translation divider did not resize source pane\n", stderr)
-            return false
+            return fail("Translation divider did not resize source pane")
         }
         manager.requestTranslation()
-        let splitDeadline = Date().addingTimeInterval(10)
-        while manager.isTranslating && Date() < splitDeadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-        }
+        _ = waitForSmokeWork(timeout: 10) { !manager.isTranslating }
         guard abs(panes[0].frame.height - 300) < 2 else {
-            fputs("FAIL: Retranslating reset the divider position\n", stderr)
-            return false
+            return fail("Retranslating reset the divider position")
         }
         for position in [CGFloat(0), split.bounds.height] {
             split.setPosition(position, ofDividerAt: 0)
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             guard panes[0].frame.height >= 88, panes[1].frame.height >= 96 else {
-                fputs("FAIL: Translation split panes collapsed below minimum height\n", stderr)
-                return false
+                return fail("Translation split panes collapsed below minimum height")
             }
         }
         panel.setContentSize(NSSize(width: 400, height: 350))
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         guard panes[0].frame.height >= 88, panes[1].frame.height >= 96,
               panes[1].frame.maxY <= split.bounds.height + 1 else {
-            fputs("FAIL: Translation split panes escaped the compact window\n", stderr)
-            return false
+            return fail("Translation split panes escaped the compact window")
         }
         print("[translation] PASS: 原文/译文分隔线可调整、重译保留位置、最小高度和紧凑窗口")
         let resizedFrame = panel.frame
         manager.text = "A new selection"
         guard manager.translatedText.isEmpty, manager.translationRequest == nil else {
-            fputs("FAIL: Editing source text retained a stale translation\n", stderr)
-            return false
+            return fail("Editing source text retained a stale translation")
         }
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         guard let translateKey = NSEvent.keyEvent(
@@ -259,20 +235,17 @@ public enum SmokeTestRunner {
             context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
             isARepeat: false, keyCode: 36
         ), panel.performKeyEquivalent(with: translateKey), manager.translationRequest != nil else {
-            fputs("FAIL: Command-Return did not request translation\n", stderr)
-            return false
+            return fail("Command-Return did not request translation")
         }
         let previousRequestID = manager.translationRequest?.id
         manager.translationTargetLanguage = "zh-Hans"
         guard let newRequestID = manager.translationRequest?.id, newRequestID != previousRequestID,
               panel.frame == resizedFrame else {
-            fputs("FAIL: Retranslating must replace the request and preserve the resized window\n", stderr)
-            return false
+            return fail("Retranslating must replace the request and preserve the resized window")
         }
         panel.cancelOperation(nil)
         guard manager.translationRequest == nil, !manager.isTranslating else {
-            fputs("FAIL: Dismissing the panel retained an active translation\n", stderr)
-            return false
+            return fail("Dismissing the panel retained an active translation")
         }
         print("[translation] PASS: 紧凑窗口、焦点、屏幕边界、重译保留尺寸、⌘Enter、原文编辑、目标切换、Esc 关闭和剪贴板保护")
 
@@ -288,17 +261,13 @@ public enum SmokeTestRunner {
         guard let image = fixture.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return false }
         config.ocr.language = "en-US"
         manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config, translateOnCompletion: true)
-        let ocrDeadline = Date().addingTimeInterval(30)
-        while (manager.isRecognizing || manager.isTranslating) && Date() < ocrDeadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-        }
+        _ = waitForSmokeWork(timeout: 30) { !manager.isRecognizing && !manager.isTranslating }
         guard !manager.isRecognizing, !manager.isTranslating,
               manager.errorMessage == nil, manager.translationError == nil,
               manager.text.contains("Hello world"),
               manager.translatedText == manager.text.trimmingCharacters(in: .whitespacesAndNewlines),
               pasteboard.changeCount == clipboardCount else {
-            fputs("FAIL: OCR translation: recognizing=\(manager.isRecognizing), translating=\(manager.isTranslating), text=\(manager.text.debugDescription), result=\(manager.translatedText.debugDescription), error=\(manager.errorMessage ?? manager.translationError ?? "none")\n", stderr)
-            return false
+            return fail("OCR translation: recognizing=\(manager.isRecognizing), translating=\(manager.isTranslating), text=\(manager.text.debugDescription), result=\(manager.translatedText.debugDescription), error=\(manager.errorMessage ?? manager.translationError ?? "none")")
         }
         print("[translation] PASS: 截图 OCR 后自动进入翻译流程（同语言）")
         manager.dismiss()
@@ -307,14 +276,10 @@ public enum SmokeTestRunner {
         let availabilityTask = Task { @MainActor in
             languageStatus = await LanguageAvailability().status(from: Locale.Language(identifier: "en"), to: Locale.Language(identifier: "zh-Hans"))
         }
-        let languageDeadline = Date().addingTimeInterval(15)
-        while languageStatus == nil && Date() < languageDeadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-        }
+        _ = waitForSmokeWork(timeout: 15) { languageStatus != nil }
         availabilityTask.cancel()
         guard let languageStatus else {
-            fputs("FAIL: Language availability check timed out\n", stderr)
-            return false
+            return fail("Language availability check timed out")
         }
         // ponytail: 自检仅使用已安装语言包，下载由用户首次翻译时通过系统弹窗确认。
         if languageStatus == .installed {
@@ -322,22 +287,15 @@ public enum SmokeTestRunner {
             manager.presentSelectedText("Hello world", anchorScreenPoint: nil, config: config)
             // 极短原文可能触发系统语言选择弹窗；无人值守自检明确指定英语。
             manager.translationSourceLanguage = "en"
-            let translationDeadline = Date().addingTimeInterval(30)
-            while manager.isTranslating && Date() < translationDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
+            _ = waitForSmokeWork(timeout: 30) { !manager.isTranslating }
             guard !manager.isTranslating, manager.translationError == nil,
                   !manager.translatedText.isEmpty, manager.translatedText != manager.text else {
-                fputs("FAIL: Apple Translation: \(manager.translationError ?? "no result")\n", stderr)
-                return false
+                return fail("Apple Translation: \(manager.translationError ?? "no result")")
             }
             print("[translation] PASS: 系统英译中：\(manager.translatedText)")
             config.translation.targetLanguage = "en"
             manager.presentSelectedText(mixedText, anchorScreenPoint: nil, config: config)
-            let mixedDeadline = Date().addingTimeInterval(60)
-            while manager.isTranslating && Date() < mixedDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
+            _ = waitForSmokeWork(timeout: 60) { !manager.isTranslating }
             guard !manager.isTranslating, manager.translationError == nil,
                   manager.translationRequest?.sourceLanguage == "zh-Hans",
                   manager.text == mixedText, !manager.translatedText.isEmpty,
@@ -346,66 +304,105 @@ public enum SmokeTestRunner {
                   manager.translatedText.localizedCaseInsensitiveContains("installed"),
                   manager.translatedText.contains("https://github.com/zzusec/isnip/commit/3c9244fc73b5dbf409ad56a315c4ee53c1c57640"),
                   pasteboard.changeCount == clipboardCount else {
-                fputs("FAIL: Mixed Chinese translation: \(manager.translationError ?? manager.translatedText)\n", stderr)
-                return false
+                return fail("Mixed Chinese translation: \(manager.translationError ?? manager.translatedText)")
             }
             print("[translation] PASS: 含网址和文件路径的中文实际译为英文，原文和剪贴板保持不变")
         } else {
             config.translation.targetLanguage = "en"
             manager.presentSelectedText("Hello world", anchorScreenPoint: nil, config: config)
-            let sameLanguageDeadline = Date().addingTimeInterval(10)
-            while manager.isTranslating && Date() < sameLanguageDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
+            _ = waitForSmokeWork(timeout: 10) { !manager.isTranslating }
             print("[translation] SKIP: 英译中语言包未安装，首次翻译需按系统提示下载")
         }
-        if let preview = ProcessInfo.processInfo.environment["ISNIP_TRANSLATION_PREVIEW_PNG"] {
-            guard let view = panel.contentView else { return false }
-            func capture(_ name: String, size: NSSize, appearance: NSAppearance.Name) -> Bool {
-                panel.appearance = NSAppearance(named: appearance)
-                panel.setContentSize(size)
-                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-                view.layoutSubtreeIfNeeded()
-                guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
-                view.cacheDisplay(in: view.bounds, to: rep)
-                guard let png = rep.representation(using: .png, properties: [:]) else { return false }
-                let url = URL(fileURLWithPath: preview).deletingPathExtension()
-                do { try png.write(to: URL(fileURLWithPath: url.path + name + ".png")) }
-                catch { fputs("FAIL: Translation preview: \(error)\n", stderr); return false }
-                return true
-            }
-            guard capture("", size: NSSize(width: 440, height: 370), appearance: .aqua),
-                  capture("-compact-dark", size: NSSize(width: 400, height: 350), appearance: .darkAqua) else { return false }
-            config.translation.targetLanguage = "en"
-            let longText = Array(repeating: "Select text in any supported app, then press Option-D to translate it. You can edit the source and press Command-Return to translate again.", count: 12).joined(separator: "\n\n")
-            manager.presentSelectedText(longText, anchorScreenPoint: nil, config: config)
-            let longDeadline = Date().addingTimeInterval(10)
-            while manager.isTranslating && Date() < longDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
-            guard manager.translatedText == longText,
-                  capture("-long", size: NSSize(width: 440, height: 560), appearance: .aqua),
-                  capture("-long-compact-dark", size: NSSize(width: 400, height: 350), appearance: .darkAqua) else { return false }
-            manager.text = "Edited source text. Press Command-Return to update the translation."
-            guard capture("-edited", size: NSSize(width: 440, height: 370), appearance: .aqua) else { return false }
-            manager.text = ""
-            guard capture("-empty", size: NSSize(width: 400, height: 350), appearance: .darkAqua) else { return false }
-            manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config, translateOnCompletion: true)
-            let previewDeadline = Date().addingTimeInterval(30)
-            while (manager.isRecognizing || manager.isTranslating) && Date() < previewDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
-            guard capture("-ocr", size: NSSize(width: 440, height: 420), appearance: .aqua) else { return false }
-            // 固定的识别等待状态仅用于检查布局，不伪造翻译输出。
-            manager.text = ""
-            manager.isRecognizing = true
-            guard capture("-recognizing", size: NSSize(width: 400, height: 350), appearance: .darkAqua) else { return false }
-            manager.isRecognizing = false
-            manager.errorMessage = "未识别到文字"
-            guard capture("-ocr-error", size: NSSize(width: 440, height: 420), appearance: .aqua) else { return false }
+        if let preview = ProcessInfo.processInfo.environment["ISNIP_TRANSLATION_PREVIEW_PNG"],
+           !exportTranslationPreviews(to: preview, manager: manager, image: image, config: config, panel: resultPanel) {
+            return false
         }
         print("[translation] PASS")
         return true
+    }
+
+    private struct TranslationPreview {
+        let suffix: String
+        let size: NSSize
+        let appearance: NSAppearance.Name
+
+        init(_ suffix: String, height: CGFloat = 370) {
+            self.suffix = suffix
+            size = NSSize(width: 440, height: height)
+            appearance = .aqua
+        }
+
+        init(compactDark suffix: String) {
+            self.suffix = suffix
+            size = NSSize(width: 400, height: 350)
+            appearance = .darkAqua
+        }
+    }
+
+    @MainActor
+    private static func exportTranslationPreviews(
+        to path: String, manager: OCRBubbleManager, image: CGImage, config: AirSnipConfig, panel: () -> NSWindow?
+    ) -> Bool {
+        var english = config
+        english.translation.targetLanguage = "en"
+        let longText = Array(repeating: "Select text in any supported app, then press Option-D to translate it. You can edit the source and press Command-Return to translate again.", count: 12).joined(separator: "\n\n")
+        let states: [(prepare: () -> Bool, previews: [TranslationPreview])] = [
+            ({ true }, [.init(""), .init(compactDark: "-compact-dark")]),
+            ({
+                manager.presentSelectedText(longText, anchorScreenPoint: nil, config: english)
+                _ = waitForSmokeWork(timeout: 10) { !manager.isTranslating }
+                return manager.translatedText == longText
+            }, [.init("-long", height: 560), .init(compactDark: "-long-compact-dark")]),
+            ({
+                manager.text = "Edited source text. Press Command-Return to update the translation."
+                return true
+            }, [.init("-edited")]),
+            ({ manager.text = ""; return true }, [.init(compactDark: "-empty")]),
+            ({
+                manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: english, translateOnCompletion: true)
+                return waitForSmokeWork(timeout: 30) { !manager.isRecognizing && !manager.isTranslating }
+            }, [.init("-ocr", height: 420)]),
+            ({
+                // Fixed pending state for the layout preview only.
+                manager.text = ""
+                manager.isRecognizing = true
+                return true
+            }, [.init(compactDark: "-recognizing")]),
+            ({
+                manager.isRecognizing = false
+                manager.errorMessage = "未识别到文字"
+                return true
+            }, [.init("-ocr-error", height: 420)]),
+        ]
+        let base = URL(fileURLWithPath: path).deletingPathExtension().path
+        for state in states {
+            guard state.prepare() else { return fail("Translation preview state did not finish") }
+            // A new request can retire the previous panel. Capture the live result, not
+            // the panel retained for the earlier keyboard/teardown checks.
+            guard let window = panel(), let view = window.contentView else {
+                return fail("Translation result panel missing for preview")
+            }
+            for preview in state.previews {
+                window.appearance = NSAppearance(named: preview.appearance)
+                window.setContentSize(preview.size)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+                guard let png = previewPNG(of: view) else { return false }
+                do {
+                    try png.write(to: URL(fileURLWithPath: base + preview.suffix + ".png"))
+                } catch {
+                    return fail("Translation preview: \(error)")
+                }
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    private static func previewPNG(of view: NSView) -> Data? {
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return rep.representation(using: .png, properties: [:])
     }
 
     @MainActor
@@ -457,12 +454,10 @@ public enum SmokeTestRunner {
         guard didCapture, let pin = pins.windows.last, let expectedPixels,
               pin.backingScale == 2, pin.cgImage.colorSpace?.name == CGColorSpace.displayP3,
               PixelBufferRGBA(cgImage: pin.cgImage) == expectedPixels else {
-            fputs("FAIL: A pinned crop should keep the selection's pixels, color space and scale\n", stderr)
-            return false
+            return fail("A pinned crop should keep the selection's pixels, color space and scale")
         }
         guard screenshot == nil else {
-            fputs("FAIL: A pinned crop should release the source screenshot\n", stderr)
-            return false
+            return fail("A pinned crop should release the source screenshot")
         }
         print("[pins] PASS: 裁剪贴图保留选区像素与色彩空间，释放整屏原图")
         return true
@@ -486,16 +481,14 @@ public enum SmokeTestRunner {
                 width: Double(sample.width) / backingScale, height: Double(sample.height) / backingScale
             )
             guard pin.window.contentView?.frame.size == originalCanvasSize else {
-                fputs("FAIL: Pin canvas should open at the original size \(originalCanvasSize)\n", stderr)
-                return false
+                return fail("Pin canvas should open at the original size \(originalCanvasSize)")
             }
             for direction in [CGFloat(1), -1, 1, -1] {
                 for _ in 0..<10 { pin.adjustZoom(delta: direction, anchorInWindow: .zero) }
                 for _ in 0..<10 { pin.adjustZoom(delta: -direction, anchorInWindow: .zero) }
                 guard pin.zoomScale == 1, pin.window.frame.size == initialSize,
                       pin.window.contentView?.frame.size == originalCanvasSize else {
-                    fputs("FAIL: Pin zoom round trip at \(backingScale)× returned \(pin.zoomScale), \(pin.window.frame.size) instead of 100%, \(initialSize)\n", stderr)
-                    return false
+                    return fail("Pin zoom round trip at \(backingScale)× returned \(pin.zoomScale), \(pin.window.frame.size) instead of 100%, \(initialSize)")
                 }
             }
             let limits: [(direction: CGFloat, scale: CGFloat, reversedScale: CGFloat)] = [
@@ -505,13 +498,11 @@ public enum SmokeTestRunner {
             for limit in limits {
                 for _ in 0..<30 { pin.adjustZoom(delta: limit.direction, anchorInWindow: .zero) }
                 guard pin.zoomScale == limit.scale else {
-                    fputs("FAIL: Pin zoom should stop at \(limit.scale)\n", stderr)
-                    return false
+                    return fail("Pin zoom should stop at \(limit.scale)")
                 }
                 pin.adjustZoom(delta: -limit.direction, anchorInWindow: .zero)
                 guard abs(pin.zoomScale - limit.reversedScale) < 0.000001 else {
-                    fputs("FAIL: Pin zoom should reverse from the clamped scale\n", stderr)
-                    return false
+                    return fail("Pin zoom should reverse from the clamped scale")
                 }
                 pin.resetTransform()
             }
@@ -548,8 +539,7 @@ public enum SmokeTestRunner {
         do {
             try FileManager.default.createDirectory(at: historyRoot, withIntermediateDirectories: true)
         } catch {
-            fputs("FAIL: Could not prepare the pin zoom history fixture: \(error)\n", stderr)
-            return false
+            return fail("Could not prepare the pin zoom history fixture: \(error)")
         }
         let history = ClosedPinHistory(configURL: configURL)
         history.remember(Array(snapshots.reversed()), historyRoot: historyRoot)
@@ -565,26 +555,22 @@ public enum SmokeTestRunner {
                     let restored = pins.windows.last
                     let actualScale = String(describing: restored?.zoomScale)
                     let actualSize = String(describing: restored?.projectedImageFrame.size)
-                    fputs("FAIL: Expected restored pin at \(example.storedScale), \(expected), got \(actualScale), \(actualSize)\n", stderr)
-                    return false
+                    return fail("Expected restored pin at \(example.storedScale), \(expected), got \(actualScale), \(actualSize)")
                 }
                 let previousFrame = pin.window.frame
                 let anchor = NSPoint(x: previousFrame.width / 2, y: previousFrame.height / 2)
                 pin.adjustZoom(delta: example.direction, anchorInWindow: anchor)
                 guard pin.zoomScale == 1, pin.window.frame.size == baseSize,
                       pin.window.contentView?.frame.size == baseSize else {
-                    fputs("FAIL: Restored pin at \(example.storedScale) should stop at the original size, got \(pin.zoomScale)\n", stderr)
-                    return false
+                    return fail("Restored pin at \(example.storedScale) should stop at the original size, got \(pin.zoomScale)")
                 }
                 guard abs(pin.window.frame.midX - previousFrame.midX) <= 1,
                       abs(pin.window.frame.midY - previousFrame.midY) <= 1 else {
-                    fputs("FAIL: Zooming to 100% should keep the pin centered on the zoom anchor\n", stderr)
-                    return false
+                    return fail("Zooming to 100% should keep the pin centered on the zoom anchor")
                 }
                 pin.adjustZoom(delta: example.direction, anchorInWindow: .zero)
                 guard Int((pin.zoomScale * 100).rounded()) == example.nextPercent else {
-                    fputs("FAIL: Pin should keep zooming on the step after reaching 100%\n", stderr)
-                    return false
+                    return fail("Pin should keep zooming on the step after reaching 100%")
                 }
             }
             print("[pins] PASS: 历史贴图按原比例打开，双向停在真实 100%，下一格继续缩放")
@@ -593,22 +579,40 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func withPinRestoreFixture(
-        image: CGImage,
-        configURL: URL,
-        _ check: @MainActor (CGImage, AirSnipAppController, NSPasteboard) -> Bool
-    ) -> Bool {
+    private struct PinRestoreFixture {
+        let configURL: URL
         let pasteboard = NSPasteboard.withUniqueName()
-        let app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-        app.updateConfig { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
-        defer {
+
+        var directory: URL { configURL.deletingLastPathComponent() }
+
+        func open(clock: @escaping () -> Date = Date.init) -> AirSnipAppController {
+            AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard, pinHistoryCloseTime: clock)
+        }
+
+        func reopen(_ app: inout AirSnipAppController, clock: @escaping () -> Date = Date.init) {
+            app.settingsController = nil
+            app = open(clock: clock)
+        }
+
+        func cleanUp(_ app: AirSnipAppController, waitForWrites: Bool = true) {
             updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
             app.pinManager.closeAll()
-            waitForPinOperation(app.pinManager.finishHistoryWrites)
+            if waitForWrites { waitForPinOperation(app.pinManager.finishHistoryWrites) }
             app.settingsController = nil
             pasteboard.releaseGlobally()
         }
-        return check(image, app, pasteboard)
+    }
+
+    @MainActor
+    private static func withPinRestoreFixture(
+        image: CGImage, configURL: URL,
+        _ check: @MainActor (CGImage, AirSnipAppController, NSPasteboard) -> Bool
+    ) -> Bool {
+        let fixture = PinRestoreFixture(configURL: configURL)
+        let app = fixture.open()
+        app.updateConfig { $0.lastSaveDirectory = fixture.directory.path }
+        defer { fixture.cleanUp(app) }
+        return check(image, app, fixture.pasteboard)
     }
 
     @MainActor
@@ -625,20 +629,17 @@ public enum SmokeTestRunner {
 
         triggerPinAndWait(app)
         guard app.pinManager.count == 1, app.pinManager.windows.last?.originalText == text else {
-            fputs("FAIL: F3 should pin unused text copied before closing a screenshot\n", stderr)
-            return false
+            return fail("F3 should pin unused text copied before closing a screenshot")
         }
         triggerPinAndWait(app)
         guard app.pinManager.count == 2, let restored = app.pinManager.windows.last,
               restored.originalText == nil, restored.cgImage.width == image.width else {
-            fputs("FAIL: F3 should restore the closed screenshot after pinning the copied text\n", stderr)
-            return false
+            return fail("F3 should restore the closed screenshot after pinning the copied text")
         }
         triggerPinAndWait(app)
         guard app.pinManager.count == 2, pasteboard.changeCount == copyRevision,
               pasteboard.string(forType: .string) == text else {
-            fputs("FAIL: F3 should leave the clipboard intact and stop restoring when history is exhausted\n", stderr)
-            return false
+            return fail("F3 should leave the clipboard intact and stop restoring when history is exhausted")
         }
         print("[pins] PASS: 关图前尚未贴出的文字优先，接着恢复已关闭的截图")
         return true
@@ -649,8 +650,7 @@ public enum SmokeTestRunner {
         let pins = app.pinManager
         pins.createPin(cgImage: image, backingScale: 2, preferredScreenOriginAppKit: nil, config: app.config)
         guard let pin = pins.windows.last else {
-            fputs("FAIL: Pin restore fixture could not open a pin\n", stderr)
-            return false
+            return fail("Pin restore fixture could not open a pin")
         }
         pin.adjustZoom(delta: 1, anchorInWindow: NSPoint(x: 30, y: 40))
         pin.adjustOpacity(delta: -1)
@@ -660,15 +660,13 @@ public enum SmokeTestRunner {
 
         pin.closeSelf()
         guard pins.count == 0, !pin.window.isVisible else {
-            fputs("FAIL: Closing a pin should remove it from the screen\n", stderr)
-            return false
+            return fail("Closing a pin should remove it from the screen")
         }
         triggerPinAndWait(app, from: pasteboard)
         guard let restored = pins.windows.last, restored.window.isVisible,
               restored.window.frame == frame, restored.window.alphaValue == opacity,
               PixelBufferRGBA(cgImage: restored.cgImage) == PixelBufferRGBA(cgImage: image) else {
-            fputs("FAIL: Restoring a closed pin should preserve its image, frame and opacity\n", stderr)
-            return false
+            return fail("Restoring a closed pin should preserve its image, frame and opacity")
         }
         print("[pins] PASS: 恢复贴图保留图像、位置、大小和透明度")
 
@@ -684,32 +682,24 @@ public enum SmokeTestRunner {
               imageWithText.setString("Image caption", forType: .string),
               pasteboard.writeObjects([imageWithText]) else { return false }
 
-        for (index, width) in [copied.width, second.width, image.width].enumerated() {
-            triggerPinAndWait(app, from: pasteboard)
-            guard pins.count == index + 1, pins.windows.last?.cgImage.width == width else {
-                fputs("FAIL: Pin or restore should open the newly copied image followed by the most recently closed pins (press \(index + 1))\n", stderr)
-                return false
-            }
-        }
+        guard verifyPinWidths([copied.width, second.width, image.width], in: app, from: pasteboard,
+                              failure: "Pin or restore should open the newly copied image followed by the most recently closed pins") else { return false }
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 3 else {
-            fputs("FAIL: Pin or restore should leave the windows alone when history is exhausted\n", stderr)
-            return false
+            return fail("Pin or restore should leave the windows alone when history is exhausted")
         }
 
         pasteboard.clearContents()
         guard pasteboard.setData(png, forType: .png) else { return false }
         triggerPinAndWait(app, from: pasteboard)
         guard let recopied = pins.windows.last, pins.count == 4, recopied.cgImage.width == copied.width else {
-            fputs("FAIL: Copying the same image again should let it be pinned again\n", stderr)
-            return false
+            return fail("Copying the same image again should let it be pinned again")
         }
         recopied.closeSelf()
         pasteboard.clearContents()
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 4, pins.windows.last?.cgImage.width == copied.width else {
-            fputs("FAIL: An empty clipboard should still allow a pin to be restored\n", stderr)
-            return false
+            return fail("An empty clipboard should still allow a pin to be restored")
         }
         print("[pins] PASS: 新图优先（含图文共存）、最近关闭优先、主动再次复制与空剪贴板")
 
@@ -718,27 +708,23 @@ public enum SmokeTestRunner {
         guard pasteboard.setData(png, forType: .png) else { return false }
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 4 else {
-            fputs("FAIL: A new clipboard image should respect the visible pin limit\n", stderr)
-            return false
+            return fail("A new clipboard image should respect the visible pin limit")
         }
         app.updateConfig { $0.pinMaxCount = 5 }
         triggerPinAndWait(app, from: pasteboard)
         guard let retried = pins.windows.last, pins.count == 5, retried.cgImage.width == copied.width else {
-            fputs("FAIL: A clipboard image blocked by the visible pin limit should remain available\n", stderr)
-            return false
+            return fail("A clipboard image blocked by the visible pin limit should remain available")
         }
         retried.closeSelf()
         app.updateConfig { $0.pinMaxCount = 4 }
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 4 else {
-            fputs("FAIL: Restoring a pin should respect the visible pin limit\n", stderr)
-            return false
+            return fail("Restoring a pin should respect the visible pin limit")
         }
         app.updateConfig { $0.pinMaxCount = 5 }
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 5, pins.windows.last?.cgImage.width == copied.width else {
-            fputs("FAIL: A closed pin blocked by the visible pin limit should remain available\n", stderr)
-            return false
+            return fail("A closed pin blocked by the visible pin limit should remain available")
         }
         print("[pins] PASS: 达到同屏上限后仍可重试贴出新图和恢复贴图")
         return true
@@ -748,15 +734,11 @@ public enum SmokeTestRunner {
     private static func runUsedClipboardImageAfterRelaunchCheck(image: CGImage, configURL: URL) -> Bool {
         guard let copied = image.cropping(to: CGRect(x: 0, y: 0, width: 64, height: 48)),
               let png = try? ImageEncoder.encode(copied, format: .png, scale: 1) else { return false }
-        let pasteboard = NSPasteboard.withUniqueName()
-        var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-        updateConfigAndWait(app) { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            app.pinManager.closeAll()
-            app.settingsController = nil
-            pasteboard.releaseGlobally()
-        }
+        let fixture = PinRestoreFixture(configURL: configURL)
+        let pasteboard = fixture.pasteboard
+        var app = fixture.open()
+        updateConfigAndWait(app) { $0.lastSaveDirectory = fixture.directory.path }
+        defer { fixture.cleanUp(app, waitForWrites: false) }
         let item = NSPasteboardItem()
         guard item.setData(png, forType: .png), item.setString("Image caption", forType: .string),
               pasteboard.writeObjects([item]) else { return false }
@@ -764,28 +746,18 @@ public enum SmokeTestRunner {
         triggerPinAndWait(app)
         guard let opened = app.pinManager.windows.last, opened.cgImage.width == copied.width,
               opened.originalText == nil, pasteboard.changeCount == copyRevision else {
-            fputs("FAIL: F3 should prefer the clipboard image over the caption and leave the clipboard unchanged\n", stderr)
-            return false
+            return fail("F3 should prefer the clipboard image over the caption and leave the clipboard unchanged")
         }
         opened.closeSelf()
         for width in [96, 128] {
-            guard let sample = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: 48)),
-                  app.pinManager.createPin(cgImage: sample, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config)
-            else { return false }
-            app.pinManager.windows.last?.closeSelf()
+            guard let pin = openFixturePin(image: image, width: width, height: 48, app: app) else { return false }
+            pin.closeSelf()
         }
         waitForPinOperation(app.pinManager.finishHistoryWrites)
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        fixture.reopen(&app)
 
-        for (index, width) in [128, 96, copied.width].enumerated() {
-            triggerPinAndWait(app)
-            guard app.pinManager.count == index + 1, let restored = app.pinManager.windows.last,
-                  restored.window.isVisible, restored.cgImage.width == width else {
-                fputs("FAIL: A used clipboard image should restore closed pins in order after relaunch (press \(index + 1))\n", stderr)
-                return false
-            }
-        }
+        guard verifyPinWidths([128, 96, copied.width], in: app, requireVisible: true,
+                              failure: "A used clipboard image should restore closed pins in order after relaunch") else { return false }
         print("[pins] PASS: 重开后同一次图片复制按顺序恢复已关闭贴图")
         return true
     }
@@ -794,15 +766,11 @@ public enum SmokeTestRunner {
     private static func runLegacyClipboardRewriteAfterRelaunchCheck(output: PinAnnotationOutput, configURL: URL) -> Bool {
         let image = output.image
         guard let historyImage = image.cropping(to: CGRect(x: 0, y: 0, width: 96, height: 48)) else { return false }
-        let pasteboard = NSPasteboard.withUniqueName()
-        var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-        updateConfigAndWait(app) { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            app.pinManager.closeAll()
-            app.settingsController = nil
-            pasteboard.releaseGlobally()
-        }
+        let fixture = PinRestoreFixture(configURL: configURL)
+        let pasteboard = fixture.pasteboard
+        var app = fixture.open()
+        updateConfigAndWait(app) { $0.lastSaveDirectory = fixture.directory.path }
+        defer { fixture.cleanUp(app, waitForWrites: false) }
         let session = app.makeSessionCoordinator(mode: .normalCapture)
         session.copyOutput?(output, 2)
         let originalRevision = pasteboard.changeCount
@@ -811,8 +779,7 @@ public enum SmokeTestRunner {
               let clip = OutputService.readPinFromClipboard(from: pasteboard, excluding: nil) else { return false }
         let copyID = clip.copyID
         guard originalPNG.count < raw.count, let expectedAsset = output.state?.assetID else {
-            fputs("FAIL: Packaged quantizer did not supply the clipboard image\n", stderr)
-            return false
+            return fail("Packaged quantizer did not supply the clipboard image")
         }
         print("[smoke] Clipboard publication: original \(raw.count) bytes, published \(originalPNG.count) bytes")
         triggerPinAndWait(app)
@@ -834,12 +801,10 @@ public enum SmokeTestRunner {
         guard legacy.setData(originalPNG, forType: .png),
               legacy.setPropertyList(marker, forType: .init("io.zzusec.airsnip.clipboard-rewrite")),
               pasteboard.writeObjects([legacy]) else { return false }
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        fixture.reopen(&app)
         triggerPinAndWait(app)
         guard app.pinManager.count == 1, app.pinManager.windows.last?.cgImage.width == historyImage.width else {
-            fputs("FAIL: After relaunch, compression of a used clipboard image should still let F3 restore history first\n", stderr)
-            return false
+            return fail("After relaunch, compression of a used clipboard image should still let F3 restore history first")
         }
         triggerPinAndWait(app)
         guard app.pinManager.count == 2, app.pinManager.windows.last?.cgImage.width == image.width,
@@ -854,8 +819,7 @@ public enum SmokeTestRunner {
         guard pasteboard.writeObjects([recopied]) else { return false }
         triggerPinAndWait(app)
         guard app.pinManager.count == 3, app.pinManager.windows.last?.cgImage.width == image.width else {
-            fputs("FAIL: Recopied compressed clipboard data should allow a new pin\n", stderr)
-            return false
+            return fail("Recopied compressed clipboard data should allow a new pin")
         }
         print("[pins] PASS: 重开后旧版压缩标记仍属同一次复制，主动复制相同内容可以再贴")
         return true
@@ -863,55 +827,45 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func runUsedClipboardTextAfterRelaunchCheck(image: CGImage, configURL: URL) -> Bool {
-        let pasteboard = NSPasteboard.withUniqueName()
-        var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        let fixture = PinRestoreFixture(configURL: configURL)
+        let pasteboard = fixture.pasteboard
+        var app = fixture.open()
         updateConfigAndWait(app) {
             $0.lastSaveDirectory = configURL.deletingLastPathComponent().path
             $0.pinMaxCount = 1
         }
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            app.pinManager.closeAll()
-            app.settingsController = nil
-            pasteboard.releaseGlobally()
-        }
+        defer { fixture.cleanUp(app, waitForWrites: false) }
         let text = "  贴图原文\n\tkeep this text  "
         OutputService.copyStringToClipboard(text, to: pasteboard)
         let copyRevision = pasteboard.changeCount
         triggerPinAndWait(app)
         guard let textPin = app.pinManager.windows.last, textPin.originalText == text,
               pasteboard.changeCount == copyRevision else {
-            fputs("FAIL: F3 should pin the original text and leave the clipboard unchanged\n", stderr)
-            return false
+            return fail("F3 should pin the original text and leave the clipboard unchanged")
         }
         textPin.closeSelf()
         guard app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config)
         else { return false }
         app.pinManager.windows.last?.closeSelf()
         waitForPinOperation(app.pinManager.finishHistoryWrites)
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        fixture.reopen(&app)
         triggerPinAndWait(app)
         guard app.pinManager.count == 1, let restored = app.pinManager.windows.last,
               restored.originalText == nil, restored.cgImage.width == image.width else {
-            fputs("FAIL: After relaunch, a used text copy should let F3 restore history first\n", stderr)
-            return false
+            return fail("After relaunch, a used text copy should let F3 restore history first")
         }
 
         OutputService.copyStringToClipboard(text, to: pasteboard)
         triggerPinAndWait(app)
         guard app.pinManager.count == 1 else {
-            fputs("FAIL: Recopied text should still respect the on-screen pin limit\n", stderr)
-            return false
+            return fail("Recopied text should still respect the on-screen pin limit")
         }
         restored.closeSelf()
         waitForPinOperation(app.pinManager.finishHistoryWrites)
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        fixture.reopen(&app)
         triggerPinAndWait(app)
         guard app.pinManager.count == 1, app.pinManager.windows.last?.originalText == text else {
-            fputs("FAIL: After relaunch, a recopy previously blocked by the pin limit should still take priority over history\n", stderr)
-            return false
+            return fail("After relaunch, a recopy previously blocked by the pin limit should still take priority over history")
         }
         print("[pins] PASS: 重开后已贴过的文字进入历史恢复，重新复制遇到同屏上限后仍可重试")
         return true
@@ -936,30 +890,26 @@ public enum SmokeTestRunner {
               let pinItem = statusMenu.item(withTitle: L10n.tr("贴图或恢复", "Pin or Restore")),
               let pinAction = pinItem.action,
               NSApp.sendAction(pinAction, to: pinItem.target, from: pinItem) else {
-            fputs("FAIL: Pin or Restore should handle plain text through the status menu\n", stderr)
-            return false
+            return fail("Pin or Restore should handle plain text through the status menu")
         }
-        guard waitForPinHistoryWork({ pins.count == 1 }),
+        guard waitForSmokeWork({ pins.count == 1 }),
               let textPin = pins.windows.last, textPin !== older, textPin !== newer,
               textPin.window.isVisible, textPin.originalText == text, pasteboard.string(forType: .string) == text else {
-            fputs("FAIL: New clipboard text should be pinned before restoring closed images\n", stderr)
-            return false
+            return fail("New clipboard text should be pinned before restoring closed images")
         }
 
         for (index, frame) in [newer.window.frame, older.window.frame].enumerated() {
             triggerPinAndWait(app, from: pasteboard)
             guard pins.count == index + 2, let restored = pins.windows.last,
                   restored.window.frame == frame, restored.window.isVisible else {
-                fputs("FAIL: Repeated presses after pinning text should restore the latest closed pin\n", stderr)
-                return false
+                return fail("Repeated presses after pinning text should restore the latest closed pin")
             }
         }
         guard let textImage = PixelBufferRGBA(cgImage: textPin.cgImage) else { return false }
         let middleRow = textImage.width * (textImage.height / 2) * 4
         guard stride(from: 0, to: middleRow, by: 4).contains(where: { textImage.rgba[$0] < 128 }),
               stride(from: middleRow, to: textImage.rgba.count, by: 4).contains(where: { textImage.rgba[$0] < 128 }) else {
-            fputs("FAIL: Both lines of the clipboard text should render visible glyphs\n", stderr)
-            return false
+            return fail("Both lines of the clipboard text should render visible glyphs")
         }
         textPin.adjustZoom(delta: 1, anchorInWindow: NSPoint(x: 30, y: 30))
         textPin.adjustOpacity(delta: -1)
@@ -970,8 +920,7 @@ public enum SmokeTestRunner {
         guard pins.count == 3, let restored = pins.windows.last, restored.window.isVisible,
               restored.window.frame == textFrame, restored.window.alphaValue == textOpacity,
               PixelBufferRGBA(cgImage: restored.cgImage) == textImage else {
-            fputs("FAIL: A restored text pin should keep its image, frame and opacity\n", stderr)
-            return false
+            return fail("A restored text pin should keep its image, frame and opacity")
         }
 
         app.updateConfig { $0.pinMaxCount = 3 }
@@ -982,8 +931,7 @@ public enum SmokeTestRunner {
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 3, let recopied = pins.windows.last,
               recopied.window.alphaValue == 1, PixelBufferRGBA(cgImage: recopied.cgImage) == textImage else {
-            fputs("FAIL: Recopied text should still make a new pin after reaching the visible pin limit\n", stderr)
-            return false
+            return fail("Recopied text should still make a new pin after reaching the visible pin limit")
         }
 
         let frames = pins.windows.reversed().map { $0.window.frame }
@@ -991,8 +939,7 @@ public enum SmokeTestRunner {
         for (index, frame) in frames.enumerated() {
             triggerPinAndWait(app, from: pasteboard)
             guard pins.count == index + 1, pins.windows.last?.window.frame == frame else {
-                fputs("FAIL: Close All should restore image and text pins in reverse insertion order\n", stderr)
-                return false
+                return fail("Close All should restore image and text pins in reverse insertion order")
             }
         }
         print("[pins] PASS: 新文字优先、屏幕上限重试、文字和图片共享单张与批量恢复")
@@ -1019,8 +966,7 @@ public enum SmokeTestRunner {
               let long = pin(for: longLine), long.baseSize.height == plain.baseSize.height,
               long.baseSize.width > screen.visibleFrame.width, long.originalText == longLine,
               screen.visibleFrame.contains(long.window.frame), long.zoomScale < 1 else {
-            fputs("FAIL: Text pins should preserve spacing and source lines at their natural size\n", stderr)
-            return false
+            return fail("Text pins should preserve spacing and source lines at their natural size")
         }
         print("[pins] PASS: 文字贴图保留留白和原行，超宽长行等比显示在屏幕内")
         return true
@@ -1034,13 +980,11 @@ public enum SmokeTestRunner {
         let pins = app.pinManager
         triggerPinAndWait(app)
         guard let pin = pins.windows.last, pin.window.isVisible else {
-            fputs("FAIL: Oversized clipboard text should still open as a pin\n", stderr)
-            return false
+            return fail("Oversized clipboard text should still open as a pin")
         }
         let bitmapBytes = pin.cgImage.bytesPerRow * pin.cgImage.height
         guard bitmapBytes <= 32 * 1024 * 1024 else {
-            fputs("FAIL: Oversized text pin exceeded the 32 MiB bitmap limit (\(bitmapBytes) bytes)\n", stderr)
-            return false
+            return fail("Oversized text pin exceeded the 32 MiB bitmap limit (\(bitmapBytes) bytes)")
         }
 
         // Closing retires the live bitmap; compare the restored preview to its size before close.
@@ -1050,13 +994,11 @@ public enum SmokeTestRunner {
         triggerPinAndWait(app)
         guard let restored = pins.windows.last, restored.window.isVisible,
               restored.cgImage.width == width, restored.cgImage.height == height else {
-            fputs("FAIL: A clipped text pin should still restore from history\n", stderr)
-            return false
+            return fail("A clipped text pin should still restore from history")
         }
         restored.copyOriginalText()
         guard pasteboard.string(forType: .string) == text else {
-            fputs("FAIL: A restored clipped text pin should copy the complete original text\n", stderr)
-            return false
+            return fail("A restored clipped text pin should copy the complete original text")
         }
         print("[pins] PASS: 超大文字贴图预览限制在 32 MiB，关闭恢复后仍可复制完整原文")
         return true
@@ -1094,13 +1036,11 @@ public enum SmokeTestRunner {
             guard pressCopy(on: pin, modifiers: .command),
                   let clip = OutputService.readImageFromClipboard(from: pasteboard),
                   PixelBufferRGBA(cgImage: clip.cgImage) == PixelBufferRGBA(cgImage: image) else {
-                fputs("FAIL: Command-C should copy the current pin image\n", stderr)
-                return false
+                return fail("Command-C should copy the current pin image")
             }
             guard pressCopy(on: pin, modifiers: [.command, .shift]),
                   pasteboard.string(forType: .string) == text else {
-                fputs("FAIL: Command-Shift-C should copy the original text including whitespace\n", stderr)
-                return false
+                return fail("Command-Shift-C should copy the original text including whitespace")
             }
             return true
         }
@@ -1111,19 +1051,16 @@ public enum SmokeTestRunner {
         guard let pin = pins.windows.last,
               let copyOriginal = menu(for: pin)?.item(withTitle: originalTextTitle),
               let action = copyOriginal.action, copyOriginal.keyEquivalentModifierMask == [.command, .shift] else {
-            fputs("FAIL: A text pin should offer Copy Original Text in its menu\n", stderr)
-            return false
+            return fail("A text pin should offer Copy Original Text in its menu")
         }
         pasteboard.clearContents()
         guard NSApp.sendAction(action, to: copyOriginal.target, from: copyOriginal),
               pasteboard.string(forType: .string) == text else {
-            fputs("FAIL: Copy Original Text should write the pin's original text to the clipboard\n", stderr)
-            return false
+            return fail("Copy Original Text should write the pin's original text to the clipboard")
         }
         triggerPinAndWait(app)
         guard pins.count == 2 else {
-            fputs("FAIL: Copying original text should allow it to be pinned as a new copy\n", stderr)
-            return false
+            return fail("Copying original text should allow it to be pinned as a new copy")
         }
 
         let frame = pin.window.frame
@@ -1133,21 +1070,18 @@ public enum SmokeTestRunner {
         guard editor.hasVisibleWindows, let edited = editor.renderStandaloneAnnotatedOutputSample(),
               edited.width == pin.cgImage.width, edited.height == pin.cgImage.height,
               PixelBufferRGBA(cgImage: edited) != PixelBufferRGBA(cgImage: pin.cgImage) else {
-            fputs("FAIL: Annotation should change the text pin's pixels without resizing the image\n", stderr)
-            return false
+            return fail("Annotation should change the text pin's pixels without resizing the image")
         }
         editor.finishPrimaryAction(image: edited, scale: pin.backingScale)
         guard pin.window.isVisible, pin.window.frame == frame, verifyCopies(of: pin, image: edited) else {
-            fputs("FAIL: Windowed annotation should keep the text pin in place and preserve both copy actions\n", stderr)
-            return false
+            return fail("Windowed annotation should keep the text pin in place and preserve both copy actions")
         }
 
         pin.closeSelf()
         pasteboard.clearContents()
         triggerPinAndWait(app)
         guard pins.count == 2, let restored = pins.windows.last, verifyCopies(of: restored, image: edited) else {
-            fputs("FAIL: Restoring a text pin should keep both its edited image and original text\n", stderr)
-            return false
+            return fail("Restoring a text pin should keep both its edited image and original text")
         }
 
         pins.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config)
@@ -1157,8 +1091,7 @@ public enum SmokeTestRunner {
               NSApp.sendAction(copyAction, to: copyImage.target, from: copyImage),
               let clip = OutputService.readImageFromClipboard(from: pasteboard),
               PixelBufferRGBA(cgImage: clip.cgImage) == PixelBufferRGBA(cgImage: image) else {
-            fputs("FAIL: An ordinary image pin should still copy its image and omit Copy Original Text\n", stderr)
-            return false
+            return fail("An ordinary image pin should still copy its image and omit Copy Original Text")
         }
         print("[pins] PASS: 右键和快捷键可复制原文，标注与恢复后也能分别复制当前图像和原文")
         return true
@@ -1169,9 +1102,7 @@ public enum SmokeTestRunner {
         let pins = app.pinManager
 
         for width in [64, 80, 96] {
-            guard let sample = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: 48)),
-                  pins.createPin(cgImage: sample, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config),
-                  let pin = pins.windows.last else { return false }
+            guard let pin = openFixturePin(image: image, width: width, height: 48, app: app) else { return false }
             pin.adjustZoom(delta: 1, anchorInWindow: NSPoint(x: 24, y: 24))
             pin.adjustOpacity(delta: -1)
         }
@@ -1180,8 +1111,7 @@ public enum SmokeTestRunner {
 
         func checkRestoration(indices: [Int]) -> Bool {
             guard pins.count == 0, opened.allSatisfy({ !$0.window.isVisible }) else {
-                fputs("FAIL: Close All should hide every pin\n", stderr)
-                return false
+                return fail("Close All should hide every pin")
             }
             for (press, index) in indices.enumerated() {
                 triggerPinAndWait(app, from: pasteboard)
@@ -1189,14 +1119,12 @@ public enum SmokeTestRunner {
                 guard let restored = pins.windows.last, pins.count == press + 1, restored.window.isVisible,
                       PixelBufferRGBA(cgImage: restored.cgImage) == PixelBufferRGBA(cgImage: state.image),
                       restored.window.frame == state.frame, restored.window.alphaValue == state.opacity else {
-                    fputs("FAIL: Pin or restore should restore one pin in reverse insertion order with its original display state (press \(press + 1))\n", stderr)
-                    return false
+                    return fail("Pin or restore should restore one pin in reverse insertion order with its original display state (press \(press + 1))")
                 }
             }
             triggerPinAndWait(app, from: pasteboard)
             guard pins.count == indices.count else {
-                fputs("FAIL: Close All should leave one history entry per pin\n", stderr)
-                return false
+                return fail("Close All should leave one history entry per pin")
             }
             return true
         }
@@ -1238,23 +1166,20 @@ public enum SmokeTestRunner {
         editor.startPinAnnotation()
         waitForPinOperation { pins.restoreLastClosedPin(config: config, completion: $0) }
         guard editor.hasVisibleWindows, pins.count == 1, !pin.window.isVisible else {
-            fputs("FAIL: A pin hidden for annotation should still count as open\n", stderr)
-            return false
+            return fail("A pin hidden for annotation should still count as open")
         }
 
         pins.closeAll()
         let editorClosed = !editor.hasVisibleWindows
         editor.finishPrimaryAction(image: edited, scale: 1)
         guard editorClosed, pins.count == 0, !pin.window.isVisible else {
-            fputs("FAIL: Close All should end full-screen pin annotation without reopening the pin\n", stderr)
-            return false
+            return fail("Close All should end full-screen pin annotation without reopening the pin")
         }
 
         waitForPinOperation { pins.restoreLastClosedPin(config: config, completion: $0) }
         guard let restored = pins.windows.last, pins.count == 1, restored.window.isVisible,
               PixelBufferRGBA(cgImage: restored.cgImage) == PixelBufferRGBA(cgImage: image) else {
-            fputs("FAIL: Restoring a pin closed during annotation should show the image as it was at close time\n", stderr)
-            return false
+            return fail("Restoring a pin closed during annotation should show the image as it was at close time")
         }
         print("[pins] PASS: 关闭全部后结束标注，贴图保持关闭并可按关闭时的图像恢复")
         return true
@@ -1267,54 +1192,34 @@ public enum SmokeTestRunner {
         guard var now = calendar.date(from: DateComponents(year: 2024, month: 12, day: 20, hour: 12)),
               let later = calendar.date(from: DateComponents(year: 2025, month: 1, day: 6, hour: 12))
         else { return false }
-        let pasteboard = NSPasteboard.withUniqueName()
-        var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard) { now }
+        let fixture = PinRestoreFixture(configURL: configURL)
+        var app = fixture.open { now }
         let directory = configURL.deletingLastPathComponent()
         let root = directory.appendingPathComponent("iSnip Pin History", isDirectory: true)
         updateConfigAndWait(app) {
             $0.lastSaveDirectory = directory.path
             $0.pinMaxCount = 25
         }
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            app.pinManager.closeAll()
-            waitForPinOperation(app.pinManager.finishHistoryWrites)
-            app.settingsController = nil
-            pasteboard.releaseGlobally()
-        }
+        defer { fixture.cleanUp(app) }
 
         for width in 32...54 {
-            guard let sample = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: 32)),
-                  app.pinManager.createPin(cgImage: sample, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config) else {
-                return false
-            }
-            if width < 36 {
-                app.pinManager.windows.last?.closeSelf()
-            }
+            guard let pin = openFixturePin(image: image, width: width, app: app) else { return false }
+            if width < 36 { pin.closeSelf() }
         }
         now = later
-        app.pinManager.closeAll()
-        waitForPinOperation(app.pinManager.finishHistoryWrites)
+        closePinsAndWait(app.pinManager)
         guard pinHistoryPNGCount(at: root.appendingPathComponent("2024-12-20")) == 1,
               pinHistoryPNGCount(at: root.appendingPathComponent("2025-01-06")) == 19 else {
-            fputs("FAIL: The default history limit should keep the newest 20 pins across close dates\n", stderr)
-            return false
+            return fail("The default history limit should keep the newest 20 pins across close dates")
         }
 
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        fixture.reopen(&app)
         let pins = app.pinManager
-        for width in (35...54).reversed() {
-            triggerPinAndWait(app)
-            guard pins.windows.last?.cgImage.width == width else {
-                fputs("FAIL: Single and batch closes should share the most recent 20 history entries in order\n", stderr)
-                return false
-            }
-        }
+        guard verifyPinWidths((35...54).reversed(), in: app,
+                              failure: "Single and batch closes should share the most recent 20 history entries in order") else { return false }
         triggerPinAndWait(app)
         guard pins.count == 20 else {
-            fputs("FAIL: Pin history should discard the oldest pin after 20 closes\n", stderr)
-            return false
+            return fail("Pin history should discard the oldest pin after 20 closes")
         }
         print("[pins] PASS: 跨日期只保留最近 20 张，较早日期的保留记录仍可恢复")
         return true
@@ -1326,9 +1231,9 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func waitForPinHistoryWork(_ condition: () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(5)
-        while !condition(), Date() < deadline {
+    private static func waitForSmokeWork(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !condition(), ProcessInfo.processInfo.systemUptime < deadline {
             autoreleasepool { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
         }
         return condition()
@@ -1352,7 +1257,7 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func waitForFileAndPreferences(_ app: AirSnipAppController) {
-        precondition(waitForPinHistoryWork { !app.saves.busy })
+        precondition(waitForSmokeWork { !app.saves.busy })
         waitForPinOperation { app.flushPreferences($0) }
     }
 
@@ -1360,12 +1265,34 @@ public enum SmokeTestRunner {
     private static func waitForPinOperation(_ start: (@escaping () -> Void) -> Void) {
         var completed = false
         start { completed = true }
-        precondition(waitForPinHistoryWork({ completed }), "Timed out waiting for pin history")
+        precondition(waitForSmokeWork({ completed }), "Timed out waiting for pin history")
+    }
+
+    @MainActor
+    private static func closePinsAndWait(_ pins: PinManager) {
+        pins.closeAll()
+        waitForPinOperation(pins.finishHistoryWrites)
     }
 
     @MainActor
     private static func triggerPinAndWait(_ app: AirSnipAppController, from pasteboard: NSPasteboard? = nil) {
         waitForPinOperation { app.triggerPinOrRestore(from: pasteboard, completion: $0) }
+    }
+
+    @MainActor
+    private static func verifyPinWidths(
+        _ widths: some Sequence<Int>, in app: AirSnipAppController, from pasteboard: NSPasteboard? = nil,
+        requireVisible: Bool = false, failure: String
+    ) -> Bool {
+        for (index, width) in widths.enumerated() {
+            triggerPinAndWait(app, from: pasteboard)
+            guard app.pinManager.count == index + 1,
+                  let pin = app.pinManager.windows.last, pin.cgImage.width == width,
+                  !requireVisible || pin.window.isVisible else {
+                return fail("\(failure) (press \(index + 1))")
+            }
+        }
+        return true
     }
 
     @MainActor
@@ -1404,33 +1331,23 @@ public enum SmokeTestRunner {
         guard let closeTime = calendar.date(from: DateComponents(year: 2025, month: 1, day: 2, hour: 12)) else { return false }
         let previousDay = previous.appendingPathComponent("2025-01-02", isDirectory: true)
         let currentDay = current.appendingPathComponent("2025-01-02", isDirectory: true)
-        let pasteboard = NSPasteboard.withUniqueName()
-        var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard) { closeTime }
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            app.pinManager.closeAll()
-            waitForPinOperation(app.pinManager.finishHistoryWrites)
-            app.settingsController = nil
-            pasteboard.releaseGlobally()
-        }
+        let fixture = PinRestoreFixture(configURL: configURL)
+        var app = fixture.open { closeTime }
+        defer { fixture.cleanUp(app) }
 
         func closePins(_ widths: [Int], in directory: URL) -> Bool {
             app.updateConfig { $0.pinHistoryDirectory = directory.path }
             for width in widths {
-                guard let sample = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: 32)),
-                      app.pinManager.createPin(cgImage: sample, backingScale: 1, preferredScreenOriginAppKit: nil,
-                                               config: app.config, originalText: "Pin \(width)") else { return false }
+                guard openFixturePin(image: image, width: width, app: app, originalText: "Pin \(width)") != nil else { return false }
             }
-            app.pinManager.closeAll()
-            waitForPinOperation(app.pinManager.finishHistoryWrites)
+            closePinsAndWait(app.pinManager)
             return true
         }
 
         updateConfigAndWait(app) { $0.pinHistoryLimit = 3 }
         guard closePins([32], in: previous), closePins([40], in: current), closePins([48, 56], in: previous),
               pinHistoryPNGCount(at: previousDay) == 2, pinHistoryPNGCount(at: current) == 1 else {
-            fputs("FAIL: History directories should share one limit and remove the oldest pin first\n", stderr)
-            return false
+            return fail("History directories should share one limit and remove the oldest pin first")
         }
         try "Keep these notes".write(to: previousDay.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
         try Data().write(to: previousDay.appendingPathComponent("reference.png"))
@@ -1438,12 +1355,10 @@ public enum SmokeTestRunner {
         try files.moveItem(at: previous, to: disconnected)
         try files.createDirectory(at: previous, withIntermediateDirectories: false)
 
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard) { closeTime }
+        fixture.reopen(&app) { closeTime }
         triggerPinAndWait(app)
         guard app.pinManager.count == 1, app.pinManager.windows.last?.cgImage.width == 40 else {
-            fputs("FAIL: After reopening, F3 should skip newer pins on an unavailable path and restore a readable pin\n", stderr)
-            return false
+            return fail("After reopening, F3 should skip newer pins on an unavailable path and restore a readable pin")
         }
         triggerPinAndWait(app)
         guard app.pinManager.count == 1 else { return false }
@@ -1454,8 +1369,7 @@ public enum SmokeTestRunner {
         triggerPinAndWait(app)
         guard app.pinManager.count == 2, app.pinManager.windows.last?.cgImage.width == 56,
               try Set(files.contentsOfDirectory(atPath: previousDay.path)) == ["notes.txt", "reference.png"] else {
-            fputs("FAIL: After reconnecting, F3 should restore the newest retained pin and clean only consumed or evicted files\n", stderr)
-            return false
+            return fail("After reconnecting, F3 should restore the newest retained pin and clean only consumed or evicted files")
         }
         triggerPinAndWait(app)
         guard app.pinManager.count == 2 else { return false }
@@ -1467,8 +1381,7 @@ public enum SmokeTestRunner {
         }
         app.pinManager.windows.last?.closeSelf()
         app.updateConfig { $0.pinHistoryDirectory = current.path }
-        app.pinManager.closeAll()
-        waitForPinOperation(app.pinManager.finishHistoryWrites)
+        closePinsAndWait(app.pinManager)
         guard pinHistoryPNGCount(at: previousDay) == 2, pinHistoryPNGCount(at: currentDay) == 1,
               let currentImage = try files.contentsOfDirectory(at: currentDay, includingPropertiesForKeys: nil)
                   .first(where: { $0.pathExtension == "png" }) else { return false }
@@ -1480,19 +1393,16 @@ public enum SmokeTestRunner {
         try replacementData.write(to: currentImage)
         updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
 
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        fixture.reopen(&app)
         waitForPinOperation(app.pinManager.finishHistoryWrites)
         guard (try? Data(contentsOf: currentImage)) == replacementData else {
-            fputs("FAIL: Deferred cleanup should leave files in a replacement history directory intact\n", stderr)
-            return false
+            return fail("Deferred cleanup should leave files in a replacement history directory intact")
         }
         try files.moveItem(at: disconnected, to: previous)
         triggerPinAndWait(app)
         guard app.pinManager.count == 0,
               try Set(files.contentsOfDirectory(atPath: previousDay.path)) == ["notes.txt", "reference.png"] else {
-            fputs("FAIL: Pending deletion should survive a restart and finish when a cleared history directory returns\n", stderr)
-            return false
+            return fail("Pending deletion should survive a restart and finish when a cleared history directory returns")
         }
         try files.removeItem(at: current)
         try files.moveItem(at: disconnectedCurrent, to: current)
@@ -1500,9 +1410,8 @@ public enum SmokeTestRunner {
         app.pinManager.cleanMountedWorkspaces = { workspaceCleanupDispatched = true }
         let workspace = NSWorkspace.shared
         workspace.notificationCenter.post(name: NSWorkspace.didMountNotification, object: workspace)
-        guard waitForPinHistoryWork({ workspaceCleanupDispatched && (try? files.contentsOfDirectory(atPath: currentDay.path)) == ["notes.txt"] }) else {
-            fputs("FAIL: Mounting an old history volume should finish deferred cleanup even when history is disabled\n", stderr)
-            return false
+        guard waitForSmokeWork({ workspaceCleanupDispatched && (try? files.contentsOfDirectory(atPath: currentDay.path)) == ["notes.txt"] }) else {
+            return fail("Mounting an old history volume should finish deferred cleanup even when history is disabled")
         }
         print("[pins] PASS: 离线清空历史后重开，F3 或磁盘重新挂载会清理待删除的文件")
         return true
@@ -1531,38 +1440,29 @@ public enum SmokeTestRunner {
                 "pinHistoryParentDirectory": legacyParent.path,
             ]).write(to: configURL)
         } catch {
-            fputs("FAIL: Could not prepare the legacy history fixture\n", stderr)
-            return false
+            return fail("Could not prepare the legacy history fixture")
         }
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         guard let closeTime = calendar.date(from: DateComponents(year: 2025, month: 1, day: 2, hour: 12)) else { return false }
         let closeDay = defaultDirectory.appendingPathComponent("2025-01-02", isDirectory: true)
-        let pasteboard = NSPasteboard.withUniqueName()
-        var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard) { closeTime }
+        let fixture = PinRestoreFixture(configURL: configURL)
+        let pasteboard = fixture.pasteboard
+        var app = fixture.open { closeTime }
         var pins = app.pinManager
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            pins.closeAll()
-            waitForPinOperation(pins.finishHistoryWrites)
-            app.settingsController = nil
-            pasteboard.releaseGlobally()
-        }
+        defer { fixture.cleanUp(app) }
         waitForPinOperation(pins.finishHistoryWrites)
         guard !files.fileExists(atPath: legacyRegistry.path),
               [oldSession, otherDirectory].allSatisfy({ (try? Data(contentsOf: $0.appendingPathComponent("notes"))) == Data("keep".utf8) }) else {
-            fputs("FAIL: Legacy migration must preserve every session directory and remove only the registry\n", stderr)
-            return false
+            return fail("Legacy migration must preserve every session directory and remove only the registry")
         }
         guard OutputService.pinHistoryRootURL(for: app.config).path == legacyRoot.path else {
-            fputs("FAIL: The old directory setting should keep the history location users used to open\n", stderr)
-            return false
+            return fail("The old directory setting should keep the history location users used to open")
         }
         app.updateConfig { $0.pinHistoryDirectory = nil }
         guard OutputService.pinHistoryRootURL(for: app.config).path == defaultDirectory.path else {
-            fputs("FAIL: Restoring defaults should use iSnip Pin History under the screenshot save directory\n", stderr)
-            return false
+            return fail("Restoring defaults should use iSnip Pin History under the screenshot save directory")
         }
         let customDirectory = base.appendingPathComponent("custom-history", isDirectory: true)
         let customDay = customDirectory.appendingPathComponent("2025-01-02", isDirectory: true)
@@ -1602,11 +1502,10 @@ public enum SmokeTestRunner {
             pin.closeSelf()
             return pins.count == 0
         }
-        guard closedFirst, waitForPinHistoryWork({
+        guard closedFirst, waitForSmokeWork({
             firstImage == nil && firstWindow == nil && pinHistoryPNGCount(at: defaultDirectory) == 1
         }) else {
-            fputs("FAIL: Closed pins should write under the screenshot save directory and release their windows and bitmaps\n", stderr)
-            return false
+            return fail("Closed pins should write under the screenshot save directory and release their windows and bitmaps")
         }
         guard let saved = try? files.contentsOfDirectory(at: closeDay, includingPropertiesForKeys: nil),
               let png = saved.first(where: { $0.pathExtension == "png" }),
@@ -1614,16 +1513,14 @@ public enum SmokeTestRunner {
               saved.count == 2,
               original.lastPathComponent == png.deletingPathExtension().lastPathComponent + ".txt",
               (try? String(contentsOf: original, encoding: .utf8)) == text else {
-            fputs("FAIL: A text pin should save paired PNG and TXT files directly inside its close day\n", stderr)
-            return false
+            return fail("A text pin should save paired PNG and TXT files directly inside its close day")
         }
         let userFile = closeDay.appendingPathComponent("notes.txt")
         guard (try? "Keep these notes".write(to: userFile, atomically: true, encoding: .utf8)) != nil else { return false }
 
         app.updateConfig { $0.pinHistoryDirectory = customDirectory.path }
         guard OutputService.pinHistoryRootURL(for: app.config).path == customDirectory.path else {
-            fputs("FAIL: Pin history settings should open the exact directory selected by the user\n", stderr)
-            return false
+            return fail("Pin history settings should open the exact directory selected by the user")
         }
         weak var secondImage: CGImage?
         let closedSecond = autoreleasepool {
@@ -1634,10 +1531,9 @@ public enum SmokeTestRunner {
             pin.closeSelf()
             return pins.count == 0
         }
-        guard closedSecond, waitForPinHistoryWork({ secondImage == nil && pinHistoryPNGCount(at: customDay) == 1 }),
+        guard closedSecond, waitForSmokeWork({ secondImage == nil && pinHistoryPNGCount(at: customDay) == 1 }),
               pinHistoryPNGCount(at: defaultDirectory) == 1 else {
-            fputs("FAIL: Changing the history directory should apply to the next close and retain existing history\n", stderr)
-            return false
+            return fail("Changing the history directory should apply to the next close and retain existing history")
         }
 
         let invalidDirectory = base.appendingPathComponent("invalid-history")
@@ -1651,22 +1547,18 @@ public enum SmokeTestRunner {
         waitForPinOperation(pins.finishHistoryWrites)
         waitForFileAndPreferences(app)
         // Rebuild the app after saving without going through the normal quit callback.
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        fixture.reopen(&app)
         pins = app.pinManager
         guard OutputService.pinHistoryRootURL(for: app.config).path == customDirectory.path else {
-            fputs("FAIL: Reopening should preserve the exact selected pin history directory\n", stderr)
-            return false
+            return fail("Reopening should preserve the exact selected pin history directory")
         }
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 1, pins.windows.last?.cgImage.width == image.width else {
-            fputs("FAIL: The pin closed to an unavailable directory should be first after restart\n", stderr)
-            return false
+            return fail("The pin closed to an unavailable directory should be first after restart")
         }
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 2, pins.windows.last?.cgImage.width == 64, pinHistoryPNGCount(at: customDirectory) == 0 else {
-            fputs("FAIL: After reopening, F3 should recover the most recently saved pin and consume its file\n", stderr)
-            return false
+            return fail("After reopening, F3 should recover the most recently saved pin and consume its file")
         }
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 3, let restored = pins.windows.last,
@@ -1675,13 +1567,11 @@ public enum SmokeTestRunner {
               restored.opacity == expectedOpacity, restored.window.alphaValue == 0.82,
               restored.window.ignoresMouseEvents, !restored.showBorder,
               (try? files.contentsOfDirectory(atPath: closeDay.path)) == ["notes.txt"] else {
-            fputs("FAIL: Disk restoration should preserve image color, alpha and display state and remove the consumed file\n", stderr)
-            return false
+            return fail("Disk restoration should preserve image color, alpha and display state and remove the consumed file")
         }
         restored.copyOriginalText()
         guard pasteboard.string(forType: .string) == text else {
-            fputs("FAIL: Disk restoration should preserve the complete original text\n", stderr)
-            return false
+            return fail("Disk restoration should preserve the complete original text")
         }
         print("[pins] PASS: 旧路径迁移、自选目录和恢复默认，重开后可跨目录恢复图像、状态和原文")
         return true
@@ -1689,9 +1579,9 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func openFixturePin(
-        image: CGImage, width: Int, app: AirSnipAppController, originalText: String? = nil
+        image: CGImage, width: Int, height: Int = 32, app: AirSnipAppController, originalText: String? = nil
     ) -> PinWindowController? {
-        guard let sample = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: 32)),
+        guard let sample = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: height)),
               app.pinManager.createPin(
                   cgImage: sample, backingScale: 1, preferredScreenOriginAppKit: nil,
                   config: app.config, originalText: originalText
@@ -1708,8 +1598,9 @@ public enum SmokeTestRunner {
               let quitTime = calendar.date(from: DateComponents(year: 2025, month: 1, day: 2, hour: 23, minute: 59, second: 59))
         else { return false }
 
-        let pasteboard = NSPasteboard.withUniqueName()
-        var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard) {
+        let fixture = PinRestoreFixture(configURL: configURL)
+        let pasteboard = fixture.pasteboard
+        var app = fixture.open {
             let closeTime = now
             now.addTimeInterval(2)
             return closeTime
@@ -1720,13 +1611,7 @@ public enum SmokeTestRunner {
             $0.lastSaveDirectory = directory.path
             $0.pinHistoryLimit = 5
         }
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            app.pinManager.closeAll()
-            waitForPinOperation(app.pinManager.finishHistoryWrites)
-            app.settingsController = nil
-            pasteboard.releaseGlobally()
-        }
+        defer { fixture.cleanUp(app) }
 
         guard let oldest = openFixturePin(image: image, width: 35, app: app),
               let immediatelyRestored = openFixturePin(image: image, width: 40, app: app) else { return false }
@@ -1734,8 +1619,7 @@ public enum SmokeTestRunner {
         immediatelyRestored.closeSelf()
         triggerPinAndWait(app)
         guard app.pinManager.count == 1, app.pinManager.windows.last?.cgImage.width == 40 else {
-            fputs("FAIL: F3 should restore a pin even when closing and restoring immediately\n", stderr)
-            return false
+            return fail("F3 should restore a pin even when closing and restoring immediately")
         }
 
         now = batchTime
@@ -1758,48 +1642,36 @@ public enum SmokeTestRunner {
 
         guard pinHistoryPNGCount(at: root.appendingPathComponent("2025-01-02")) == 2,
               pinHistoryPNGCount(at: root.appendingPathComponent("2025-01-03")) == 0 else {
-            fputs("FAIL: Normal quit should save all open pins on the day the quit started\n", stderr)
-            return false
+            return fail("Normal quit should save all open pins on the day the quit started")
         }
         guard pinHistoryPNGCount(at: root.appendingPathComponent("2024-12-30")) == 0,
               pinHistoryPNGCount(at: root.appendingPathComponent("2024-12-31")) == 2,
               pinHistoryPNGCount(at: root.appendingPathComponent("2025-01-01")) == 1 else {
-            fputs("FAIL: Normal quit should finish queued writes on their close day and apply the global history limit\n", stderr)
-            return false
+            return fail("Normal quit should finish queued writes on their close day and apply the global history limit")
         }
 
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-        for (index, width) in [80, 70, 60, 50, 40].enumerated() {
-            triggerPinAndWait(app)
-            guard app.pinManager.count == index + 1, app.pinManager.windows.last?.cgImage.width == width else {
-                fputs("FAIL: Reopening after normal quit should recover pins newest first across dates\n", stderr)
-                return false
-            }
-        }
+        fixture.reopen(&app)
+        guard verifyPinWidths([80, 70, 60, 50, 40], in: app,
+                              failure: "Reopening after normal quit should recover pins newest first across dates") else { return false }
         triggerPinAndWait(app)
         guard app.pinManager.count == 5, pinHistoryPNGCount(at: root) == 0 else {
-            fputs("FAIL: Restored pins should disappear from history on disk\n", stderr)
-            return false
+            return fail("Restored pins should disappear from history on disk")
         }
         guard let restored = app.pinManager.windows.first, restored.window.isVisible,
               PixelBufferRGBA(cgImage: restored.cgImage) == expectedImage,
               restored.window.frame == expectedFrame, restored.zoomScale == expectedZoom,
               restored.window.alphaValue == expectedOpacity else {
-            fputs("FAIL: Reopening should restore the open pin with its image and display state at quit\n", stderr)
-            return false
+            return fail("Reopening should restore the open pin with its image and display state at quit")
         }
         restored.copyOriginalText()
         guard pasteboard.string(forType: .string) == originalText else {
-            fputs("FAIL: Reopening should preserve the original text of a pin that was open at quit\n", stderr)
-            return false
+            return fail("Reopening should preserve the original text of a pin that was open at quit")
         }
 
         updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
         waitForPinOperation(app.pinManager.saveOpenPinsOnQuit)
         guard pinHistoryPNGCount(at: root) == 0 else {
-            fputs("FAIL: Quitting should leave pin history empty when its limit is zero\n", stderr)
-            return false
+            return fail("Quitting should leave pin history empty when its limit is zero")
         }
         print("[pins] PASS: 退出保存未关闭贴图，重开按顺序恢复图像、状态和原文，并遵守全局上限")
         return true
@@ -1807,16 +1679,10 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func runInterruptedPinHistoryWriteCheck(image: CGImage, configURL: URL) throws -> Bool {
-        let pasteboard = NSPasteboard.withUniqueName()
-        var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
-        updateConfigAndWait(app) { $0.lastSaveDirectory = configURL.deletingLastPathComponent().path }
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            app.pinManager.closeAll()
-            waitForPinOperation(app.pinManager.finishHistoryWrites)
-            app.settingsController = nil
-            pasteboard.releaseGlobally()
-        }
+        let fixture = PinRestoreFixture(configURL: configURL)
+        var app = fixture.open()
+        updateConfigAndWait(app) { $0.lastSaveDirectory = fixture.directory.path }
+        defer { fixture.cleanUp(app) }
         let root = OutputService.pinHistoryRootURL(for: app.config)
         let manifest = ClosedPinHistory.manifestURL(for: configURL)
 
@@ -1825,8 +1691,7 @@ public enum SmokeTestRunner {
         waitForPinOperation(app.pinManager.finishHistoryWrites)
         guard pinHistoryPNGCount(at: root) == 1,
               let second = openFixturePin(image: image, width: 64, app: app, originalText: "Interrupted write") else {
-            fputs("FAIL: Could not stage a second pin after saving the first pin\n", stderr)
-            return false
+            return fail("Could not stage a second pin after saving the first pin")
         }
         second.closeSelf()
         waitForPinOperation(app.pinManager.finishHistoryWrites)
@@ -1837,8 +1702,7 @@ public enum SmokeTestRunner {
               var records = interrupted["records"] as? [[String: Any]], records.count == 2,
               let pendingFiles = records.removeLast()["files"],
               let textFile = items?.allObjects.compactMap({ $0 as? URL }).first(where: { $0.pathExtension == "txt" }) else {
-            fputs("FAIL: Could not prepare the interrupted pin's PNG and text files\n", stderr)
-            return false
+            return fail("Could not prepare the interrupted pin's PNG and text files")
         }
         // Recreate the manifest and partial files left by an interruption before the second pin was published.
         interrupted["records"] = records
@@ -1846,19 +1710,16 @@ public enum SmokeTestRunner {
         try files.removeItem(at: textFile)
         try JSONSerialization.data(withJSONObject: interrupted).write(to: manifest, options: .atomic)
 
-        app.settingsController = nil
-        app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        fixture.reopen(&app)
         waitForPinOperation(app.pinManager.finishHistoryWrites)
         guard pinHistoryPNGCount(at: root) == 1 else {
-            fputs("FAIL: Reopening should clean up the interrupted pin and preserve the fully saved pin\n", stderr)
-            return false
+            return fail("Reopening should clean up the interrupted pin and preserve the fully saved pin")
         }
         triggerPinAndWait(app)
         triggerPinAndWait(app)
         guard app.pinManager.count == 1, app.pinManager.windows.last?.cgImage.width == 48,
               pinHistoryPNGCount(at: root) == 0 else {
-            fputs("FAIL: F3 should only restore the fully saved pin after an interrupted write\n", stderr)
-            return false
+            return fail("F3 should only restore the fully saved pin after an interrupted write")
         }
         print("[pins] PASS: 写盘中断后重开会清理未保存完成的文件，已保存贴图仍可恢复")
         return true
@@ -1866,20 +1727,14 @@ public enum SmokeTestRunner {
 
     @MainActor
     static func runPinHistoryLimitRecoveryCheck(image: CGImage, configURL: URL) throws -> Bool {
-        let pasteboard = NSPasteboard.withUniqueName()
+        let fixture = PinRestoreFixture(configURL: configURL)
         let directory = configURL.deletingLastPathComponent()
-        var app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        var app = fixture.open()
         updateConfigAndWait(app) {
             $0.lastSaveDirectory = directory.path
             $0.pinHistoryLimit = 2
         }
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            app.pinManager.closeAll()
-            waitForPinOperation(app.pinManager.finishHistoryWrites)
-            app.settingsController = nil
-            pasteboard.releaseGlobally()
-        }
+        defer { fixture.cleanUp(app) }
         let root = OutputService.pinHistoryRootURL(for: app.config)
         let manifest = ClosedPinHistory.manifestURL(for: configURL)
 
@@ -1893,25 +1748,21 @@ public enum SmokeTestRunner {
                 object.removeValue(forKey: "effectiveLimit")
                 try JSONSerialization.data(withJSONObject: object).write(to: manifest, options: .atomic)
             }
-            app.settingsController = nil
-            app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+            fixture.reopen(&app)
         }
         guard openFixturePin(image: image, width: 48, app: app) != nil else { return false }
-        app.pinManager.closeAll()
-        waitForPinOperation(app.pinManager.finishHistoryWrites)
+        closePinsAndWait(app.pinManager)
         try reopen(copy: 0)
         guard openFixturePin(image: image, width: 64, app: app) != nil else { return false }
         app.pinManager.closeAll() // The stale zero must not drop the first pin.
         triggerPinAndWait(app)
         guard app.config.pinHistoryLimit == 2, app.pinManager.windows.last?.cgImage.width == 64 else { return false }
-        app.pinManager.closeAll()
-        waitForPinOperation(app.pinManager.finishHistoryWrites)
+        closePinsAndWait(app.pinManager)
         try reopen(copy: 1, legacy: true)
         triggerPinAndWait(app)
         guard app.config.pinHistoryLimit == 1, app.pinManager.windows.last?.cgImage.width == 64 else { return false }
         updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-        app.pinManager.closeAll()
-        waitForPinOperation(app.pinManager.finishHistoryWrites)
+        closePinsAndWait(app.pinManager)
         try reopen(copy: 20)
         guard openFixturePin(image: image, width: 80, app: app) != nil else { return false }
         app.pinManager.closeAll()
@@ -1949,13 +1800,12 @@ public enum SmokeTestRunner {
             history.remember([snapshot(sample, text: "seed")], historyRoot: failingRoot, closedAt: closedAt)
             return true
         }
-        guard seeded, waitForPinHistoryWork({ seedImage == nil }),
+        guard seeded, waitForSmokeWork({ seedImage == nil }),
               restoreHistoryAndWait(history)?.originalText == "seed",
               let dayDirectory = try files.contentsOfDirectory(
                   at: failingRoot, includingPropertiesForKeys: nil
               ).first else {
-            fputs("FAIL: Could not prepare a writable day directory for the pin history failure fixture\n", stderr)
-            return false
+            return fail("Could not prepare a writable day directory for the pin history failure fixture")
         }
         try files.removeItem(at: dayDirectory)
         try Data().write(to: URL(fileURLWithPath: dayDirectory.path, isDirectory: false))
@@ -1967,12 +1817,11 @@ public enum SmokeTestRunner {
             historyRoot: workingRoot, closedAt: closedAt
         )
         history.remember([snapshot(image, text: "failed")], historyRoot: failingRoot, closedAt: closedAt)
-        guard waitForPinHistoryWork({ failures > 0 }), failures == 1,
+        guard waitForSmokeWork({ failures > 0 }), failures == 1,
               restoreHistoryAndWait(history)?.originalText == "failed",
               restoreHistoryAndWait(history)?.originalText == "newest", restoreHistoryAndWait(history) == nil,
               pinHistoryPNGCount(at: workingRoot) == 0 else {
-            fputs("FAIL: A failed history write must remain first without reviving the earlier eviction\n", stderr)
-            return false
+            return fail("A failed history write must remain first without reviving the earlier eviction")
         }
         print("[pins] PASS: 写盘失败仍可恢复，历史上限内顺序正确，已淘汰文件未复活")
         return true
@@ -1984,40 +1833,27 @@ public enum SmokeTestRunner {
         let directory = app.configURL.deletingLastPathComponent().appendingPathComponent("iSnip Pin History", isDirectory: true)
 
         func openPins(widths: ClosedRange<Int>) -> Bool {
-            for width in widths {
-                guard let sample = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: 32)),
-                      pins.createPin(cgImage: sample, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config) else { return false }
-            }
-            return true
+            widths.allSatisfy { openFixturePin(image: image, width: $0, app: app) != nil }
         }
 
         updateConfigAndWait(app) { $0.pinHistoryLimit = 10 }
         guard openPins(widths: 32...41) else { return false }
-        pins.closeAll()
-        waitForPinOperation(pins.finishHistoryWrites)
+        closePinsAndWait(pins)
         updateConfigAndWait(app) { $0.pinHistoryLimit = 5 }
         updateConfigAndWait(app) { $0.pinHistoryLimit = 10 }
         guard pinHistoryPNGCount(at: directory) == 5 else {
-            fputs("FAIL: Shrinking history should remove the oldest saved files\n", stderr)
-            return false
+            return fail("Shrinking history should remove the oldest saved files")
         }
 
-        for width in [41, 40, 39, 38, 37] {
-            triggerPinAndWait(app, from: pasteboard)
-            guard pins.windows.last?.cgImage.width == width else {
-                fputs("FAIL: Reducing pin history should keep the most recently closed pins\n", stderr)
-                return false
-            }
-        }
+        guard verifyPinWidths((37...41).reversed(), in: app, from: pasteboard,
+                              failure: "Reducing pin history should keep the most recently closed pins") else { return false }
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 5 else {
-            fputs("FAIL: Increasing the pin history limit should not bring back previously trimmed pins\n", stderr)
-            return false
+            return fail("Increasing the pin history limit should not bring back previously trimmed pins")
         }
         print("[pins] PASS: 调小可恢复贴图数后立即只保留最近关闭的贴图")
 
-        pins.closeAll()
-        waitForPinOperation(pins.finishHistoryWrites)
+        closePinsAndWait(pins)
         func disableHistoryWithWriteBlocked(at url: URL) throws {
             let files = FileManager.default
             let backup = url.appendingPathExtension("fixture-backup")
@@ -2032,48 +1868,41 @@ public enum SmokeTestRunner {
             let manifest = ClosedPinHistory.manifestURL(for: app.configURL)
             try disableHistoryWithWriteBlocked(at: manifest)
         } catch {
-            fputs("FAIL: Could not simulate a manifest write failure while disabling pin history: \(error)\n", stderr)
-            return false
+            return fail("Could not simulate a manifest write failure while disabling pin history: \(error)")
         }
         guard app.config.pinHistoryLimit == 10, AirSnipConfig.load(from: app.configURL).pinHistoryLimit == 10,
               pinHistoryPNGCount(at: directory) == 5 else {
-            fputs("FAIL: A failed history clear should preserve the previously applied limit and saved pins\n", stderr)
-            return false
+            return fail("A failed history clear should preserve the previously applied limit and saved pins")
         }
         print("[pins] PASS: 清空写入失败时保留原上限和历史，可再次停用")
 
         do {
             try disableHistoryWithWriteBlocked(at: app.configURL)
         } catch {
-            fputs("FAIL: Could not simulate a settings write failure while disabling pin history: \(error)\n", stderr)
-            return false
+            return fail("Could not simulate a settings write failure while disabling pin history: \(error)")
         }
         guard app.config.pinHistoryLimit == 0, AirSnipConfig.load(from: app.configURL).pinHistoryLimit == 10,
               pinHistoryPNGCount(at: directory) == 0 else {
-            fputs("FAIL: A failed config copy must not roll back a committed limit\n", stderr)
-            return false
+            return fail("A failed config copy must not roll back a committed limit")
         }
         print("[pins] PASS: 配置副本失败不撤销已提交的历史限额")
 
         updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
         triggerPinAndWait(app, from: pasteboard)
         guard app.config.pinHistoryLimit == 0, pins.count == 0, pinHistoryPNGCount(at: directory) == 0 else {
-            fputs("FAIL: Disabling pin history should immediately clear it\n", stderr)
-            return false
+            return fail("Disabling pin history should immediately clear it")
         }
 
         guard openPins(widths: 32...33) else { return false }
         pins.windows.last?.closeSelf()
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 1 else {
-            fputs("FAIL: Closing a pin with history disabled should leave nothing to restore\n", stderr)
-            return false
+            return fail("Closing a pin with history disabled should leave nothing to restore")
         }
         pins.closeAll()
         triggerPinAndWait(app, from: pasteboard)
         guard pins.count == 0 else {
-            fputs("FAIL: Close All should also honor disabled pin history\n", stderr)
-            return false
+            return fail("Close All should also honor disabled pin history")
         }
 
         updateConfigAndWait(app) { $0.pinHistoryLimit = 10 }
@@ -2081,8 +1910,7 @@ public enum SmokeTestRunner {
         pins.closeAll()
         for _ in 0..<11 { triggerPinAndWait(app, from: pasteboard) }
         guard pins.count == 10, pins.windows.last?.cgImage.width == 34 else {
-            fputs("FAIL: Re-enabling pin history should retain future closes up to the new limit\n", stderr)
-            return false
+            return fail("Re-enabling pin history should retain future closes up to the new limit")
         }
 
         updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
@@ -2093,8 +1921,7 @@ public enum SmokeTestRunner {
         defer { restarted.settingsController = nil }
         triggerPinAndWait(restarted, from: pasteboard)
         guard restarted.config.pinHistoryLimit == 10, restarted.pinManager.count == 0 else {
-            fputs("FAIL: Clearing history should also persist across launches after re-enabling it\n", stderr)
-            return false
+            return fail("Clearing history should also persist across launches after re-enabling it")
         }
         print("[pins] PASS: 停用时清空历史，重新开启后可继续累积，设置保存到下次启动")
         return true
@@ -2102,9 +1929,8 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func runPinHistoryCaptureSaveCheck(image: CGImage, configURL: URL) -> Bool {
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
-        let app = AirSnipAppController(configURL: configURL, pinPasteboard: pasteboard)
+        let fixture = PinRestoreFixture(configURL: configURL)
+        let app = fixture.open()
         let directory = configURL.deletingLastPathComponent()
         app.updateConfig {
             $0.lastSaveDirectory = directory.path
@@ -2112,12 +1938,7 @@ public enum SmokeTestRunner {
             $0.showCompletionToast = false
         }
         let pins = app.pinManager
-        defer {
-            updateConfigAndWait(app) { $0.pinHistoryLimit = 0 }
-            pins.closeAll()
-            waitForPinOperation(pins.finishHistoryWrites)
-            app.settingsController = nil
-        }
+        defer { fixture.cleanUp(app) }
         guard pins.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config),
               let pin = pins.windows.last else { return false }
         let previousWindows = Set(NSApp.windows.map(\.windowNumber))
@@ -2146,8 +1967,7 @@ public enum SmokeTestRunner {
               app.config.pinHistoryDirectory == directory.path, savedConfig.pinHistoryDirectory == directory.path,
               savedConfig.pinHistoryLimit == 5, savedConfig.lastTool == .arrow,
               !app.config.pinBorder, !savedConfig.pinBorder else {
-            fputs("FAIL: Tool changes from an older capture session should preserve current pin history and border settings\n", stderr)
-            return false
+            return fail("Tool changes from an older capture session should preserve current pin history and border settings")
         }
 
         let quickSaveDirectory = directory.appendingPathComponent("quick-save", isDirectory: true)
@@ -2163,15 +1983,13 @@ public enum SmokeTestRunner {
         waitForFileAndPreferences(app)
         guard !editor.isVisible, pin.window.isVisible,
               (try? FileManager.default.contentsOfDirectory(atPath: quickSaveDirectory.path))?.contains(where: { $0.hasSuffix(".png") }) == true else {
-            fputs("FAIL: Quick save from an older session should use the current save directory\n", stderr)
-            return false
+            return fail("Quick save from an older session should use the current save directory")
         }
         let savedAfterQuickSave = AirSnipConfig.load(from: configURL)
         guard app.config.pinHistoryLimit == 10, savedAfterQuickSave.pinHistoryLimit == 10,
               app.config.pinHistoryDirectory == nil, savedAfterQuickSave.pinHistoryDirectory == nil,
               !app.config.pinBorder, !savedAfterQuickSave.pinBorder else {
-            fputs("FAIL: Quick save from an older session should preserve the current pin settings\n", stderr)
-            return false
+            return fail("Quick save from an older session should preserve the current pin settings")
         }
 
         let saveAsURL = directory.appendingPathComponent("save-as.jpg")
@@ -2189,11 +2007,19 @@ public enum SmokeTestRunner {
               savedAfterSaveAs.lastSaveDirectory == directory.path, savedAfterSaveAs.lastSaveFormat == .jpeg,
               savedAfterSaveAs.pngCompressionQuality == .compact, savedAfterSaveAs.pinHistoryLimit == 15,
               savedAfterSaveAs.pinHistoryDirectory == quickSaveDirectory.path else {
-            fputs("FAIL: Save As should apply its selected preferences without replacing newer pin settings\n", stderr)
-            return false
+            return fail("Save As should apply its selected preferences without replacing newer pin settings")
         }
         print("[pins] PASS: 旧编辑会话改工具、快速保存或另存为时保留当前贴图设置")
         return true
+    }
+
+    @MainActor
+    private static func mouseEvent(
+        _ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow,
+        modifiers: NSEvent.ModifierFlags = [], timestamp: TimeInterval = 0
+    ) -> NSEvent? {
+        NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: timestamp,
+                           windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
     }
 
     @MainActor
@@ -2232,8 +2058,7 @@ public enum SmokeTestRunner {
             let windowPoint = canvas.convert(point, to: nil)
             // Synthetic events do not move the global pointer sampled by the capture session.
             pointer = overlay.panel.convertPoint(toScreen: windowPoint)
-            return NSEvent.mouseEvent(with: type, location: windowPoint, modifierFlags: [], timestamp: 0,
-                                      windowNumber: overlay.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            return Self.mouseEvent(type, at: windowPoint, in: overlay.panel)!
         }
 
         func verifyLabels(at cursor: NSPoint, during action: String) -> Bool {
@@ -2419,7 +2244,7 @@ public enum SmokeTestRunner {
         let reopenedSession = CaptureSessionCoordinator(config: config, mode: .pinAnnotation(pin))
         reopenedSession.startPinAnnotation()
         defer { reopenedSession.cancelSession() }
-        guard waitForPinHistoryWork({ reopenedSession.phase != .openingPin }),
+        guard waitForSmokeWork({ reopenedSession.phase != .openingPin }),
               let reopenedNumber = reopenedSession.activeWindowNumbers.first,
               let reopenedEditor = NSApp.window(withWindowNumber: reopenedNumber),
               let reopened = reopenedEditor.captureCanvas,
@@ -2449,7 +2274,7 @@ public enum SmokeTestRunner {
             let fullScreen = CaptureSessionCoordinator(config: AirSnipConfig(), mode: .pinAnnotation(pin))
             fullScreen.startPinAnnotation()
             defer { fullScreen.cancelSession() }
-            guard waitForPinHistoryWork({ fullScreen.phase != .openingPin }),
+            guard waitForSmokeWork({ fullScreen.phase != .openingPin }),
                   fullScreen.hasVisibleWindows, !pin.window.isVisible else {
                 fputs("FAIL: Pin annotation did not open in the default full-screen mode\n", stderr)
                 return false
@@ -2459,7 +2284,7 @@ public enum SmokeTestRunner {
         let closingSession = CaptureSessionCoordinator(config: config, mode: .pinAnnotation(pin))
         closingSession.startPinAnnotation()
         defer { closingSession.cancelSession() }
-        guard waitForPinHistoryWork({ closingSession.phase != .openingPin }) else { return false }
+        guard waitForSmokeWork({ closingSession.phase != .openingPin }) else { return false }
         var endedWithoutRestoringPin = false
         closingSession.onSessionEnded = { endedWithoutRestoringPin = !pin.window.isVisible }
         manager.onWillCloseAll = { [weak closingSession] in closingSession?.closeWithAllPins() }
@@ -2479,731 +2304,669 @@ public enum SmokeTestRunner {
         return true
     }
 
+    private struct SmokeArtwork {
+        let base: CGImage
+        let baked: CGImage
+        let document: AnnotationDocument.Snapshot
+    }
+
+    private final class SmokeFixtures {
+        lazy var artwork = SmokeTestRunner.makeSmokeArtwork()
+        lazy var ocrImage = SmokeTestRunner.makeOCRFixture()
+    }
+
+    private static func fail(_ message: String) -> Bool {
+        fputs("FAIL: \(message)\n", stderr)
+        return false
+    }
+
     public static func run() -> Bool {
-        do {
-            print("[smoke] 1/7 验证配置往返、无损压缩默认开启与 24 项工具栏可见性...")
-            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-smoke-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: tempDir) }
-
-            let cfgURL = tempDir.appendingPathComponent("config.json")
-            var cfg = AirSnipConfig()
-            guard cfg.smartPngCompression == true,
-                  cfg.compressClipboardPng == true,
-                  cfg.askBeforeSave == false,
-                  cfg.autoCheckUpdate,
-                  cfg.longshotAutoScroll == true,
-                  cfg.longshotScrollSpeed == .normal,
-                  cfg.pinAnnotationCoversDesktop,
-                  cfg.swatchColors[1] == RGBAColor(r: 255, g: 0, b: 0),
-                  cfg.defaultLineWidth == 2.0,
-                  cfg.pngCompressionQuality == .visuallyLossless,
-                  cfg.nameStyle.formatBaseName().hasPrefix("isnip-") else {
-                fputs("FAIL: Default iSnip config or smartPngCompression default mismatch\n", stderr)
-                return false
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-smoke-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fixtures = SmokeFixtures()
+        let stages: [(title: String, check: () throws -> Bool)] = [
+            ("验证配置往返、无损压缩默认开启与 24 项工具栏可见性...", {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                return try checkConfig(in: tempDir)
+            }),
+            ("验证 10 大矢量标注烘焙与三次盒式高斯模糊...", { fixtures.artwork != nil }),
+            ("验证 PNG / JPEG / 纯 Swift 无损 WebP 编码、144 DPI Retina 1:1 物理比例与逐像素无损校验...", {
+                guard let artwork = fixtures.artwork else { return false }
+                return try checkEncoding(artwork.baked)
+            }),
+            ("验证内置 pngquant + oxipng 智能无损 PNG 压缩管线（保留 144 DPI）...", {
+                guard let artwork = fixtures.artwork else { return false }
+                return try checkPNGTools(artwork.baked)
+            }),
+            ("验证长截图固定页眉页脚检测与滚动拼接引擎...", checkLongshot),
+            ("验证本地离线 Vision OCR 中英文识别与二维码解析...", {
+                guard let image = fixtures.ocrImage else { return false }
+                return try checkOCR(image)
+            }),
+            ("验证菜单栏常驻 (.accessory) 模式下零抖动覆盖层 NSPanel 与 Studio 设置视图...", {
+                guard let artwork = fixtures.artwork, let image = fixtures.ocrImage else { return false }
+                return MainActor.assumeIsolated { verifyAppBehavior(artwork, ocrImage: image, in: tempDir) }
+            }),
+        ]
+        for (index, stage) in stages.enumerated() {
+            let number = "\(index + 1)/\(stages.count)"
+            print("[smoke] \(number) \(stage.title)")
+            do {
+                guard try stage.check() else { return fail("Smoke stage \(number) failed") }
+            } catch {
+                return fail("Smoke stage \(number) threw error: \(error)")
             }
-            cfg.toolbar.setVisible(.tool(.ellipse), false)
-            cfg.toolbar.setVisible(.ocr, false)
-            cfg.pinAnnotationCoversDesktop = false
-            cfg.autoCheckUpdate = false
-            try cfg.save(to: cfgURL)
-            let loaded = AirSnipConfig.load(from: cfgURL)
-            guard !loaded.toolbar.isVisible(.tool(.ellipse)),
-                  !loaded.toolbar.isVisible(.ocr),
-                  loaded.toolbar.isVisible(.tool(.rect)),
-                  !loaded.pinAnnotationCoversDesktop,
-                  !loaded.autoCheckUpdate,
-                  try JSONDecoder().decode(AirSnipConfig.self, from: Data("{}".utf8)).pinAnnotationCoversDesktop,
-                  loaded.smartPngCompression == true else {
-                fputs("FAIL: Config roundtrip mismatch\n", stderr)
-                return false
-            }
+        }
 
-            print("[smoke] 2/7 验证 10 大矢量标注烘焙与三次盒式高斯模糊...")
-            let baseW = 560
-            let baseH = 360
-            var rawBytes = [UInt8](repeating: 255, count: baseW * baseH * 4)
-            for y in 0..<baseH {
-                for x in 0..<baseW {
-                    let i = (y * baseW + x) * 4
-                    // Rich UI-like multi-band wallpaper + card backdrop so Liquid Glass blur & pngquant both shine
-                    if x > 60 && x < 500 && y > 48 && y < 300 {
-                        rawBytes[i] = UInt8(242 - (y / 12))
-                        rawBytes[i + 1] = UInt8(246 - (x / 40))
-                        rawBytes[i + 2] = 252
-                    } else {
-                        rawBytes[i] = UInt8(24 + (x * 90) / baseW)
-                        rawBytes[i + 1] = UInt8(72 + (y * 110) / baseH)
-                        rawBytes[i + 2] = UInt8(168 + ((x + y) * 60) / (baseW + baseH))
-                    }
-                    rawBytes[i + 3] = 255
+        // Opening and closing many pin windows can delay async OCR in the smoke process.
+        print("[smoke] 验证贴图关闭、恢复与历史设置...")
+        guard let artwork = fixtures.artwork else { return false }
+        guard MainActor.assumeIsolated({ runPinChecks(artwork, in: tempDir) }) else { return false }
+        print("smoke-test: ok (iSnip v\(UpdateChecker.currentVersion))")
+        return true
+    }
+
+    private static func checkConfig(in tempDir: URL) throws -> Bool {
+        let cfgURL = tempDir.appendingPathComponent("config.json")
+        var cfg = AirSnipConfig()
+        guard cfg.smartPngCompression == true,
+              cfg.compressClipboardPng == true,
+              cfg.askBeforeSave == false,
+              cfg.autoCheckUpdate,
+              cfg.longshotAutoScroll == true,
+              cfg.longshotScrollSpeed == .normal,
+              cfg.pinAnnotationCoversDesktop,
+              cfg.swatchColors[1] == RGBAColor(r: 255, g: 0, b: 0),
+              cfg.defaultLineWidth == 2.0,
+              cfg.pngCompressionQuality == .visuallyLossless,
+              cfg.nameStyle.formatBaseName().hasPrefix("isnip-") else {
+            return fail("Default iSnip config or smartPngCompression default mismatch")
+        }
+        cfg.toolbar.setVisible(.tool(.ellipse), false)
+        cfg.toolbar.setVisible(.ocr, false)
+        cfg.pinAnnotationCoversDesktop = false
+        cfg.autoCheckUpdate = false
+        try cfg.save(to: cfgURL)
+        let loaded = AirSnipConfig.load(from: cfgURL)
+        guard !loaded.toolbar.isVisible(.tool(.ellipse)),
+              !loaded.toolbar.isVisible(.ocr),
+              loaded.toolbar.isVisible(.tool(.rect)),
+              !loaded.pinAnnotationCoversDesktop,
+              !loaded.autoCheckUpdate,
+              try JSONDecoder().decode(AirSnipConfig.self, from: Data("{}".utf8)).pinAnnotationCoversDesktop,
+              loaded.smartPngCompression == true else {
+            return fail("Config roundtrip mismatch")
+        }
+        return true
+    }
+
+    private static func makeSmokeArtwork() -> SmokeArtwork? {
+        let baseW = 560
+        let baseH = 360
+        var rawBytes = [UInt8](repeating: 255, count: baseW * baseH * 4)
+        for y in 0..<baseH {
+            for x in 0..<baseW {
+                let i = (y * baseW + x) * 4
+                // Rich UI-like multi-band wallpaper + card backdrop so Liquid Glass blur & pngquant both shine
+                if x > 60 && x < 500 && y > 48 && y < 300 {
+                    rawBytes[i] = UInt8(242 - (y / 12))
+                    rawBytes[i + 1] = UInt8(246 - (x / 40))
+                    rawBytes[i + 2] = 252
+                } else {
+                    rawBytes[i] = UInt8(24 + (x * 90) / baseW)
+                    rawBytes[i + 1] = UInt8(72 + (y * 110) / baseH)
+                    rawBytes[i + 2] = UInt8(168 + ((x + y) * 60) / (baseW + baseH))
+                }
+                rawBytes[i + 3] = 255
+            }
+        }
+        guard let baseCG = PixelBufferRGBA(width: baseW, height: baseH, rgba: rawBytes).makeCGImage() else {
+            fputs("FAIL: Failed to create synthetic base CGImage\n", stderr)
+            return nil
+        }
+
+        let doc = AnnotationDocument()
+        let red = AnnotationStyle(color: RGBAColor(r: 229, g: 57, b: 53), lineWidth: 4)
+        doc.add(AnnotationObject(style: red, kind: .rect(a: ASPoint(10, 10), b: ASPoint(90, 60), cornerRadius: 8, filled: true)))
+        doc.add(AnnotationObject(style: red, kind: .straightArrow(from: ASPoint(20, 80), to: ASPoint(140, 110))))
+        doc.add(AnnotationObject(style: red, kind: .highlight(a: ASPoint(30, 30), b: ASPoint(120, 55), cornerRadius: 4)))
+        doc.add(AnnotationObject(style: red, kind: .blur(a: ASPoint(40, 40), b: ASPoint(130, 100), blurRadius: 12, cornerRadius: 6)))
+        doc.add(AnnotationObject(style: red, kind: .glow(a: ASPoint(15, 15), b: ASPoint(160, 115), cornerRadius: 8)))
+        doc.add(AnnotationObject(style: red, kind: .number(center: ASPoint(50, 95), tip: ASPoint(95, 95), number: 1, fontSize: 20)))
+        doc.add(AnnotationObject(style: red, kind: .line(from: ASPoint(10, 110), to: ASPoint(180, 110))))
+        doc.add(AnnotationObject(style: red, kind: .ellipse(a: ASPoint(100, 20), b: ASPoint(180, 70), filled: false)))
+        doc.add(AnnotationObject(style: red, kind: .freehand(points: [ASPoint(20, 20), ASPoint(40, 35), ASPoint(75, 25)])))
+        let m = AnnotationRenderer.measureText("iSnip 极速截图", fontFamily: "PingFang SC", fontSize: 20, bold: true, italic: false)
+        doc.add(AnnotationObject(style: red, kind: .text(pos: ASPoint(20, 50), text: "iSnip 极速截图", fontSize: 20, fontFamily: "PingFang SC", bold: true, italic: false, measuredWidth: m.width, measuredHeight: m.height)))
+
+        guard let baked = AnnotationRenderer.bakeOutput(
+            rawSelection: baseCG,
+            objects: doc.objects,
+            selectionOrigin: ASPoint(0, 0),
+            pixelScale: 2.0
+        ), baked.width == baseW && baked.height == baseH else {
+            fputs("FAIL: AnnotationRenderer.bakeOutput failed\n", stderr)
+            return nil
+        }
+        return SmokeArtwork(base: baseCG, baked: baked, document: doc.snapshot)
+    }
+
+    private static func checkEncoding(_ image: CGImage) throws -> Bool {
+        for format: ExportImageFormat in [.png, .jpeg, .webp] {
+            let data = try ImageEncoder.encode(image, format: format, scale: 2)
+            guard !data.isEmpty else { return fail("Image encoding produced empty output") }
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let dpiW = props[kCGImagePropertyDPIWidth] as? Double,
+                  let dpiH = props[kCGImagePropertyDPIHeight] as? Double,
+                  abs(dpiW - 144) < 0.5, abs(dpiH - 144) < 0.5,
+                  let decoded = NSImage(data: data),
+                  abs(decoded.size.width - CGFloat(image.width) / 2) < 0.5,
+                  abs(decoded.size.height - CGFloat(image.height) / 2) < 0.5 else {
+                return fail("\(format.displayName) 2x Retina DPI / 1:1 NSImage.size check failed")
+            }
+            if format == .webp {
+                guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                      let originalPixels = PixelBufferRGBA(cgImage: image),
+                      let decodedPixels = PixelBufferRGBA(cgImage: decoded),
+                      originalPixels == decodedPixels else {
+                    return fail("Lossless WebP roundtrip pixel mismatch")
                 }
             }
-            guard let baseCG = PixelBufferRGBA(width: baseW, height: baseH, rgba: rawBytes).makeCGImage() else {
-                fputs("FAIL: Failed to create synthetic base CGImage\n", stderr)
-                return false
-            }
+        }
+        return true
+    }
 
-            let doc = AnnotationDocument()
-            let red = AnnotationStyle(color: RGBAColor(r: 229, g: 57, b: 53), lineWidth: 4)
-            doc.add(AnnotationObject(style: red, kind: .rect(a: ASPoint(10, 10), b: ASPoint(90, 60), cornerRadius: 8, filled: true)))
-            doc.add(AnnotationObject(style: red, kind: .straightArrow(from: ASPoint(20, 80), to: ASPoint(140, 110))))
-            doc.add(AnnotationObject(style: red, kind: .highlight(a: ASPoint(30, 30), b: ASPoint(120, 55), cornerRadius: 4)))
-            doc.add(AnnotationObject(style: red, kind: .blur(a: ASPoint(40, 40), b: ASPoint(130, 100), blurRadius: 12, cornerRadius: 6)))
-            doc.add(AnnotationObject(style: red, kind: .glow(a: ASPoint(15, 15), b: ASPoint(160, 115), cornerRadius: 8)))
-            doc.add(AnnotationObject(style: red, kind: .number(center: ASPoint(50, 95), tip: ASPoint(95, 95), number: 1, fontSize: 20)))
-            doc.add(AnnotationObject(style: red, kind: .line(from: ASPoint(10, 110), to: ASPoint(180, 110))))
-            doc.add(AnnotationObject(style: red, kind: .ellipse(a: ASPoint(100, 20), b: ASPoint(180, 70), filled: false)))
-            doc.add(AnnotationObject(style: red, kind: .freehand(points: [ASPoint(20, 20), ASPoint(40, 35), ASPoint(75, 25)])))
-            let m = AnnotationRenderer.measureText("iSnip 极速截图", fontFamily: "PingFang SC", fontSize: 20, bold: true, italic: false)
-            doc.add(AnnotationObject(style: red, kind: .text(pos: ASPoint(20, 50), text: "iSnip 极速截图", fontSize: 20, fontFamily: "PingFang SC", bold: true, italic: false, measuredWidth: m.width, measuredHeight: m.height)))
+    private static func checkPNGTools(_ baked: CGImage) throws -> Bool {
+        let compRes = try ImageEncoder.encodePNGWithReport(
+            baked,
+            scale: 2.0,
+            smartCompression: true,
+            quality: .visuallyLossless,
+            mode: .fullPipeline(oxipngMax: true)
+        )
+        guard compRes.usedPngquant,
+              compRes.usedOxipng,
+              compRes.compressedBytes < compRes.originalBytes,
+              let compSrc = CGImageSourceCreateWithData(compRes.data as CFData, nil),
+              let compProps = CGImageSourceCopyPropertiesAtIndex(compSrc, 0, nil) as? [CFString: Any],
+              let compDpiW = compProps[kCGImagePropertyDPIWidth] as? Double,
+              abs(compDpiW - 144.0) < 0.5,
+              let compDecoded = CGImageSourceCreateImageAtIndex(compSrc, 0, nil),
+              compDecoded.width == baked.width, compDecoded.height == baked.height else {
+            return fail("PngSmartCompressor pipeline failed (usedPngquant=\(compRes.usedPngquant), usedOxipng=\(compRes.usedOxipng), \(compRes.originalBytes) -> \(compRes.compressedBytes))")
+        }
+        print("[smoke]   ↳ PNG 智能压缩实测：\(compRes.originalBytes) B → \(compRes.compressedBytes) B (-\(compRes.savedRatioPercent)%)")
+        return true
+    }
 
-            guard let baked = AnnotationRenderer.bakeOutput(
-                rawSelection: baseCG,
-                objects: doc.objects,
-                selectionOrigin: ASPoint(0, 0),
-                pixelScale: 2.0
-            ), baked.width == baseW && baked.height == baseH else {
-                fputs("FAIL: AnnotationRenderer.bakeOutput failed\n", stderr)
-                return false
-            }
-
-            print("[smoke] 3/7 验证 PNG / JPEG / 纯 Swift 无损 WebP 编码、144 DPI Retina 1:1 物理比例与逐像素无损校验...")
-            let pngData = try ImageEncoder.encode(baked, format: .png, scale: 2.0)
-            let jpgData = try ImageEncoder.encode(baked, format: .jpeg, scale: 2.0)
-            let webpData = try ImageEncoder.encode(baked, format: .webp, scale: 2.0)
-            guard !pngData.isEmpty, !jpgData.isEmpty, !webpData.isEmpty else {
-                fputs("FAIL: Image encoding produced empty output\n", stderr)
-                return false
-            }
-            for (label, encodedData) in [("PNG", pngData), ("JPEG", jpgData), ("WebP", webpData)] {
-                guard let src = CGImageSourceCreateWithData(encodedData as CFData, nil),
-                      let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-                      let dpiW = props[kCGImagePropertyDPIWidth] as? Double,
-                      let dpiH = props[kCGImagePropertyDPIHeight] as? Double,
-                      abs(dpiW - 144.0) < 0.5,
-                      abs(dpiH - 144.0) < 0.5,
-                      let nsImg = NSImage(data: encodedData),
-                      abs(Double(nsImg.size.width) - Double(baseW) / 2.0) < 0.5,
-                      abs(Double(nsImg.size.height) - Double(baseH) / 2.0) < 0.5 else {
-                    fputs("FAIL: \(label) 2x Retina DPI / 1:1 NSImage.size check failed\n", stderr)
-                    return false
-                }
-            }
-            guard let webpSrc = CGImageSourceCreateWithData(webpData as CFData, nil),
-                  let webpDecoded = CGImageSourceCreateImageAtIndex(webpSrc, 0, nil),
-                  let origBuf = PixelBufferRGBA(cgImage: baked),
-                  let decBuf = PixelBufferRGBA(cgImage: webpDecoded),
-                  origBuf == decBuf else {
-                fputs("FAIL: Lossless WebP roundtrip pixel mismatch\n", stderr)
-                return false
-            }
-
-            print("[smoke] 4/7 验证内置 pngquant + oxipng 智能无损 PNG 压缩管线（保留 144 DPI）...")
-            let compRes = try ImageEncoder.encodePNGWithReport(
-                baked,
-                scale: 2.0,
-                smartCompression: true,
-                quality: .visuallyLossless,
-                mode: .fullPipeline(oxipngMax: true)
-            )
-            guard compRes.usedPngquant,
-                  compRes.usedOxipng,
-                  compRes.compressedBytes < compRes.originalBytes,
-                  let compSrc = CGImageSourceCreateWithData(compRes.data as CFData, nil),
-                  let compProps = CGImageSourceCopyPropertiesAtIndex(compSrc, 0, nil) as? [CFString: Any],
-                  let compDpiW = compProps[kCGImagePropertyDPIWidth] as? Double,
-                  abs(compDpiW - 144.0) < 0.5,
-                  let compDecoded = CGImageSourceCreateImageAtIndex(compSrc, 0, nil),
-                  compDecoded.width == baseW && compDecoded.height == baseH else {
-                fputs("FAIL: PngSmartCompressor pipeline failed (usedPngquant=\(compRes.usedPngquant), usedOxipng=\(compRes.usedOxipng), \(compRes.originalBytes) -> \(compRes.compressedBytes))\n", stderr)
-                return false
-            }
-            print("[smoke]   ↳ PNG 智能压缩实测：\(compRes.originalBytes) B → \(compRes.compressedBytes) B (-\(compRes.savedRatioPercent)%)")
-
-            print("[smoke] 5/7 验证长截图固定页眉页脚检测与滚动拼接引擎...")
-            let w = 80
-            let pageRows = 160
-            var page = [UInt8](repeating: 255, count: w * pageRows * 4)
-            for y in 0..<pageRows {
+    private static func checkLongshot() -> Bool {
+        let w = 80
+        func makeFrame(scrollY: Int) -> PixelBufferRGBA {
+            let height = 60
+            var rgba = [UInt8](repeating: 255, count: w * height * 4)
+            for y in 0..<height {
+                let pageY = scrollY + y - 10
                 for x in 0..<w {
-                    let o = (y * w + x) * 4
-                    page[o] = UInt8(y & 0xFF)
-                    page[o + 1] = UInt8((x * 5 + y * 3) & 0xFF)
-                    page[o + 2] = UInt8((y * 11) & 0xFF)
-                    page[o + 3] = 255
-                }
-            }
-            func makeFrame(scrollY: Int) -> PixelBufferRGBA {
-                let fh = 60
-                var buf = [UInt8](repeating: 255, count: w * fh * 4)
-                for y in 0..<fh {
-                    for x in 0..<w {
-                        let dst = (y * w + x) * 4
-                        if y < 10 {
-                            buf[dst] = 20; buf[dst+1] = 80; buf[dst+2] = UInt8(x * 2); buf[dst+3] = 255
-                        } else if y >= 50 {
-                            buf[dst] = 90; buf[dst+1] = 30; buf[dst+2] = UInt8(x * 2); buf[dst+3] = 255
-                        } else {
-                            let srcY = scrollY + (y - 10)
-                            let src = (srcY * w + x) * 4
-                            buf[dst] = page[src]; buf[dst+1] = page[src+1]; buf[dst+2] = page[src+2]; buf[dst+3] = 255
-                        }
-                    }
-                }
-                return PixelBufferRGBA(width: w, height: fh, rgba: buf)
-            }
-
-            let lsCanvas = LongshotCanvas(width: w, frameHeight: 60)
-            lsCanvas.seed(makeFrame(scrollY: 0))
-            let s1 = lsCanvas.push(makeFrame(scrollY: 15))
-            let s2 = lsCanvas.push(makeFrame(scrollY: 30))
-            guard case .appended(15, 15) = s1,
-                  case .appended(15, 15) = s2,
-                  lsCanvas.headerHeight == 10,
-                  lsCanvas.footerHeight == 10,
-                  lsCanvas.totalHeight == 90 else {
-                fputs("FAIL: LongshotCanvas stitching height mismatch (got \(lsCanvas.totalHeight))\n", stderr)
-                return false
-            }
-
-            print("[smoke] 6/7 验证本地离线 Vision OCR 中英文识别与二维码解析...")
-            let ocrW = 680
-            let ocrH = 180
-            guard let ocrCtx = CGContext(
-                data: nil,
-                width: ocrW,
-                height: ocrH,
-                bitsPerComponent: 8,
-                bytesPerRow: ocrW * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else {
-                return false
-            }
-            ocrCtx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-            ocrCtx.fill(CGRect(x: 0, y: 0, width: ocrW, height: ocrH))
-            let nsGfx = NSGraphicsContext(cgContext: ocrCtx, flipped: false)
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = nsGfx
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 34, weight: .bold),
-                .foregroundColor: NSColor.black
-            ]
-            ("极速截图 iSnip 2026" as NSString).draw(at: NSPoint(x: 28, y: 65), withAttributes: attrs)
-            NSGraphicsContext.restoreGraphicsState()
-
-            if let qrFilter = CIFilter(name: "CIQRCodeGenerator") {
-                qrFilter.setValue(Data("https://github.com/zzusec/isnip".utf8), forKey: "inputMessage")
-                qrFilter.setValue("M", forKey: "inputCorrectionLevel")
-                if let ciOut = qrFilter.outputImage {
-                    let scaled = ciOut.transformed(by: CGAffineTransform(scaleX: 4, y: 4))
-                    let ciCtx = CIContext(options: nil)
-                    if let qrCG = ciCtx.createCGImage(scaled, from: scaled.extent) {
-                        ocrCtx.interpolationQuality = .none
-                        ocrCtx.draw(qrCG, in: CGRect(x: 510, y: 20, width: 140, height: 140))
+                    let offset = (y * w + x) * 4
+                    if y < 10 || y >= 50 {
+                        rgba[offset] = y < 10 ? 20 : 90
+                        rgba[offset + 1] = y < 10 ? 80 : 30
+                        rgba[offset + 2] = UInt8(x * 2)
+                    } else {
+                        rgba[offset] = UInt8(pageY & 0xFF)
+                        rgba[offset + 1] = UInt8((x * 5 + pageY * 3) & 0xFF)
+                        rgba[offset + 2] = UInt8((pageY * 11) & 0xFF)
                     }
                 }
             }
+            return PixelBufferRGBA(width: w, height: height, rgba: rgba)
+        }
 
-            guard let ocrImg = ocrCtx.makeImage() else {
-                fputs("FAIL: Failed to create OCR fixture\n", stderr)
-                return false
+        let lsCanvas = LongshotCanvas(width: w, frameHeight: 60)
+        lsCanvas.seed(makeFrame(scrollY: 0))
+        let s1 = lsCanvas.push(makeFrame(scrollY: 15))
+        let s2 = lsCanvas.push(makeFrame(scrollY: 30))
+        guard case .appended(15, 15) = s1,
+              case .appended(15, 15) = s2,
+              lsCanvas.headerHeight == 10,
+              lsCanvas.footerHeight == 10,
+              lsCanvas.totalHeight == 90 else {
+            return fail("LongshotCanvas stitching height mismatch (got \(lsCanvas.totalHeight))")
+        }
+        return true
+    }
+
+    private static let ocrFixturePayload = "https://github.com/zzusec/isnip"
+
+    private static func makeOCRFixture() -> CGImage? {
+        let ocrW = 680
+        let ocrH = 180
+        guard let ocrCtx = CGContext(
+            data: nil,
+            width: ocrW,
+            height: ocrH,
+            bitsPerComponent: 8,
+            bytesPerRow: ocrW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ocrCtx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        ocrCtx.fill(CGRect(x: 0, y: 0, width: ocrW, height: ocrH))
+        let nsGfx = NSGraphicsContext(cgContext: ocrCtx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsGfx
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 34, weight: .bold),
+            .foregroundColor: NSColor.black
+        ]
+        ("极速截图 iSnip 2026" as NSString).draw(at: NSPoint(x: 28, y: 65), withAttributes: attrs)
+        NSGraphicsContext.restoreGraphicsState()
+
+        if let qrFilter = CIFilter(name: "CIQRCodeGenerator") {
+            qrFilter.setValue(Data(ocrFixturePayload.utf8), forKey: "inputMessage")
+            qrFilter.setValue("M", forKey: "inputCorrectionLevel")
+            if let ciOut = qrFilter.outputImage {
+                let scaled = ciOut.transformed(by: CGAffineTransform(scaleX: 4, y: 4))
+                let ciCtx = CIContext(options: nil)
+                if let qrCG = ciCtx.createCGImage(scaled, from: scaled.extent) {
+                    ocrCtx.interpolationQuality = .none
+                    ocrCtx.draw(qrCG, in: CGRect(x: 510, y: 20, width: 140, height: 140))
+                }
             }
-            for language in ["auto", "zh-Hans"] {
-                let detailed = try LocalVisionOCR.recognizeDetailed(
-                    cgImage: ocrImg,
-                    languagePreference: language,
-                    detectBarcodes: true
-                )
-                let textMatched = detailed.rawText.contains("极速截图") && detailed.rawText.contains("iSnip")
-                guard textMatched else {
-                    fputs("FAIL: LocalVisionOCR output missing expected text: \(detailed.rawText)\n", stderr)
-                    return false
-                }
-                guard detailed.barcodes.contains("https://github.com/zzusec/isnip") else {
-                    fputs("FAIL: LocalVisionOCR barcode missing expected payload: \(detailed.barcodes)\n", stderr)
-                    return false
-                }
+        }
+        return ocrCtx.makeImage()
+    }
+
+    private static func checkOCR(_ ocrImg: CGImage) throws -> Bool {
+        for language in ["auto", "zh-Hans"] {
+            let detailed = try LocalVisionOCR.recognizeDetailed(
+                cgImage: ocrImg,
+                languagePreference: language,
+                detectBarcodes: true
+            )
+            let textMatched = detailed.rawText.contains("极速截图") && detailed.rawText.contains("iSnip")
+            guard textMatched else {
+                return fail("LocalVisionOCR output missing expected text: \(detailed.rawText)")
             }
-
-            print("[smoke] 7/7 验证菜单栏常驻 (.accessory) 模式下零抖动覆盖层 NSPanel 与 Studio 设置视图...")
-            let overlayOK: Bool = MainActor.assumeIsolated {
-                let app = NSApplication.shared
-                app.setActivationPolicy(.accessory)
-                guard let screen = NSScreen.main ?? NSScreen.screens.first,
-                      let rawBuf = PixelBufferRGBA(cgImage: baseCG) else {
-                    return false
-                }
-                for scale in [1, 2] {
-                    guard verifyMagnifierLabels(on: screen, scale: scale) else { return false }
-                }
-                print("[smoke] PASS: 放大镜标签在 1×、2× 下的悬停、框选、拖边和拖角绘制")
-                guard verifyPinAnnotation(on: screen) else {
-                    fputs("FAIL: Windowed pin annotation, click-through, or image update mismatch\n", stderr)
-                    return false
-                }
-                let sFrame = screen.frame
-                let snap = CapturedScreenSnapshot(
-                    screen: screen,
-                    frameInGlobalAppKit: sFrame,
-                    frameTopDown: ASRect(x: 0, y: 0, width: Double(sFrame.width), height: Double(sFrame.height)),
-                    cgImage: baseCG,
-                    backingScale: max(1.0, Double(screen.backingScaleFactor)),
-                    windowsLocalTopDown: []
-                )
-                var ended = false
-                var defaultCfg = AirSnipConfig()
-                defaultCfg.theme = .light
-                defaultCfg.lastSaveDirectory = tempDir.path
-                var saveCfg = defaultCfg
-                saveCfg.smartPngCompression = false
-                guard let quickSaved1 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
-                      FileManager.default.fileExists(atPath: quickSaved1.path),
-                      let saved1Img = NSImage(contentsOf: quickSaved1),
-                      abs(Double(saved1Img.size.width) - Double(baseW) / snap.backingScale) < 0.5,
-                      let quickSaved2 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
-                      FileManager.default.fileExists(atPath: quickSaved2.path),
-                      quickSaved1 != quickSaved2 else {
-                    return false
-                }
-
-                // Exercise the same asynchronous recognition and result panel used by F2 / clipboard OCR,
-                // not just the synchronous Vision engine. This test uses only the synthetic fixture above.
-                let existingWindows = Set(NSApp.windows.map(\.windowNumber))
-                let pasteboard = NSPasteboard.withUniqueName()
-                defer { pasteboard.releaseGlobally() }
-                let clipboardCount = pasteboard.changeCount
-                let ocrManager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
-                    OutputService.copyStringToClipboard($0, to: pasteboard)
-                })
-                ocrManager.text = "previous result must be replaced"
-                ocrManager.recognizeAndPresent(rawSelectionImage: ocrImg, anchorScreenPoint: nil, config: defaultCfg)
-                let ocrDeadline = Date().addingTimeInterval(60)
-                while ocrManager.isRecognizing && Date() < ocrDeadline {
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-                }
-                let panelTextOK = ocrManager.text.contains("极速截图") && ocrManager.text.contains("iSnip")
-                    && !ocrManager.text.contains("previous result")
-                let ocrPanelOK = !ocrManager.isRecognizing && ocrManager.errorMessage == nil
-                    && panelTextOK
-                    && ocrManager.barcodes.contains("https://github.com/zzusec/isnip")
-                    && pasteboard.changeCount == clipboardCount
-                defer { ocrManager.dismiss() }
-                if let previewPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_OCR_PREVIEW_PNG"] {
-                    guard let view = NSApp.windows.first(where: { !existingWindows.contains($0.windowNumber) })?.contentView else {
-                        fputs("FAIL: OCR result panel missing for preview\n", stderr)
-                        return false
-                    }
-                    view.layoutSubtreeIfNeeded()
-                    guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
-                    view.cacheDisplay(in: view.bounds, to: rep)
-                    guard let png = rep.representation(using: .png, properties: [:]) else { return false }
-                    do {
-                        try png.write(to: URL(fileURLWithPath: previewPath))
-                    } catch {
-                        fputs("FAIL: Could not save OCR panel preview: \(error)\n", stderr)
-                        return false
-                    }
-                }
-                ocrManager.dismiss()
-                guard ocrPanelOK else {
-                    fputs("FAIL: OCR result panel did not finish recognition successfully\n", stderr)
-                    return false
-                }
-
-                let coordinator = CaptureSessionCoordinator(config: defaultCfg, mode: .normalCapture)
-                coordinator.onSessionEnded = { ended = true }
-                coordinator.startWithSnapshots([snap])
-                let visibleAndPersistent = coordinator.hasVisibleWindows
-                    && coordinator.allPanelsPersistOnDeactivate
-                    && coordinator.allPanelsZeroAnimationAndExactFrame
-
-                let sampleSel = ASRect(
-                    x: max(20, Double(sFrame.width) * 0.15),
-                    y: max(20, Double(sFrame.height) * 0.20),
-                    width: min(640, Double(sFrame.width) * 0.65),
-                    height: min(320, Double(sFrame.height) * 0.45)
-                )
-                guard let sample = coordinator.renderToolbarVerificationSample(selection: sampleSel),
-                      sample.buttonIDs == defaultToolbarIDs, !sample.hasSecondaryBar,
-                      !hasUniformToolbarSpacing(sample) else {
-                    coordinator.cancelSession()
-                    fputs("FAIL: Default screenshot toolbar buttons or dividers changed\n", stderr)
-                    return false
-                }
-                coordinator.exportToolbarVerificationPreviews()
-
-                // Verify Isolated Window Capture baking (transparent rounded corners + red annotation + macOS drop shadow)
-                var isolatedWindowOK = false
-                let winPxW = 320
-                let winPxH = 200
-                if let winCtx = CGContext(
-                    data: nil,
-                    width: winPxW,
-                    height: winPxH,
-                    bitsPerComponent: 8,
-                    bytesPerRow: winPxW * 4,
-                    space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                ) {
-                    let rr = CGPath(roundedRect: CGRect(x: 0, y: 0, width: winPxW, height: winPxH), cornerWidth: 24, cornerHeight: 24, transform: nil)
-                    winCtx.addPath(rr)
-                    winCtx.setFillColor(CGColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0))
-                    winCtx.fillPath()
-                    if let mockWinCG = winCtx.makeImage(),
-                       let shadowedWinCG = coordinator.renderIsolatedWindowVerificationSample(
-                           windowImage: mockWinCG,
-                           rect: ASRect(x: 80, y: 80, width: 160, height: 100),
-                           includeShadow: true
-                       ),
-                       let shadowedBuf = PixelBufferRGBA(cgImage: shadowedWinCG) {
-                        let cornerAlpha = shadowedBuf.pixel(x: 0, y: 0).a
-                        let centerPixel = shadowedBuf.pixel(x: shadowedWinCG.width / 2, y: shadowedWinCG.height / 2)
-                        isolatedWindowOK = shadowedWinCG.width > winPxW
-                            && shadowedWinCG.height > winPxH
-                            && cornerAlpha == 0
-                            && centerPixel.a == 255
-                    }
-                }
-
-                coordinator.cancelSession()
-
-                var reorderedCfg = defaultCfg
-                reorderedCfg.toolbar.mainOrder = [.ocr, .copy] + defaultCfg.toolbar.mainOrder.filter { $0 != .ocr && $0 != .copy }
-                var windowedPinCfg = reorderedCfg
-                windowedPinCfg.pinAnnotationCoversDesktop = false
-                guard verifyReorderedScreenshotToolbar(snapshot: snap, config: reorderedCfg),
-                      verifyReorderedPinToolbar(image: baseCG, config: reorderedCfg),
-                      verifyReorderedPinToolbar(image: baseCG, config: windowedPinCfg),
-                      verifyToolbarPreferencesWriteback(image: baked, snapshot: snap, in: tempDir, toolbar: reorderedCfg.toolbar)
-                else {
-                    return false
-                }
-
-                // Verify Longshot first-mouse click acceptance, immediate smart-PNG disk write, and full-res tall Longshot annotation export
-                let firstMouseOK = FirstMouseHostingView(rootView: EmptyView()).acceptsFirstMouse(for: nil)
-                var smartSaveImmediateCfg = defaultCfg
-                smartSaveImmediateCfg.smartPngCompression = true
-                var smartSaveImmediateOK = false
-                if let immURL = smokeSave(for: baked, config: smartSaveImmediateCfg)?.url,
-                   let immData = try? Data(contentsOf: immURL),
-                   immData.count > 64 {
-                    smartSaveImmediateOK = true
-                }
-
-                var longshotSaveAndEditOK = false
-                let tallW = 800
-                let tallH = 2800
-                let tallBytes = [UInt8](repeating: 248, count: tallW * tallH * 4)
-                let tallBuf = PixelBufferRGBA(width: tallW, height: tallH, rgba: tallBytes)
-                if let tallCG = tallBuf.makeCGImage() {
-                    var lsSavedDims: (Int, Int)?
-                    let lsSession = LongshotSessionController(
-                        screen: screen,
-                        viewportTopDown: ASRect(x: 40, y: 40, width: 400, height: 300),
-                        initialCrop: tallBuf,
-                        config: defaultCfg,
-                        autoStartScroll: false
-                    )
-                    lsSession.onFinishSave = { cg, _, _ in
-                        lsSavedDims = (cg.width, cg.height)
-                    }
-                    lsSession.finishAndSave()
-
-                    let tallEditCoord = CaptureSessionCoordinator(
-                        config: reorderedCfg,
-                        mode: .standaloneImageEdit(tallCG, max(1.0, Double(screen.backingScaleFactor)), screen)
-                    )
-                    tallEditCoord.startStandaloneImageEdit(
-                        cgImage: tallCG,
-                        backingScale: max(1.0, Double(screen.backingScaleFactor)),
-                        screen: screen
-                    )
-                    defer { tallEditCoord.cancelSession() }
-                    let expectedEditOrder = reorderedToolbarIDs.filter { $0 != "output.longshot" }
-                    guard tallEditCoord.renderToolbarVerificationSample()?.buttonIDs == expectedEditOrder else {
-                        fputs("FAIL: Longshot result annotation toolbar did not follow the saved order\n", stderr)
-                        return false
-                    }
-                    if let tallBaked = tallEditCoord.renderStandaloneAnnotatedOutputSample() {
-                        longshotSaveAndEditOK = (lsSavedDims?.0 == tallW)
-                            && (lsSavedDims?.1 == tallH)
-                            && (tallBaked.width == tallW)
-                            && (tallBaked.height == tallH)
-                    }
-                }
-
-                // Optional Settings window snapshot dump when AIRSNIP_SMOKE_PREVIEW_DIR is active
-                if let dirPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_PREVIEW_DIR"] {
-                    let dirURL = URL(fileURLWithPath: dirPath)
-                    try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-                    let dummyApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("preview-config.json"),
-                                                       pinPasteboard: pasteboard)
-                    @MainActor func renderSettingsWindowSnapshot(
-                        tab: SettingsTab = .general,
-                        searchQuery: String = "",
-                        appearance: NSAppearance.Name,
-                        to outURL: URL
-                    ) {
-                        let rootView = SettingsRootView(
-                            app: dummyApp, initialTab: tab, initialSearchQuery: searchQuery,
-                            recorder: ShortcutRecorder(install: { _ in nil }, remove: { _ in }),
-                            login: LoginItemSettings(read: { .notRegistered }, register: {}, unregister: {}),
-                            readPermissions: { (false, false) }
-                        )
-                        let win = NSWindow(
-                            contentRect: NSRect(x: -5000, y: -5000, width: 880, height: 640),
-                            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                            backing: .buffered,
-                            defer: false
-                        )
-                        win.titleVisibility = .hidden
-                        win.titlebarAppearsTransparent = true
-                        let tb = NSToolbar(identifier: "preview.tb.\(UUID().uuidString)")
-                        tb.showsBaselineSeparator = false
-                        win.toolbar = tb
-                        win.toolbarStyle = .unified
-                        win.appearance = NSAppearance(named: appearance)
-                        let host = NSHostingView(rootView: rootView)
-                        host.frame = NSRect(x: 0, y: 0, width: 880, height: 640)
-                        host.appearance = NSAppearance(named: appearance)
-                        win.contentView = host
-                        win.layoutIfNeeded()
-                        host.layoutSubtreeIfNeeded()
-                        let targetView = win.contentView?.superview ?? host
-                        targetView.layoutSubtreeIfNeeded()
-                        if let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) {
-                            targetView.cacheDisplay(in: targetView.bounds, to: rep)
-                            if let png = rep.representation(using: .png, properties: [:]) {
-                                try? png.write(to: outURL)
-                            }
-                        }
-                        win.orderOut(nil)
-                    }
-
-                    dummyApp.updateConfig { $0.language = .zhHans }
-                    let tabsToDump: [(SettingsTab, String)] = [
-                        (.general, "01_general.png"),
-                        (.captureAndPin, "02_capture.png"),
-                        (.toolbar, "03_toolbar.png"),
-                        (.hotkeys, "04_hotkeys.png"),
-                        (.editor, "05_editor.png"),
-                        (.ocr, "06_ocr.png"),
-                        (.about, "07_about.png"),
-                    ]
-                    for (tab, fileName) in tabsToDump {
-                        renderSettingsWindowSnapshot(
-                            tab: tab,
-                            appearance: .aqua,
-                            to: dirURL.appendingPathComponent(fileName)
-                        )
-                    }
-
-                    // Dark appearance checks + Search filter + White (#FFFFFF) swatch preview contrast check
-                    renderSettingsWindowSnapshot(
-                        appearance: .darkAqua,
-                        to: dirURL.appendingPathComponent("01_general_dark.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        tab: .about,
-                        appearance: .darkAqua,
-                        to: dirURL.appendingPathComponent("07_about_dark.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        searchQuery: "压缩",
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("09_search.png")
-                    )
-
-                    dummyApp.updateConfig { $0.activeColorIndex = 0 } // #FFFFFF pure white swatch
-                    renderSettingsWindowSnapshot(
-                        tab: .editor,
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("05_editor_white_swatch.png")
-                    )
-
-                    // English UI verification snapshots
-                    dummyApp.updateConfig {
-                        $0.activeColorIndex = 1
-                        $0.language = .en
-                    }
-                    renderSettingsWindowSnapshot(
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("01_general_en.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        tab: .hotkeys,
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("04_hotkeys_en.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        tab: .about,
-                        appearance: .darkAqua,
-                        to: dirURL.appendingPathComponent("07_about_en_dark.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        searchQuery: "Project Info",
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("13_project_info_search_en.png")
-                    )
-                    dummyApp.updateConfig { $0.language = .zhHans }
-                    renderSettingsWindowSnapshot(
-                        searchQuery: "项目说明",
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("13_project_info_search.png")
-                    )
-
-                    let lsCtrl = LongshotSessionController(
-                        screen: screen,
-                        viewportTopDown: ASRect(x: 100, y: 100, width: 480, height: 320),
-                        initialCrop: rawBuf,
-                        config: defaultCfg,
-                        autoStartScroll: false
-                    )
-                    let lsPreviewRoot = ZStack {
-                        Color(white: 0.94)
-                        LongshotControlBarView(controller: lsCtrl)
-                            .padding(8)
-                    }
-                    let lsHost = NSHostingView(rootView: lsPreviewRoot)
-                    let size = NSSize(width: max(548, ceil(lsHost.fittingSize.width)), height: 58)
-                    lsHost.frame = NSRect(origin: .zero, size: size)
-                    lsHost.appearance = NSAppearance(named: .aqua)
-                    let offWin = NSWindow(
-                        contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
-                        styleMask: [.borderless],
-                        backing: .buffered,
-                        defer: false
-                    )
-                    offWin.appearance = NSAppearance(named: .aqua)
-                    offWin.contentView = lsHost
-                    lsHost.layoutSubtreeIfNeeded()
-                    if let rep = lsHost.bitmapImageRepForCachingDisplay(in: lsHost.bounds) {
-                        lsHost.cacheDisplay(in: lsHost.bounds, to: rep)
-                        if let png = rep.representation(using: .png, properties: [:]) {
-                            try? png.write(to: dirURL.appendingPathComponent("08_longshot_bar.png"))
-                        }
-                    }
-                    offWin.orderOut(nil)
-                }
-
-                guard visibleAndPersistent, !coordinator.hasVisibleWindows, ended else {
-                    fputs("FAIL: Capture overlay visibility or session lifecycle changed\n", stderr)
-                    return false
-                }
-                return isolatedWindowOK && firstMouseOK && smartSaveImmediateOK && longshotSaveAndEditOK
+            guard detailed.barcodes.contains(ocrFixturePayload) else {
+                return fail("LocalVisionOCR barcode missing expected payload: \(detailed.barcodes)")
             }
-            guard overlayOK else {
-                fputs("FAIL: App behavior verification failed\n", stderr)
-                return false
-            }
+        }
+        return true
+    }
 
-            // Opening and closing many pin windows can delay async OCR in the smoke process.
-            print("[smoke] 验证贴图关闭、恢复与历史设置...")
-            let pinSaveConfigURL = tempDir.appendingPathComponent("pin-save", isDirectory: true).appendingPathComponent("config.json")
-            let pinRestoreOK = try MainActor.assumeIsolated {
-                guard let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
-                return try runCroppedPinStorageCheck(on: screen)
-                    && runPinZoomChecks(image: baseCG)
-                    && runRestoredPinZoomChecks(
-                        image: baseCG, configURL: tempDir.appendingPathComponent("pin-zoom-history/config.json")
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("clipboard-copy-before-close/config.json"),
-                        runClipboardCopyBeforePinCloseCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-config.json"),
-                        runPinRestoreChecks
-                    )
-                    && runUsedClipboardImageAfterRelaunchCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("used-clipboard-image/config.json")
-                    )
-                    && runLegacyClipboardRewriteAfterRelaunchCheck(
-                        output: PinAnnotationOutput(image: baked, state: PinAnnotationState(baseImage: baseCG,
-                            pixelsPerPoint: CGSize(width: 2, height: 2), document: doc.snapshot)),
-                        configURL: tempDir.appendingPathComponent("used-clipboard-compression/config.json")
-                    )
-                    && runUsedClipboardTextAfterRelaunchCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("used-clipboard-text/config.json")
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("text-pin-config.json"),
-                        runClipboardTextPinCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("text-pin-layout-config.json"),
-                        runTextPinLayoutCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("oversized-text-pin-config.json"),
-                        runOversizedTextPinCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("text-pin-copy-config.json"),
-                        runTextPinOriginalCopyCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-batch-config.json"),
-                        runBatchPinRestoreCheck
-                    )
-                    && runBatchCloseDuringPinAnnotationCheck(image: baseCG)
-                    && runClosedPinHistoryLimitCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-limit/config.json")
-                    )
-                    && runUnavailablePinHistoryCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-unavailable/config.json")
-                    )
-                    && runDiskPinHistoryCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-disk/config.json")
-                    )
-                    && runPinHistoryQuitCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-quit/config.json")
-                    )
-                    && runInterruptedPinHistoryWriteCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-interrupted/config.json")
-                    )
-                    && runPinHistoryLimitRecoveryCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-limit-recovery/config.json")
-                    )
-                    && runFailedPinHistoryWriteCheck(image: baseCG, directory: tempDir)
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-config/config.json"),
-                        runConfiguredPinHistoryCheck
-                    )
-                    && runPinHistoryCaptureSaveCheck(image: baseCG, configURL: pinSaveConfigURL)
-            }
-            guard pinRestoreOK else { return false }
-
-            guard MainActor.assumeIsolated({
-                checkUnfocusedPinAcceptsFirstMouse(image: baseCG)
-            }) else {
-                return false
-            }
-
-            print("smoke-test: ok (iSnip v\(UpdateChecker.currentVersion))")
-            return true
-        } catch {
-            fputs("FAIL: Smoke test threw error: \(error)\n", stderr)
+    @MainActor
+    private static func verifyAppBehavior(_ artwork: SmokeArtwork, ocrImage ocrImg: CGImage, in tempDir: URL) -> Bool {
+        let baseCG = artwork.base
+        let baked = artwork.baked
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        guard let screen = NSScreen.main ?? NSScreen.screens.first,
+              let rawBuf = PixelBufferRGBA(cgImage: baseCG) else {
             return false
         }
+        for scale in [1, 2] {
+            guard verifyMagnifierLabels(on: screen, scale: scale) else { return false }
+        }
+        print("[smoke] PASS: 放大镜标签在 1×、2× 下的悬停、框选、拖边和拖角绘制")
+        guard verifyPinAnnotation(on: screen) else {
+            return fail("Windowed pin annotation, click-through, or image update mismatch")
+        }
+        let sFrame = screen.frame
+        let snap = CapturedScreenSnapshot(
+            screen: screen,
+            frameInGlobalAppKit: sFrame,
+            frameTopDown: ASRect(x: 0, y: 0, width: Double(sFrame.width), height: Double(sFrame.height)),
+            cgImage: baseCG,
+            backingScale: max(1.0, Double(screen.backingScaleFactor)),
+            windowsLocalTopDown: []
+        )
+        var ended = false
+        var defaultCfg = AirSnipConfig()
+        defaultCfg.theme = .light
+        defaultCfg.lastSaveDirectory = tempDir.path
+        var saveCfg = defaultCfg
+        saveCfg.smartPngCompression = false
+        guard let quickSaved1 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
+              FileManager.default.fileExists(atPath: quickSaved1.path),
+              let saved1Img = NSImage(contentsOf: quickSaved1),
+              abs(Double(saved1Img.size.width) - Double(baseCG.width) / snap.backingScale) < 0.5,
+              let quickSaved2 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
+              FileManager.default.fileExists(atPath: quickSaved2.path),
+              quickSaved1 != quickSaved2 else {
+            return false
+        }
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        guard verifyOCRPanel(image: ocrImg, config: defaultCfg, pasteboard: pasteboard) else { return false }
+
+        let coordinator = CaptureSessionCoordinator(config: defaultCfg, mode: .normalCapture)
+        coordinator.onSessionEnded = { ended = true }
+        coordinator.startWithSnapshots([snap])
+        let visibleAndPersistent = coordinator.hasVisibleWindows
+            && coordinator.allPanelsPersistOnDeactivate
+            && coordinator.allPanelsZeroAnimationAndExactFrame
+
+        let sampleSel = ASRect(
+            x: max(20, Double(sFrame.width) * 0.15),
+            y: max(20, Double(sFrame.height) * 0.20),
+            width: min(640, Double(sFrame.width) * 0.65),
+            height: min(320, Double(sFrame.height) * 0.45)
+        )
+        guard let sample = coordinator.renderToolbarVerificationSample(selection: sampleSel),
+              sample.buttonIDs == defaultToolbarIDs, !sample.hasSecondaryBar,
+              !hasUniformToolbarSpacing(sample) else {
+            coordinator.cancelSession()
+            return fail("Default screenshot toolbar buttons or dividers changed")
+        }
+        coordinator.exportToolbarVerificationPreviews()
+
+        // Verify Isolated Window Capture baking (transparent rounded corners + red annotation + macOS drop shadow)
+        var isolatedWindowOK = false
+        let winPxW = 320
+        let winPxH = 200
+        if let winCtx = CGContext(
+            data: nil,
+            width: winPxW,
+            height: winPxH,
+            bitsPerComponent: 8,
+            bytesPerRow: winPxW * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            let rr = CGPath(roundedRect: CGRect(x: 0, y: 0, width: winPxW, height: winPxH), cornerWidth: 24, cornerHeight: 24, transform: nil)
+            winCtx.addPath(rr)
+            winCtx.setFillColor(CGColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0))
+            winCtx.fillPath()
+            if let mockWinCG = winCtx.makeImage(),
+               let shadowedWinCG = coordinator.renderIsolatedWindowVerificationSample(
+                   windowImage: mockWinCG,
+                   rect: ASRect(x: 80, y: 80, width: 160, height: 100),
+                   includeShadow: true
+               ),
+               let shadowedBuf = PixelBufferRGBA(cgImage: shadowedWinCG) {
+                let cornerAlpha = shadowedBuf.pixel(x: 0, y: 0).a
+                let centerPixel = shadowedBuf.pixel(x: shadowedWinCG.width / 2, y: shadowedWinCG.height / 2)
+                isolatedWindowOK = shadowedWinCG.width > winPxW
+                    && shadowedWinCG.height > winPxH
+                    && cornerAlpha == 0
+                    && centerPixel.a == 255
+            }
+        }
+
+        coordinator.cancelSession()
+
+        var reorderedCfg = defaultCfg
+        reorderedCfg.toolbar.mainOrder = [.ocr, .copy] + defaultCfg.toolbar.mainOrder.filter { $0 != .ocr && $0 != .copy }
+        var windowedPinCfg = reorderedCfg
+        windowedPinCfg.pinAnnotationCoversDesktop = false
+        guard verifyReorderedScreenshotToolbar(snapshot: snap, config: reorderedCfg),
+              verifyReorderedPinToolbar(image: baseCG, config: reorderedCfg),
+              verifyReorderedPinToolbar(image: baseCG, config: windowedPinCfg),
+              verifyToolbarPreferencesWriteback(image: baked, snapshot: snap, in: tempDir, toolbar: reorderedCfg.toolbar)
+        else {
+            return false
+        }
+
+        // Verify Longshot first-mouse click acceptance, immediate smart-PNG disk write, and full-res tall Longshot annotation export
+        let firstMouseOK = FirstMouseHostingView(rootView: EmptyView()).acceptsFirstMouse(for: nil)
+        var smartSaveImmediateCfg = defaultCfg
+        smartSaveImmediateCfg.smartPngCompression = true
+        var smartSaveImmediateOK = false
+        if let immURL = smokeSave(for: baked, config: smartSaveImmediateCfg)?.url,
+           let immData = try? Data(contentsOf: immURL),
+           immData.count > 64 {
+            smartSaveImmediateOK = true
+        }
+
+        var longshotSaveAndEditOK = false
+        let tallW = 800
+        let tallH = 2800
+        let tallBytes = [UInt8](repeating: 248, count: tallW * tallH * 4)
+        let tallBuf = PixelBufferRGBA(width: tallW, height: tallH, rgba: tallBytes)
+        if let tallCG = tallBuf.makeCGImage() {
+            var lsSavedDims: (Int, Int)?
+            let lsSession = LongshotSessionController(
+                screen: screen,
+                viewportTopDown: ASRect(x: 40, y: 40, width: 400, height: 300),
+                initialCrop: tallBuf,
+                config: defaultCfg,
+                autoStartScroll: false
+            )
+            lsSession.onFinishSave = { cg, _, _ in
+                lsSavedDims = (cg.width, cg.height)
+            }
+            lsSession.finishAndSave()
+
+            let tallEditCoord = CaptureSessionCoordinator(
+                config: reorderedCfg,
+                mode: .standaloneImageEdit(tallCG, max(1.0, Double(screen.backingScaleFactor)), screen)
+            )
+            tallEditCoord.startStandaloneImageEdit(
+                cgImage: tallCG,
+                backingScale: max(1.0, Double(screen.backingScaleFactor)),
+                screen: screen
+            )
+            defer { tallEditCoord.cancelSession() }
+            let expectedEditOrder = reorderedToolbarIDs.filter { $0 != "output.longshot" }
+            guard tallEditCoord.renderToolbarVerificationSample()?.buttonIDs == expectedEditOrder else {
+                return fail("Longshot result annotation toolbar did not follow the saved order")
+            }
+            if let tallBaked = tallEditCoord.renderStandaloneAnnotatedOutputSample() {
+                longshotSaveAndEditOK = (lsSavedDims?.0 == tallW)
+                    && (lsSavedDims?.1 == tallH)
+                    && (tallBaked.width == tallW)
+                    && (tallBaked.height == tallH)
+            }
+        }
+
+        if let dirPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_PREVIEW_DIR"] {
+            let directory = URL(fileURLWithPath: dirPath)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let dummyApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("preview-config.json"),
+                                               pinPasteboard: pasteboard)
+            exportSettingsPreviews(app: dummyApp, to: directory)
+            exportLongshotPreview(screen: screen, initialCrop: rawBuf, config: defaultCfg, to: directory)
+        }
+
+        guard visibleAndPersistent, !coordinator.hasVisibleWindows, ended else {
+            return fail("Capture overlay visibility or session lifecycle changed")
+        }
+        return isolatedWindowOK && firstMouseOK && smartSaveImmediateOK && longshotSaveAndEditOK
+    }
+
+    private struct SettingsPreview {
+        let filename: String
+        let tab: SettingsTab
+        let appearance: NSAppearance.Name
+        let query: String
+
+        init(_ filename: String, tab: SettingsTab = .general, appearance: NSAppearance.Name = .aqua, query: String = "") {
+            self.filename = filename
+            self.tab = tab
+            self.appearance = appearance
+            self.query = query
+        }
+    }
+
+    @MainActor
+    private static func exportSettingsPreviews(app: AirSnipAppController, to directory: URL) {
+        let groups: [(configure: (inout AirSnipConfig) -> Void, previews: [SettingsPreview])] = [
+            ({ $0.language = .zhHans }, [
+                .init("01_general.png"), .init("02_capture.png", tab: .captureAndPin),
+                .init("03_toolbar.png", tab: .toolbar), .init("04_hotkeys.png", tab: .hotkeys),
+                .init("05_editor.png", tab: .editor), .init("06_ocr.png", tab: .ocr), .init("07_about.png", tab: .about),
+                .init("01_general_dark.png", appearance: .darkAqua),
+                .init("07_about_dark.png", tab: .about, appearance: .darkAqua),
+                .init("09_search.png", query: "压缩"),
+            ]),
+            ({ $0.activeColorIndex = 0 }, [.init("05_editor_white_swatch.png", tab: .editor)]),
+            ({
+                $0.activeColorIndex = 1
+                $0.language = .en
+            }, [
+                .init("01_general_en.png"), .init("04_hotkeys_en.png", tab: .hotkeys),
+                .init("07_about_en_dark.png", tab: .about, appearance: .darkAqua),
+                .init("13_project_info_search_en.png", query: "Project Info"),
+            ]),
+            ({ $0.language = .zhHans }, [.init("13_project_info_search.png", query: "项目说明")]),
+        ]
+        for group in groups {
+            app.updateConfig(group.configure)
+            for preview in group.previews {
+                renderSettingsPreview(preview, app: app, in: directory)
+            }
+        }
+    }
+
+    @MainActor
+    private static func renderSettingsPreview(_ preview: SettingsPreview, app: AirSnipAppController, in directory: URL) {
+        let root = SettingsRootView(
+            app: app, initialTab: preview.tab, initialSearchQuery: preview.query,
+            recorder: ShortcutRecorder(install: { _ in nil }, remove: { _ in }),
+            login: LoginItemSettings(read: { .notRegistered }, register: {}, unregister: {}),
+            readPermissions: { (false, false) }
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: -5000, y: -5000, width: 880, height: 640),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        let toolbar = NSToolbar(identifier: "preview.tb.\(UUID().uuidString)")
+        toolbar.showsBaselineSeparator = false
+        window.toolbar = toolbar
+        window.toolbarStyle = .unified
+        let appearance = NSAppearance(named: preview.appearance)
+        window.appearance = appearance
+        let host = NSHostingView(rootView: root)
+        host.frame = NSRect(x: 0, y: 0, width: 880, height: 640)
+        host.appearance = appearance
+        window.contentView = host
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        let target = window.contentView?.superview ?? host
+        try? previewPNG(of: target)?.write(to: directory.appendingPathComponent(preview.filename))
+        window.orderOut(nil)
+    }
+
+    @MainActor
+    private static func exportLongshotPreview(screen: NSScreen, initialCrop: PixelBufferRGBA, config: AirSnipConfig, to directory: URL) {
+        let controller = LongshotSessionController(
+            screen: screen, viewportTopDown: ASRect(x: 100, y: 100, width: 480, height: 320),
+            initialCrop: initialCrop, config: config, autoStartScroll: false
+        )
+        let root = ZStack {
+            Color(white: 0.94)
+            LongshotControlBarView(controller: controller).padding(8)
+        }
+        let host = NSHostingView(rootView: root)
+        let size = NSSize(width: max(548, ceil(host.fittingSize.width)), height: 58)
+        host.frame = NSRect(origin: .zero, size: size)
+        host.appearance = NSAppearance(named: .aqua)
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        try? previewPNG(of: host)?.write(to: directory.appendingPathComponent("08_longshot_bar.png"))
+        window.orderOut(nil)
+    }
+
+    @MainActor
+    private static func verifyOCRPanel(image ocrImg: CGImage, config: AirSnipConfig, pasteboard: NSPasteboard) -> Bool {
+        // Exercise the same asynchronous recognition and result panel used by F2 / clipboard OCR,
+        // not just the synchronous Vision engine. This test uses only the synthetic fixture above.
+        let existingWindows = Set(NSApp.windows.map(\.windowNumber))
+        let clipboardCount = pasteboard.changeCount
+        let ocrManager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
+            OutputService.copyStringToClipboard($0, to: pasteboard)
+        })
+        ocrManager.text = "previous result must be replaced"
+        ocrManager.recognizeAndPresent(rawSelectionImage: ocrImg, anchorScreenPoint: nil, config: config)
+        _ = waitForSmokeWork(timeout: 60) { !ocrManager.isRecognizing }
+        let panelTextOK = ocrManager.text.contains("极速截图") && ocrManager.text.contains("iSnip")
+            && !ocrManager.text.contains("previous result")
+        let ocrPanelOK = !ocrManager.isRecognizing && ocrManager.errorMessage == nil
+            && panelTextOK
+            && ocrManager.barcodes.contains(ocrFixturePayload)
+            && pasteboard.changeCount == clipboardCount
+        defer { ocrManager.dismiss() }
+        if let previewPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_OCR_PREVIEW_PNG"] {
+            guard let view = NSApp.windows.first(where: { !existingWindows.contains($0.windowNumber) })?.contentView else {
+                return fail("OCR result panel missing for preview")
+            }
+            guard let png = previewPNG(of: view) else { return false }
+            do {
+                try png.write(to: URL(fileURLWithPath: previewPath))
+            } catch {
+                return fail("Could not save OCR panel preview: \(error)")
+            }
+        }
+        guard ocrPanelOK else {
+            return fail("OCR result panel did not finish recognition successfully")
+        }
+        return true
+    }
+
+    @MainActor
+    private static func runPinChecks(_ artwork: SmokeArtwork, in directory: URL) -> Bool {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
+        let image = artwork.base
+
+        func config(_ path: String) -> URL { directory.appendingPathComponent(path) }
+
+        func withPins(_ path: String, _ check: @MainActor (CGImage, AirSnipAppController, NSPasteboard) -> Bool) -> Bool {
+            withPinRestoreFixture(image: image, configURL: config(path), check)
+        }
+
+        let scenarios: [(name: String, check: () throws -> Bool)] = [
+            ("cropped pin storage", { runCroppedPinStorageCheck(on: screen) }),
+            ("native pin zoom", { runPinZoomChecks(image: image) }),
+            ("restored pin zoom", { runRestoredPinZoomChecks(image: image, configURL: config("pin-zoom-history/config.json")) }),
+            ("copy before close", { withPins("clipboard-copy-before-close/config.json", runClipboardCopyBeforePinCloseCheck) }),
+            ("pin and restore", { withPins("pin-config.json", runPinRestoreChecks) }),
+            ("used image after relaunch", { runUsedClipboardImageAfterRelaunchCheck(image: image, configURL: config("used-clipboard-image/config.json")) }),
+            ("legacy clipboard rewrite", {
+                let state = PinAnnotationState(baseImage: image, pixelsPerPoint: CGSize(width: 2, height: 2),
+                                               document: artwork.document)
+                return runLegacyClipboardRewriteAfterRelaunchCheck(
+                    output: PinAnnotationOutput(image: artwork.baked, state: state),
+                    configURL: config("used-clipboard-compression/config.json")
+                )
+            }),
+            ("used text after relaunch", { runUsedClipboardTextAfterRelaunchCheck(image: image, configURL: config("used-clipboard-text/config.json")) }),
+            ("text pin", { withPins("text-pin-config.json", runClipboardTextPinCheck) }),
+            ("text layout", { withPins("text-pin-layout-config.json", runTextPinLayoutCheck) }),
+            ("oversized text", { withPins("oversized-text-pin-config.json", runOversizedTextPinCheck) }),
+            ("copy original text", { withPins("text-pin-copy-config.json", runTextPinOriginalCopyCheck) }),
+            ("batch restore", { withPins("pin-batch-config.json", runBatchPinRestoreCheck) }),
+            ("close annotation in batch", { runBatchCloseDuringPinAnnotationCheck(image: image) }),
+            ("history count", { runClosedPinHistoryLimitCheck(image: image, configURL: config("pin-history-limit/config.json")) }),
+            ("unavailable history", { try runUnavailablePinHistoryCheck(image: image, configURL: config("pin-history-unavailable/config.json")) }),
+            ("disk history", { runDiskPinHistoryCheck(image: image, configURL: config("pin-history-disk/config.json")) }),
+            ("quit history", { runPinHistoryQuitCheck(image: image, configURL: config("pin-history-quit/config.json")) }),
+            ("interrupted history write", { try runInterruptedPinHistoryWriteCheck(image: image, configURL: config("pin-history-interrupted/config.json")) }),
+            ("history limit recovery", { try runPinHistoryLimitRecoveryCheck(image: image, configURL: config("pin-history-limit-recovery/config.json")) }),
+            ("failed history write", { try runFailedPinHistoryWriteCheck(image: image, directory: directory) }),
+            ("configured history", { withPins("pin-history-config/config.json", runConfiguredPinHistoryCheck) }),
+            ("save preferences during annotation", { runPinHistoryCaptureSaveCheck(image: image, configURL: config("pin-save/config.json")) }),
+            ("first mouse on unfocused pin", { checkUnfocusedPinAcceptsFirstMouse(image: image) }),
+        ]
+        for scenario in scenarios {
+            do {
+                guard try scenario.check() else { return fail("Pin scenario: \(scenario.name)") }
+            } catch {
+                return fail("Pin scenario \(scenario.name): \(error)")
+            }
+        }
+        return true
     }
 
     private static let defaultToolbarIDs = [
@@ -3412,11 +3175,7 @@ public enum SmokeTestRunner {
               let view = window.captureCanvas else { return }
         let point = view.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
         func event(_ type: NSEvent.EventType) -> NSEvent? {
-            NSEvent.mouseEvent(
-                with: type, location: point, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-            )
+            mouseEvent(type, at: point, in: window, timestamp: ProcessInfo.processInfo.systemUptime)
         }
         if let down = event(.leftMouseDown), let up = event(.leftMouseUp) {
             view.mouseDown(with: down)

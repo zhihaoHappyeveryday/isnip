@@ -330,20 +330,20 @@ enum PermissionReset {
         else { accessibility(afterScreenReset: false) }
     }
 
-    nonisolated static func waitForReset(running: () -> Bool, status: () -> Int32, terminate: () -> Void, kill: () -> Void,
-                                         reap: () -> Void, now: () -> TimeInterval, pause: () -> Void) -> Bool {
-        let end = now() + 5
-        while running() && now() < end { pause() }
-        if running() {
-            terminate()
-            let grace = now() + 0.1
-            while running() && now() < grace { pause() }
-            if running() { kill() }
-            reap()
+    nonisolated static func runResetProcess(_ process: Process, timeout: DispatchTimeInterval = .seconds(5)) throws -> Bool {
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        try process.run()
+        _ = exited.wait(timeout: .now() + timeout)
+        if process.isRunning {
+            process.terminate()
+            _ = exited.wait(timeout: .now() + .milliseconds(100))
+            if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
             return false
         }
-        reap()
-        return status() == 0
+        process.waitUntilExit()
+        return process.terminationStatus == 0
     }
 
     nonisolated private static func resetPermission(_ permission: String) -> Bool {
@@ -355,14 +355,11 @@ enum PermissionReset {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
         process.arguments = ["reset", permission, bundleID]
         do {
-            try process.run()
+            return try runResetProcess(process)
         } catch {
             NSLog("Could not reset iSnip %@ permission: %@", permission, error.localizedDescription)
             return false
         }
-        return waitForReset(running: { process.isRunning }, status: { process.terminationStatus },
-                            terminate: process.terminate, kill: { Darwin.kill(process.processIdentifier, SIGKILL) },
-                            reap: process.waitUntilExit, now: { ProcessInfo.processInfo.systemUptime }, pause: { usleep(20000) })
     }
 }
 
@@ -738,16 +735,21 @@ public enum OutputService {
         return (cgImage, pointSize, isClipped)
     }
 
-    static func selectOCRFile() -> URL? {
+    private static func chooseOpenPanelURL(configure: (NSOpenPanel) -> Void) -> URL? {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
-        panel.title = L10n.tr("选择图片", "Choose Image")
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.image]
-
+        configure(panel)
         return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    static func selectOCRFile() -> URL? {
+        chooseOpenPanelURL { panel in
+            panel.title = L10n.tr("选择图片", "Choose Image")
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowedContentTypes = [.image]
+        }
     }
 
     nonisolated static func customSaveDirectory(for config: AirSnipConfig) -> URL? {
@@ -785,17 +787,14 @@ public enum OutputService {
     }
 
     public static func chooseSaveDirectory(initial: URL) -> URL? {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSOpenPanel()
-        panel.title = L10n.tr("选择保存位置", "Choose Save Folder")
-        panel.prompt = L10n.tr("选择", "Select")
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = initial
-        guard panel.runModal() == .OK else { return nil }
-        return panel.url
+        chooseOpenPanelURL { panel in
+            panel.title = L10n.tr("选择保存位置", "Choose Save Folder")
+            panel.prompt = L10n.tr("选择", "Select")
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.canCreateDirectories = true
+            panel.directoryURL = initial
+        }
     }
 
     public static func uniqueSaveDestinationURL(directory: URL, baseName: String, ext: String) -> URL {
@@ -890,33 +889,28 @@ public enum OutputService {
 
         let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 386, height: 72))
 
-        let fmtLabel = NSTextField(labelWithString: L10n.tr("格式：", "Format:"))
-        fmtLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-        fmtLabel.alignment = .right
-        fmtLabel.lineBreakMode = .byClipping
-        fmtLabel.frame = NSRect(x: 10, y: 41, width: 96, height: 20)
-
-        let fmtPopup = NSPopUpButton(frame: NSRect(x: 112, y: 37, width: 132, height: 28), pullsDown: false)
-        for fmt in ExportImageFormat.allCases {
-            fmtPopup.addItem(withTitle: fmt.displayName)
+        func label(_ title: String, y: CGFloat) -> NSTextField {
+            let field = NSTextField(labelWithString: title)
+            field.font = .systemFont(ofSize: 12.5, weight: .medium)
+            field.alignment = .right
+            field.lineBreakMode = .byClipping
+            field.frame = NSRect(x: 10, y: y, width: 96, height: 20)
+            return field
         }
+
+        let fmtLabel = label(L10n.tr("格式：", "Format:"), y: 41)
+        let fmtPopup = NSPopUpButton(frame: NSRect(x: 112, y: 37, width: 132, height: 28), pullsDown: false)
+        fmtPopup.addItems(withTitles: ExportImageFormat.allCases.map(\.displayName))
         if let idx = ExportImageFormat.allCases.firstIndex(of: chosenFormat) {
             fmtPopup.selectItem(at: idx)
         }
 
-        let compLabel = NSTextField(labelWithString: L10n.tr("无损压缩：", "Compress:"))
-        compLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-        compLabel.alignment = .right
-        compLabel.lineBreakMode = .byClipping
-        compLabel.frame = NSRect(x: 10, y: 11, width: 96, height: 20)
-
+        let compLabel = label(L10n.tr("无损压缩：", "Compress:"), y: 11)
         let compSwitch = NSSwitch(frame: NSRect(x: 114, y: 9, width: 42, height: 24))
         compSwitch.state = chosenSmartCompress ? .on : .off
 
         let qualityPopup = NSPopUpButton(frame: NSRect(x: 164, y: 7, width: 112, height: 28), pullsDown: false)
-        for q in PngCompressionQualityPreset.allCases {
-            qualityPopup.addItem(withTitle: q.title(in: config.language))
-        }
+        qualityPopup.addItems(withTitles: PngCompressionQualityPreset.allCases.map { $0.title(in: config.language) })
         if let qIdx = PngCompressionQualityPreset.allCases.firstIndex(of: chosenQuality) {
             qualityPopup.selectItem(at: qIdx)
         }
@@ -932,23 +926,17 @@ public enum OutputService {
         @MainActor
         final class SaveAccessoryTarget: NSObject {
             let panel: any SavePanelSurface
-            let compSwitch: NSSwitch
-            let qualityPopup: NSPopUpButton
-            var onFormatChange: (ExportImageFormat) -> Void
-            var onCompressToggle: (Bool) -> Void
-            var onQualityChange: (PngCompressionQualityPreset) -> Void
+            let onFormatChange: (ExportImageFormat) -> Void
+            let onCompressToggle: (Bool) -> Void
+            let onQualityChange: (PngCompressionQualityPreset) -> Void
 
             init(
                 panel: any SavePanelSurface,
-                compSwitch: NSSwitch,
-                qualityPopup: NSPopUpButton,
                 onFormatChange: @escaping (ExportImageFormat) -> Void,
                 onCompressToggle: @escaping (Bool) -> Void,
                 onQualityChange: @escaping (PngCompressionQualityPreset) -> Void
             ) {
                 self.panel = panel
-                self.compSwitch = compSwitch
-                self.qualityPopup = qualityPopup
                 self.onFormatChange = onFormatChange
                 self.onCompressToggle = onCompressToggle
                 self.onQualityChange = onQualityChange
@@ -973,8 +961,6 @@ public enum OutputService {
 
         let helper = SaveAccessoryTarget(
             panel: panel,
-            compSwitch: compSwitch,
-            qualityPopup: qualityPopup,
             onFormatChange: { newFmt in
                 chosenFormat = newFmt
                 observeCandidate()
