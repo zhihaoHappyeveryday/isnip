@@ -10,26 +10,43 @@ enum BaseImageBacking {
 }
 
 struct PinAnnotationState {
-    let assetID: UUID
-    let pixelWidth: Int
-    let pixelHeight: Int
-    let pixelsPerPoint: CGSize
+    struct Recipe {
+        let assetID: UUID
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let pixelsPerPoint: CGSize
+        var document: AnnotationDocument.Snapshot
+        // PNG assigns sRGB/gray to untagged device images. Preserve their original interpretation.
+        var untaggedBaseSpace: CGColorSpace?
+
+        func matches(_ image: CGImage) -> Bool {
+            pixelWidth == image.width && pixelHeight == image.height && !document.objects.isEmpty
+        }
+    }
+
+    private(set) var recipe: Recipe
     var baseImage: BaseImageBacking
-    var document: AnnotationDocument.Snapshot
+    var assetID: UUID { recipe.assetID }
+    var pixelWidth: Int { recipe.pixelWidth }
+    var pixelHeight: Int { recipe.pixelHeight }
+    var pixelsPerPoint: CGSize { recipe.pixelsPerPoint }
+    var document: AnnotationDocument.Snapshot {
+        get { recipe.document }
+        set { recipe.document = newValue }
+    }
 
     init(baseImage: CGImage, pixelsPerPoint: CGSize, document: AnnotationDocument.Snapshot) {
-        assetID = UUID()
-        pixelWidth = baseImage.width
-        pixelHeight = baseImage.height
-        self.pixelsPerPoint = pixelsPerPoint
+        recipe = Recipe(assetID: UUID(), pixelWidth: baseImage.width, pixelHeight: baseImage.height,
+                        pixelsPerPoint: pixelsPerPoint, document: document)
         self.baseImage = .raw(baseImage)
-        self.document = document
     }
 
-    func matching(_ image: CGImage) -> Self? {
-        guard pixelWidth == image.width, pixelHeight == image.height, !document.objects.isEmpty else { return nil }
-        return self
+    fileprivate init(recipe: Recipe, baseImage: BaseImageBacking) {
+        self.recipe = recipe
+        self.baseImage = baseImage
     }
+
+    func matching(_ image: CGImage) -> Self? { recipe.matches(image) ? self : nil }
 }
 
 struct PinAnnotationOutput {
@@ -79,12 +96,15 @@ final class PinColdStore: @unchecked Sendable {
         let oversized: Bool
         private let workspace: ResourceWorkspace
         private let identity: FileFingerprint
+        private let untaggedSpace: CGColorSpace?
 
-        fileprivate init(url: URL, workspace: ResourceWorkspace, identity: FileFingerprint, oversized: Bool) {
+        fileprivate init(url: URL, workspace: ResourceWorkspace, identity: FileFingerprint, oversized: Bool,
+                         untaggedSpace: CGColorSpace?) {
             self.url = url
             self.workspace = workspace
             self.identity = identity
             self.oversized = oversized
+            self.untaggedSpace = untaggedSpace
         }
 
         deinit {
@@ -99,8 +119,13 @@ final class PinColdStore: @unchecked Sendable {
         fileprivate var isIntact: Bool { FileFingerprint(at: url) == identity }
 
         func decode() -> CGImage? {
-            guard isIntact, let image = PinColdStore.decode(url), isIntact else { return nil }
+            guard isIntact, let image = PinColdStore.decode(url, untaggedSpace: untaggedSpace), isIntact else { return nil }
             return image
+        }
+
+        fileprivate func readPNG() -> Data? {
+            guard isIntact, let data = try? Data(contentsOf: url), isIntact else { return nil }
+            return data
         }
 
         func copy(to destination: URL) throws -> Bool {
@@ -112,26 +137,56 @@ final class PinColdStore: @unchecked Sendable {
         }
     }
 
+    struct Draft {
+        let recipe: PinAnnotationState.Recipe
+        let file: File
+
+        func load() -> PinAnnotationState? {
+            guard let data = file.readPNG(), autoreleasepool(invoking: {
+                PinColdStore.decode(CGImageSourceCreateWithData(data as CFData, nil)).map(recipe.matches) == true
+            }) else { return nil }
+            return PinAnnotationState(recipe: recipe, baseImage: .compressedPNG(data))
+        }
+    }
+
+    struct Assets {
+        var raster: File?
+        var draft: Draft?
+
+        func loadPin() -> PinAnnotationOutput? {
+            let state = draft?.load()
+            guard draft == nil || state != nil, let image = raster?.decode() else { return nil }
+            return PinAnnotationOutput(image: image, state: state)
+        }
+    }
+
     final class Write: @unchecked Sendable {
+        fileprivate struct Input {
+            let raster: CGImage?
+            let annotation: PinAnnotationState?
+        }
+
         private let lock = NSLock()
-        private var image: CGImage?
+        private var input: Input?
         private var cancelled = false
 
-        init(_ image: CGImage) { self.image = image }
+        init(raster: CGImage? = nil, annotation: PinAnnotationState? = nil) {
+            input = Input(raster: raster, annotation: annotation)
+        }
 
         func cancel() {
             lock.withLock {
                 cancelled = true
-                image = nil
+                input = nil
             }
         }
 
         fileprivate var isCancelled: Bool { lock.withLock { cancelled } }
 
-        fileprivate func takeImage() -> CGImage? {
+        fileprivate func takeInput() -> Input? {
             lock.withLock {
-                defer { image = nil }
-                return image
+                defer { input = nil }
+                return input
             }
         }
     }
@@ -146,18 +201,18 @@ final class PinColdStore: @unchecked Sendable {
         self.writeQueue = writeQueue
     }
 
-    func write(_ job: Write, completion: @escaping @MainActor (File?) -> Void) {
+    func write(_ job: Write, encodeBase: @escaping (CGImage) -> Data?, completion: @escaping @MainActor (Assets?) -> Void) {
         writeQueue.async {
-            let file = autoreleasepool { self.store(job) }
+            let assets = autoreleasepool { self.store(job, encodeBase: encodeBase) }
             guard !job.isCancelled else { return }
-            DispatchQueue.main.async { completion(file) }
+            DispatchQueue.main.async { completion(assets) }
         }
     }
 
-    func read(_ file: File, completion: @escaping @MainActor (CGImage?) -> Void) {
+    func read<Value>(_ load: @escaping () -> Value?, completion: @escaping @MainActor (Value?) -> Void) {
         readQueue.async {
-            let image = autoreleasepool { file.decode() }
-            DispatchQueue.main.async { completion(image) }
+            let value = autoreleasepool { load() }
+            DispatchQueue.main.async { completion(value) }
         }
     }
 
@@ -170,34 +225,86 @@ final class PinColdStore: @unchecked Sendable {
         return workspace
     }
 
-    private func store(_ job: Write) -> File? {
-        guard let image = job.takeImage(), !job.isCancelled,
-              !image.bitmapInfo.contains(.floatComponents),
-              [8, 16].contains(image.bitsPerComponent) else { return nil }
+    private func store(_ job: Write, encodeBase: (CGImage) -> Data?) -> Assets? {
+        guard let input = job.takeInput(), !job.isCancelled else { return nil }
         do {
             let workspace = try openWorkspace()
-            let url = workspace.url.appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
-            let stage = url.appendingPathExtension("partial")
-            defer { _ = unlink(stage.path) }
-            try ImageEncoder.writeOriginalPNG(image, scale: 1, to: stage)
-            guard chmod(stage.path, 0o600) == 0,
-                  let bytes = try? Data(contentsOf: stage, options: .alwaysMapped),
-                  PinBaseImagePNG.matches(bytes, image: image, valid: { !job.isCancelled }),
-                  let restored = Self.decode(stage),
-                  Self.sameRaster(image, restored, valid: { !job.isCancelled }),
-                  let identity = FileFingerprint(at: stage), !job.isCancelled,
-                  renamex_np(stage.path, url.path, UInt32(RENAME_EXCL)) == 0 else { return nil }
-            let cost = PixelCost.bytes(width: image.width, height: image.height, stride: image.bytesPerRow) ?? Int.max
-            return File(url: url, workspace: workspace, identity: identity, oversized: cost > PixelCost.budget)
+            var assets = Assets()
+            if let image = input.raster {
+                let untaggedSpace = Self.untaggedSpace(of: image)
+                let cost = PixelCost.bytes(width: image.width, height: image.height, stride: image.bytesPerRow) ?? Int.max
+                assets.raster = try autoreleasepool {
+                    try stage(in: workspace, job: job, oversized: cost > PixelCost.budget, untaggedSpace: untaggedSpace) { url in
+                        guard Self.supportsPNG(image) else { return false }
+                        try ImageEncoder.writeOriginalPNG(image, scale: 1, to: url)
+                        return Self.verify(url, against: image, untaggedSpace: untaggedSpace, job: job)
+                    }
+                }
+                guard assets.raster != nil else { return nil }
+            }
+            if let annotation = input.annotation {
+                var recipe = annotation.recipe
+                if case .raw(let image) = annotation.baseImage {
+                    recipe.untaggedBaseSpace = Self.untaggedSpace(of: image)
+                }
+                guard let file = try stage(in: workspace, job: job, prepare: { url in
+                    switch annotation.baseImage {
+                    case .raw(let image):
+                        guard Self.supportsPNG(image), let data = encodeBase(image), !job.isCancelled else { return false }
+                        try data.write(to: url)
+                        return Self.verify(url, against: image, untaggedSpace: recipe.untaggedBaseSpace, job: job)
+                    case .compressedPNG(let data):
+                        try data.write(to: url)
+                        guard !job.isCancelled, try Data(contentsOf: url, options: .alwaysMapped) == data,
+                              let image = Self.decode(url) else { return false }
+                        return annotation.recipe.matches(image)
+                    }
+                }) else { return nil }
+                assets.draft = Draft(recipe: recipe, file: file)
+            }
+            return assets
         } catch {
             return nil
         }
     }
 
-    private static func decode(_ url: URL) -> CGImage? {
+    private func stage(in workspace: ResourceWorkspace, job: Write, oversized: Bool = false,
+                       untaggedSpace: CGColorSpace? = nil, prepare: (URL) throws -> Bool) throws -> File? {
+        let url = workspace.url.appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
+        let stage = url.appendingPathExtension("partial")
+        defer { _ = unlink(stage.path) }
+        guard !job.isCancelled, try prepare(stage), !job.isCancelled, chmod(stage.path, 0o600) == 0,
+              let identity = FileFingerprint(at: stage),
+              renamex_np(stage.path, url.path, UInt32(RENAME_EXCL)) == 0 else { return nil }
+        return File(url: url, workspace: workspace, identity: identity, oversized: oversized, untaggedSpace: untaggedSpace)
+    }
+
+    private static func supportsPNG(_ image: CGImage) -> Bool {
+        !image.bitmapInfo.contains(.floatComponents) && [8, 16].contains(image.bitsPerComponent)
+    }
+
+    private static func untaggedSpace(of image: CGImage) -> CGColorSpace? {
+        guard let space = image.colorSpace,
+              space == CGColorSpaceCreateDeviceRGB() || space == CGColorSpaceCreateDeviceGray() else { return nil }
+        return space
+    }
+
+    private static func verify(_ url: URL, against image: CGImage, untaggedSpace: CGColorSpace?, job: Write) -> Bool {
+        guard let bytes = try? Data(contentsOf: url, options: .alwaysMapped),
+              PinBaseImagePNG.matches(bytes, image: image, valid: { !job.isCancelled }),
+              let restored = decode(url, untaggedSpace: untaggedSpace) else { return false }
+        return sameRaster(image, restored, valid: { !job.isCancelled })
+    }
+
+    private static func decode(_ url: URL, untaggedSpace: CGColorSpace? = nil) -> CGImage? {
+        let image = decode(CGImageSourceCreateWithURL(url as CFURL, nil))
+        guard let untaggedSpace else { return image }
+        return image?.copy(colorSpace: untaggedSpace)
+    }
+
+    private static func decode(_ source: CGImageSource?) -> CGImage? {
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, options),
+        guard let source, let image = CGImageSourceCreateImageAtIndex(source, 0, options),
               CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
         return image
     }

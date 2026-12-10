@@ -204,14 +204,14 @@ public final class PinManager: ObservableObject {
         for index in remaining.indices {
             let hidden = remaining[index]
             guard let pin = windows.first(where: { ObjectIdentifier($0) == hidden.id }),
-                  let cold = pin.coldRaster else { continue }
-            coldStore.read(cold) { [weak self, weak pin] image in
+                  let cold = pin.coldAssets, let raster = cold.raster else { continue }
+            coldStore.read(cold.loadPin) { [weak self, weak pin] output in
                 guard let self, self.revealAttempt == attempt else { return }
                 guard self.allowsVisibilityChanges else { self.cancelShowingHiddenPins(); return }
                 var unreadable = failed
-                if let pin, pin.coldRaster === cold, self.isUserHidden(pin) {
-                    if let image {
-                        pin.warm(image)
+                if let pin, pin.coldAssets?.raster === raster, self.isUserHidden(pin) {
+                    if let output {
+                        pin.warm(output)
                         self.reveal(pin, hidden: hidden, order: order)
                         self.onHiddenPinCountChanged?()
                     } else {
@@ -245,6 +245,7 @@ public final class PinManager: ObservableObject {
             pin.window.orderFrontRegardless()
         }
         hiddenPins.remove(at: hiddenIndex)
+        pin.scheduleBaseImageCompression()
     }
 
     @discardableResult
@@ -648,11 +649,11 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     private var fileSave: SaveCommitPermit?
     public let window: NSPanel
     public var cgImage: CGImage {
-        precondition(coldRaster == nil, "A cold pin has no drawable image until it is revealed")
+        precondition(coldAssets == nil, "A cold pin has no drawable image until it is revealed")
         return residentImage ?? Self.retiredImage
     }
     fileprivate private(set) var residentImage: CGImage?
-    fileprivate private(set) var coldRaster: PinColdStore.File?
+    fileprivate private(set) var coldAssets: PinColdStore.Assets?
     fileprivate private(set) var hasOversizedImage: Bool
     private var coldWrite: PinColdStore.Write?
     private(set) var pinAnnotationState: PinAnnotationState?
@@ -667,7 +668,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     public private(set) var isClickThrough: Bool = false
 
     fileprivate weak var manager: PinManager?
-    private let contentView: PinCanvasView
+    private var contentView: PinCanvasView
     fileprivate var backup: PinBackup?
     private var visibleFrame: NSRect
     private var isFitToWindow: Bool
@@ -888,16 +889,26 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     fileprivate func spillIfHidden() {
         guard let manager, manager.isUserHidden(self), !manager.isQuitting, coldWrite == nil,
-              let image = residentImage, pinAnnotationState == nil, annotationSession == nil,
+              let image = residentImage, annotationSession == nil,
               manager.saves.state(of: fileSave) == nil else { return }
-        let job = PinColdStore.Write(image)
+        baseImageCompression?.cancel()
+        baseImageCompression = nil
+        let job = PinColdStore.Write(raster: image, annotation: pinAnnotationState)
         coldWrite = job
-        manager.coldStore.write(job) { [weak self] file in
+        manager.coldStore.write(job, encodeBase: manager.encodeAnnotationBase) { [weak self] assets in
             guard let self, self.coldWrite === job else { return }
             self.coldWrite = nil
-            guard let file else { return }
-            self.coldRaster = file
+            guard let assets else { return }
+            self.coldAssets = assets
             self.residentImage = nil
+            self.pinAnnotationState = nil
+            // Drop the AppKit display cache, not just our own CGImage reference.
+            let canvas = self.contentView
+            self.window.contentView = nil
+            canvas.layer?.contents = nil
+            canvas.detach()
+            self.contentView = PinCanvasView(frame: canvas.frame)
+            self.contentView.owner = self
         }
     }
 
@@ -906,9 +917,14 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         coldWrite = nil
     }
 
-    fileprivate func warm(_ image: CGImage) {
-        residentImage = image
-        coldRaster = nil
+    fileprivate func warm(_ output: PinAnnotationOutput) {
+        residentImage = output.image
+        if coldAssets != nil {
+            window.contentView = contentView
+            window.makeFirstResponder(contentView)
+        }
+        coldAssets = nil
+        acceptAnnotationState(output.state)
         contentView.needsDisplay = true
     }
 
@@ -949,7 +965,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         window.contentView = nil
         if !alreadyClosing { window.close() }
         residentImage = nil
-        coldRaster = nil
+        coldAssets = nil
         backup = nil
         originalText = nil
         manager = nil
@@ -964,7 +980,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     fileprivate func historyTransfer(ledger: ClosedPinHistory.Ledger? = nil) -> ClosedPinHistory.Transfer {
         ClosedPinHistory.Transfer(
-            image: residentImage, cold: coldRaster, text: originalText,
+            image: residentImage, cold: coldAssets?.raster, text: originalText,
             displayState: PinDisplayState(
                 frame: manager?.frameBeforeHiding(self) ?? window.frame,
                 baseSize: baseSize, backingScale: backingScale, zoomScale: zoomScale,
@@ -1001,9 +1017,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
            output.state?.document == pinAnnotationState?.document { return false }
         cancelColdWrite()
         if output.image !== residentImage { backup = nil }
-        warm(output.image)
+        warm(output)
         hasOversizedImage = PinManager.oversized(output.image)
-        acceptAnnotationState(output.state)
         return true
     }
 
@@ -1049,7 +1064,11 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         pinAnnotationState?.baseImage = .compressedPNG(data)
     }
 
-    var annotationBaseDecoder: ((Data, Int, Int) -> CGImage?)? { manager?.decodeAnnotationBase }
+    var annotationBaseDecoder: ((Data, Int, Int) -> CGImage?)? {
+        guard let decode = manager?.decodeAnnotationBase else { return nil }
+        guard let space = pinAnnotationState?.recipe.untaggedBaseSpace else { return decode }
+        return { data, width, height in decode(data, width, height)?.copy(colorSpace: space) }
+    }
 
     func canPresentAnnotation(_ session: CaptureSessionCoordinator, assetID: UUID) -> Bool {
         manager?.isQuitting == false && annotationSession === session && pinAnnotationState?.assetID == assetID
