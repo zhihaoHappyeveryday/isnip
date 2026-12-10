@@ -6,9 +6,6 @@ import AppKit
 final class FirstCapture {
     typealias FrameRead = @MainActor () async -> CapturedScreenSnapshot?
 
-    // A second framework call, if needed, stays inside this read's physical slot.
-    @TaskLocal static var frameReadIsCurrent: (@MainActor @Sendable () -> Bool)?
-
     struct Outcome {
         let snapshots: [CapturedScreenSnapshot]
         let hasMissingDisplays: Bool
@@ -99,14 +96,7 @@ final class FirstCapture {
             framesInFlight += 1
             attempt.running += 1
             Task { [self, attempt] in
-                let frame: CapturedScreenSnapshot? = if acceptsResults(attempt) {
-                    await Self.$frameReadIsCurrent.withValue({ [weak self, weak attempt] in
-                        guard let self, let attempt, self.current === attempt else { return false }
-                        let now = self.now()
-                        return now < attempt.deadline && now < (attempt.collectionDeadline ?? attempt.deadline)
-                            && self.unchangedDisplay(id, in: attempt) != nil
-                    }, operation: read)
-                } else { nil }
+                let frame = acceptsResults(attempt) ? await read() : nil
                 framesInFlight -= 1
                 // The result in hand still counts as pending while validating the collection
                 // deadline: a disconnected first screen must not seal out this live one.

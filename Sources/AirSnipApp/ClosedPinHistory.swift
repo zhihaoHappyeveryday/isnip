@@ -76,9 +76,7 @@ final class ClosedPinHistory: @unchecked Sendable {
         let size: off_t
         let seconds: Int
         let nanos: Int
-        let adoptedLegacyFile: Bool?
-        init?(_ url: URL, legacy: Bool = false) {
-            adoptedLegacyFile = legacy ? true : nil
+        init?(_ url: URL) {
             guard let file = FileFingerprint(at: url) else { return nil }
             dev = file.device; inode = file.inode; size = off_t(file.size)
             seconds = file.seconds; nanos = file.nanos
@@ -88,40 +86,29 @@ final class ClosedPinHistory: @unchecked Sendable {
     private struct PinFiles: Codable, Hashable {
         let dayDirectory: URL
         let id: UUID
-        let baseName: String?
+        let baseName: String
         let hasOriginalText: Bool
         let rootIdentity: HistoryRootIdentity?
 
         var isHistoryRootAvailable: Bool {
             let root = dayDirectory.deletingLastPathComponent()
             guard let identity = HistoryRootIdentity(at: root) else { return false }
-            // Manifests from earlier builds recorded the directory path alone.
             return rootIdentity == nil || rootIdentity == identity
         }
 
         var imageID: FileID?
         var textID: FileID?
-        func capturingIDs(legacy: Bool = false) -> Self {
-            var files = self
-            if imageID == nil || !legacy { files.imageID = FileID(imageURL, legacy: legacy) }
-            if let textURL, textID == nil || !legacy { files.textID = FileID(textURL, legacy: legacy) }
-            return files
-        }
-
         var matches: Bool {
             func matches(_ expected: FileID?, at url: URL) -> Bool {
-                guard let expected else { return true }
-                guard let actual = FileID(url) else { return false }
-                if expected.adoptedLegacyFile == true { return actual.dev == expected.dev && actual.inode == expected.inode }
-                return actual == expected
+                guard let expected else { return false }
+                return FileID(url) == expected
             }
             return isHistoryRootAvailable && matches(imageID, at: imageURL)
                 && (textURL.map { matches(textID, at: $0) } ?? true)
         }
 
         private var baseURL: URL {
-            // Older manifests derived the filename from the record ID.
-            dayDirectory.appending(component: baseName ?? "pin-\(id.uuidString)")
+            dayDirectory.appending(component: baseName)
         }
 
         var imageURL: URL { baseURL.appendingPathExtension("png") }
@@ -309,10 +296,6 @@ final class ClosedPinHistory: @unchecked Sendable {
         self.limit = AirSnipConfig.clampedPinHistoryLimit(limit)
         queue.async {
             beforeLoad()
-            // Legacy migration only unlinks its registry, never the directories in it.
-            if let legacy = configURL?.deletingPathExtension().appendingPathExtension("pin-history-sessions.json") {
-                _ = unlink(legacy.path)
-            }
             self.loadManifest()
         }
     }
@@ -333,10 +316,7 @@ final class ClosedPinHistory: @unchecked Sendable {
         }
         unreadableManifest = false
         if let authoritative = manifest.effectiveLimit { limit = AirSnipConfig.clampedPinHistoryLimit(authoritative) }
-        entries = manifest.records.filter { $0.files.dayDirectory.isFileURL }.map { record in
-            let files = record.files.isHistoryRootAvailable ? record.files.capturingIDs(legacy: true) : record.files
-            return .stored(Record(files: files, displayState: record.displayState, target: record.target))
-        }
+        entries = manifest.records.filter { $0.files.dayDirectory.isFileURL }.map(Entry.stored)
         entries += unadjudicatedCloses
         unadjudicatedCloses.removeAll()
         let reads = pendingLimitReads, effective = limit
@@ -752,7 +732,7 @@ final class ClosedPinHistory: @unchecked Sendable {
             let textTemp = temp.appendingPathExtension("txt")
             defer { try? fm.removeItem(at: textTemp) }
             guard try stage(temp, textTemp) else { return nil }
-            let base = target.baseName ?? target.id.uuidString
+            let base = target.baseName
             var suffix = 1
             while true {
                 let name = suffix == 1 ? base : "\(base)-\(suffix)"
@@ -842,14 +822,12 @@ final class ClosedPinHistory: @unchecked Sendable {
                                            displayState: transfer.displayState, backup: transfer.backup), files: nil)
             }
         case .stored(let record):
-            guard record.files.matches else { return ReadPlan { .rootUnavailable } }
-            let files = record.files.capturingIDs()
-            guard record.files.matches else { return ReadPlan { .rootUnavailable } }
+            let files = record.files
+            guard files.matches else { return ReadPlan { .rootUnavailable } }
             let backup = makeBackup(files.imageURL, files.textURL, privateRoot.appendingPathComponent("leases"))
             let cost = backup == nil ? Self.decodedCost(at: files.imageURL) : nil
             return ReadPlan(oversized: (cost ?? 0) > PixelCost.budget) {
-                let owned = Record(files: files, displayState: record.displayState)
-                if let snapshot = self.readStoredSnapshot(owned, backup: backup) { return .loaded(snapshot, files: files) }
+                if let snapshot = self.readStoredSnapshot(record, backup: backup) { return .loaded(snapshot, files: files) }
                 return files.isHistoryRootAvailable ? .unreadable : .rootUnavailable
             }
         }
@@ -890,7 +868,7 @@ final class ClosedPinHistory: @unchecked Sendable {
         guard files.isHistoryRootAvailable else { return false }
         let expected = url == files.imageURL ? files.imageID : files.textID
         guard let expected, let actual = FileID(url) else {
-            // No identity in an old cleanup record is not proof that a file there belongs to iSnip.
+            // A cleanup record without a file identity cannot claim a file at that path.
             return expected == nil || access(url.path, F_OK) != 0 && errno == ENOENT
         }
         guard actual.dev == expected.dev, actual.inode == expected.inode, actual.size == expected.size,

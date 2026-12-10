@@ -582,10 +582,6 @@ public final class CaptureSessionCoordinator: NSObject {
         screenControllers.first?.canvasView.renderVerificationSample(selection: selection)
     }
 
-    func exportToolbarVerificationPreviews() {
-        screenControllers.first?.canvasView.exportVerificationPreviews()
-    }
-
     public func renderIsolatedWindowVerificationSample(windowImage: CGImage, rect: ASRect, includeShadow: Bool) -> CGImage? {
         guard let ctrl = screenControllers.first else { return nil }
         return ctrl.canvasView.renderIsolatedWindowVerificationSample(windowImage: windowImage, rect: rect, includeShadow: includeShadow)
@@ -3726,73 +3722,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                                          hasSecondaryBar: layout.frame(.style) != .zero)
     }
 
-    func exportVerificationPreviews() {
-        guard let selection else { return }
-        let environment = ProcessInfo.processInfo.environment
-        func writePreview(to url: URL, computeRect: () -> CGRect) {
-            repaint()
-            guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return }
-            cacheDisplay(in: bounds, to: rep)
-            guard let fullCG = rep.cgImage else { return }
-            let scale = CGFloat(fullCG.width) / max(1, bounds.width)
-            let clamped = computeRect().intersection(bounds)
-            let pxRect = CGRect(
-                x: (clamped.minX * scale).rounded(),
-                y: (clamped.minY * scale).rounded(),
-                width: max(1, (clamped.width * scale).rounded()),
-                height: max(1, (clamped.height * scale).rounded())
-            )
-            if let sub = fullCG.cropping(to: pxRect),
-               let png = NSBitmapImageRep(cgImage: sub).representation(using: .png, properties: [:]) {
-                try? png.write(to: url)
-            }
-        }
-        if let path = environment["AIRSNIP_SMOKE_PREVIEW_PNG"], chromeLayout.frame(.toolbar) != .zero {
-            writePreview(to: URL(fileURLWithPath: path)) {
-                chromeLayout.frame(.toolbar).insetBy(dx: -18, dy: -26)
-            }
-        }
-        guard let dirPath = environment["AIRSNIP_SMOKE_PREVIEW_DIR"] else { return }
-        let dirURL = URL(fileURLWithPath: dirPath)
-        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        func dumpRegion(_ name: String, computeRect: () -> CGRect) {
-            writePreview(to: dirURL.appendingPathComponent(name), computeRect: computeRect)
-        }
-
-        // 1. Selection corner + dimension pill + main bar
-        dumpRegion("01_selection_and_toolbar_light.png") {
-            selection.cgRect.union(chromeLayout.frame(.toolbar)).insetBy(dx: -24, dy: -32)
-        }
-
-        // 2. Rect tool active -> callout popover with stroke dots + fill + circular swatches
-        selectTool(.rect)
-        dumpRegion("02_rect_subbar_light.png") {
-            chromeLayout.frame(.toolbar).union(chromeLayout.frame(.style)).insetBy(dx: -18, dy: -16)
-        }
-
-        // 3. Double-click swatch -> smooth HSV color picker popover
-        openColorPicker(for: activeColorIndex)
-        dumpRegion("03_color_picker_light.png") {
-            let pRect = chromeLayout.frame(.picker)
-            return chromeLayout.frame(.toolbar).union(chromeLayout.frame(.style)).union(pRect).insetBy(dx: -18, dy: -16)
-        }
-        colorPicker = nil
-
-        // 4. Text tool active -> typography callout popover
-        selectTool(.text)
-        dumpRegion("04_text_subbar_light.png") {
-            chromeLayout.frame(.toolbar).union(chromeLayout.frame(.style)).insetBy(dx: -18, dy: -16)
-        }
-
-        // 5. Dark mode toolbar
-        let prevTheme = coordinator?.config.theme ?? .follow
-        coordinator?.mutateConfig { $0.theme = .dark }
-        activeTool = nil
-        repaint()
-        dumpRegion("05_toolbar_dark.png") {
-            chromeLayout.frame(.toolbar).insetBy(dx: -18, dy: -22)
-        }
-        coordinator?.mutateConfig { $0.theme = prevTheme }
+    func chromeFrame(_ kind: ChromeCard.Kind) -> CGRect {
+        chromeLayout.frame(kind)
     }
 
     private var currentSwatchColor: RGBAColor {

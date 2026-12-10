@@ -598,19 +598,16 @@ package struct HotkeyDescriptor: @unchecked Sendable {
     package let keyPath: WritableKeyPath<HotkeyConfig, HotkeyBinding>
     package let conflictTitle: (zh: String, en: String)
     package let settingsTitle: (zh: String, en: String)
-    private let legacyKeyCode: Int?
 
     private init(
         _ slotID: String, _ scope: Scope, _ keyPath: WritableKeyPath<HotkeyConfig, HotkeyBinding>,
-        _ settingsTitle: (zh: String, en: String), conflictTitle: (zh: String, en: String)? = nil,
-        legacyKeyCode: Int? = nil
+        _ settingsTitle: (zh: String, en: String), conflictTitle: (zh: String, en: String)? = nil
     ) {
         self.slotID = slotID
         self.scope = scope
         self.keyPath = keyPath
         self.settingsTitle = settingsTitle
         self.conflictTitle = conflictTitle ?? settingsTitle
-        self.legacyKeyCode = legacyKeyCode
     }
 
     fileprivate static let pinVisibility = Self(
@@ -619,12 +616,11 @@ package struct HotkeyDescriptor: @unchecked Sendable {
 
     package static let all: [Self] = [
         .init("global.screenshot", .global, \.screenshot, ("开始截图", "Capture Area"),
-              conflictTitle: ("截图", "Capture Area"), legacyKeyCode: kVK_F1),
+              conflictTitle: ("截图", "Capture Area")),
         .init("global.windowCapture", .global, \.windowCapture, ("独立窗体截图", "Capture Window"),
-              conflictTitle: ("窗体截图", "Capture Window"), legacyKeyCode: kVK_F5),
-        .init("global.longshotCapture", .global, \.longshotCapture, ("页面长截图", "Scrolling Capture"),
-              legacyKeyCode: kVK_F4),
-        .init("global.ocrCapture", .global, \.ocrCapture, ("截图识字", "Capture & OCR"), legacyKeyCode: kVK_F2),
+              conflictTitle: ("窗体截图", "Capture Window")),
+        .init("global.longshotCapture", .global, \.longshotCapture, ("页面长截图", "Scrolling Capture")),
+        .init("global.ocrCapture", .global, \.ocrCapture, ("截图识字", "Capture & OCR")),
         .init("global.translateSelection", .global, \.translateSelection, ("划词翻译", "Translate Selection")),
         .init("global.translateCapture", .global, \.translateCapture, ("截图翻译", "Capture & Translate")),
         .init("global.pin", .global, \.pin, ("贴图或恢复", "Pin or Restore")),
@@ -638,21 +634,6 @@ package struct HotkeyDescriptor: @unchecked Sendable {
 
     fileprivate static let globals = all.filter { $0.scope == .global }
     fileprivate static let overlay = all.filter { $0.scope == .overlay }
-
-    fileprivate static func migrateV2(_ hotkeys: inout HotkeyConfig) {
-        let defaults = HotkeyConfig()
-        // Pin visibility was not part of the V2 migration's reservation check.
-        let originalSlots = globals.filter { $0.keyPath != pinVisibility.keyPath }
-        for slot in originalSlots {
-            let key = slot.keyPath
-            guard let legacyKeyCode = slot.legacyKeyCode,
-                  hotkeys[keyPath: key] == HotkeyBinding(keyCode: legacyKeyCode) else { continue }
-            let target = defaults[keyPath: key]
-            if !originalSlots.contains(where: { $0.keyPath != key && hotkeys[keyPath: $0.keyPath] == target }) {
-                hotkeys[keyPath: key] = target
-            }
-        }
-    }
 }
 
 public enum LongshotScrollSpeed: String, Codable, LocalizedOption, Sendable {
@@ -900,7 +881,6 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
     public var language: AppLanguage = .system
     public var theme: ThemeSetting = .follow
     public var hotkeys: HotkeyConfig = HotkeyConfig()
-    public var hotkeyDefaultsMigratedV2: Bool = true
     public var toolKeys: ToolKeysConfig = ToolKeysConfig()
     public var pinPosition: PinPosition = .original
     public var pinBorder: Bool = true
@@ -948,7 +928,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case autoStart, language, theme, hotkeys, hotkeyDefaultsMigratedV2, toolKeys, uiScale
+        case autoStart, language, theme, hotkeys, toolKeys, uiScale
         case pinPosition, pinBorder, pinMaxCount, pinHistoryLimit, pinHistoryDirectory, pinAnnotationCoversDesktop
         case swatchColors, activeColorIndex, lastTool, defaultLineWidth, defaultFillEnabled
         case defaultBlurRadius, defaultFontSize, defaultFontFamily, defaultFontBold, defaultFontItalic, defaultNumberFontSize
@@ -960,36 +940,19 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         case autoCheckUpdate, skippedVersion, ocr, translation
     }
 
-    private enum LegacyCodingKeys: String, CodingKey {
-        case pinHistoryParentDirectory
-    }
-
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         try c.decode(&autoStart, forKey: .autoStart)
         try c.decode(&language, forKey: .language)
         try c.decode(&theme, forKey: .theme)
         try c.decode(&hotkeys, forKey: .hotkeys)
-        if try c.decodeIfPresent(Bool.self, forKey: .hotkeyDefaultsMigratedV2) != true {
-            HotkeyDescriptor.migrateV2(&hotkeys)
-        }
         try c.decode(&toolKeys, forKey: .toolKeys)
         try c.decode(&pinPosition, forKey: .pinPosition)
         try c.decode(&pinBorder, forKey: .pinBorder)
         try c.decode(&pinMaxCount, forKey: .pinMaxCount)
         try c.decode(&pinHistoryLimit, forKey: .pinHistoryLimit)
         pinHistoryLimit = Self.clampedPinHistoryLimit(pinHistoryLimit)
-        if c.contains(.pinHistoryDirectory) {
-            self.pinHistoryDirectory = try c.decodeIfPresent(String.self, forKey: .pinHistoryDirectory)
-        } else {
-            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
-            self.pinHistoryDirectory = try legacy.decodeIfPresent(String.self, forKey: .pinHistoryParentDirectory).flatMap { parent in
-                guard !parent.isEmpty else { return nil }
-                let path = (parent as NSString).expandingTildeInPath
-                return URL(fileURLWithPath: path, isDirectory: true)
-                    .appendingPathComponent(Self.defaultPinHistoryDirectoryName, isDirectory: true).path
-            }
-        }
+        pinHistoryDirectory = try c.decodeIfPresent(String.self, forKey: .pinHistoryDirectory)
         try c.decode(&pinAnnotationCoversDesktop, forKey: .pinAnnotationCoversDesktop)
         try c.decode(&uiScale, forKey: .uiScale)
         let alreadyMigratedV2 = try c.decodeIfPresent(Bool.self, forKey: .styleDefaultsMigratedV2) == true
@@ -1045,21 +1008,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         return base.appendingPathComponent("iSnip", isDirectory: true).appendingPathComponent("config.json")
     }
 
-    public static func legacyConfigFileURL() -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("AirSnip", isDirectory: true).appendingPathComponent("config.json")
-    }
-
     public static func load(from url: URL = defaultConfigFileURL()) -> AirSnipConfig {
-        let fm = FileManager.default
-        if url == defaultConfigFileURL(), !fm.fileExists(atPath: url.path) {
-            let legacy = legacyConfigFileURL()
-            if fm.fileExists(atPath: legacy.path) {
-                try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? fm.copyItem(at: legacy, to: url)
-            }
-        }
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(AirSnipConfig.self, from: data) else {
             return AirSnipConfig()
@@ -1072,7 +1021,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         sanitized.pinMaxCount = max(1, min(50, sanitized.pinMaxCount))
         sanitized.longshotMaxHeight = max(2000, min(100000, sanitized.longshotMaxHeight))
         if let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           ((rawObj["styleDefaultsMigratedV2"] as? Bool) != true || (rawObj["hotkeyDefaultsMigratedV2"] as? Bool) != true) {
+           (rawObj["styleDefaultsMigratedV2"] as? Bool) != true {
             try? sanitized.save(to: url)
         }
         L10n.current = sanitized.language

@@ -1824,7 +1824,7 @@ final class AirSnipCoreTests: XCTestCase {
                        AnnotationTool.allOrdered.map(\.defaultShortcutDigit))
     }
 
-    func testControlASDFDefaultHotkeysLegacyMigrationAndAppLanguageLocalization() throws {
+    func testControlASDFDefaultHotkeysCustomBindingsAndAppLanguageLocalization() throws {
         let fresh = AirSnipConfig()
         XCTAssertEqual(fresh.hotkeys.screenshot, HotkeyBinding(keyCode: kVK_ANSI_A, modifiers: [.control]))
         XCTAssertEqual(fresh.hotkeys.windowCapture, HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.control]))
@@ -1836,30 +1836,15 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertEqual(fresh.hotkeys.ocrCapture.displayString(in: .en), "⌃F")
         XCTAssertTrue(fresh.hotkeyConflicts(in: .en).isEmpty)
 
-        // Legacy v0.3.15 config with F1/F5/F4/F2 upgrades once to ⌃A/⌃S/⌃D/⌃F
-        let legacyV1JSON = Data(#"""
-        {
-          "hotkeys": {
-            "screenshot": { "keyCode": 122, "modifiers": 0 },
-            "windowCapture": { "keyCode": 96, "modifiers": 0 },
-            "longshotCapture": { "keyCode": 118, "modifiers": 0 },
-            "ocrCapture": { "keyCode": 120, "modifiers": 0 }
-          }
-        }
-        """#.utf8)
-        var upgraded = try JSONDecoder().decode(AirSnipConfig.self, from: legacyV1JSON)
-        XCTAssertEqual(upgraded.hotkeys.screenshot, HotkeyBinding(keyCode: kVK_ANSI_A, modifiers: [.control]))
-        XCTAssertEqual(upgraded.hotkeys.windowCapture, HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.control]))
-        XCTAssertEqual(upgraded.hotkeys.longshotCapture, HotkeyBinding(keyCode: kVK_ANSI_D, modifiers: [.control]))
-        XCTAssertEqual(upgraded.hotkeys.ocrCapture, HotkeyBinding(keyCode: kVK_ANSI_F, modifiers: [.control]))
-        XCTAssertTrue(upgraded.hotkeyDefaultsMigratedV2)
-
-        // Once migrated, explicitly binding F1 persists as F1
-        upgraded.hotkeys.screenshot = HotkeyBinding(keyCode: kVK_F1, modifiers: [])
-        upgraded.language = .en
-        let saved = try JSONEncoder().encode(upgraded)
+        var custom = fresh
+        custom.hotkeys.screenshot = HotkeyBinding(keyCode: kVK_F1)
+        custom.hotkeys.windowCapture = HotkeyBinding(keyCode: kVK_F5)
+        custom.hotkeys.longshotCapture = HotkeyBinding(keyCode: kVK_F4)
+        custom.hotkeys.ocrCapture = HotkeyBinding(keyCode: kVK_F2)
+        custom.language = .en
+        let saved = try JSONEncoder().encode(custom)
         let reloaded = try JSONDecoder().decode(AirSnipConfig.self, from: saved)
-        XCTAssertEqual(reloaded.hotkeys.screenshot, HotkeyBinding(keyCode: kVK_F1, modifiers: []))
+        XCTAssertEqual(reloaded.hotkeys, custom.hotkeys)
         XCTAssertEqual(reloaded.language, .en)
 
         // Verify English vs Chinese localization strings

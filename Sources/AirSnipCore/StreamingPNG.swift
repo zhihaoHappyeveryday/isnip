@@ -1,26 +1,9 @@
 import CoreGraphics
 import Foundation
-import ImageIO
 import zlib
 
-/// Writes short raster bands, or changes a PNG's compression without decoding its pixels.
+/// Writes a lossless PNG in short raster bands.
 package enum StreamingPNG {
-    package enum Compression: Int32 {
-        case fast = 1
-        case high = 6
-
-        package init(config: AirSnipConfig) {
-            self = config.smartPngCompression && config.compressClipboardPng ? .high : .fast
-        }
-    }
-
-    package static func validatedOriginal(_ url: URL) -> (width: Int, height: Int, estimatedBytes: Int)? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(source) == 1,
-              let geometry = PNGGeometry(source: source),
-              PNGFileValidation.accepts(url, smallerThan: Int.max, matching: geometry, valid: { true }) else { return nil }
-        return (geometry.width, geometry.height, PixelCost.decodedEstimate(source) ?? Int.max)
-    }
-
     package static func acceptsRaster(_ image: CGImage) -> Bool {
         guard let space = image.colorSpace, space.name == CGColorSpace.sRGB,
               space == CGColorSpace(name: CGColorSpace.sRGB), image.bitsPerComponent == 8,
@@ -31,28 +14,17 @@ package enum StreamingPNG {
         }
     }
 
-    package static func writeRaster(_ image: CGImage, scale: Double, compression: Compression, to url: URL) throws {
-        let output = try FileHandle(forWritingTo: url)
-        defer { try? output.close() }
-        try writeRaster(image, scale: scale, compression: compression) { try output.write(contentsOf: $0) }
-    }
-
-    package static func rasterData(_ image: CGImage, scale: Double, compression: Compression) throws -> Data {
-        var png = Data()
-        try writeRaster(image, scale: scale, compression: compression) { png.append($0) }
-        return png
-    }
-
-    private static func writeRaster(
-        _ image: CGImage, scale: Double, compression: Compression, output: @escaping (Data) throws -> Void
-    ) throws {
+    package static func writeRaster(_ image: CGImage, scale: Double, to url: URL) throws {
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        let output: (Data) throws -> Void = { try file.write(contentsOf: $0) }
         let width = image.width, height = image.height
         try output(Data(PNGMemoryValidation.signature))
         try chunk("IHDR", (UInt32(width).pngBytes + UInt32(height).pngBytes + [8, 6, 0, 0, 0])[...], to: output)
         try chunk("sRGB", [0], to: output)
         try chunk("pHYs", density(scale), to: output)
 
-        let deflater = try Deflater(compression, output: output)
+        let deflater = try Deflater(output: output)
         let source = ImagePixelSource(image)
         let stride = width * 4
         let bandRows = 32
@@ -84,107 +56,6 @@ package enum StreamingPNG {
         try chunk("IEND", [], to: output)
     }
 
-    /// For ImageIO output and already validated originals. Preserve scanlines, filtering,
-    /// ICC/profile and palette chunks verbatim; only pHYs and the IDAT stream change.
-    package static func recompress(_ original: URL, scale: Double, compression: Compression, to url: URL) throws {
-        let output = try FileHandle(forWritingTo: url)
-        defer { try? output.close() }
-        try recompress(original, scale: scale, compression: compression) { try output.write(contentsOf: $0) }
-    }
-
-    package static func recompressedData(_ original: URL, scale: Double, compression: Compression) throws -> Data {
-        var png = Data()
-        try recompress(original, scale: scale, compression: compression) { png.append($0) }
-        return png
-    }
-
-    package static func recompressedData(_ original: Data, scale: Double, compression: Compression) throws -> Data {
-        var png = Data()
-        var offset = 0
-        try recompress(scale: scale, compression: compression, read: { count in
-            guard count <= original.count - offset else { throw CocoaError(.fileReadCorruptFile) }
-            defer { offset += count }
-            return original.subdata(in: offset..<(offset + count))
-        }, output: { png.append($0) })
-        return png
-    }
-
-    private static func recompress(
-        _ original: URL, scale: Double, compression: Compression, output: @escaping (Data) throws -> Void
-    ) throws {
-        let input = try FileHandle(forReadingFrom: original)
-        defer { try? input.close() }
-        try recompress(scale: scale, compression: compression, read: { count in
-            guard let data = try input.read(upToCount: count), data.count == count else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            return data
-        }, output: output)
-    }
-
-    private static func recompress(
-        scale: Double, compression: Compression, read: (Int) throws -> Data, output: @escaping (Data) throws -> Void
-    ) throws {
-        let signature = try read(8)
-        guard signature.elementsEqual(PNGMemoryValidation.signature) else { throw CocoaError(.fileReadCorruptFile) }
-        try output(signature)
-        var inflater = z_stream()
-        guard inflateInit_(&inflater, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK
-        else { throw ImageEncodingError.finalizeFailed }
-        defer { inflateEnd(&inflater) }
-        let deflater = try Deflater(compression, output: output)
-        var inflated = [UInt8](repeating: 0, count: 64 * 1024)
-        var started = false
-        var ended = false
-
-        while true {
-            let header = try read(8)
-            var length = Int(header.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) })
-            let type = String(decoding: header.suffix(4), as: UTF8.self)
-            if type == "IDAT" {
-                if !started { try chunk("pHYs", density(scale), to: output); started = true }
-                while length > 0 {
-                    let block = try read(min(length, 64 * 1024))
-                    length -= block.count
-                    try block.withUnsafeBytes { bytes in
-                        inflater.next_in = UnsafeMutablePointer(mutating: bytes.bindMemory(to: UInt8.self).baseAddress)
-                        inflater.avail_in = uInt(bytes.count)
-                        repeat {
-                            guard !ended else { throw CocoaError(.fileReadCorruptFile) }
-                            try inflated.withUnsafeMutableBufferPointer { buffer in
-                                inflater.next_out = buffer.baseAddress
-                                inflater.avail_out = uInt(buffer.count)
-                                let status = inflate(&inflater, Z_NO_FLUSH)
-                                if status == Z_BUF_ERROR, inflater.avail_in == 0 { return }
-                                guard status == Z_OK || status == Z_STREAM_END else { throw CocoaError(.fileReadCorruptFile) }
-                                try deflater.feed(buffer.baseAddress, count: buffer.count - Int(inflater.avail_out))
-                                if status == Z_STREAM_END {
-                                    guard inflater.avail_in == 0 else { throw CocoaError(.fileReadCorruptFile) }
-                                    try deflater.finish()
-                                    ended = true
-                                }
-                            }
-                        } while !ended && (inflater.avail_in > 0 || inflater.avail_out == 0)
-                    }
-                }
-                _ = try read(4)
-            } else {
-                guard !started || ended else { throw CocoaError(.fileReadCorruptFile) }
-                if type != "pHYs" { try output(header) }
-                length += 4 // Copy the original CRC too.
-                while length > 0 {
-                    let block = try read(min(length, 64 * 1024))
-                    length -= block.count
-                    if type != "pHYs" { try output(block) }
-                }
-                if type == "IEND" {
-                    guard ended else { throw CocoaError(.fileReadCorruptFile) }
-                    return
-                }
-            }
-        }
-    }
-
     private static func density(_ scale: Double) throws -> ArraySlice<UInt8> {
         let dpi = ImageEncoder.dpiForBackingScale(scale)
         guard let ppm = UInt32(exactly: (dpi / 0.0254).rounded()) else { throw ImageEncodingError.invalidImage }
@@ -207,9 +78,9 @@ package enum StreamingPNG {
         private var compressed = [UInt8](repeating: 0, count: 64 * 1024)
         private let output: (Data) throws -> Void
 
-        init(_ compression: Compression, output: @escaping (Data) throws -> Void) throws {
+        init(output: @escaping (Data) throws -> Void) throws {
             self.output = output
-            guard deflateInit_(&stream, compression.rawValue, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK
+            guard deflateInit_(&stream, Z_BEST_SPEED, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK
             else { throw ImageEncodingError.finalizeFailed }
         }
         deinit { deflateEnd(&stream) }

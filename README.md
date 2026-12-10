@@ -114,15 +114,15 @@ isnip/
 ## Local Development & Verification
 
 ```sh
-# 1. Build iSnip.app, verify code signature & bundled helpers, and run 7 end-to-end smoke checks
+# 1. Build iSnip.app, verify its signature and bundled helpers, and run the packaged smoke tests
 sh scripts/test-app-smoke.sh
 
 # 2. Run core unit tests & release policy verification
 swift test
 python3 scripts/test-release-policy.py
 
-# 3. Run translation self-test (uses installed language packs only)
-dist/iSnip.app/Contents/MacOS/iSnip --translation-self-test
+# 3. Rerun just the translation smoke test (uses installed language packs only)
+ISNIP_PACKAGED_APP="$PWD/dist/iSnip.app" swift test --filter PackagedSmokeTests/testTranslation
 
 # 4. Build and install into /Applications/iSnip.app
 sh scripts/install-local.sh --no-pull

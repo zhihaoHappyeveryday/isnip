@@ -242,7 +242,7 @@ public enum ScreenCaptureService {
                 cfg.showsCursor = false
                 cfg.capturesAudio = false
 
-                guard let cgImg = await FrozenPreviewFrame.read(display: display, filter: filter, configuration: cfg) else { return nil }
+                guard let cgImg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return nil }
 
                 // Convert AppKit screen frame (bottom-left origin) to CG global top-down coordinates
                 let topDownY = primaryHeight - display.frame.maxY
@@ -467,25 +467,7 @@ public enum OutputService {
     public struct ClipboardCopyID: Codable, Equatable, Sendable {
         let bootSessionID: UUID
         fileprivate let pasteboardName: String
-        fileprivate let originalCopyRevision: Int
-
-        private enum CodingKeys: String, CodingKey {
-            case bootSessionID, pasteboardName
-            case originalCopyRevision = "changeCount"
-        }
-    }
-
-    private struct ClipboardRewrite: Decodable {
-        let bootSessionID: UUID
-        let pasteboardName: String
-        let writtenPasteboardRevision: Int
-        let originalCopyRevision: Int
-
-        private enum CodingKeys: String, CodingKey {
-            case bootSessionID, pasteboardName
-            case writtenPasteboardRevision = "changeCount"
-            case originalCopyRevision = "originalChangeCount"
-        }
+        fileprivate let changeCount: Int
     }
 
     // Scope pasteboard change counts to the system boot that issued them.
@@ -496,8 +478,6 @@ public enum OutputService {
               let id = UUID(uuidString: String(cString: value)) else { return UUID() }
         return id
     }()
-
-    private static let clipboardRewriteType = NSPasteboard.PasteboardType("io.zzusec.airsnip.clipboard-rewrite")
 
     struct ClipboardVersion: Equatable, Sendable {
         let pasteboardName: String
@@ -517,7 +497,7 @@ public enum OutputService {
 
     static let publicationBegan = Notification.Name("io.zzusec.isnip.clipboard-publication-began")
 
-    // Clipboard publications are initiated on the main thread, including legacy callers.
+    // Clipboard publications are initiated on the main thread.
     private static var currentClipboardToken: UUID?
 
     static func isCurrentClipboardPublication(_ token: UUID) -> Bool { currentClipboardToken == token }
@@ -617,7 +597,7 @@ public enum OutputService {
     static func clipboardOffer(from board: NSPasteboard, version: ClipboardVersion, excluding previous: ClipboardCopyID?) -> ClipboardOffer? {
         let revision = board.changeCount
         guard ClipboardVersion(board, changeCount: revision) == version else { return nil }
-        let id = OutputService.clipboardCopyID(for: board, currentRevision: revision)
+        let id = clipboardCopyID(version)
         guard id != previous else { return nil }
         // Freeze the offered representation, not a display bitmap. Only the accepted F3
         // request renders it; another writer cannot change the pixels under its copy ID.
@@ -640,24 +620,9 @@ public enum OutputService {
         return clipboardOffer(from: pasteboard, version: version, excluding: previousCopy)?.prepare()
     }
 
-    static func directClipboardCopyID(_ version: ClipboardVersion) -> ClipboardCopyID {
+    static func clipboardCopyID(_ version: ClipboardVersion) -> ClipboardCopyID {
         ClipboardCopyID(bootSessionID: clipboardBootSessionID, pasteboardName: version.pasteboardName,
-                        originalCopyRevision: version.changeCount)
-    }
-
-    static func clipboardCopyID(for pasteboard: NSPasteboard, currentRevision: Int) -> ClipboardCopyID {
-        let name = pasteboard.name.rawValue
-        var originalCopyRevision = currentRevision
-        // A recopy may carry the marker into a new pasteboard revision.
-        if let data = pasteboard.data(forType: clipboardRewriteType),
-           let rewrite = try? PropertyListDecoder().decode(ClipboardRewrite.self, from: data),
-           rewrite.bootSessionID == clipboardBootSessionID, rewrite.pasteboardName == name,
-           rewrite.writtenPasteboardRevision == currentRevision {
-            originalCopyRevision = rewrite.originalCopyRevision
-        }
-        return ClipboardCopyID(
-            bootSessionID: clipboardBootSessionID, pasteboardName: name, originalCopyRevision: originalCopyRevision
-        )
+                        changeCount: version.changeCount)
     }
 
     private static func readPasteboardImage(_ pasteboard: NSPasteboard) -> (cgImage: CGImage, pointSize: NSSize)? {
