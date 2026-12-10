@@ -97,6 +97,8 @@ def snapshot(ref=None):
         paths = git("ls-tree", "-rz", "--name-only", ref, "--", *DIRECTORIES)
     files = {}
     for path in sorted(set(paths.decode().split("\0")) - {""}):
+        if "/__pycache__/" in path or not path.endswith((".swift", ".sh", ".py")):
+            continue
         if ref is not None:
             files[path] = count_file(path, git("show", f"{ref}:{path}").decode())
         elif (ROOT / path).is_file():
