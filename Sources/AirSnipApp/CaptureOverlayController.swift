@@ -1590,6 +1590,13 @@ struct OverlayChromeLayout: Equatable {
                              .union(after?.dirtyFrame(windowed: windowed) ?? .null)
             }
         }
+        if picker != old.picker {
+            // A picker edit can touch both the panel and its style swatch. The
+            // rectangle between them must not bisect an unchanged toolbar glyph.
+            for card in cards where card.kind == .toolbar || card.kind == .style {
+                if dirty.intersects(card.frame) { dirty = dirty.union(card.dirtyFrame(windowed: windowed)) }
+            }
+        }
         return dirty.intersection(bounds)
     }
 }

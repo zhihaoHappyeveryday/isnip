@@ -620,6 +620,71 @@ final class ClipboardActionTests: XCTestCase {
         }
     }
 
+    func testDesktopPinSaveAsStillWritesAfterHideAllDuringDestinationChoice() throws {
+        try withApp { app, _, dir in
+            let image = try XCTUnwrap(pixels(32, 32).makeCGImage())
+            let manager = app.pinManager
+            XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 1,
+                                            preferredScreenOriginAppKit: nil, config: app.config))
+            let pin = try XCTUnwrap(manager.windows.first)
+            let destination = dir.appendingPathComponent("hidden-pin.png")
+            var destinations: [URL] = []
+            app.saves.chooseDestination = { _ in
+                manager.changeVisibility(.hideAll)
+                XCTAssertEqual(manager.hiddenCount, 1)
+                XCTAssertFalse(pin.window.isVisible)
+                return .init(url: destination, format: .png, smartPngCompression: false, quality: .balanced)
+            }
+            defer { app.saves.chooseDestination = nil }
+            app.saves.writeOriginal = { request, _, reply in
+                XCTAssertTrue(request.image === image)
+                destinations.append(request.target.url)
+                reply(.success(request.target.url))
+            }
+
+            pin.savePin(forceDialog: true)
+
+            XCTAssertEqual(destinations, [destination])
+            XCTAssertFalse(app.saves.busy)
+            XCTAssertEqual(manager.hiddenCount, 1)
+            XCTAssertFalse(pin.window.isVisible)
+        }
+    }
+
+    func testAuthorizedDesktopPinSaveAsStillUpdatesPreferencesAndFeedbackAfterClose() throws {
+        try withApp { app, _, dir in
+            app.updateConfig { $0.showCompletionToast = true }
+            clearToast()
+            let image = try XCTUnwrap(pixels(32, 32).makeCGImage())
+            XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1,
+                                                   preferredScreenOriginAppKit: nil, config: app.config))
+            let destination = dir.appendingPathComponent("closed-pin.jpg")
+            var original: OutputService.OriginalReply?
+            app.saves.chooseDestination = { _ in
+                .init(url: destination, format: .jpeg, smartPngCompression: false, quality: .balanced)
+            }
+            app.saves.writeOriginal = { request, _, reply in
+                XCTAssertEqual(request.target.url, destination)
+                original = reply
+            }
+
+            let pin = try XCTUnwrap(app.pinManager.windows.first)
+            pin.savePin(forceDialog: true)
+            let finishWrite = try XCTUnwrap(original)
+            XCTAssertTrue(app.saves.busy)
+            XCTAssertEqual(app.config.lastSaveFormat, .png)
+            pin.closeSelf()
+            XCTAssertEqual(app.pinManager.count, 0)
+            XCTAssertFalse(pin.window.isVisible)
+
+            finishWrite(.success(destination))
+
+            XCTAssertFalse(app.saves.busy)
+            XCTAssertEqual(app.config.lastSaveFormat, .jpeg)
+            assertToast("Saved")
+        }
+    }
+
     func testPinCopyAndSaveLookUpThePinDisplayBeforeShowingSuccess() throws {
         try withApp { app, board, dir in
             app.updateConfig { $0.showCompletionToast = true; $0.lastSaveFormat = .jpeg; $0.askBeforeSave = false }

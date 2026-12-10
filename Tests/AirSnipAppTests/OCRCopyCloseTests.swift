@@ -6,6 +6,77 @@ import XCTest
 
 final class OCRCopyCloseTests: XCTestCase {
     @MainActor
+    func testVisiblePinCanRunOCRWhileAnotherPinHasItsWindowedEditorOpen() async throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let configURL = root.appendingPathComponent("config.json")
+        var config = AirSnipConfig(language: .en)
+        config.pinHistoryLimit = 0
+        config.pinAnnotationCoversDesktop = false
+        config.uiScale = .p100
+        config.ocr.autoCopy = false
+        let previousLanguage = L10n.current
+        let previousTheme = ToastHUD.getTheme
+        defer {
+            L10n.current = previousLanguage
+            ToastHUD.getTheme = previousTheme
+            try? FileManager.default.removeItem(at: root)
+        }
+        try config.save(to: configURL)
+
+        var recognized: CGImage?
+        let manager = OCRBubbleManager(recognizeImage: { raster, _, _ in
+            recognized = raster
+            return .init(rawText: "Other pin", paragraphText: "Other pin")
+        }, writeText: { _ in XCTFail("Manual OCR must not copy automatically"); return false })
+        let board = NSPasteboard.withUniqueName()
+        let app = AirSnipAppController(configURL: configURL, pinPasteboard: board,
+                                       pinHistoryCloseTime: Date.init, ocrManager: manager)
+        defer {
+            manager.dismiss()
+            app.activeCaptureSession?.cancelSession()
+            app.pinManager.closeAll()
+            board.releaseGlobally()
+        }
+
+        let firstImage = try XCTUnwrap(PixelBufferRGBA(width: 80, height: 64,
+            rgba: Array(repeating: 255, count: 80 * 64 * 4)).makeCGImage())
+        let otherImage = try XCTUnwrap(PixelBufferRGBA(width: 64, height: 48,
+            rgba: Array(repeating: 255, count: 64 * 48 * 4)).makeCGImage())
+        let visible = screen.visibleFrame
+        XCTAssertTrue(app.pinManager.createPin(cgImage: firstImage, backingScale: 1,
+            preferredScreenOriginAppKit: CGPoint(x: visible.minX + 24, y: visible.maxY - 88), config: app.config))
+        let firstPin = try XCTUnwrap(app.pinManager.windows.first)
+        XCTAssertTrue(app.pinManager.createPin(cgImage: otherImage, backingScale: 1,
+            preferredScreenOriginAppKit: CGPoint(x: visible.maxX - 88, y: visible.minY + 24), config: app.config))
+        let otherPin = try XCTUnwrap(app.pinManager.windows.last)
+
+        app.startPinAnnotation(pin: firstPin)
+        let editor = try XCTUnwrap(app.activeCaptureSession)
+        let overlay = try XCTUnwrap(NSApp.windows.first { editor.activeWindowNumbers.contains($0.windowNumber) })
+        XCTAssertTrue(overlay.isVisible)
+        XCTAssertFalse(overlay.frame.intersects(otherPin.window.frame))
+        XCTAssertTrue(otherPin.window.isVisible)
+
+        let rightClick = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown,
+            location: NSPoint(x: 24, y: 24), modifierFlags: [], timestamp: 0, windowNumber: otherPin.window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        let menu = try XCTUnwrap(otherPin.window.contentView?.menu(for: rightClick))
+        let ocr = try XCTUnwrap(menu.item(withTitle: "Extract Text (OCR)"))
+        let action = try XCTUnwrap(ocr.action)
+        XCTAssertTrue(NSApp.sendAction(action, to: ocr.target, from: ocr))
+        let source = try XCTUnwrap(manager.sourceImage, "The windowed editor must not disable OCR on the other visible pin")
+        XCTAssertTrue(source === otherImage)
+        try await waitForRecognition(manager)
+        XCTAssertTrue(recognized === otherImage)
+        XCTAssertEqual(manager.text, "Other pin")
+        XCTAssertTrue(app.activeCaptureSession === editor)
+        XCTAssertEqual(editor.phase, .editing)
+        XCTAssertTrue(overlay.isVisible)
+    }
+
+    @MainActor
     func testManualSelectionAndFileShareAdmissionOrderEvenWhenBothReturnLate() async throws {
         _ = NSApplication.shared
         var copies: [String] = []

@@ -1305,14 +1305,14 @@ private struct SettingEntry: Identifiable {
     let subtitle: BilingualText?
     let infoTip: BilingualText?
     let control: SettingControl
-    let enabledWhen: KeyPath<AirSnipConfig, Bool>?
+    let pageEnabledWhen: KeyPath<AirSnipConfig, Bool>?
     let keywords: String?
     let searchPresentation: SettingSearchPresentation
 
     init(
         _ id: String, _ title: BilingualText, _ control: SettingControl,
         subtitle: BilingualText? = nil, infoTip: BilingualText? = nil,
-        enabledWhen: KeyPath<AirSnipConfig, Bool>? = nil, keywords: String? = nil,
+        pageEnabledWhen: KeyPath<AirSnipConfig, Bool>? = nil, keywords: String? = nil,
         search: SettingSearchPresentation = .inline
     ) {
         self.id = id
@@ -1320,7 +1320,7 @@ private struct SettingEntry: Identifiable {
         self.control = control
         self.subtitle = subtitle
         self.infoTip = infoTip
-        self.enabledWhen = enabledWhen
+        self.pageEnabledWhen = pageEnabledWhen
         self.keywords = keywords?.lowercased()
         self.searchPresentation = search
     }
@@ -1409,10 +1409,10 @@ private enum SettingsCatalog {
                         "Built-in pngquant + oxipng pipeline reduces PNG size by 60%–75% in the background without blocking output"),
               keywords: "截图 capture 智能无损压缩 pngquant oxipng png compression lossless"),
         .init("cap.quality", ("压缩档位", "Compression Level"), .segmented(.compression),
-              enabledWhen: \.smartPngCompression,
+              pageEnabledWhen: \.smartPngCompression,
               keywords: "截图 capture 压缩档位 视觉无损 均衡 高压缩 compression level quality"),
         .init("cap.clipcompress", ("压缩剪贴板图片", "Compress Clipboard Images"), .toggle(\.compressClipboardPng),
-              enabledWhen: \.smartPngCompression,
+              pageEnabledWhen: \.smartPngCompression,
               keywords: "截图 capture 压缩剪贴板图片 复制 clipboard compress"),
         .init("cap.savedir", ("保存位置", "Save Location"), .directory(.saveLocation),
               keywords: "截图 capture 保存位置 目录 路径 下载 save location directory downloads"),
@@ -1433,7 +1433,7 @@ private enum SettingsCatalog {
         .init("cap.longshot", ("页面长截图自动翻页", "Auto-Scroll Longshot"), .toggle(\.longshotAutoScroll),
               keywords: "截图 capture 页面长截图 自动翻页 翻页速度 高度上限 scrolling longshot auto-scroll"),
         .init("cap.speed", ("长截图翻页速度", "Longshot Scroll Speed"), .segmented(.longshotSpeed),
-              enabledWhen: \.longshotAutoScroll),
+              pageEnabledWhen: \.longshotAutoScroll),
         .init("cap.height", ("长截图高度上限", "Max Longshot Height"),
               .stepper(\.longshotMaxHeight, range: 5000...60000, step: 5000, unit: ("px", "px"))),
         .init("cap.pin-position", ("贴图初始位置", "Initial Pin Position"), .segmented(.pinPosition)),
@@ -1737,7 +1737,7 @@ private struct SettingsRenderer: View {
     @ViewBuilder
     private func render(_ entry: SettingEntry, searchTab: SettingsTab? = nil) -> some View {
         let (text, control) = presentation(entry, searchTab: searchTab)
-        let disabled = entry.enabledWhen.map { !app.config[keyPath: $0] } ?? false
+        let disabled = searchTab == nil && (entry.pageEnabledWhen.map { !app.config[keyPath: $0] } ?? false)
         switch control {
         case .toggle(let key):
             text.row { MagpieBooleanSwitch(isOn: app.settingBinding(key)).disabled(disabled) }
