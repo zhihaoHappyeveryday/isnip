@@ -30,6 +30,13 @@ public struct LongshotMatch: Equatable, Sendable {
     }
 }
 
+@inline(__always)
+private func rgbDifference<T: BinaryInteger>(_ a: [T], _ i: Int, _ b: [T], _ j: Int) -> Int {
+    abs(Int(a[i]) - Int(b[j]))
+        + abs(Int(a[i + 1]) - Int(b[j + 1]))
+        + abs(Int(a[i + 2]) - Int(b[j + 2]))
+}
+
 /// A read-only crop of straight RGBA pixels; the array backing is shared.
 fileprivate struct PixelView: Sendable {
     let bytes: [UInt8]
@@ -94,9 +101,6 @@ struct RowSignatures: Sendable {
     let endX: Int
     /// Packed `[r8, g8, b8, edge8]` (`UInt16`, 1/8 RGB scale `0..2040`) of length `height * binCount * 4`
     let data: [UInt16]
-    /// Per-row dominant background deviation count (how many bins deviate from the row's median/edge tint, used to detect structured rows)
-    let structuredBinCount: [UInt8]
-
     fileprivate init(_ image: PixelView) {
         self.init(width: image.width, height: image.height, row: image.row)
     }
@@ -116,7 +120,6 @@ struct RowSignatures: Sendable {
             self.startX = 0
             self.endX = 0
             self.data = []
-            self.structuredBinCount = []
             return
         }
 
@@ -131,7 +134,6 @@ struct RowSignatures: Sendable {
         self.binCount = bins
 
         var out = [UInt16](repeating: 0, count: height * bins * 4)
-        var structCounts = [UInt8](repeating: 0, count: height)
 
         // Precompute `[bx0, bx1, xStep]` per bin
         var binRanges: [(bx0: Int, bx1: Int, step: Int)] = []
@@ -189,27 +191,10 @@ struct RowSignatures: Sendable {
                     }
                 }
 
-                // Count how many bins on this row contain visual structure (either internal crisp edges or color distinct from row endpoints)
-                let refIdx0 = rowOutBase
-                let refIdx1 = rowOutBase + (bins - 1) * 4
-                let bgR = (Int(out[refIdx0]) + Int(out[refIdx1])) / 2
-                let bgG = (Int(out[refIdx0 + 1]) + Int(out[refIdx1 + 1])) / 2
-                let bgB = (Int(out[refIdx0 + 2]) + Int(out[refIdx1 + 2])) / 2
-                var sc: UInt8 = 0
-                for b in 0..<bins {
-                    let idx = rowOutBase + b * 4
-                    let dev = abs(Int(out[idx]) - bgR) + abs(Int(out[idx + 1]) - bgG) + abs(Int(out[idx + 2]) - bgB)
-                    // > ~6 RGB channel sum deviation (`6 * 8 = 48`) or internal edge contrast > ~3 RGB (`24`)
-                    if dev > 64 || out[idx + 3] > 24 {
-                        sc &+= 1
-                    }
-                }
-                structCounts[y] = sc
             }
         }
 
         self.data = out
-        self.structuredBinCount = structCounts
     }
 
     /// Mean per-channel RGB difference (in `0..255` scale) between `self[rowA]` and `other[rowB]` across `bins`.
@@ -256,11 +241,8 @@ struct RowSignatures: Sendable {
         for b in bins {
             let ia = baseA + b * 4
             let ib = baseB + b * 4
-            let dr = abs(Int(data[ia]) - Int(other.data[ib]))
-            let dg = abs(Int(data[ia + 1]) - Int(other.data[ib + 1]))
-            let db = abs(Int(data[ia + 2]) - Int(other.data[ib + 2]))
+            let rgbDiff = rgbDifference(data, ia, other.data, ib)
             let de = abs(Int(data[ia + 3]) - Int(other.data[ib + 3]))
-            let rgbDiff = dr + dg + db
 
             if rgbDiff <= binRGBTol8 && de <= binEdgeTol8 {
                 matchedDiffSum8 += rgbDiff
@@ -296,9 +278,7 @@ struct RowSignatures: Sendable {
         for b in bins {
             let ic = curBase + b * 4
             let ip = prevBase + b * 4
-            let d = abs(Int(data[ic]) - Int(data[ip]))
-                + abs(Int(data[ic + 1]) - Int(data[ip + 1]))
-                + abs(Int(data[ic + 2]) - Int(data[ip + 2]))
+            let d = rgbDifference(data, ic, data, ip)
             if d > 120 { // > 5.0 RGB/channel change in a single bin
                 return true
             }
@@ -390,9 +370,7 @@ struct RowSignatures: Sendable {
             while y < y1 {
                 let ip = (y * prev.binCount + b) * 4
                 let inx = (y * next.binCount + b) * 4
-                let d = abs(Int(prev.data[ip]) - Int(next.data[inx]))
-                    + abs(Int(prev.data[ip + 1]) - Int(next.data[inx + 1]))
-                    + abs(Int(prev.data[ip + 2]) - Int(next.data[inx + 2]))
+                let d = rgbDifference(prev.data, ip, next.data, inx)
                 statSum += d
                 if d > maxDiff { maxDiff = d }
                 count += 1
@@ -464,7 +442,7 @@ public enum LongshotStitcher {
         return result
     }
 
-    fileprivate static func hasVisualStructure(
+    private static func hasVisualStructure(
         _ image: PixelView, rows: Range<Int>, startX: Int, endX: Int
     ) -> Bool {
         guard !rows.isEmpty, endX > startX else { return false }
@@ -482,68 +460,30 @@ public enum LongshotStitcher {
         return false
     }
 
-    public static func fixedRegions(
-        prev: [UInt8],
-        next: [UInt8],
-        width: Int,
-        height: Int,
-        params: LongshotParams
+    private static func preliminaryStaticRegions(
+        prev: RowSignatures, next: RowSignatures, first: PixelView, params: LongshotParams
     ) -> (top: Int, bottom: Int) {
-        let prevSig = RowSignatures(rgba: prev, width: width, height: height)
-        let nextSig = RowSignatures(rgba: next, width: width, height: height)
-        let first = PixelView(bytes: prev, stride: width * 4, width: width, height: height)
-        let second = PixelView(bytes: next, stride: width * 4, width: width, height: height)
-        if let discovered = discoverInitialStep(
-            firstSig: prevSig,
-            nextSig: nextSig,
-            first: first,
-            next: second,
-            params: params
-        ) {
-            return (discovered.headerHeight, discovered.footerHeight)
+        let height = prev.height
+        let bins = Array(0..<prev.binCount)
+        func fixedRows(percent: Int, available: Int, bottom: Bool) -> Int {
+            let limit = min(available, max(params.minFixedRows, height * percent / 100))
+            var rows = 0
+            while rows < limit {
+                let y = bottom ? height - 1 - rows : rows
+                guard prev.rowDiff(rowA: y, other: next, rowB: y, bins: bins) <= 3.2 else { break }
+                rows += 1
+            }
+            let range = bottom ? (height - rows)..<height : 0..<rows
+            return rows >= params.minFixedRows
+                && hasVisualStructure(first, rows: range, startX: prev.startX, endX: prev.endX) ? rows : 0
         }
-        return preliminaryStaticRegions(prevSig: prevSig, nextSig: nextSig, first: first, params: params)
-    }
-
-    fileprivate static func preliminaryStaticRegions(
-        prevSig: RowSignatures,
-        nextSig: RowSignatures,
-        first: PixelView,
-        params: LongshotParams
-    ) -> (top: Int, bottom: Int) {
-        let height = prevSig.height
-        let allBins = Array(0..<prevSig.binCount)
-        guard height > 0, !allBins.isEmpty else { return (0, 0) }
-
-        let maxTop = max(params.minFixedRows, (height * 42) / 100)
-        var top = 0
-        while top < min(height, maxTop) && prevSig.rowDiff(rowA: top, other: nextSig, rowB: top, bins: allBins) <= 3.2 {
-            top += 1
-        }
-        if top < params.minFixedRows
-            || !hasVisualStructure(first, rows: 0..<top, startX: prevSig.startX, endX: prevSig.endX) {
-            top = 0
-        }
-
-        let maxBottom = max(params.minFixedRows, (height * 35) / 100)
-        var bottom = 0
-        while bottom < min(height, maxBottom)
-            && prevSig.rowDiff(rowA: height - 1 - bottom, other: nextSig, rowB: height - 1 - bottom, bins: allBins) <= 3.2 {
-            bottom += 1
-        }
-        if top + bottom > height {
-            bottom = max(0, height - top)
-        }
-        if bottom < params.minFixedRows
-            || !hasVisualStructure(first, rows: (height - bottom)..<height, startX: prevSig.startX, endX: prevSig.endX) {
-            bottom = 0
-        }
-        return (top, bottom)
+        let top = fixedRows(percent: 42, available: height, bottom: false)
+        return (top, fixedRows(percent: 35, available: height - top, bottom: true))
     }
 
     /// Detects stationary rounded window corners at the bottom-left / bottom-right of a full-window capture so corner notches
     /// are held in the rolling bottom cap instead of repeating at every stitch seam.
-    fileprivate static func detectBottomCornerCapRows(
+    private static func detectBottomCornerCapRows(
         first: PixelView, next: PixelView,
         headerHeight: Int,
         currentFooter: Int
@@ -566,12 +506,8 @@ public enum LongshotStitcher {
                 let o = first.index(x: x, y: y)
                 let m = first.index(x: x, y: midY)
                 let n = next.index(x: x, y: y)
-                let diffFromStraightEdge = abs(Int(first.bytes[o]) - Int(first.bytes[m]))
-                    + abs(Int(first.bytes[o + 1]) - Int(first.bytes[m + 1]))
-                    + abs(Int(first.bytes[o + 2]) - Int(first.bytes[m + 2]))
-                let statDiff = abs(Int(first.bytes[o]) - Int(next.bytes[n]))
-                    + abs(Int(first.bytes[o + 1]) - Int(next.bytes[n + 1]))
-                    + abs(Int(first.bytes[o + 2]) - Int(next.bytes[n + 2]))
+                let diffFromStraightEdge = rgbDifference(first.bytes, o, first.bytes, m)
+                let statDiff = rgbDifference(first.bytes, o, next.bytes, n)
                 if diffFromStraightEdge > 84 && statDiff <= 18 {
                     hasStationaryCornerExterior = true
                     break
@@ -594,7 +530,7 @@ public enum LongshotStitcher {
         first: PixelView, next: PixelView,
         bodyTop: Int,
         bodyBottom: Int
-    ) -> (endX: Int, rowBytes: [UInt8])? {
+    ) -> SidebarFill? {
         let width = first.width
         let height = first.height
         let bodyH = bodyBottom - bodyTop
@@ -612,9 +548,7 @@ public enum LongshotStitcher {
                 for x in Swift.stride(from: sx, to: sx + stripW, by: 2) {
                     let o = first.index(x: x, y: y)
                     let n = next.index(x: x, y: y)
-                    diffSum += abs(Int(first.bytes[o]) - Int(next.bytes[n]))
-                        + abs(Int(first.bytes[o + 1]) - Int(next.bytes[n + 1]))
-                        + abs(Int(first.bytes[o + 2]) - Int(next.bytes[n + 2]))
+                    diffSum += rgbDifference(first.bytes, o, next.bytes, n)
                     samples += 3
                 }
             }
@@ -636,9 +570,7 @@ public enum LongshotStitcher {
             for x in 6..<(stationaryEndX - 6) {
                 let o = first.index(x: x, y: y)
                 let p = o - 4
-                let stepDiff = abs(Int(first.bytes[o]) - Int(first.bytes[p]))
-                    + abs(Int(first.bytes[o + 1]) - Int(first.bytes[p + 1]))
-                    + abs(Int(first.bytes[o + 2]) - Int(first.bytes[p + 2]))
+                let stepDiff = rgbDifference(first.bytes, o, first.bytes, p)
                 if stepDiff > 24 {
                     transitions += 1
                 }
@@ -662,12 +594,8 @@ public enum LongshotStitcher {
                 let c = rCur + x * 4
                 let vp = rPrev + x * 4
                 let vn = rNext + x * 4
-                let vd1 = abs(Int(first.bytes[c]) - Int(first.bytes[vp]))
-                    + abs(Int(first.bytes[c + 1]) - Int(first.bytes[vp + 1]))
-                    + abs(Int(first.bytes[c + 2]) - Int(first.bytes[vp + 2]))
-                let vd2 = abs(Int(first.bytes[c]) - Int(first.bytes[vn]))
-                    + abs(Int(first.bytes[c + 1]) - Int(first.bytes[vn + 1]))
-                    + abs(Int(first.bytes[c + 2]) - Int(first.bytes[vn + 2]))
+                let vd1 = rgbDifference(first.bytes, c, first.bytes, vp)
+                let vd2 = rgbDifference(first.bytes, c, first.bytes, vn)
                 let vd = max(vd1, vd2)
                 if vd > maxVertDiff {
                     maxVertDiff = vd
@@ -675,9 +603,7 @@ public enum LongshotStitcher {
                 }
                 if x > 0 {
                     let prevPx = c - 4
-                    let hd = abs(Int(first.bytes[c]) - Int(first.bytes[prevPx]))
-                        + abs(Int(first.bytes[c + 1]) - Int(first.bytes[prevPx + 1]))
-                        + abs(Int(first.bytes[c + 2]) - Int(first.bytes[prevPx + 2]))
+                    let hd = rgbDifference(first.bytes, c, first.bytes, prevPx)
                     if hd > 18 {
                         horizTransitions += 1
                     }
@@ -686,18 +612,12 @@ public enum LongshotStitcher {
 
             guard maxVertDiff <= 12, horizTransitions <= 8 else { continue }
             let score = horizTransitions * 100 + maxVertDiff
-            if let current = bestRow {
-                if score < current.score {
-                    bestRow = (y, score)
-                }
-            } else {
-                bestRow = (y, score)
-            }
+            if score < (bestRow?.score ?? .max) { bestRow = (y, score) }
         }
 
         guard let chosen = bestRow else { return nil }
         let rowBytes = Array(first.row(chosen.y).prefix(stationaryEndX * 4))
-        return (stationaryEndX, rowBytes)
+        return SidebarFill(columns: 0..<stationaryEndX, rowBytes: rowBytes, smoothsFirstSeam: true)
     }
 
     /// Atomically discovers fixed/sticky `headerHeight`, `footerHeight`, and initial scroll `LongshotMatch` between `first` and `next`.
@@ -722,10 +642,7 @@ public enum LongshotStitcher {
         )
 
         let (staticTop, staticBottom) = preliminaryStaticRegions(
-            prevSig: firstSig,
-            nextSig: nextSig,
-            first: first,
-            params: params
+            prev: firstSig, next: nextSig, first: first, params: params
         )
 
         // Probe interior vertical bands so unstripped sticky headers (or tab bars with changing favicons) never poison shift discovery
@@ -740,117 +657,59 @@ public enum LongshotStitcher {
             probeBands.append((staticTop, pBot16))
         }
 
-        var bestProbe: (match: LongshotMatch, score: Double, probeTop: Int, probeBottom: Int)?
-        for band in probeBands {
-            if height - band.top - band.bottom < 20 { continue }
+        var bestProbe: (match: LongshotMatch, score: Double)?
+        for band in probeBands where height - band.top - band.bottom >= 20 {
             let candidate = locateWithSignaturesScored(
-                prev: firstSig,
-                next: nextSig,
-                fixedTop: band.top,
-                fixedBottom: band.bottom,
-                activeBins: activeBins,
-                params: params
+                prev: firstSig, next: nextSig, fixedTop: band.top, fixedBottom: band.bottom,
+                activeBins: activeBins, params: params
             )
             guard candidate.match.confident, candidate.match.offset != 0 else { continue }
-            if let existing = bestProbe {
-                if candidate.score > existing.score + 0.012 {
-                    bestProbe = (candidate.match, candidate.score, band.top, band.bottom)
-                }
-            } else {
-                bestProbe = (candidate.match, candidate.score, band.top, band.bottom)
-            }
-            if candidate.score >= 0.94 {
-                break
-            }
+            if bestProbe == nil || candidate.score > bestProbe!.score + 0.012 { bestProbe = candidate }
+            if candidate.score >= 0.94 { break }
         }
 
         guard let locked = bestProbe else { return nil }
-        let offset = locked.match.offset
-        let s = abs(offset)
-        let earlier = offset > 0 ? firstSig : nextSig
-        let later = offset > 0 ? nextSig : firstSig
+        let shift = abs(locked.match.offset)
+        let earlier = locked.match.offset > 0 ? firstSig : nextSig
+        let later = locked.match.offset > 0 ? nextSig : firstSig
 
-        // Refine exact `headerHeight` by scanning for the seam between stationary/sticky header rows and `s`-shifted content rows
-        let maxHeader = min((height * 45) / 100, height - staticBottom - s - 8)
-        var refinedTop = staticTop
-        if maxHeader >= params.minFixedRows {
-            var lastStickyRow = -1
-            for y in 0..<maxHeader {
-                let shiftMatched = earlier.rowsMatch(rowA: y + s, other: later, rowB: y, bins: activeBins)
-                if !shiftMatched {
-                    let shiftDiff = earlier.rowDiff(rowA: y + s, other: later, rowB: y, bins: activeBins)
-                    let statDiff = earlier.rowDiff(rowA: y, other: later, rowB: y, bins: activeBins)
-                    if statDiff <= 5.5 || statDiff < shiftDiff * 0.60 {
-                        // Require either proximity to another mismatched row or non-trivial diff to ignore single-row noise
-                        let prevMismatch = (y > 0) && !earlier.rowsMatch(rowA: y - 1 + s, other: later, rowB: y - 1, bins: activeBins)
-                        let nextMismatch = (y + 1 < maxHeader) && !earlier.rowsMatch(rowA: y + 1 + s, other: later, rowB: y + 1, bins: activeBins)
-                        if prevMismatch || nextMismatch || shiftDiff > 12.0 {
-                            lastStickyRow = y
-                        }
-                    }
+        func refineEdge(staticRows: Int, limit: Int, bottom: Bool) -> Int {
+            guard limit >= params.minFixedRows else { return staticRows }
+            func row(_ depth: Int) -> Int { bottom ? height - 1 - depth : depth }
+            func pair(_ depth: Int) -> (Int, Int) {
+                let y = row(depth)
+                return bottom ? (y, y - shift) : (y + shift, y)
+            }
+            func shiftMatches(_ depth: Int) -> Bool {
+                let (a, b) = pair(depth)
+                return earlier.rowsMatch(rowA: a, other: later, rowB: b, bins: activeBins)
+            }
+            var candidate = staticRows
+            for depth in 0..<limit where !shiftMatches(depth) {
+                let (a, b) = pair(depth)
+                let shiftDiff = earlier.rowDiff(rowA: a, other: later, rowB: b, bins: activeBins)
+                let y = row(depth)
+                let staticDiff = earlier.rowDiff(rowA: y, other: later, rowB: y, bins: activeBins)
+                guard staticDiff <= 5.5 || staticDiff < shiftDiff * 0.60 else { continue }
+                // Ignore isolated weak mismatches.
+                if (depth > 0 && !shiftMatches(depth - 1))
+                    || (depth + 1 < limit && !shiftMatches(depth + 1)) || shiftDiff > 12.0 {
+                    candidate = max(candidate, depth + 1)
                 }
             }
-            let candidateTop = max(staticTop, lastStickyRow + 1)
-            if candidateTop >= params.minFixedRows
-                && hasVisualStructure(
-                    first, rows: 0..<candidateTop,
-                    startX: firstSig.startX,
-                    endX: firstSig.endX
-                ) {
-                var stationaryLikeRows = 0
-                for y in 0..<candidateTop {
-                    if firstSig.rowDiff(rowA: y, other: nextSig, rowB: y, bins: activeBins) <= 8.5 {
-                        stationaryLikeRows += 1
-                    }
-                }
-                if Double(stationaryLikeRows) / Double(candidateTop) >= 0.45 {
-                    refinedTop = candidateTop
-                }
+            let range = bottom ? (height - candidate)..<height : 0..<candidate
+            guard candidate >= params.minFixedRows,
+                  hasVisualStructure(first, rows: range, startX: firstSig.startX, endX: firstSig.endX) else { return staticRows }
+            let stationary = range.reduce(into: 0) { count, y in
+                if firstSig.rowDiff(rowA: y, other: nextSig, rowB: y, bins: activeBins) <= 8.5 { count += 1 }
             }
+            return Double(stationary) / Double(candidate) >= 0.45 ? candidate : staticRows
         }
 
-        // Refine exact `footerHeight` symmetrically at the bottom
-        let maxFooter = min((height * 35) / 100, height - refinedTop - s - 8)
-        var refinedBottom = staticBottom
-        if maxFooter >= params.minFixedRows {
-            var lastStickyBottom = -1
-            for b in 0..<maxFooter {
-                let pRow = height - 1 - b
-                let nRow = pRow - s
-                if nRow < refinedTop { break }
-                let shiftMatched = earlier.rowsMatch(rowA: pRow, other: later, rowB: nRow, bins: activeBins)
-                if !shiftMatched {
-                    let shiftDiff = earlier.rowDiff(rowA: pRow, other: later, rowB: nRow, bins: activeBins)
-                    let statDiff = earlier.rowDiff(rowA: pRow, other: later, rowB: pRow, bins: activeBins)
-                    if statDiff <= 5.5 || statDiff < shiftDiff * 0.60 {
-                        let prevMismatch = (b > 0) && !earlier.rowsMatch(rowA: pRow + 1, other: later, rowB: nRow + 1, bins: activeBins)
-                        let nextMismatch = (b + 1 < maxFooter && nRow - 1 >= refinedTop)
-                            && !earlier.rowsMatch(rowA: pRow - 1, other: later, rowB: nRow - 1, bins: activeBins)
-                        if prevMismatch || nextMismatch || shiftDiff > 12.0 {
-                            lastStickyBottom = b
-                        }
-                    }
-                }
-            }
-            let candidateBottom = max(staticBottom, lastStickyBottom + 1)
-            if candidateBottom >= params.minFixedRows
-                && hasVisualStructure(
-                    first, rows: (height - candidateBottom)..<height,
-                    startX: firstSig.startX,
-                    endX: firstSig.endX
-                ) {
-                var stationaryLikeRows = 0
-                for y in (height - candidateBottom)..<height {
-                    if firstSig.rowDiff(rowA: y, other: nextSig, rowB: y, bins: activeBins) <= 8.5 {
-                        stationaryLikeRows += 1
-                    }
-                }
-                if Double(stationaryLikeRows) / Double(candidateBottom) >= 0.45 {
-                    refinedBottom = candidateBottom
-                }
-            }
-        }
-
+        let refinedTop = refineEdge(staticRows: staticTop, limit: min(height * 45 / 100, height - staticBottom - shift - 8),
+                                    bottom: false)
+        var refinedBottom = refineEdge(staticRows: staticBottom, limit: min(height * 35 / 100, height - refinedTop - shift - 8),
+                                       bottom: true)
         if includesWindowCorners {
             refinedBottom = detectBottomCornerCapRows(
                 first: first,
@@ -885,33 +744,6 @@ public enum LongshotStitcher {
             return (staticTop, staticBottom, activeBins, staticResult.match)
         }
         return nil
-    }
-
-    public static func locate(
-        prev: [UInt8],
-        next: [UInt8],
-        width: Int,
-        height: Int,
-        fixedTop: Int,
-        fixedBottom: Int,
-        params: LongshotParams
-    ) -> LongshotMatch {
-        let prevSig = RowSignatures(rgba: prev, width: width, height: height)
-        let nextSig = RowSignatures(rgba: next, width: width, height: height)
-        let activeBins = RowSignatures.detectScrollingBins(
-            prev: prevSig,
-            next: nextSig,
-            bandTop: max(fixedTop, (height * 22) / 100),
-            bandBottom: min(height - fixedBottom, (height * 82) / 100)
-        )
-        return locateWithSignaturesScored(
-            prev: prevSig,
-            next: nextSig,
-            fixedTop: fixedTop,
-            fixedBottom: fixedBottom,
-            activeBins: activeBins,
-            params: params
-        ).match
     }
 
     final class ComparisonCounts {
@@ -962,298 +794,156 @@ public enum LongshotStitcher {
     }
 
     static func locateWithSignaturesScored(
-        prev: RowSignatures,
-        next: RowSignatures,
-        fixedTop: Int,
-        fixedBottom: Int,
-        activeBins: [Int],
+        prev: RowSignatures, next: RowSignatures, fixedTop: Int, fixedBottom: Int, activeBins: [Int],
         params: LongshotParams, reuseComparisons: Bool = true, counts: ComparisonCounts? = nil
     ) -> (match: LongshotMatch, score: Double) {
-        let height = prev.height
-        let ct = fixedTop
-        let contentH = max(0, height - fixedTop - fixedBottom)
-        let allBins = Array(0..<prev.binCount)
-        if contentH < 8 || prev.binCount == 0 || next.binCount != prev.binCount {
-            return (LongshotMatch(offset: 0, startRow: height, endRow: height, confident: false), 0)
-        }
-        let bins = activeBins.isEmpty ? allBins : activeBins
-
-        // 1. Check stationary (`offset == 0`) across `bins`
-        var sameTotal = 0
-        var featureCount = 0
-        var featureSame = 0
-        for i in 0..<contentH {
-            let idx = ct + i
-            let eq = prev.rowsMatch(rowA: idx, other: next, rowB: idx, bins: bins)
-            if eq { sameTotal += 1 }
-            if i > 0 && (prev.isVerticalFeature(row: idx, bins: bins) || next.isVerticalFeature(row: idx, bins: bins)) {
-                featureCount += 1
-                if eq { featureSame += 1 }
-            }
-        }
-        let totalZeroRatio = Double(sameTotal) / Double(contentH)
-        let minZeroRatio = max(0.90, params.minRatio)
-        let minZeroFeatureRatio = max(0.82, params.minRatio - 0.04)
-        let zeroFeaturesAgree = (featureCount == 0) || (Double(featureSame) / Double(featureCount) >= minZeroFeatureRatio)
-        if totalZeroRatio >= minZeroRatio && zeroFeaturesAgree {
-            return (LongshotMatch(offset: 0, startRow: height, endRow: height, confident: true), totalZeroRatio)
+        let end = prev.height - fixedBottom
+        let contentH = end - fixedTop
+        let failure = LongshotMatch(offset: 0, startRow: prev.height, endRow: prev.height, confident: false)
+        guard contentH >= 8, prev.binCount > 0, next.binCount == prev.binCount else { return (failure, 0) }
+        let bins = activeBins.isEmpty ? Array(0..<prev.binCount) : activeBins
+        let kernel = ScoringKernel(prev: prev, next: next, bins: bins)
+        let still = kernel.score(before: fixedTop, after: fixedTop, rows: contentH)
+        let minRatio = params.minRatio
+        let zeroFeaturesAgree = still.features == 0 || still.featureRatio >= max(0.82, minRatio - 0.04)
+        if still.ratio >= max(0.90, minRatio), zeroFeaturesAgree {
+            return (LongshotMatch(offset: 0, startRow: prev.height, endRow: prev.height, confident: true), still.ratio)
         }
 
-        // 2. Search downward (`offset > 0`) and upward (`offset < 0`) scroll shifts up to 92% of `contentH`
         let minOverlap = max(8, min(40, contentH / 12))
-        let maxShift = max(1, min((contentH * 92) / 100, contentH - minOverlap))
-
+        let maxShift = max(1, min(contentH * 92 / 100, contentH - minOverlap))
         let index = RowComparisons(prev, next, bins: bins, reuse: reuseComparisons, counts: counts)
-        let down = bestConsistentShift(
-            prev: prev,
-            next: next,
-            ct: ct,
-            ch: contentH,
-            maxShift: maxShift,
-            minRatio: params.minRatio,
-            bins: bins,
-            frameHasFeatures: featureCount > 0, comparisons: index,
-            up: false
-        )
-        let up = bestConsistentShift(
-            prev: prev,
-            next: next,
-            ct: ct,
-            ch: contentH,
-            maxShift: maxShift,
-            minRatio: params.minRatio,
-            bins: bins,
-            frameHasFeatures: featureCount > 0, comparisons: index,
-            up: true
-        )
-
-        switch (down, up) {
-        case (nil, nil):
-            // 3. Infinite-scroll / lazy-load fallback: lock onto upper overlap anchor when bottom skeletons turn into real content
-            if let anchored = bestAnchoredUpperBandShift(
-                prev: prev,
-                next: next,
-                ct: ct,
-                ch: contentH,
-                maxShift: maxShift,
-                minRatio: params.minRatio,
-                bins: bins
-            ) {
-                return (
-                    LongshotMatch(
-                        offset: anchored.shift,
-                        startRow: ct + contentH - anchored.shift,
-                        endRow: ct + contentH,
-                        confident: true,
-                        overlapRefreshRows: anchored.refreshRows
-                    ),
-                    anchored.score
-                )
-            }
-            // Stationary frame where bottom lazy-loaded content expanded in-place (`offset == 0`, upper 60% identical)
-            if contentH >= 80 {
-                let anchorZeroLen = (contentH * 60) / 100
-                var zeroAnchorSame = 0
-                var zeroAnchorFeat = 0
-                var zeroAnchorFeatSame = 0
-                for i in 0..<anchorZeroLen {
-                    let idx = ct + i
-                    let eq = prev.rowsMatch(rowA: idx, other: next, rowB: idx, bins: bins)
-                    if eq { zeroAnchorSame += 1 }
-                    if i > 0 && (prev.isVerticalFeature(row: idx, bins: bins) || next.isVerticalFeature(row: idx, bins: bins)) {
-                        zeroAnchorFeat += 1
-                        if eq { zeroAnchorFeatSame += 1 }
-                    }
-                }
-                if Double(zeroAnchorSame) / Double(anchorZeroLen) >= 0.94
-                    && zeroAnchorFeat >= 4
-                    && Double(zeroAnchorFeatSame) / Double(zeroAnchorFeat) >= 0.90 {
-                    return (
-                        LongshotMatch(
-                            offset: 0,
-                            startRow: ct + contentH,
-                            endRow: ct + contentH,
-                            confident: true,
-                            overlapRefreshRows: contentH - anchorZeroLen
-                        ),
-                        0.94
-                    )
-                }
-            }
-            return (LongshotMatch(offset: 0, startRow: height, endRow: height, confident: false), 0)
-
-        case (let d?, nil):
-            return (
-                LongshotMatch(offset: d.shift, startRow: ct + contentH - d.shift, endRow: ct + contentH, confident: true),
-                d.score
-            )
-        case (nil, let u?):
-            return (
-                LongshotMatch(offset: -u.shift, startRow: ct, endRow: ct + u.shift, confident: true),
-                u.score
-            )
-        case (let d?, let u?):
-            if d.score > u.score + 0.02 || (abs(d.score - u.score) <= 0.02 && d.shift <= u.shift) {
-                return (
-                    LongshotMatch(offset: d.shift, startRow: ct + contentH - d.shift, endRow: ct + contentH, confident: true),
-                    d.score
-                )
-            } else {
-                return (
-                    LongshotMatch(offset: -u.shift, startRow: ct, endRow: ct + u.shift, confident: true),
-                    u.score
-                )
-            }
+        let body = fixedTop..<end
+        let down = kernel.bestShift(.down, body: body, maxShift: maxShift, minRatio: minRatio,
+                                    frameHasFeatures: still.features > 0, index: index)
+        let up = kernel.bestShift(.up, body: body, maxShift: maxShift, minRatio: minRatio,
+                                  frameHasFeatures: still.features > 0, index: index)
+        if let down, up == nil || down.score > up!.score + 0.02
+            || (abs(down.score - up!.score) <= 0.02 && down.shift <= up!.shift) {
+            return (LongshotMatch(offset: down.shift, startRow: end - down.shift, endRow: end, confident: true), down.score)
         }
+        if let up {
+            return (LongshotMatch(offset: -up.shift, startRow: fixedTop, endRow: fixedTop + up.shift, confident: true), up.score)
+        }
+        guard contentH >= 80 else { return (failure, 0) }
+
+        // Lazy-loaded bottom content may still have a reliable anchor in the upper overlap.
+        if let anchored = kernel.bestShift(.anchor, body: body, maxShift: maxShift, minRatio: minRatio) {
+            return (LongshotMatch(offset: anchored.shift, startRow: end - anchored.shift, endRow: end, confident: true,
+                                  overlapRefreshRows: anchored.refreshRows), anchored.score)
+        }
+        let upperRows = contentH * 60 / 100
+        let upper = kernel.score(before: fixedTop, after: fixedTop, rows: upperRows)
+        if upper.ratio >= 0.94, upper.features >= 4, upper.featureRatio >= 0.90 {
+            return (LongshotMatch(offset: 0, startRow: end, endRow: end, confident: true,
+                                  overlapRefreshRows: contentH - upperRows), 0.94)
+        }
+        return (failure, 0)
     }
 
-    private static func bestAnchoredUpperBandShift(
-        prev: RowSignatures,
-        next: RowSignatures,
-        ct: Int,
-        ch: Int,
-        maxShift: Int,
-        minRatio: Double,
-        bins: [Int]
-    ) -> (shift: Int, refreshRows: Int, score: Double)? {
-        guard ch >= 80 else { return nil }
-        let strictTotal = max(0.90, min(0.96, minRatio + 0.04))
-        let strictFeat = max(0.84, min(0.94, minRatio))
-        var best: (shift: Int, refreshRows: Int, score: Double)?
+    private struct ScoringKernel {
+        enum Search { case down, up, anchor }
 
-        for s in 1...maxShift {
-            let overlap = ch - s
-            if overlap < 44 { continue }
-            let anchorLen = max(28, (overlap * 55) / 100)
-            if anchorLen >= overlap { continue }
-
-            if anchorLen >= 48 {
-                let probeStep = anchorLen / 12
-                var coarseHits = 0
-                for k in 0..<12 {
-                    let i = k * probeStep
-                    if prev.rowsMatch(rowA: ct + i + s, other: next, rowB: ct + i, bins: bins) {
-                        coarseHits += 1
-                    }
-                }
-                if coarseHits < 9 { continue }
-            }
-
+        struct Agreement {
+            let rows: Int
             var matches = 0
-            var featTotal = 0
-            var featMatches = 0
-            var diffSum = 0.0
-            for i in 0..<anchorLen {
-                let pIdx = ct + i + s
-                let nIdx = ct + i
-                let equal = prev.rowsMatch(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
-                if equal { matches += 1 }
-                diffSum += prev.rowDiff(rowA: pIdx, other: next, rowB: nIdx, bins: bins)
-                if i > 0 && (prev.isVerticalFeature(row: pIdx, bins: bins) || next.isVerticalFeature(row: nIdx, bins: bins)) {
-                    featTotal += 1
-                    if equal { featMatches += 1 }
-                }
-            }
-            guard featTotal >= 4 else { continue }
-            let totalRatio = Double(matches) / Double(anchorLen)
-            let featRatio = Double(featMatches) / Double(featTotal)
-            if totalRatio < strictTotal || featRatio < strictFeat { continue }
+            var features = 0
+            var matchedFeatures = 0
+            var difference = 0.0
 
-            let avgDiff = diffSum / Double(anchorLen)
-            let fidelityBonus = max(0.0, (4.0 - min(4.0, avgDiff)) / 4.0) * 0.04
-            let score = featRatio * 0.70 + totalRatio * 0.26 + fidelityBonus
-            let refreshRows = overlap - anchorLen
-            if let current = best {
-                if score > current.score + 0.008 {
-                    best = (s, refreshRows, score)
-                }
-            } else {
-                best = (s, refreshRows, score)
+            var ratio: Double { Double(matches) / Double(rows) }
+            var featureRatio: Double { Double(matchedFeatures) / Double(features) }
+
+            func fidelity(weight: Double) -> Double {
+                let average = difference / Double(rows)
+                return max(0, (4 - min(4, average)) / 4) * weight
             }
         }
-        return best
-    }
 
-    private static func bestConsistentShift(
-        prev: RowSignatures,
-        next: RowSignatures,
-        ct: Int,
-        ch: Int,
-        maxShift: Int,
-        minRatio: Double,
-        bins: [Int],
-        frameHasFeatures: Bool,
-        comparisons: RowComparisons,
-        up: Bool
-    ) -> (shift: Int, score: Double)? {
-        let minFeatureRatio = max(0.70, minRatio - 0.14)
-        var best: (shift: Int, score: Double)?
+        let prev: RowSignatures
+        let next: RowSignatures
+        let bins: [Int]
 
-        for s in 1...maxShift {
-            let overlap = ch - s
-            if overlap < 8 { continue }
-            let isNarrowSeam = (ch >= 120 && overlap < max(24, ch / 7))
-
-            // Fast coarse pre-filter on tall Retina frames: sample 16 rows across overlap before full scan
-            if overlap >= 64 {
-                let probeStep = overlap / 16
-                var coarseHits = 0
-                for k in 0..<16 {
-                    let i = k * probeStep
-                    let pIdx = up ? (ct + i) : (ct + i + s)
-                    let nIdx = up ? (ct + i + s) : (ct + i)
-                    if prev.rowsMatch(rowA: pIdx, other: next, rowB: nIdx, bins: bins) {
-                        coarseHits += 1
-                    }
+        func score(before: Int, after: Int, rows: Int, index: RowComparisons? = nil, fidelity: Bool = false) -> Agreement {
+            var result = Agreement(rows: rows)
+            for i in 0..<rows {
+                let a = before + i, b = after + i
+                let equal: Bool
+                if let index {
+                    let comparison = index.compare(a, b)
+                    equal = comparison.matches
+                    result.difference += comparison.difference
+                } else {
+                    equal = prev.rowsMatch(rowA: a, other: next, rowB: b, bins: bins)
+                    if fidelity { result.difference += prev.rowDiff(rowA: a, other: next, rowB: b, bins: bins) }
                 }
-                if coarseHits < 11 { continue }
-            }
-
-            var matches = 0
-            var featTotal = 0
-            var featMatches = 0
-            var diffSum = 0.0
-            for i in 0..<overlap {
-                let pIdx = up ? (ct + i) : (ct + i + s)
-                let nIdx = up ? (ct + i + s) : (ct + i)
-                let (equal, difference) = comparisons.compare(pIdx, nIdx)
-                if equal { matches += 1 }
-                diffSum += difference
-                if i > 0 && (comparisons.beforeFeatures[pIdx] || comparisons.afterFeatures[nIdx]) {
-                    featTotal += 1
-                    if equal { featMatches += 1 }
+                if equal { result.matches += 1 }
+                if i > 0 && (index.map { $0.beforeFeatures[a] || $0.afterFeatures[b] }
+                    ?? (prev.isVerticalFeature(row: a, bins: bins) || next.isVerticalFeature(row: b, bins: bins))) {
+                    result.features += 1
+                    if equal { result.matchedFeatures += 1 }
                 }
             }
-            let totalRatio = Double(matches) / Double(overlap)
-            let requiredTotal = isNarrowSeam ? max(minRatio, 0.88) : minRatio
-            if totalRatio < requiredTotal { continue }
-
-            let rawScore: Double
-            if featTotal > 0 {
-                if isNarrowSeam && frameHasFeatures && featTotal < 3 { continue }
-                let featRatio = Double(featMatches) / Double(featTotal)
-                let requiredFeat = isNarrowSeam ? max(minFeatureRatio, 0.82) : minFeatureRatio
-                if featRatio < requiredFeat { continue }
-                rawScore = featRatio * 0.70 + totalRatio * 0.26
-            } else {
-                if frameHasFeatures { continue }
-                rawScore = totalRatio * 0.96
-            }
-
-            let avgDiff = diffSum / Double(overlap)
-            let fidelityBonus = max(0.0, (4.0 - min(4.0, avgDiff)) / 4.0) * 0.035
-            let overlapBonus = min(0.014, (Double(overlap) / Double(max(1, ch))) * 0.020)
-            let score = rawScore + fidelityBonus + overlapBonus
-
-            if let current = best {
-                if score > current.score + 0.006 {
-                    best = (s, score)
-                }
-            } else {
-                best = (s, score)
-            }
+            return result
         }
-        return best
+
+        private func passesProbe(before: Int, after: Int, rows: Int, probes: Int, required: Int) -> Bool {
+            let step = rows / probes
+            var misses = 0
+            for i in 0..<probes {
+                if !prev.rowsMatch(rowA: before + i * step, other: next, rowB: after + i * step, bins: bins) {
+                    misses += 1
+                    if misses > probes - required { return false }
+                }
+            }
+            return true
+        }
+
+        func bestShift(
+            _ search: Search, body: Range<Int>, maxShift: Int, minRatio: Double,
+            frameHasFeatures: Bool = false, index: RowComparisons? = nil
+        ) -> (shift: Int, refreshRows: Int, score: Double)? {
+            let anchor = search == .anchor
+            let contentH = body.count
+            let top = body.lowerBound
+            var best: (shift: Int, refreshRows: Int, score: Double)?
+
+            for shift in 1...maxShift {
+                let overlap = contentH - shift
+                guard overlap >= (anchor ? 44 : 8) else { continue }
+                let rows = anchor ? max(28, overlap * 55 / 100) : overlap
+                let before = top + (search == .up ? 0 : shift)
+                let after = top + (search == .up ? shift : 0)
+                if rows >= (anchor ? 48 : 64),
+                   !passesProbe(before: before, after: after, rows: rows, probes: anchor ? 12 : 16, required: anchor ? 9 : 11) {
+                    continue
+                }
+
+                let agreement = score(before: before, after: after, rows: rows, index: index, fidelity: anchor)
+                let narrow = !anchor && contentH >= 120 && overlap < max(24, contentH / 7)
+                let requiredRatio = anchor ? max(0.90, min(0.96, minRatio + 0.04)) : (narrow ? max(minRatio, 0.88) : minRatio)
+                if agreement.ratio < requiredRatio { continue }
+                let minimumFeatures = anchor ? 4 : (frameHasFeatures ? (narrow ? 3 : 1) : 0)
+                guard agreement.features >= minimumFeatures else { continue }
+
+                let rawScore: Double
+                if agreement.features > 0 {
+                    let featureFloor = max(0.70, minRatio - 0.14)
+                    let required = anchor ? max(0.84, min(0.94, minRatio)) : (narrow ? max(featureFloor, 0.82) : featureFloor)
+                    if agreement.featureRatio < required { continue }
+                    rawScore = agreement.featureRatio * 0.70 + agreement.ratio * 0.26
+                } else {
+                    rawScore = agreement.ratio * 0.96
+                }
+
+                let overlapBonus = anchor ? 0 : min(0.014, Double(overlap) / Double(contentH) * 0.020)
+                let candidate = rawScore + agreement.fidelity(weight: anchor ? 0.04 : 0.035) + overlapBonus
+                if best == nil || candidate > best!.score + (anchor ? 0.008 : 0.006) {
+                    best = (shift, overlap - rows, candidate)
+                }
+            }
+            return best
+        }
     }
 }
 
@@ -1300,7 +990,11 @@ extension LongshotContext {
     }
 }
 
-fileprivate typealias SidebarFill = (columns: Range<Int>, rowBytes: [UInt8])
+fileprivate struct SidebarFill {
+    let columns: Range<Int>
+    let rowBytes: [UInt8]
+    var smoothsFirstSeam = false
+}
 
 /// Signed logical rows allow either end to grow without relocating existing pixels.
 struct StitchedRows {
@@ -1444,7 +1138,6 @@ public final class LongshotCanvas {
 
     private struct CanvasState {
         var firstFrame: PixelView?
-        var firstSignatures: RowSignatures?
         var prevFrame: PixelView?
         var prevSignatures: RowSignatures?
         var previousContext: LongshotContext?
@@ -1455,8 +1148,7 @@ public final class LongshotCanvas {
         var earliestOffset = 0
         var furthestOffset = 0
         var lockedActiveBins: [Int]?
-        var leftSidebarFill: (endX: Int, rowBytes: [UInt8])?
-        var contextSidebarFills: [SidebarFill] = []
+        var sidebars: [SidebarFill] = []
         var headerBytes: [UInt8] = []
         var headerHeight = 0
         var footerRows: [[UInt8]] = []
@@ -1537,9 +1229,7 @@ public final class LongshotCanvas {
         let signatures = selectionSignatures(frame, context: context, sample: sample ?? checkpoint)
         state = CanvasState(width: width)
         state.firstFrame = frame
-        state.firstSignatures = signatures
-        state.prevFrame = frame
-        state.prevSignatures = signatures
+        rememberFrame(frame, signatures: signatures)
         state.previousContext = context
         if let checkpoint {
             state.contextSample = sample ?? checkpoint
@@ -1548,48 +1238,7 @@ public final class LongshotCanvas {
     }
 
     public func push(_ frame: PixelBufferRGBA) -> LongshotStepResult {
-        guard frame.width == width && frame.height == frameHeight else { return .failed }
-        if totalHeight >= maxHeight { return .limitReached }
-        let pixels = PixelView(frame)
-        let nextSig = RowSignatures(pixels)
-
-        if let first = state.firstFrame {
-            let fSig = state.firstSignatures!
-            let allBins = Array(0..<fSig.binCount)
-            let initCheck = LongshotStitcher.locateWithSignaturesScored(
-                prev: fSig,
-                next: nextSig,
-                fixedTop: 0,
-                fixedBottom: 0,
-                activeBins: allBins,
-                params: params
-            ).match
-            if initCheck.confident && initCheck.offset == 0 {
-                // Keep `state.firstFrame` alive until actual page movement occurs; refresh stationary pixels (e.g. settled lazy images)
-                state.firstFrame = pixels
-                state.firstSignatures = nextSig
-                state.prevFrame = pixels
-                state.prevSignatures = nextSig
-                return .still
-            }
-
-            // Atomically lock fixed/sticky header + footer and first scroll shift; if unconfident (mid-paint), keep `state.firstFrame` intact!
-            guard let discovered = LongshotStitcher.discoverInitialStep(
-                firstSig: fSig,
-                nextSig: nextSig,
-                first: first,
-                next: pixels,
-                params: params
-            ) else {
-                return .failed
-            }
-
-            startContent(first, next: pixels, header: discovered.headerHeight,
-                         footer: discovered.footerHeight, activeBins: discovered.activeBins)
-            return applyMatch(discovered.match, pixels: pixels, nextSig: nextSig, prepend: discovered.match.offset < 0)
-        }
-
-        return pushInner(pixels, nextSig: nextSig)
+        advance(PixelView(frame))
     }
 
     public func push(
@@ -1597,22 +1246,139 @@ public final class LongshotCanvas {
         refreshStationaryFrame: Bool = true, measurement: LongshotScrollMeasurement? = nil,
         preserveVerifiedEnd: Bool = false
     ) -> LongshotStepResult {
-        push(PixelView(frame), context: context, allowBacktracking: !downwardOnly, allowPrepending: !downwardOnly,
-             refreshStationaryFrame: refreshStationaryFrame, measurement: measurement,
-             preserveVerifiedEnd: preserveVerifiedEnd)
+        advance(PixelView(frame), tracking: Tracking(context: context, downwardOnly: downwardOnly,
+                refreshStationaryFrame: refreshStationaryFrame, measurement: measurement, preserveVerifiedEnd: preserveVerifiedEnd))
     }
 
     package func push(
         context: LongshotContext, downwardOnly: Bool = false, refreshStationaryFrame: Bool = true,
         measurement: LongshotScrollMeasurement? = nil, preserveVerifiedEnd: Bool = false
     ) -> LongshotStepResult {
-        guard let frame = context.selectedPixels else {
-            state.unstitchedOffset = nil
-            return .failed
+        advance(context.selectedPixels, tracking: Tracking(context: context, downwardOnly: downwardOnly,
+                refreshStationaryFrame: refreshStationaryFrame, measurement: measurement, preserveVerifiedEnd: preserveVerifiedEnd))
+    }
+
+    private struct Tracking {
+        let context: LongshotContext
+        var downwardOnly = false
+        var refreshStationaryFrame = true
+        var measurement: LongshotScrollMeasurement?
+        var preserveVerifiedEnd = false
+    }
+
+    private struct Step {
+        let match: LongshotMatch
+        let signatures: RowSignatures
+        var firstBody: (rows: Range<Int>, bins: [Int])?
+        var movement: (estimate: MotionEstimate, added: Int)?
+    }
+
+    private enum Plan {
+        case stop(LongshotStepResult)
+        case stitch(Step)
+    }
+
+    private func advance(_ frame: PixelView?, tracking: Tracking? = nil) -> LongshotStepResult {
+        if tracking != nil { state.unstitchedOffset = nil }
+        guard let frame, frame.width == width, frame.height == frameHeight else { return .failed }
+        let previous = state.previousContext
+        if let tracking, previous.map({ sameViewport($0, tracking.context) }) != true { return .failed }
+        if totalHeight >= maxHeight { return .limitReached }
+        guard let signatures = state.prevSignatures else { return .failed }
+
+        let plan: Plan
+        if let tracking, let previous {
+            plan = planTrackedStep(frame, tracking: tracking, previous: previous, signatures: signatures)
+        } else {
+            plan = planSelectedStep(frame, previous: signatures)
         }
-        return push(frame, context: context, allowBacktracking: !downwardOnly, allowPrepending: !downwardOnly,
-                    refreshStationaryFrame: refreshStationaryFrame, measurement: measurement,
-                    preserveVerifiedEnd: preserveVerifiedEnd)
+        let step: Step
+        switch plan {
+        case .stop(let result): return result
+        case .stitch(let planned): step = planned
+        }
+
+        if let first = state.firstFrame, let body = step.firstBody {
+            let sidebars: [SidebarFill]
+            if let tracking, let movement = step.movement {
+                discardVisibleTail()
+                state.contextBody = movement.estimate.body
+                sidebars = trackedSidebars(first: first, next: frame, context: tracking.context,
+                                           body: body.rows, offset: step.match.offset)
+            } else {
+                sidebars = [LongshotStitcher.detectLeftSidebarExtrusionRow(
+                    first: first, next: frame, bodyTop: body.rows.lowerBound, bodyBottom: body.rows.upperBound
+                )].compactMap { $0 }
+            }
+            startContent(first, body: body.rows, bins: body.bins, sidebars: sidebars)
+        } else if tracking == nil, state.firstFrame != nil, step.match.offset == 0 {
+            // Refresh a stationary first screen without starting a new stitched body.
+            state.firstFrame = frame
+            rememberFrame(frame, signatures: step.signatures)
+            return .still
+        }
+
+        let added = step.movement?.added
+        if let tracking, let movement = step.movement {
+            state.currentOffset += step.match.offset
+            acceptContext(tracking.context, sample: movement.estimate.sample)
+            state.unstitchedOffset = nil
+            if movement.added == 0 {
+                rememberFrame(frame, signatures: step.signatures)
+                return .revisited(offset: step.match.offset)
+            }
+            discardVisibleTail()
+        }
+
+        let previousHeight = totalHeight
+        let result = applyMatch(step.match, pixels: frame, nextSig: step.signatures,
+                                prepend: (added ?? step.match.offset) < 0)
+        if let tracking, let added {
+            let growth = totalHeight - previousHeight
+            if added > 0 { state.furthestOffset += growth } else { state.earliestOffset -= growth }
+            if case .appended = result { rememberCheckpoint(tracking.context, reusing: step.movement?.estimate.sample) }
+        }
+        return result
+    }
+
+    private func planSelectedStep(_ frame: PixelView, previous: RowSignatures) -> Plan {
+        let next = RowSignatures(frame)
+        let first = state.firstFrame
+        let bins = state.lockedActiveBins ?? (first != nil ? Array(0..<previous.binCount) :
+            RowSignatures.detectScrollingBins(
+                prev: previous, next: next, bandTop: max(headerHeight, frameHeight * 24 / 100),
+                bandBottom: min(frameHeight - footerHeight, frameHeight * 82 / 100)
+            ))
+        let match = LongshotStitcher.locateWithSignaturesScored(
+            prev: previous, next: next, fixedTop: first == nil ? headerHeight : 0,
+            fixedBottom: first == nil ? footerHeight : 0, activeBins: bins, params: params
+        ).match
+        if let first, !match.confident || match.offset != 0 {
+            guard let discovered = LongshotStitcher.discoverInitialStep(
+                firstSig: previous, nextSig: next, first: first, next: frame, params: params
+            ) else { return .stop(.failed) }
+            return .stitch(Step(match: discovered.match, signatures: next, firstBody: (
+                discovered.headerHeight..<(frameHeight - discovered.footerHeight), discovered.activeBins
+            )))
+        }
+        return match.confident ? .stitch(Step(match: match, signatures: next)) : .stop(.failed)
+    }
+
+    private func rememberFrame(_ frame: PixelView, signatures: RowSignatures) {
+        state.prevFrame = frame
+        state.prevSignatures = signatures
+    }
+
+    private func acceptContext(_ context: LongshotContext, sample: SignatureSample?) {
+        state.previousContext = context
+        state.contextSample = sample
+    }
+
+    private func rememberCheckpoint(_ context: LongshotContext, reusing sample: SignatureSample?) {
+        guard abs(state.currentOffset - (state.checkpoints.last?.offset ?? 0)) >= max(8, context.region.height / 2),
+              let checkpoint = checkpointSample(for: context, reuse: sample) else { return }
+        state.checkpoints.append(Checkpoint(offset: state.currentOffset, signatures: checkpoint.rows))
+        if state.checkpoints.count > 8 { state.checkpoints.remove(at: 1) }
     }
 
     /// Checks the original viewport without changing the captured result.
@@ -1657,13 +1423,11 @@ public final class LongshotCanvas {
     ) -> LongshotStepResult {
         guard frame.width == width, frame.height == frameHeight,
               let previousContext = state.previousContext, sameViewport(previousContext, context) else { return .failed }
-        if context.image == previousContext.image {
-            return push(frame, context: context, allowBacktracking: false, allowPrepending: false, refreshStationaryFrame: false,
-                        measurement: positionIsUnchanged ? LongshotScrollMeasurement(offset: 0) : nil)
-        }
-        if state.firstFrame != nil {
-            return push(frame, context: context, allowBacktracking: false, allowPrepending: false,
-                        refreshStationaryFrame: false)
+        let sameImage = context.image == previousContext.image
+        if sameImage || state.firstFrame != nil {
+            let measurement = sameImage && positionIsUnchanged ? LongshotScrollMeasurement(offset: 0) : nil
+            return advance(frame, tracking: Tracking(context: context, downwardOnly: true,
+                                                     refreshStationaryFrame: false, measurement: measurement))
         }
         if let offset = capturedOffset(of: frame) {
             return revisit(frame, context: context, at: offset)
@@ -1688,10 +1452,8 @@ public final class LongshotCanvas {
     ) -> LongshotStepResult {
         let movement = offset - state.currentOffset
         state.currentOffset = offset
-        state.previousContext = context
-        state.contextSample = sample
-        state.prevFrame = frame
-        state.prevSignatures = selectionSignatures(frame, context: context, sample: sample)
+        acceptContext(context, sample: sample)
+        rememberFrame(frame, signatures: selectionSignatures(frame, context: context, sample: sample))
         state.unstitchedOffset = nil
         return .revisited(offset: movement)
     }
@@ -1731,8 +1493,9 @@ public final class LongshotCanvas {
         let body = headerHeight..<(frameHeight - footerHeight)
         let start = state.bodyRows.first + offset - state.earliestOffset
         guard !body.isEmpty, start >= state.bodyRows.first, start + body.count <= state.bodyRows.end else { return false }
-        let left = state.contextSidebarFills.first { $0.columns.lowerBound == 0 }?.columns.upperBound ?? 0
-        let right = state.contextSidebarFills.first { $0.columns.upperBound == width }?.columns.lowerBound ?? width
+        let fills = state.sidebars.filter { !$0.smoothsFirstSeam }
+        let left = fills.first { $0.columns.lowerBound == 0 }?.columns.upperBound ?? 0
+        let right = fills.first { $0.columns.upperBound == width }?.columns.lowerBound ?? width
         guard left < right else { return false }
         for (index, y) in body.enumerated() {
             let stored = state.bodyRows.row(start + index)
@@ -1773,81 +1536,73 @@ public final class LongshotCanvas {
         return rows
     }
 
-    private func push(
-        _ frame: PixelView, context: LongshotContext, allowBacktracking: Bool, allowPrepending: Bool,
-        refreshStationaryFrame: Bool, measurement: LongshotScrollMeasurement? = nil, preserveVerifiedEnd: Bool = false
-    ) -> LongshotStepResult {
-        state.unstitchedOffset = nil
-        guard frame.width == width, frame.height == frameHeight,
-              let previousContext = state.previousContext, sameViewport(previousContext, context) else { return .failed }
-        if totalHeight >= maxHeight { return .limitReached }
-
+    private func planTrackedStep(
+        _ frame: PixelView, tracking: Tracking, previous: LongshotContext, signatures beforeSelection: RowSignatures
+    ) -> Plan {
+        let context = tracking.context
+        let measurement = tracking.measurement
         let region = context.region
         let viewport = region.y..<region.maxY
         let measuredViewport = measurement?.viewportRows?.clamped(to: viewport)
         let searchBody = state.contextBody ?? measuredViewport ?? viewport
-        var estimate = estimateMotion(from: previousContext.image, to: context.image, columns: region, rows: searchBody,
-                                      measuredOffset: measurement?.offset, includesWindowCorners: measuredViewport == nil)
+        func measure(_ rows: Range<Int>) -> MotionEstimate? {
+            estimateMotion(from: previous.image, to: context.image, columns: region, rows: rows,
+                           measuredOffset: measurement?.offset, includesWindowCorners: measuredViewport == nil)
+        }
+        var estimate = measure(searchBody)
         if state.contextBody == nil, estimate?.ambiguous != true,
            estimate?.match.confident != true || estimate?.match.offset == 0 {
             // A parent scroll area may surround a much smaller nested scroller. Try the original rows too.
             let start = max(region.y, context.selection.y)
             let end = min(region.maxY, context.selection.maxY)
             if end - start >= 20, start..<end != searchBody,
-               let selected = estimateMotion(from: previousContext.image, to: context.image,
-                                             columns: region, rows: start..<end, measuredOffset: measurement?.offset,
-                                             includesWindowCorners: measuredViewport == nil),
+               let selected = measure(start..<end),
                selected.match.confident, selected.match.offset != 0 {
                 estimate = selected
             }
         }
-        guard let estimate, !estimate.ambiguous else { return .failed }
+        guard let estimate, !estimate.ambiguous else { return .stop(.failed) }
         let motion = estimate.match
-        func signatures() -> RowSignatures { selectionSignatures(frame, context: context, sample: estimate.sample) }
-        guard motion.confident, allowBacktracking || motion.offset >= 0 else { return .failed }
+        guard motion.confident, !tracking.downwardOnly || motion.offset >= 0 else { return .stop(.failed) }
 
-        let firstBodyRow = estimate.body.lowerBound
-        let bodyEnd = estimate.body.upperBound
-        let top = max(0, firstBodyRow - context.selection.y)
-        let bottom = min(frameHeight, bodyEnd - context.selection.y)
-        let refreshStart = max(top, bodyEnd - max(0, motion.offset)
+        let top = max(0, estimate.body.lowerBound - context.selection.y)
+        let bottom = min(frameHeight, estimate.body.upperBound - context.selection.y)
+        let refreshStart = max(top, estimate.body.upperBound - max(0, motion.offset)
                                - motion.overlapRefreshRows - context.selection.y)
         if motion.offset == 0 {
-            guard refreshStationaryFrame, top < bottom else { return .still }
+            guard tracking.refreshStationaryFrame, top < bottom else { return .stop(.still) }
             if let previous = state.prevFrame, frame.hasSamePixels(as: previous) {
-                state.previousContext = context
-                state.contextSample = estimate.sample
-                return .still
+                acceptContext(context, sample: estimate.sample)
+                return .stop(.still)
             }
+            let signatures = selectionSignatures(frame, context: context, sample: estimate.sample)
             let start: Int
-            if preserveVerifiedEnd {
-                guard let filled = newlyFilledTail(signatures(), rows: top..<bottom) else { return .still }
+            if tracking.preserveVerifiedEnd {
+                guard let filled = newlyFilledTail(signatures, rows: top..<bottom) else { return .stop(.still) }
                 start = filled
             } else {
                 start = motion.overlapRefreshRows > 0 ? min(bottom, refreshStart) : top
             }
             if state.firstFrame != nil {
                 seed(frame, context: context, sample: estimate.sample)
-            } else if state.currentOffset == state.furthestOffset, state.visibleTailRows == 0 {
+            } else if isAtCapturedEnd, state.visibleTailRows == 0 {
+                acceptContext(context, sample: estimate.sample)
                 let refresh = LongshotMatch(offset: 0, startRow: bottom, endRow: bottom, confident: true,
                                             overlapRefreshRows: bottom - start)
-                state.previousContext = context
-                state.contextSample = estimate.sample
-                return applyMatch(refresh, pixels: frame, nextSig: signatures(), prepend: false)
+                return .stitch(Step(match: refresh, signatures: signatures))
             }
-            return .still
+            return .stop(.still)
         }
         state.unstitchedOffset = motion.offset
 
         let nextOffset = state.currentOffset + motion.offset
-        guard allowPrepending || nextOffset >= state.earliestOffset else { return .failed }
+        guard !tracking.downwardOnly || nextOffset >= state.earliestOffset else { return .stop(.failed) }
         let added = nextOffset > state.furthestOffset ? nextOffset - state.furthestOffset : min(0, nextOffset - state.earliestOffset)
         let overlap = bottom - top - max(abs(motion.offset), abs(added))
-        guard overlap >= max(4, min(40, (bottom - top) / 4)) else { return .failed }
+        guard overlap >= max(4, min(40, (bottom - top) / 4)) else { return .stop(.failed) }
+        let afterSelection = selectionSignatures(frame, context: context, sample: estimate.sample)
 
         // A larger sample can identify motion. Only rows present in the original selection can establish its seam.
-        guard let beforeSelection = state.prevSignatures else { return .failed }
-        let afterSelection = signatures()
         let selectedBins = RowSignatures.detectScrollingBins(
             prev: beforeSelection, next: afterSelection, bandTop: top, bandBottom: bottom
         )
@@ -1866,52 +1621,29 @@ public final class LongshotCanvas {
             let verifiedOffset = measurement?.offset == motion.offset || widerContextMatches ? motion.offset : nil
             guard beforeSelection.stableColumnsOffset(to: afterSelection, rows: top..<bottom,
                                                      expectedOffset: verifiedOffset, minRatio: params.minRatio) == motion.offset else {
-                return .failed
+                return .stop(.failed)
             }
         }
 
-        if let first = state.firstFrame {
-            discardVisibleTail()
-            state.contextBody = firstBodyRow..<bodyEnd
-            startContent(first, next: frame, header: top, footer: frameHeight - bottom,
-                         activeBins: seamBins, preserveFirstFrame: true)
-            let left = min(width, max(0, region.x - context.selection.x))
-            let right = max(left, min(width, region.maxX - context.selection.x))
-            let body = top..<bottom
-            let fixedLeft = left > 0 ? 0..<left :
-                fixedColumns(in: first, next: frame, body: body, offset: motion.offset, fromRight: false)
-            let fixedRight = right < width ? right..<width :
-                fixedColumns(in: first, next: frame, body: body, offset: motion.offset, fromRight: true)
-            state.contextSidebarFills = [fixedLeft, fixedRight].compactMap { $0 }.map {
-                sidebarFill(columns: $0, body: body, in: first)
-            }
-        }
-        state.currentOffset = nextOffset
-        state.previousContext = context
-        state.contextSample = estimate.sample
-        state.unstitchedOffset = nil
-        if added == 0 {
-            state.prevFrame = frame
-            state.prevSignatures = afterSelection
-            return .revisited(offset: motion.offset)
-        }
-        discardVisibleTail()
         let startRow = added > 0 ? bottom - added : top
-        let match = LongshotMatch(offset: motion.offset, startRow: startRow,
-                                  endRow: startRow + abs(added), confident: true,
-                                  overlapRefreshRows: matchesAcrossSelection && added > 0 && motion.overlapRefreshRows > 0
-                                      ? max(0, startRow - refreshStart) : 0)
-        let previousHeight = totalHeight
-        let result = applyMatch(match, pixels: frame, nextSig: afterSelection, prepend: added < 0)
-        let growth = totalHeight - previousHeight
-        if added > 0 { state.furthestOffset += growth } else { state.earliestOffset -= growth }
-        if case .appended = result,
-           abs(state.currentOffset - (state.checkpoints.last?.offset ?? 0)) >= max(8, region.height / 2),
-           let checkpoint = checkpointSample(for: context, reuse: estimate.sample) {
-            state.checkpoints.append(Checkpoint(offset: state.currentOffset, signatures: checkpoint.rows))
-            if state.checkpoints.count > 8 { state.checkpoints.remove(at: 1) }
-        }
-        return result
+        let refresh = matchesAcrossSelection && added > 0 && motion.overlapRefreshRows > 0
+            ? max(0, startRow - refreshStart) : 0
+        let match = LongshotMatch(offset: motion.offset, startRow: startRow, endRow: startRow + abs(added),
+                                  confident: true, overlapRefreshRows: refresh)
+        return .stitch(Step(match: match, signatures: afterSelection, firstBody: (top..<bottom, seamBins),
+                            movement: (estimate, added)))
+    }
+
+    private func trackedSidebars(
+        first: PixelView, next: PixelView, context: LongshotContext, body: Range<Int>, offset: Int
+    ) -> [SidebarFill] {
+        let left = min(width, max(0, context.region.x - context.selection.x))
+        let right = max(left, min(width, context.region.maxX - context.selection.x))
+        let fixedLeft = left > 0 ? 0..<left :
+            fixedColumns(in: first, next: next, body: body, offset: offset, fromRight: false)
+        let fixedRight = right < width ? right..<width :
+            fixedColumns(in: first, next: next, body: body, offset: offset, fromRight: true)
+        return [fixedLeft, fixedRight].compactMap { $0 }.map { sidebarFill(columns: $0, body: body, in: first) }
     }
 
     private func newlyFilledTail(_ current: RowSignatures, rows: Range<Int>) -> Int? {
@@ -2021,35 +1753,19 @@ public final class LongshotCanvas {
         return LongshotMatch(offset: measuredOffset, startRow: 0, endRow: 0, confident: true)
     }
 
-    private func startContent(
-        _ first: PixelView, next: PixelView, header t: Int, footer b: Int, activeBins: [Int],
-        preserveFirstFrame: Bool = false
-    ) {
+    private func startContent(_ first: PixelView, body: Range<Int>, bins: [Int], sidebars: [SidebarFill]) {
         state.firstFrame = nil
-        state.firstSignatures = nil
-        state.lockedActiveBins = activeBins
+        state.lockedActiveBins = bins
+        state.sidebars = sidebars
+        state.headerHeight = body.lowerBound
+        state.footerHeight = frameHeight - body.upperBound
+        state.headerBytes.reserveCapacity(headerHeight * width * 4)
+        for y in 0..<headerHeight { state.headerBytes.append(contentsOf: first.row(y)) }
+        state.footerRows = (body.upperBound..<frameHeight).map { Array(first.row($0)) }
 
-        if t > 0 {
-            state.headerBytes.reserveCapacity(t * width * 4)
-            for y in 0..<t { state.headerBytes.append(contentsOf: first.row(y)) }
-            state.headerHeight = t
-        }
-        if b > 0 {
-            state.footerRows = (frameHeight - b..<frameHeight).map { Array(first.row($0)) }
-            state.footerHeight = b
-        }
-        if !preserveFirstFrame {
-            state.leftSidebarFill = LongshotStitcher.detectLeftSidebarExtrusionRow(
-                first: first, next: next, bodyTop: headerHeight, bodyBottom: frameHeight - footerHeight
-            )
-        }
-
-        let body = headerHeight..<(frameHeight - footerHeight)
-        guard !body.isEmpty else { return }
-        if let sidebar = state.leftSidebarFill,
-           let cut = sidebarBreak(in: first, rows: body, endX: sidebar.endX, template: sidebar.rowBytes) {
-            state.bodyRows.write(first, rows: body, startingAt: 0,
-                                 fills: [(0..<sidebar.endX, sidebar.rowBytes)], fillFrom: cut)
+        if let sidebar = sidebars.first(where: \.smoothsFirstSeam),
+           let cut = sidebarBreak(in: first, rows: body, fill: sidebar) {
+            state.bodyRows.write(first, rows: body, startingAt: 0, fills: [sidebar], fillFrom: cut)
         } else {
             state.bodyRows.write(first, rows: body, startingAt: 0)
         }
@@ -2057,16 +1773,15 @@ public final class LongshotCanvas {
     }
 
     /// Avoid slicing a bottom-pinned sidebar item in half at the first seam.
-    private func sidebarBreak(in first: PixelView, rows: Range<Int>, endX: Int, template: [UInt8]) -> Int? {
-        guard endX > 0, rows.count > 80, let last = rows.last else { return nil }
+    private func sidebarBreak(in first: PixelView, rows: Range<Int>, fill: SidebarFill) -> Int? {
+        guard rows.count > 80, let last = rows.last else { return nil }
+        let template = fill.rowBytes
         func matchesTemplate(_ y: Int) -> Bool {
             var different = 0
-            for x in 0..<endX {
+            for x in fill.columns {
                 let offset = first.index(x: x, y: y)
                 let sample = x * 4
-                let difference = abs(Int(first.bytes[offset]) - Int(template[sample]))
-                    + abs(Int(first.bytes[offset + 1]) - Int(template[sample + 1]))
-                    + abs(Int(first.bytes[offset + 2]) - Int(template[sample + 2]))
+                let difference = rgbDifference(first.bytes, offset, template, sample)
                 if difference > 24 {
                     different += 1
                     if different > 6 { return false }
@@ -2077,23 +1792,6 @@ public final class LongshotCanvas {
         guard !matchesTemplate(last) else { return nil }
         let search = 1...min(64, rows.count / 6)
         return search.first { matchesTemplate(last - $0) }.map { last - $0 + 1 }
-    }
-
-    private func pushInner(_ pixels: PixelView, nextSig: RowSignatures) -> LongshotStepResult {
-        guard let previous = state.prevSignatures else { return .failed }
-        let activeBins = state.lockedActiveBins ?? RowSignatures.detectScrollingBins(
-            prev: previous, next: nextSig,
-            bandTop: max(headerHeight, (frameHeight * 24) / 100),
-            bandBottom: min(frameHeight - footerHeight, (frameHeight * 82) / 100)
-        )
-        let match = LongshotStitcher.locateWithSignaturesScored(
-            prev: previous, next: nextSig, fixedTop: headerHeight, fixedBottom: footerHeight,
-            activeBins: activeBins, params: params
-        ).match
-
-        // On a failed match keep the previous frame for the next settled capture.
-        guard match.confident else { return .failed }
-        return applyMatch(match, pixels: pixels, nextSig: nextSig, prepend: match.offset < 0)
     }
 
     private func applyMatch(
@@ -2112,8 +1810,7 @@ public final class LongshotCanvas {
         let requested = match.endRow - match.startRow
         let rows = min(requested, max(0, maxHeight - totalHeight))
         if match.offset != 0 && rows <= 0 && requested != 0 { return .limitReached }
-        state.prevFrame = pixels
-        state.prevSignatures = nextSig
+        rememberFrame(pixels, signatures: nextSig)
         guard match.offset != 0, rows > 0 else { return .still }
 
         let start = prepend ? match.endRow - rows : match.startRow
@@ -2131,11 +1828,12 @@ public final class LongshotCanvas {
     }
 
     private func updateFooter(from pixels: PixelView) {
+        let sidebar = state.sidebars.first { $0.smoothsFirstSeam && $0.columns.upperBound > 32 }
         for y in 0..<footerHeight {
             let original = pixels.row(frameHeight - footerHeight + y)
             let prior = state.footerRows[y]
-            if let sb = state.leftSidebarFill, sb.endX > 32, footerHeight > 6, y < footerHeight - 4 {
-                let clean = (32 * 4)..<(sb.endX * 4)
+            if let sb = sidebar, footerHeight > 6, y < footerHeight - 4 {
+                let clean = (32 * 4)..<(sb.columns.upperBound * 4)
                 if prior[..<clean.lowerBound].elementsEqual(original.prefix(clean.lowerBound)),
                    prior[clean].elementsEqual(sb.rowBytes[clean]),
                    prior[clean.upperBound...].elementsEqual(original.dropFirst(clean.upperBound)) { continue }
@@ -2149,8 +1847,7 @@ public final class LongshotCanvas {
     }
 
     private func sidebarFills(prepend: Bool = false) -> [SidebarFill] {
-        guard !prepend, let sidebar = state.leftSidebarFill else { return state.contextSidebarFills }
-        return state.contextSidebarFills + [(0..<sidebar.endX, sidebar.rowBytes)]
+        prepend ? state.sidebars.filter { !$0.smoothsFirstSeam } : state.sidebars
     }
 
     private func sidebarFill(
@@ -2164,8 +1861,7 @@ public final class LongshotCanvas {
             return Swift.stride(from: start + 4, to: end, by: 4).reduce(into: 0) { count, x in
                 let a = offset + x - 4
                 let b = offset + x
-                let difference = abs(Int(pixels.bytes[a]) - Int(pixels.bytes[b]))
-                    + abs(Int(pixels.bytes[a + 1]) - Int(pixels.bytes[b + 1])) + abs(Int(pixels.bytes[a + 2]) - Int(pixels.bytes[b + 2]))
+                let difference = rgbDifference(pixels.bytes, a, pixels.bytes, b)
                 if difference > 18 { count += 1 }
             }
         }
@@ -2176,7 +1872,7 @@ public final class LongshotCanvas {
             if count < fewest { quietRow = row; fewest = count }
         }
         let offset = pixels.index(y: quietRow)
-        return (columns, Array(pixels.bytes[(offset + start)..<(offset + end)]))
+        return SidebarFill(columns: columns, rowBytes: Array(pixels.bytes[(offset + start)..<(offset + end)]))
     }
 
     private func fixedColumns(
@@ -2196,10 +1892,8 @@ public final class LongshotCanvas {
                 let index = first.index(x: x, y: y)
                 let shifted = first.index(x: x, y: y + offset)
                 let live = next.index(x: x, y: y)
-                for channel in 0..<3 {
-                    samePositionChange += abs(Int(first.bytes[index + channel]) - Int(next.bytes[live + channel]))
-                    shiftedChange += abs(Int(first.bytes[shifted + channel]) - Int(next.bytes[live + channel]))
-                }
+                samePositionChange += rgbDifference(first.bytes, index, next.bytes, live)
+                shiftedChange += rgbDifference(first.bytes, shifted, next.bytes, live)
             }
             if samePositionChange > sampleCount * 6 { break }
             if shiftedChange > sampleCount * 18 { hasFixedDetail = true }
