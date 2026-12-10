@@ -136,6 +136,24 @@ final class IrregularLongshotTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testCaptureRasterKeepsOpaqueAndTransparentPixelsEqualToTheCodec() throws {
+        let rgb: [UInt8] = [12, 80, 33, 97, 24, 30, 96, 52, 41, 61, 29, 114]
+        let first = (0..<4).flatMap { [UInt8(73)] + rgb[($0 * 3)..<($0 * 3 + 3)] }
+        let last = (0..<4).flatMap { rgb[($0 * 3)..<($0 * 3 + 3)] + [UInt8(73)] }
+        let alpha: [UInt8] = [17, 81, 31, 128, 0, 0, 0, 0, 95, 52, 41, 255, 17, 28, 31, 63]
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        for (info, bytes, stride): (CGImageAlphaInfo, [UInt8], Int) in [
+            (.none, rgb, 6), (.noneSkipFirst, first, 8), (.noneSkipLast, last, 8), (.premultipliedLast, alpha, 8)
+        ] {
+            let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
+            let image = try XCTUnwrap(CGImage(width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: stride * 4,
+                                              bytesPerRow: stride, space: space, bitmapInfo: CGBitmapInfo(rawValue: info.rawValue),
+                                              provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent))
+            XCTAssertEqual(LongshotCaptureSource.raster(image), try XCTUnwrap(PixelBufferRGBA(cgImage: image)), "\(info)")
+        }
+    }
+
     func testMinimumIsInPointsNotRoundedPixels() {
         for short in [23.5,23.75,24,24.25] {
             for (w,h) in [(short,90),(85,short)] {

@@ -37,9 +37,9 @@ struct LongshotCrop {
 
     func frame(_ pixels: PixelBufferRGBA, position: Double?,
                measurement: LongshotScrollMeasurement?) -> LongshotCaptureSource.Frame? {
-        guard pixels.width == width, pixels.height == height, let image = pixels.cropped(to: selection),
-              image.width == selection.width, image.height == selection.height else { return nil }
-        return .init(image: image, context: .init(image: pixels, selection: selection, scrollRegion: region),
+        guard pixels.width == width, pixels.height == height, !selection.isEmpty,
+              selection == selection.clamped(toWidth: width, height: height) else { return nil }
+        return .init(context: .init(image: pixels, selection: selection, scrollRegion: region),
                      position: position, measurement: measurement)
     }
 }

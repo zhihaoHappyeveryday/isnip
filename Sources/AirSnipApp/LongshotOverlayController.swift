@@ -782,7 +782,7 @@ public final class LongshotSessionController: ObservableObject {
                 if try !owner().hasConfirmedFrame {
                     let frame = try await readInitialFrame(from: source)
                     let current = try owner()
-                    current.canvas?.seed(frame.image, context: frame.context)
+                    current.canvas?.seed(context: frame.context)
                     current.confirmedPosition = frame.position
                     current.originalPosition = frame.position
                     current.hasConfirmedFrame = true
@@ -855,8 +855,8 @@ public final class LongshotSessionController: ObservableObject {
                     frame = try await source?.capture(measuringOffset: measuringOffset)
                 }
                 let current = try owner()
-                guard let frame, frame.image.width == Int(current.frameSize.width),
-                      frame.image.height == Int(current.frameSize.height) else {
+                guard let frame, frame.context.selection.width == Int(current.frameSize.width),
+                      frame.context.selection.height == Int(current.frameSize.height) else {
                     throw LongshotCaptureSource.Failure.frameUnavailable
                 }
                 return frame
@@ -1099,7 +1099,7 @@ public final class LongshotSessionController: ObservableObject {
             guard let previousCanvas = current.canvas else { return false }
             let newCanvas = LongshotCanvas(width: previousCanvas.width, frameHeight: previousCanvas.frameHeight,
                                            params: previousCanvas.params, maxHeight: previousCanvas.maxHeight)
-            newCanvas.seed(frame.image, context: frame.context)
+            newCanvas.seed(context: frame.context)
             current.canvas = newCanvas
             current.confirmedPosition = frame.position
             current.recoveredAtHeight = nil
@@ -1162,12 +1162,12 @@ public final class LongshotSessionController: ObservableObject {
         private func matchesStart(_ frame: LongshotCaptureSource.Frame, in source: LongshotFrameSource) async throws -> Bool {
             let position = try owner().originalPosition
             let agrees = source.positionTracksViewport && position != nil && position == frame.position
-            return try await match(commit: false) { $0.isAtStart(frame.image, context: frame.context, positionMatches: agrees) }
+            return try await match(commit: false) { $0.isAtStart(context: frame.context, positionMatches: agrees) }
         }
 
         private func reconnect(_ frame: LongshotCaptureSource.Frame) async throws -> LongshotStepResult? {
             let unchanged = try owner().isConfirmedPosition(frame.position)
-            let step = try await match { $0.reconnect(frame.image, context: frame.context, positionIsUnchanged: unchanged) }
+            let step = try await match { $0.reconnect(context: frame.context, positionIsUnchanged: unchanged) }
             let current = try owner()
             guard step != .failed, step != .still || !current.hasChangedPosition(frame.position) else { return nil }
             current.accept(step, position: frame.position)
@@ -1185,7 +1185,7 @@ public final class LongshotSessionController: ObservableObject {
                 && owner().frameSource?.isAtEnd(frame.position) == true
             let refresh = try !owner().hasChangedPosition(frame.position)
             let step = try await match {
-                $0.push(frame.image, context: frame.context, downwardOnly: automatic, refreshStationaryFrame: refresh,
+                $0.push(context: frame.context, downwardOnly: automatic, refreshStationaryFrame: refresh,
                         measurement: measurement, preserveVerifiedEnd: preservingEnd)
             }
             try owner().accept(step, position: frame.position)

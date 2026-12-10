@@ -53,7 +53,7 @@ final class LongshotLifecycleTests: XCTestCase {
 
     private func frame(_ image: PixelBufferRGBA) -> LongshotCaptureSource.Frame {
         let selection = PixelRect(x: 0, y: 0, width: image.width, height: image.height)
-        return LongshotCaptureSource.Frame(image: image, context: LongshotContext(image: image, selection: selection),
+        return LongshotCaptureSource.Frame(context: LongshotContext(image: image, selection: selection),
                                            position: nil, measurement: nil)
     }
 
@@ -146,7 +146,7 @@ final class LongshotLifecycleTests: XCTestCase {
             }
         }
         let base = frame(PixelBufferRGBA(width: 120, height: 96, rgba: rgba))
-        return .init(image: base.image, context: base.context, position: Double(offset) / 1000,
+        return .init(context: base.context, position: Double(offset) / 1000,
                      measurement: offset == 0 ? nil : .init(offset: 16))
     }
 
