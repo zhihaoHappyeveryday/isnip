@@ -27,6 +27,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     private let lastPinnedClipboardCopyURL: URL
     private var lastPinnedClipboardCopy: OutputService.ClipboardCopyID?
     private var pendingClipboardReaders = 0
+    private var clipboardQuitGeneration = UUID()
     var readClipboardOffer = OutputService.clipboardOffer(from:version:excluding:)
     var writeClipboardImage = OutputService.copyImageToClipboard(_:backingScale:config:to:onPublished:)
     private var preparedClipboardPin: OutputService.ClipboardOffer?
@@ -646,6 +647,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     func beginQuit() {
+        clipboardQuitGeneration = UUID()
         clearClipboardDraft()
         publicationToken = nil
         pinManager.stopAdmission()
@@ -856,7 +858,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 handled(false)
                 return
             }
-            self.openClipboardOffer(clip, from: board, version: version) { handled(true) }
+            self.openClipboardOffer(clip, version: version) { handled(true) }
         }, completion: { [weak self] in
             if wantsClipboard, let self {
                 self.pendingClipboardReaders -= 1
@@ -866,8 +868,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         })
     }
 
-    private func openClipboardOffer(_ clip: OutputService.ClipboardPin, from board: NSPasteboard,
-                                    version: OutputService.ClipboardVersion, completion: @escaping () -> Void) {
+    private func openClipboardOffer(_ clip: OutputService.ClipboardPin, version: OutputService.ClipboardVersion,
+                                    completion: @escaping () -> Void) {
         discardChangedClipboardDraft()
         guard canPinOrRestore else { completion(); return }
         guard clip.originalText == nil, let draft = clipboardDraft, draft.version == version, draft.copyID == clip.copyID else {
@@ -889,12 +891,18 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         case .cold(let cold):
             guard pinManager.canPreparePin(config: config, oversized: PinManager.oversized(clip.cgImage)) else { completion(); return }
             let token = draft.token
+            let quitGeneration = clipboardQuitGeneration
             pinManager.coldStore.read(cold.load) { [weak self] state in
                 defer { completion() }
                 guard let self else { return }
                 self.discardChangedClipboardDraft()
-                guard self.canPinOrRestore, self.clipboardDraft?.token == token,
-                      OutputService.ClipboardVersion(board) == version, self.lastPinnedClipboardCopy != clip.copyID else { return }
+                guard self.canPinOrRestore, self.clipboardQuitGeneration == quitGeneration,
+                      self.lastPinnedClipboardCopy != clip.copyID else { return }
+                // Another copy invalidates the recipe, not the pixels F3 already accepted.
+                guard self.clipboardDraft?.token == token else {
+                    self.pinFromClipboard(clip)
+                    return
+                }
                 guard let state else {
                     ToastHUD.show(L10n.tr("待接力的标注无法读取，可重试", "Could not read the copied annotation. Try again.",
                                          in: self.config.language), kind: .warning)
@@ -1236,8 +1244,8 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
                 controller.saves.cancelQuit()
                 controller.pinManager.finishQuit(false)
                 supervisor.cancelQuit()
-                ToastHUD.show(L10n.tr("文件、贴图历史或剪贴板尚未保全，已取消退出",
-                                     "Quit cancelled: a file, pin history or the clipboard is not yet safe."), kind: .warning)
+                ToastHUD.show(L10n.tr("文件或贴图历史尚未保全，已取消退出",
+                                     "Quit cancelled: a file or pin history is not yet safe."), kind: .warning)
                 quitReply(sender, false)
             }
         }

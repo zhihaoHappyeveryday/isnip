@@ -720,7 +720,7 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
-    func testCompressionLevelFollowsMasterSwitchInCategoryAndSearch() async throws {
+    func testCompressionOptionsCanBePreconfiguredInSearchButNotOnTheCapturePage() async throws {
         for query in ["", "compress"] {
             for enabled in [false, true] {
                 try await withSettingsWindow(tab: .captureAndPin, query: query, configure: {
@@ -728,7 +728,15 @@ final class SettingsInteractionTests: XCTestCase {
                 }) { window, app in
                     let balanced = try await waitForSetting("Balanced", in: window)
                     _ = (balanced as AnyObject).accessibilityPerformPress?()
-                    XCTAssertEqual(app.config.pngCompressionQuality, enabled ? .balanced : .visuallyLossless)
+                    let canChangeOptions = enabled || !query.isEmpty
+                    XCTAssertEqual(app.config.pngCompressionQuality, canChangeOptions ? .balanced : .visuallyLossless)
+
+                    let row = try settingFrame(await waitForSetting("Compress Clipboard Images", in: window))
+                    let off = try XCTUnwrap(LocalAccessibility.matches(in: window) {
+                        LocalAccessibility.value("accessibilityLabel", on: $0) as? String == "Off"
+                    }.first { abs(try settingFrame($0).midY - row.midY) < 16 })
+                    _ = (off as AnyObject).accessibilityPerformPress?()
+                    XCTAssertEqual(app.config.compressClipboardPng, !canChangeOptions)
                 }
             }
         }
@@ -886,7 +894,8 @@ final class SettingsInteractionTests: XCTestCase {
                 lightest = max(lightest, color.redComponent)
             }
         }
-        return lightest - darkest > 0.14
+        // At 1× the antialiased hairlines can be fainter than at 2×.
+        return lightest - darkest > 0.10
     }
 
     @MainActor

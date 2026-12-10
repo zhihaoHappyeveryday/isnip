@@ -1112,7 +1112,8 @@ extension LongshotLifecycleTests {
             await fulfillment(of: [nextWheel], timeout: 5)
             XCTAssertEqual(session.segmentCount, 1, label)
             XCTAssertEqual(session.pixelHeight, box.selection.height + step, label)
-            if mode == 0 && source.reads == [false] && source.probes == 2 { wakes += 1 }
+            XCTAssertEqual(source.reads, [false, true], "Only the settled one-shot read can commit: " + label)
+            if mode == 0 && source.probes == 1 && changes?.isObserving == true { wakes += 1 }
             else { fallbacks += 1 }
             if source.probes > 0 && mode == 1 { XCTAssertFalse(changes?.isObserving ?? true, label) }
             if mode >= 2 { XCTAssertEqual(source.probes, 0, label) }
@@ -1139,7 +1140,61 @@ extension LongshotLifecycleTests {
             await waitForExit(loop)
             XCTAssertEqual(source.wheels.count, 2, label)
         }
-        print("[3C-random] seed=\(LongshotTestRandom.label) confirmedEarly=\(wakes) singleFrameFallback=\(fallbacks) teardown=16")
+        print("[3C-random] seed=\(LongshotTestRandom.label) confirmedWake=\(wakes) singleFrameFallback=\(fallbacks) teardown=16")
+    }
+
+    func testROIWakeDoesNotAppendRowsBeforeTheyFinishPainting() async throws {
+        let scale = try screen().backingScaleFactor
+        let seed = page(0)
+        for useWake in [false, true] {
+            let source = ScriptedSource([seed])
+            source.changes = useWake ? ScriptedChanges() : nil
+            let session = try automaticSession(source)
+            let nextWheel = expectation(description: "First stitched step (ROI wake: \(useWake))")
+            var offset = 0
+            source.onWheel = { [weak source] points in
+                guard let source else { return }
+                switch source.wheels.count {
+                case 1:
+                    offset = Int((CGFloat(points) * scale).rounded())
+                    let settled = self.page(offset)
+                    let measurement = LongshotScrollMeasurement(offset: offset)
+                    source.frames = [.init(context: settled.context, position: settled.position, measurement: measurement)]
+
+                    // Both early reads agree on the movement and the overlap. Only some of the
+                    // newly revealed pixels are still placeholders until the normal settle read.
+                    var interim = settled.image
+                    for y in (interim.height - min(4, offset))..<interim.height {
+                        for x in 44..<76 {
+                            let index = (y * interim.width + x) * 4
+                            interim.rgba[index] = 128
+                            interim.rgba[index + 1] = 128
+                            interim.rgba[index + 2] = 128
+                        }
+                    }
+                    let context = LongshotContext(image: interim, selection: settled.context.selection)
+                    source.probeFrame = .init(context: context, position: settled.position, measurement: measurement)
+                case 2:
+                    nextWheel.fulfill()
+                default:
+                    XCTFail("Unexpected wheel before export")
+                }
+            }
+            defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
+            session.start(globalInput: false)
+            session.setScrollSpeed(.slow)
+            let loop = try XCTUnwrap(session.captureLoopTask)
+            await fulfillment(of: [nextWheel], timeout: 4)
+            XCTAssertEqual(session.segmentCount, 1)
+
+            var exported: PixelBufferRGBA?
+            session.onFinishCopy = { image, _ in exported = PixelBufferRGBA(cgImage: image) }
+            session.finishAndCopy()
+            let expected = page(0, height: seed.image.height + offset).image
+            XCTAssertTrue(exported == expected, "A completed stitch must contain the settled bottom rows (ROI wake: \(useWake))")
+            source.deliver(.failure(CancellationError()))
+            await waitForExit(loop)
+        }
     }
 
     func testROIWakeWithoutDisplacementRetiresObservationAndFallsBack() async throws {

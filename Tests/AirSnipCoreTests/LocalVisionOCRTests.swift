@@ -321,6 +321,10 @@ extension LocalVisionOCRTests {
         XCTAssertEqual(ref.barcodes, ["first", "second"])
         let actual = try LocalVisionOCR.recognizeDetailed(cgImage: image, languagePreference: "zh-Hans")
         XCTAssertEqual(actual, ref)
+        // Automatic can choose one worker on this machine. Exercise the parallel path too.
+        let parallel = try LocalVisionOCR.recognizeDetailed(
+            cgImage: image, languagePreference: "zh-Hans", execution: .workers(2))
+        XCTAssertEqual(parallel, ref)
     }
 
     private func tiledFixture(dense: Bool = false) throws -> CGImage {

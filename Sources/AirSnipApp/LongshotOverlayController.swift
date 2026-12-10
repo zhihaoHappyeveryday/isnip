@@ -861,17 +861,13 @@ public final class LongshotSessionController: ObservableObject {
                 }
                 let delays = [try current.scrollSpeed.settleMilliseconds, 75, 150, 260]
                 let deadline = ContinuousClock.now.advanced(by: .milliseconds(delays[0]))
-                var early: ScrollObservation?
-                if let changes = try current.scrollChanges, await changes.wait(until: deadline) {
-                    early = try await verifyEarlyScroll(source, points: points, before: deadline)
-                    if early == nil { try current.stopObservingScroll() }
+                if let changes = try current.scrollChanges, await changes.wait(until: deadline),
+                   try await !probeScrollMovement(source, points: points, before: deadline) {
+                    try current.stopObservingScroll()
                 }
-                let scanned: ScrollObservation
-                if let early {
-                    scanned = early
-                } else {
-                    scanned = try await observeScroll(source, delays: delays, firstDeadline: deadline)
-                }
+                // Even after AX moves, newly exposed rows can still be placeholders.
+                // A wake can validate the stream, but only a settled frame supplies pixels.
+                let scanned = try await observeScroll(source, delays: delays, firstDeadline: deadline)
                 guard let observation = try await settleTail(after: scanned, source: source) else { return }
 
                 // Pausing lets an already-posted step confirm, but must not send another wheel event.
@@ -985,30 +981,20 @@ public final class LongshotSessionController: ObservableObject {
             return last
         }
 
-        private func verifyEarlyScroll(
+        private func probeScrollMovement(
             _ source: Source, points: Int, before deadline: ContinuousClock.Instant
-        ) async throws -> ScrollObservation? {
+        ) async throws -> Bool {
             let (expected, position) = try withSession {
                 (Int((Double(points) * $0.backingScale * $0.scrollGain).rounded()), $0.confirmedPosition)
             }
-            // A redraw (or a partially animated wheel step) isn't movement. Only
-            // take a shortcut for full requested AX displacement and two equal
-            // full-context reads across a refresh. The old path still decides tails.
-            guard ContinuousClock.now.advanced(by: .milliseconds(17)) < deadline,
-                  let first = try await capture(from: source, measuringOffset: true, probing: true),
-                  let moved = first.measurement, abs(moved.offset - expected) <= 1, moved.offset > 0,
-                  let newPosition = first.position, newPosition != position, !source.isAtEnd(newPosition),
-                  !source.hasInnerViewportAnchor || moved.viewportRows != nil else { return nil }
-            try await Task.sleep(for: .milliseconds(17))
-            guard ContinuousClock.now < deadline, let frame = try await capture(from: source, measuringOffset: true, probing: true),
-                  ContinuousClock.now < deadline, frame.position == first.position, frame.measurement == moved,
-                  frame.context.image == first.context.image, try current.scrollChanges?.isObserving == true else { return nil }
-
-            let step = try await processFrame(frame, automatic: true, verifiedOffset: moved.offset)
-            guard step != .failed else { return nil }
-            source.confirmViewport(from: frame, previousPosition: position)
-            try current.updateTailRecovery(position: frame.position, source: source)
-            return (step, frame.position, moved.offset)
+            // A redraw or a partially animated wheel step isn't confirmed movement.
+            guard ContinuousClock.now < deadline,
+                  let frame = try await capture(from: source, measuringOffset: true, probing: true),
+                  ContinuousClock.now < deadline, try current.scrollChanges?.isObserving == true,
+                  let moved = frame.measurement, abs(moved.offset - expected) <= 1, moved.offset > 0,
+                  let newPosition = frame.position, newPosition != position, !source.isAtEnd(newPosition)
+            else { return false }
+            return !source.hasInnerViewportAnchor || moved.viewportRows != nil
         }
 
         private func recoverScroll(_ source: Source, after observation: ScrollObservation, points: Int) async throws -> Bool {
@@ -1157,7 +1143,7 @@ public final class LongshotSessionController: ObservableObject {
         }
 
         private func processFrame(
-            _ frame: Frame, automatic: Bool, verifyStationary: Bool = false, verifiedOffset: Int? = nil
+            _ frame: Frame, automatic: Bool, verifyStationary: Bool = false
         ) async throws -> LongshotStepResult {
             let (refresh, measure, preserveEnd) = try withSession { session in
                 let measure = frame.measurement.flatMap {
@@ -1172,15 +1158,6 @@ public final class LongshotSessionController: ObservableObject {
                         measurement: measure, preserveVerifiedEnd: preserveEnd)
             }
             let session = try recordingSession()
-            if let verifiedOffset {
-                guard session.scrollChanges?.isObserving == true else { return .failed }
-                switch step {
-                case .appended(let offset, _), .revisited(let offset):
-                    guard offset == verifiedOffset else { return .failed }
-                default:
-                    return .failed
-                }
-            }
             session.canvas = snapshot
             session.matchApplications += 1
             session.accept(step, position: frame.position)

@@ -914,7 +914,6 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         contentView.endInteractions()
         if let browsingHint { ToastHUD.dismiss(browsingHint) }
         window.orderOut(nil)
-        cancelUnconfirmedFileSave()
     }
 
     fileprivate func spillIfHidden() {
@@ -1225,8 +1224,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func requestOCR() {
-        guard let manager, canUseOriginal, manager.allowsVisibilityChanges,
-              annotationSession == nil, residentImage != nil else { return }
+        guard let manager, canUseOriginal, annotationSession == nil, residentImage != nil else { return }
         manager.onRequestOCRPin?(self)
     }
 
@@ -1266,12 +1264,11 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         fileSave = permit
         let source = window.screen?.captureID
         manager.saves.save(image: image, scale: backingScale, config: config,
-                           forceDialog: forceDialog, permit: permit) { [weak self] result in
-            guard let self else { return }
+                           forceDialog: forceDialog, permit: permit) { [weak self, weak manager] result in
             if case .failed = result { return }
-            self.fileSave = nil
-            if case .saved(let outcome) = result { self.manager?.didSave(outcome, source: source) }
-            self.spillIfHidden()
+            self?.fileSave = nil
+            if case .saved(let outcome) = result { manager?.didSave(outcome, source: source) }
+            self?.spillIfHidden()
         }
     }
 

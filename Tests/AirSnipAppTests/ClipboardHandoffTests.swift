@@ -63,7 +63,7 @@ final class ClipboardHandoffTests: XCTestCase {
         XCTAssertEqual(fixture.board.changeCount, revision + 1)
     }
 
-    func testColdF3RejectsAReplacedPublicationOrAnEarlierQuit() async throws {
+    func testColdF3KeepsFrozenPixelsAfterRepublicationButStopsOnQuit() async throws {
         for quit in [false, true] {
             let fixture = try PinAnnotationFixture()
             defer { fixture.cleanUp() }
@@ -96,20 +96,25 @@ final class ClipboardHandoffTests: XCTestCase {
                 manager.finishQuit(false)
                 newAsset = nil
             } else {
-                newAsset = try publishDraft(fixture).assetID
+                newAsset = try publishDraft(fixture, publicImage: fixture.whiteImage(width: 31, height: 23)).assetID
                 await fixture.drainPinWriter()
             }
             gate.signal()
             await fulfillment(of: [done], timeout: 3)
-            XCTAssertEqual(manager.count, 0, "Neither a stale cold read nor a vetoed quit can publish a pin")
+            XCTAssertEqual(manager.count, quit ? 0 : 1)
+            if !quit {
+                let frozenPin = try XCTUnwrap(manager.windows.first)
+                XCTAssertNil(frozenPin.pinAnnotationState, "A new publication invalidates the old draft, not the frozen image")
+                XCTAssertEqual(PixelBufferRGBA(cgImage: frozenPin.cgImage)?.pixel(x: 0, y: 0).a, 0)
+            }
             let deadline = ContinuousClock.now + .seconds(3)
             while FileManager.default.fileExists(atPath: heldFile.path), ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
             }
             XCTAssertFalse(FileManager.default.fileExists(atPath: heldFile.path))
             await fixture.pressF3()
-            XCTAssertEqual(manager.count, 1)
-            XCTAssertEqual(manager.windows.first?.pinAnnotationState?.assetID, newAsset)
+            XCTAssertEqual(manager.count, quit ? 1 : 2)
+            XCTAssertEqual(manager.windows.last?.pinAnnotationState?.assetID, newAsset)
         }
     }
 

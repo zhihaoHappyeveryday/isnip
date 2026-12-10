@@ -2938,6 +2938,16 @@ private extension CGRect {
 }
 
 @MainActor
+private extension PixelBufferRGBA {
+    func pixel(at point: CGPoint, in overlay: CursorOverlay) -> RGBAColor {
+        let bounds = overlay.canvas.bounds
+        let x = (point.x - bounds.minX) * CGFloat(width) / bounds.width
+        let y = (point.y - bounds.minY) * CGFloat(height) / bounds.height
+        return pixel(x: Int(x), y: Int(y))
+    }
+}
+
+@MainActor
 private final class CursorFixture {
     let app: NSApplication
     let screen: NSScreen
@@ -3155,6 +3165,23 @@ private struct CursorOverlay {
     func canvasPixels() throws -> PixelBufferRGBA {
         let rep = try renderCanvas()
         return try XCTUnwrap(PixelBufferRGBA(cgImage: XCTUnwrap(rep.cgImage)))
+    }
+
+    func liveCanvasPixels() throws -> PixelBufferRGBA {
+        canvas.layoutSubtreeIfNeeded()
+        canvas.displayPendingCanvasLayers()
+        let host = try XCTUnwrap(canvas.layer)
+        let scale = host.contentsScale
+        let bounds = host.bounds
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: Int((bounds.width * scale).rounded()), height: Int((bounds.height * scale).rounded()),
+            bitsPerComponent: 8, bytesPerRow: 0, space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.translateBy(x: -bounds.minX * scale, y: bounds.maxY * scale)
+        ctx.scaleBy(x: scale, y: -scale)
+        host.render(in: ctx)
+        return try XCTUnwrap(PixelBufferRGBA(cgImage: XCTUnwrap(ctx.makeImage())))
     }
 
     func renderCanvas() throws -> NSBitmapImageRep {
@@ -3918,6 +3945,7 @@ extension CaptureCursorTests {
                 try overlay.down(at: point, flags: invert ? [] : .option)
                 try overlay.up(at: point, flags: invert ? .option : [])
                 await session.windowTask?.value
+                try assertLiveCanvasMatchesReference(overlay, "locked window (shadow: \(defaultShadow != invert))")
                 try overlay.key(kVK_Return)
                 XCTAssertEqual(outputs, 1)
                 XCTAssertEqual(shadows, defaultShadow != invert ? 1 : 0)
@@ -3978,6 +4006,324 @@ extension CaptureCursorTests {
 }
 
 extension CaptureCursorTests {
+    func testLiveWindowRimsTrackSnapAndPickerDepth() throws {
+        let fixture = try CursorFixture { $0.theme = .light; $0.windowSnap = true }
+        defer { fixture.cleanup() }
+        let front = pickerCandidate()
+        let back = WindowSnapCandidate(windowID: 2, rect: ASRect(x: 100, y: 90, width: 280, height: 240),
+                                       isMaximizedLike: false)
+        let modes: [CaptureSessionCoordinator.SessionMode] = [.normalCapture, .directWindowCapture, .directOCRCapture, .directLongshotCapture]
+        for mode in modes {
+            let (session, overlay) = try fixture.start(mode, candidates: [front, back])
+            defer { session.cancelSession() }
+            let frontOnly = CGPoint(x: 80, y: 130)
+            try overlay.move(to: CGPoint(x: 150, y: 130))
+            let first = try assertLiveCanvasMatchesReference(overlay, "front window (\(mode))", exactAt: [frontOnly])
+            XCTAssertEqual(first.pixel(at: frontOnly, in: overlay).r, 255)
+            if session.isDirectWindowCapture { try overlay.key(kVK_Tab) }
+            else { try overlay.move(to: CGPoint(x: 342, y: 260)) }
+            let second = try assertLiveCanvasMatchesReference(overlay, "back window (\(mode))", exactAt: [frontOnly])
+            XCTAssertLessThan(second.pixel(at: frontOnly, in: overlay).r, 200)
+            try overlay.move(to: CGPoint(x: 460, y: 105))
+            let plain = try assertLiveCanvasMatchesReference(overlay, "no window (\(mode))", exactAt: [frontOnly])
+            XCTAssertEqual(plain.pixel(at: frontOnly, in: overlay).r, 255)
+        }
+    }
+
+    func testLiveStandaloneEditorKeepsItsFixedImageUnderTheAnnotations() throws {
+        let fixture = try CursorFixture { $0.uiScale = .p100; $0.defaultFillEnabled = true }
+        defer { fixture.cleanup() }
+        let image = fixture.snapshotImage
+        let session = fixture.makeSession(.standaloneImageEdit(image, 2, fixture.screen))
+        session.startStandaloneImageEdit(cgImage: image, backingScale: 2, screen: fixture.screen, frame: fixture.frame)
+        let overlay = try fixture.overlay(in: session)
+        let selection = try XCTUnwrap(overlay.canvas.selection)
+        let untouched = CGPoint(x: selection.midX, y: selection.minY + 20)
+        let before = try assertLiveCanvasMatchesReference(overlay, "standalone editor opened", exactAt: [untouched])
+        try overlay.click(at: overlay.button("tool.rect").center)
+        let start = CGPoint(x: selection.midX - 50, y: selection.midY - 40)
+        let end = CGPoint(x: selection.midX + 45, y: selection.midY + 24)
+        try overlay.stroke(from: start, to: end)
+        let after = try assertLiveCanvasMatchesReference(overlay, "standalone editor with ink", exactAt: [untouched])
+        XCTAssertEqual(after.pixel(at: untouched, in: overlay), before.pixel(at: untouched, in: overlay))
+        let inside = CGPoint(x: selection.midX, y: selection.midY)
+        XCTAssertNotEqual(after.pixel(at: inside, in: overlay), before.pixel(at: inside, in: overlay))
+    }
+
+    func testLiveWindowedPinFootprintPreservesTheForegroundAndInk() throws {
+        let fixture = try CursorFixture { $0.pinAnnotationCoversDesktop = false; $0.uiScale = .p100 }
+        defer { fixture.cleanup() }
+        let width = 440, height = 352
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in (width / 5)..<width {
+                let offset = (y * width + x) * 4
+                rgba[offset + 1] = y < height / 3 ? 173 : 48
+                rgba[offset + 2] = y < height / 3 ? 46 : 220
+                rgba[offset + 3] = 255
+            }
+        }
+        let image = try XCTUnwrap(PixelBufferRGBA(width: width, height: height, rgba: rgba).makeCGImage())
+        let manager = fixture.controller.pinManager
+        XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 2,
+            preferredScreenOriginAppKit: fixture.frame.center, config: fixture.controller.config))
+        let pin = try XCTUnwrap(manager.windows.first)
+        let session = fixture.makeSession(.pinAnnotation(pin))
+        session.startPinAnnotation()
+        let overlay = try fixture.overlay(in: session)
+        let selection = try XCTUnwrap(overlay.canvas.selection)
+        let top = CGPoint(x: selection.midX, y: selection.minY + 24)
+        let bottom = CGPoint(x: selection.midX, y: selection.maxY - 24)
+        let transparent = CGPoint(x: selection.minX + 5, y: selection.midY)
+        let pinPixels = try assertLiveCanvasMatchesReference(overlay, "windowed pin", exactAt: [top, bottom, transparent])
+        XCTAssertEqual(pinPixels.pixel(at: top, in: overlay), RGBAColor(r: 0, g: 173, b: 46))
+        XCTAssertEqual(pinPixels.pixel(at: bottom, in: overlay), RGBAColor(r: 0, g: 48, b: 220))
+        XCTAssertLessThan(pinPixels.pixel(at: transparent, in: overlay).a, 10)
+        try overlay.click(at: overlay.button("tool.rect").center)
+        let from = CGPoint(x: selection.minX + 55, y: selection.minY + 18)
+        let to = CGPoint(x: selection.midX + 28, y: selection.minY + 72)
+        let ink = CGPoint(x: selection.midX, y: to.y)
+        try overlay.down(at: from)
+        try overlay.drag(to: to)
+        let live = try assertLiveCanvasMatchesReference(overlay, "active ink on a windowed pin", exactAt: [ink])
+        XCTAssertGreaterThan(live.pixel(at: ink, in: overlay).r, 120, "The ink must stand out from the blue pin")
+        try overlay.up(at: to)
+        let committed = try assertLiveCanvasMatchesReference(overlay, "committed ink on a windowed pin", exactAt: [ink])
+        XCTAssertEqual(committed.pixel(at: ink, in: overlay), live.pixel(at: ink, in: overlay))
+    }
+
+    func testLiveBlurMovesFromTheActiveStrokeToCommittedInk() async throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let session = fixture.makeSession(.normalCapture)
+        session.startWithSnapshots([try fixture.colorSnapshot()])
+        let overlay = try fixture.overlay(in: session)
+        try overlay.select(CGRect(x: 60, y: 50, width: 380, height: 240))
+        try overlay.click(at: overlay.button("tool.blur").center)
+        let before = try overlay.liveCanvasPixels()
+        let scale = CGFloat(before.width) / overlay.canvas.bounds.width
+        let x = Int(115 * scale), y = Int(105 * scale)
+        XCTAssertLessThan(before.pixel(x: x, y: y).r, 240, "The frozen screenshot must show the blue sample")
+        try overlay.down(at: CGPoint(x: 85, y: 82))
+        let end = CGPoint(x: 181, y: 161)
+        try overlay.drag(to: end)
+        let active = try await waitForLiveBlur(overlay, x: x, y: y)
+        try assertLiveCanvasMatchesReference(overlay, "active blur tile", exactAt: [CGPoint(x: 115, y: 105)])
+        try overlay.up(at: end)
+        let committed = try await waitForLiveBlur(overlay, x: x, y: y)
+        XCTAssertEqual(active.pixel(x: x, y: y), committed.pixel(x: x, y: y))
+        try assertLiveCanvasMatchesReference(overlay, "committed blur tile", exactAt: [CGPoint(x: 115, y: 105)])
+        try overlay.key(kVK_ANSI_Z, flags: .command)
+        XCTAssertEqual(try overlay.liveCanvasPixels().pixel(x: x, y: y), before.pixel(x: x, y: y))
+    }
+
+    private func waitForLiveBlur(_ overlay: CursorOverlay, x: Int, y: Int) async throws -> PixelBufferRGBA {
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            let live = try overlay.liveCanvasPixels()
+            if live.pixel(x: x, y: y).r > 240 { return live }
+            try await Task.sleep(for: .milliseconds(10))
+        } while ContinuousClock.now < deadline
+        XCTFail("The real layer tree never drew the blur across the blue sample")
+        return try overlay.liveCanvasPixels()
+    }
+
+    func testLiveSpotlightsKeepTheSameHolesWhileAnOverlapMoves() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 30, y: 55, width: 550, height: 370))
+        try overlay.click(at: overlay.button("tool.glow").center)
+        try overlay.down(at: CGPoint(x: 160, y: 160))
+        let firstEnd = CGPoint(x: 265, y: 244)
+        try overlay.drag(to: firstEnd)
+        try assertLiveCanvasMatchesReference(overlay, "first active spotlight")
+        try overlay.up(at: firstEnd)
+        try overlay.stroke(from: CGPoint(x: 240, y: 190), to: CGPoint(x: 370, y: 288))
+        try overlay.down(at: CGPoint(x: 325, y: 230), flags: .command)
+        let moved = CGPoint(x: 345, y: 246)
+        let firstHole = CGPoint(x: 185, y: 180), secondHole = CGPoint(x: 320, y: 245)
+        let dimmed = CGPoint(x: 115, y: 195)
+        try overlay.drag(to: moved)
+        let live = try assertLiveCanvasMatchesReference(overlay, "active patch replacing committed spotlight",
+                                                        exactAt: [firstHole, secondHole, dimmed])
+        XCTAssertEqual(live.pixel(at: firstHole, in: overlay).g, 255)
+        XCTAssertEqual(live.pixel(at: secondHole, in: overlay).g, 255)
+        XCTAssertLessThan(live.pixel(at: dimmed, in: overlay).g, 140)
+        try overlay.up(at: moved)
+        try assertLiveCanvasMatchesReference(overlay, "committed overlapping spotlights", exactAt: [firstHole, secondHole, dimmed])
+    }
+
+    func testLiveNativeTextAppearsAtCaretAndDisappearsOnEscape() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 44, y: 54, width: 505, height: 220))
+        try overlay.click(at: overlay.button("tool.text").center)
+        let before = try overlay.liveCanvasPixels()
+        let caret = NSPoint(x: 180, y: 152)
+        try overlay.down(at: caret)
+        let editor = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
+        editor.insertText("Live draft", replacementRange: editor.selectedRange())
+        XCTAssertTrue(overlay.canvas.convert(editor.bounds, from: editor).contains(caret))
+        overlay.window.displayIfNeeded()
+        let draft = try assertLiveCanvasMatchesReference(overlay, "native draft")
+        let scale = CGFloat(draft.width) / overlay.canvas.bounds.width
+        let glyphs = PixelRect(x: Int(caret.x * scale), y: Int((caret.y - 10) * scale),
+                               width: Int(100 * scale), height: Int(24 * scale))
+        XCTAssertNotEqual(draft.cropped(to: glyphs), before.cropped(to: glyphs), "Native text must show on the live canvas")
+        editor.keyDown(with: try overlay.keyEvent(kVK_Escape, characters: "\u{1b}"))
+        XCTAssertFalse(overlay.window.firstResponder === editor)
+        XCTAssertTrue(try overlay.liveCanvasPixels() == before)
+
+        try overlay.down(at: caret)
+        let newEditor = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
+        newEditor.insertText("Live draft", replacementRange: newEditor.selectedRange())
+        try overlay.down(at: CGPoint(x: 400, y: 210))
+        try overlay.key(kVK_Escape)
+        let committed = try assertLiveCanvasMatchesReference(overlay, "committed native text")
+        XCTAssertNotEqual(committed.cropped(to: glyphs), before.cropped(to: glyphs))
+        try overlay.key(kVK_ANSI_Z, flags: .command)
+        let undone = try assertLiveCanvasMatchesReference(overlay, "undo committed text")
+        XCTAssertEqual(undone.cropped(to: glyphs), before.cropped(to: glyphs))
+    }
+
+    func testLiveVectorToolsAndHistoryMatchTheReference() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 35, y: 58, width: 536, height: 321))
+        let tools: [AnnotationTool] = [.rect, .ellipse, .line, .arrow, .freehand, .number]
+        for (index, tool) in tools.enumerated() {
+            let name = ToolbarSlot.tool(tool).key
+            try overlay.click(at: overlay.button(name).center)
+            let start = CGPoint(x: 90 + index % 3 * 128, y: 120 + index / 3 * 110)
+            let end = CGPoint(x: start.x + 72, y: start.y + 52)
+            try overlay.down(at: start)
+            try overlay.drag(to: end)
+            try assertLiveCanvasMatchesReference(overlay, "active \(name)")
+            try overlay.up(at: end)
+            try assertLiveCanvasMatchesReference(overlay, "committed \(name)")
+        }
+
+        try overlay.key(kVK_ANSI_4) // The highlighter can be enabled without a toolbar slot.
+        let end = CGPoint(x: 240, y: 190)
+        try overlay.down(at: CGPoint(x: 141, y: 141))
+        try overlay.drag(to: end)
+        try assertLiveCanvasMatchesReference(overlay, "active highlighter over committed ink")
+        try overlay.up(at: end)
+        let withHighlight = try assertLiveCanvasMatchesReference(overlay, "committed highlighter")
+        try overlay.key(kVK_ANSI_Z, flags: .command)
+        let withoutHighlight = try assertLiveCanvasMatchesReference(overlay, "undo")
+        XCTAssertNotEqual(withHighlight.pixel(at: CGPoint(x: 187, y: 167), in: overlay),
+                          withoutHighlight.pixel(at: CGPoint(x: 187, y: 167), in: overlay))
+        try overlay.key(kVK_ANSI_Z, flags: [.command, .shift])
+        try assertLiveCanvasMatchesReference(overlay, "redo")
+
+        try overlay.down(at: CGPoint(x: 90, y: 148), flags: .command)
+        try overlay.drag(to: CGPoint(x: 110, y: 165))
+        try assertLiveCanvasMatchesReference(overlay, "move older ink beneath the highlighter")
+        try overlay.up(at: CGPoint(x: 110, y: 165))
+        try overlay.down(at: CGPoint(x: 172, y: 147))
+        try overlay.drag(to: CGPoint(x: 155, y: 162))
+        try assertLiveCanvasMatchesReference(overlay, "round a moved corner")
+        try overlay.up(at: CGPoint(x: 155, y: 162))
+        try overlay.down(at: CGPoint(x: 182, y: 189))
+        try overlay.drag(to: CGPoint(x: 206, y: 207))
+        try assertLiveCanvasMatchesReference(overlay, "resize rounded ink")
+        try overlay.up(at: CGPoint(x: 206, y: 207))
+        try assertLiveCanvasMatchesReference(overlay, "commit rounded and resized ink")
+    }
+
+    func testLiveLoupeAtBothSourceScalesAndScreenEdges() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false; $0.uiScale = .p100 }
+        defer { fixture.cleanup() }
+        let snapshots = [try fixture.snapshot(), try fixture.colorSnapshot()]
+        for theme in [ThemeSetting.light, .dark] {
+            fixture.controller.updateConfig { $0.theme = theme }
+            for snapshot in snapshots {
+                let (session, overlay) = try fixture.start(snapshot: snapshot)
+                defer { session.cancelSession() }
+                for point in [CGPoint(x: 115, y: 105), CGPoint(x: overlay.canvas.bounds.maxX - 2, y: 2),
+                              CGPoint(x: 2, y: overlay.canvas.bounds.maxY - 2)] {
+                    try overlay.move(to: point)
+                    try assertLiveCanvasMatchesReference(overlay, "\(theme) loupe, source \(snapshot.backingScale)× at \(point)")
+                }
+            }
+        }
+    }
+
+    func testLiveToolbarStylesAndPickerRepaintAfterClicks() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false; $0.uiScale = .p100; $0.theme = .dark }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 40, y: 60, width: 530, height: 285))
+        let rectTool = try overlay.button(ToolbarSlot.tool(.rect).key).center
+        try overlay.move(to: rectTool)
+        try assertLiveCanvasMatchesReference(overlay, "hover toolbar")
+        try overlay.down(at: rectTool)
+        try assertLiveCanvasMatchesReference(overlay, "press toolbar")
+        try overlay.up(at: rectTool)
+        let fill = try overlay.button(ToolbarSlot.fill.key).center
+        try overlay.move(to: fill)
+        try assertLiveCanvasMatchesReference(overlay, "hover style control")
+        try overlay.click(at: fill)
+        XCTAssertTrue(fixture.controller.config.defaultFillEnabled)
+        try overlay.click(at: overlay.button("swatch.1").center, count: 2)
+        let panel = overlay.canvas.chromeFrame(.picker)
+        XCTAssertFalse(panel.isEmpty)
+        let picker = ChromePickerGeometry(panel: panel)
+        try assertLiveCanvasMatchesReference(overlay, "open color picker")
+        let quickColor = picker.quickRects[8].center
+        try overlay.move(to: quickColor)
+        let toolbar = overlay.canvas.chromeFrame(.toolbar)
+        let adjacentGlyph = CGPoint(x: panel.maxX - 4, y: toolbar.minY + 12)
+        let before = try assertLiveCanvasMatchesReference(overlay, "hover quick color", exactAt: [adjacentGlyph])
+        try overlay.click(at: quickColor)
+        XCTAssertEqual(fixture.controller.config.swatchColors[1], ColorPalette.quickColors[8])
+        let after = try assertLiveCanvasMatchesReference(overlay, "change quick color", exactAt: [adjacentGlyph])
+        XCTAssertEqual(after.pixel(at: adjacentGlyph, in: overlay), before.pixel(at: adjacentGlyph, in: overlay),
+                       "Repainting the picker must not alter the adjacent toolbar glyph")
+
+        let hue = picker.hueRect
+        let sv = picker.svRect
+        for (track, label) in [(hue, "hue"), (sv, "saturation and value")] {
+            let previous = fixture.controller.config.swatchColors[1]
+            try overlay.down(at: CGPoint(x: track.minX + 12, y: track.midY))
+            let end = CGPoint(x: track.maxX - 12, y: track.midY + track.height / 4)
+            try overlay.drag(to: end)
+            try assertLiveCanvasMatchesReference(overlay, "drag picker \(label)")
+            try overlay.up(at: end)
+            XCTAssertNotEqual(fixture.controller.config.swatchColors[1], previous)
+        }
+    }
+
+    @discardableResult
+    private func assertLiveCanvasMatchesReference(
+        _ overlay: CursorOverlay, _ label: String, exactAt points: [CGPoint] = [],
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws -> PixelBufferRGBA {
+        // Read the host first: cacheDisplay repaints, and could repair a missing live invalidation.
+        let live = try overlay.liveCanvasPixels()
+        let reference = try overlay.canvasPixels()
+        XCTAssertEqual(live.width, reference.width, file: file, line: line)
+        XCTAssertEqual(live.height, reference.height, file: file, line: line)
+        guard live.width == reference.width, live.height == reference.height, live != reference else { return live }
+        for point in points {
+            XCTAssertEqual(live.pixel(at: point, in: overlay), reference.pixel(at: point, in: overlay),
+                           "\(label) at \(point)", file: file, line: line)
+        }
+        // The reference blends in a single pass; CA rounds each premultiplied backing
+        // store before compositing. Check every channel, allowing just that rounding.
+        for i in live.rgba.indices where abs(Int(live.rgba[i]) - Int(reference.rgba[i])) > 3 {
+            let x = (i / 4) % live.width, y = (i / 4) / live.width
+            XCTFail("\(label) differs at (\(x), \(y)): live \(live.pixel(x: x, y: y)), reference \(reference.pixel(x: x, y: y))",
+                    file: file, line: line)
+            break
+        }
+        return live
+    }
+
     func testWindowedPinTransparentGutterUsesWindowServerHitTesting() throws {
         let fixture = try CursorFixture {
             $0.pinAnnotationCoversDesktop = false

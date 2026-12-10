@@ -114,6 +114,27 @@ final class PinHistoryPerformanceTests: XCTestCase {
     }
 
     @MainActor
+    func testQuitFailureWarningDoesNotBlameTheClipboard() async throws {
+        try await withHistory([]) { app, _ in
+            let previousLanguage = L10n.current
+            defer { L10n.current = previousLanguage }
+            await withCheckedContinuation { done in app.updateConfig({ $0.language = .en }) { done.resume() } }
+            try self.openPin(width: 64, in: app)
+            app.pinManager.history.canWrite = { _ in false }
+            let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+            let replied = expectation(description: "Unsafe history cancels quit")
+            delegate.quitReply = { _, accepted in
+                XCTAssertFalse(accepted)
+                XCTAssertEqual(toastTextFields(in: visibleToastWindow?.contentView).first?.stringValue,
+                               "Quit cancelled: a file or pin history is not yet safe.")
+                replied.fulfill()
+            }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await fulfillment(of: [replied], timeout: 3)
+        }
+    }
+
+    @MainActor
     func testTargetAndPrivateWriteFailNewestRemainsFirstAndEvictionDoesNotResurrect() async throws {
         try await withHistory([]) { app, _ in
             await withCheckedContinuation { done in app.updateConfig({ $0.pinHistoryLimit = 2 }) { done.resume() } }
