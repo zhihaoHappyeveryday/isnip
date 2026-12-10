@@ -124,9 +124,8 @@ struct RowSignatures: Sendable {
          row: (Int) -> ArraySlice<UInt8>) {
         self.width = width
         self.height = height
-        let scalar = Self.useScalar
-        self.scalar = scalar
         guard width > 0, height > 0, valid else {
+            self.scalar = true
             self.binCount = 0
             self.startX = 0
             self.endX = 0
@@ -139,7 +138,11 @@ struct RowSignatures: Sendable {
         let x1 = max(x0 + 1, min(width, endX ?? (width - margin)))
         let innerW = x1 - x0
         let bins = min(32, max(4, innerW / 4))
+        // Use SIMD only when every bin can fill a four-sample group after
+        // its predecessor. Vector setup for just a few bins costs more.
+        let scalar = innerW < bins * 5 || Self.useScalar
 
+        self.scalar = scalar
         self.startX = x0
         self.endX = x1
         self.binCount = bins

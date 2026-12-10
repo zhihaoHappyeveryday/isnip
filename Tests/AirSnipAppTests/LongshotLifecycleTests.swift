@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 import Combine
 import SwiftUI
+import ScreenCaptureKit
 import XCTest
 import AirSnipCore
 @testable import AirSnipApp
@@ -105,11 +106,22 @@ final class LongshotLifecycleTests: XCTestCase {
         var unavailableAfterSeed = 0
         var changes: ScriptedChanges?
         var onWheel: ((Int) -> Void)?
-        let selectedBodyHeight = 96
+        var probeFrame: LongshotCaptureSource.Frame?
+        private(set) var probes = 0
+        let selectedBodyHeight: Int
         let hasInnerViewportAnchor = false
         let positionTracksViewport = true
 
-        init(_ frames: [LongshotCaptureSource.Frame]) { self.frames = frames }
+        init(_ frames: [LongshotCaptureSource.Frame], bodyHeight: Int = 96) {
+            self.frames = frames
+            selectedBodyHeight = bodyHeight
+        }
+
+        func probeScroll() async throws -> LongshotCaptureSource.Frame {
+            probes += 1
+            if let probeFrame { return probeFrame }
+            return try await capture(measuringOffset: true)
+        }
 
         func capture(measuringOffset: Bool) async throws -> LongshotCaptureSource.Frame {
             reads.append(measuringOffset)
@@ -146,7 +158,9 @@ final class LongshotLifecycleTests: XCTestCase {
     private final class ScriptedChanges: LongshotScrollChanges {
         private(set) var isObserving = true
         private(set) var arms = 0
-        private var first = true
+        private var first: Bool
+
+        init(firstWake: Bool = true) { first = firstWake }
 
         func arm() {
             XCTAssertTrue(isObserving)
@@ -162,17 +176,17 @@ final class LongshotLifecycleTests: XCTestCase {
         func stop() { isObserving = false }
     }
 
-    private func page(_ offset: Int) -> LongshotCaptureSource.Frame {
-        var rgba = [UInt8](repeating: 255, count: 120 * 96 * 4)
-        for y in 0..<96 {
-            for x in 0..<120 {
-                let i = (y * 120 + x) * 4
+    private func page(_ offset: Int, width: Int = 120, height: Int = 96) -> LongshotCaptureSource.Frame {
+        var rgba = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
                 rgba[i] = UInt8(truncatingIfNeeded: (offset + y) * 13 + x)
                 rgba[i + 1] = UInt8(truncatingIfNeeded: (offset + y) + x * 3)
                 rgba[i + 2] = UInt8(truncatingIfNeeded: (offset + y) * 7)
             }
         }
-        let base = frame(PixelBufferRGBA(width: 120, height: 96, rgba: rgba))
+        let base = frame(PixelBufferRGBA(width: width, height: height, rgba: rgba))
         return .init(context: base.context, position: Double(offset) / 1000,
                      measurement: offset == 0 ? nil : .init(offset: 16))
     }
@@ -942,6 +956,190 @@ final class LongshotLifecycleTests: XCTestCase {
 }
 
 extension LongshotLifecycleTests {
+    func testRandomROIConfigurationMatchesPointAndPixelGrids() throws {
+        var random = LongshotTestRandom(salt: 0x05)
+        var streams = 0, singleFrames = 0, clipped = 0, frameChecks = 0
+        let total = 80
+        print("[3C-random] seed=\(LongshotTestRandom.label) ROI boxes=\(total) scales=1,2")
+        for index in 0..<total {
+            let mode = index % 8
+            let scale = index / 8 % 2 + 1
+            let screenWidth = 4 * random.int(1103...2947), screenHeight = 4 * random.int(677...1361)
+            let width = mode.isMultiple(of: 3) ? random.int(100...198) : random.int(103...3100)
+            let height = mode.isMultiple(of: 2) ? random.int(100...301) : random.int(103...1800)
+            let x = mode == 0 ? random.int(0...3) : mode == 1 ? screenWidth - width - random.int(0...3)
+                : random.int(0...(screenWidth - width))
+            let y = mode == 0 ? random.int(0...3) : mode == 1 ? screenHeight - height - random.int(0...3)
+                : random.int(0...(screenHeight - height))
+            let viewport = PixelRect(x: x, y: y, width: width, height: height)
+            let windowX = mode == 4 ? -random.int(1...100) : max(0, x - random.int(0...350))
+            let windowY = max(0, y - random.int(0...240))
+            let windowRight = min(screenWidth, viewport.maxX + random.int(0...350))
+            let windowBottom = min(screenHeight, viewport.maxY + random.int(0...240))
+            let window = PixelRect(x: windowX, y: windowY, width: windowRight - windowX, height: windowBottom - windowY)
+            let leftCut = mode == 2 ? random.int(0...(width - 100))
+                : mode == 3 ? width - random.int(1...95) : mode == 6 ? width + random.int(1...40) : 0
+            let topCut = mode == 7 ? random.int(0...(height - 100)) : 0
+            let scroll = PixelRect(x: x + leftCut, y: y + topCut, width: max(1, windowRight - x - leftCut),
+                                   height: windowBottom - y - topCut)
+            let origin = CGPoint(x: CGFloat(random.int(-8000...(-500))) / 4, y: CGFloat(random.int(-6000...6000)) / 4)
+            func points(_ quarters: PixelRect) -> CGRect {
+                CGRect(x: Double(quarters.x) / 4, y: Double(quarters.y) / 4,
+                       width: Double(quarters.width) / 4, height: Double(quarters.height) / 4)
+            }
+            func global(_ quarters: PixelRect) -> CGRect { points(quarters).offsetBy(dx: origin.x, dy: origin.y) }
+            let rect = points(viewport)
+            let screen = CGSize(width: screenWidth / 4, height: screenHeight / 4)
+            let geometry = LongshotCaptureGeometry(viewport: rect, displaySize: screen, origin: origin,
+                                                   scale: CGFloat(scale), window: mode == 5 ? nil : global(window),
+                                                   scrollArea: mode == 0 || mode == 5 ? nil : global(scroll))
+            let label = "seed=\(LongshotTestRandom.label) case=\(index) \(scale)× viewport=\(rect) origin=\(origin)"
+
+            func pixel(_ quarter: Int) -> Int { (quarter * scale + 2) / 4 }
+            let oneShot = geometry.crop
+            XCTAssertEqual(Int(oneShot.sourceRect.minX) * scale + oneShot.selection.x, pixel(x), label)
+            XCTAssertEqual(Int(oneShot.sourceRect.minY) * scale + oneShot.selection.y, pixel(y), label)
+            XCTAssertEqual(oneShot.selection.width, pixel(x + width) - pixel(x), label)
+            XCTAssertEqual(oneShot.selection.height, pixel(y + height) - pixel(y), label)
+            XCTAssertEqual(oneShot.selection, oneShot.selection.clamped(toWidth: oneShot.width, height: oneShot.height), label)
+            XCTAssertTrue(CGRect(origin: .zero, size: screen).contains(oneShot.sourceRect), label)
+
+            // Independent quarter-point interval math: ceil the starts, floor the ends.
+            let left = (max(x, scroll.x) + 3) / 4, top = (max(y, scroll.y) + 3) / 4
+            let right = min(x + width, scroll.maxX) / 4, bottom = min(y + height, scroll.maxY) / 4
+            guard mode != 4, mode != 5, right - left >= 24, bottom - top >= 24 else {
+                XCTAssertNil(geometry.roi, label)
+                singleFrames += 1
+                continue
+            }
+            let roi = try XCTUnwrap(geometry.roi, label)
+            let config = try XCTUnwrap(roi.configuration(nativeScale: CGFloat(scale)), label)
+            streams += 1
+            if leftCut > 0 || topCut > 0 { clipped += 1 }
+            XCTAssertNil(roi.configuration(nativeScale: CGFloat(3 - scale)), label)
+            XCTAssertEqual(config.sourceRect, CGRect(x: left, y: top, width: right - left, height: bottom - top), label)
+            XCTAssertEqual(config.width, (right - left) * scale, label)
+            XCTAssertEqual(config.height, (bottom - top) * scale, label)
+            XCTAssertEqual(config.queueDepth, 3, label)
+            XCTAssertFalse(config.scalesToFit || config.capturesAudio || config.showsCursor, label)
+
+            let time = UInt64(random.int(1000...900_000))
+            let change = CGRect(x: config.width - 1, y: random.int(0...(config.height - 1)), width: 1, height: 1)
+            let frame: [SCStreamFrameInfo: Any] = [
+                .status: SCFrameStatus.complete.rawValue, .displayTime: time, .scaleFactor: Double(scale), .contentScale: 1.0,
+                .contentRect: NSValue(rect: CGRect(origin: .zero, size: config.sourceRect.size)),
+                .dirtyRects: [NSValue(rect: change)]
+            ]
+            XCTAssertEqual(roi.changeTime(in: frame, pixelWidth: config.width, pixelHeight: config.height), time, label)
+            XCTAssertNil(roi.changeTime(in: frame, pixelWidth: config.width - 1, pixelHeight: config.height), label)
+            let badFrames: [(SCStreamFrameInfo, Any)] = [
+                (.status, SCFrameStatus.idle.rawValue), (.contentScale, 0.5), (.scaleFactor, Double(3 - scale)),
+                (.contentRect, NSValue(rect: CGRect(origin: CGPoint(x: 1, y: 0), size: config.sourceRect.size))),
+                (.dirtyRects, [NSValue(rect: change.offsetBy(dx: 0.5, dy: 0))]), (.dirtyRects, [NSValue]())
+            ]
+            for (key, value) in badFrames {
+                var invalid = frame
+                invalid[key] = value
+                XCTAssertNil(roi.changeTime(in: invalid, pixelWidth: config.width, pixelHeight: config.height), "\(key): \(label)")
+            }
+            frameChecks += 2 + badFrames.count
+        }
+        XCTAssertGreaterThanOrEqual(streams, 30)
+        XCTAssertGreaterThanOrEqual(singleFrames, 40)
+        XCTAssertGreaterThanOrEqual(clipped, 10)
+        print("[3C-random] seed=\(LongshotTestRandom.label) ROI streams=\(streams) clipped=\(clipped) singleFrame=\(singleFrames) frameChecks=\(frameChecks)")
+    }
+
+    func testRandomROIWakeFallbackAndSessionTeardown() async throws {
+        var random = LongshotTestRandom(salt: 0x0505)
+        let screen = try screen(), scale = screen.backingScaleFactor
+        let display = CGRect(origin: .zero, size: screen.frame.size)
+        let displayWidth = Int(display.width * 4), displayHeight = Int(display.height * 4)
+        var wakes = 0, fallbacks = 0
+        print("[3C-random] seed=\(LongshotTestRandom.label) automatic sessions=16 nativeScale=\(scale)")
+        for index in 0..<16 {
+            let width = random.int(101...min(1103, displayWidth - 4))
+            let height = random.int(125...min(705, displayHeight - 4))
+            let x = index.isMultiple(of: 2) ? random.int(0...3) : displayWidth - width - random.int(0...3)
+            let y = index / 2 % 2 == 0 ? random.int(0...3) : displayHeight - height - random.int(0...3)
+            let viewport = ASRect(x: Double(x) / 4, y: Double(y) / 4, width: Double(width) / 4, height: Double(height) / 4)
+            let box = LongshotCaptureGeometry(viewport: viewport.cgRect, displaySize: display.size, origin: .zero,
+                                              scale: scale, window: display, scrollArea: viewport.cgRect).crop
+            func makeFrame(_ offset: Int) -> LongshotCaptureSource.Frame {
+                let raster = page(offset, width: box.width, height: box.height).context.image
+                return LongshotCaptureSource.Frame(
+                    context: LongshotContext(image: raster, selection: box.selection, scrollRegion: box.region),
+                    position: Double(offset) / 1000, measurement: .init(offset: offset, viewportRows: box.region.y..<box.region.maxY)
+                )
+            }
+            let first = makeFrame(0)
+            let mode = index % 4
+            let changes = mode == 3 ? nil : ScriptedChanges(firstWake: mode != 2)
+            let source = ScriptedSource([first], bodyHeight: box.region.height)
+            source.changes = changes
+            var config = AirSnipConfig()
+            // Use the ordinary slow tier so a scheduling hiccup takes the supported fallback.
+            config.longshotScrollSpeed = .slow
+            let session = LongshotSessionController(screen: screen, viewportTopDown: viewport, initialCrop: first.image,
+                                                    config: config, autoStartScroll: true)
+            let label = "seed=\(LongshotTestRandom.label) session=\(index) mode=\(mode) viewport=\(viewport)"
+            session.makeSource = { _, rect, size, _, _ in
+                XCTAssertEqual(rect, viewport, label)
+                XCTAssertEqual(size, CGSize(width: first.image.width, height: first.image.height), label)
+                return source
+            }
+            session.hasRecordingPermission = { true }
+            session.hasAccessibilityPermission = { true }
+            session.pointerLocation = { NSPoint(x: -100_000, y: -100_000) }
+            let nextWheel = expectation(description: "Next wheel after confirming \(label)")
+            var step = 0
+            source.onWheel = { [weak source] points in
+                guard let source else { return }
+                if source.wheels.count == 1 {
+                    step = Int((CGFloat(points) * scale).rounded())
+                    let shifted = makeFrame(step)
+                    source.probeFrame = mode == 1 ? first : shifted
+                    source.frames = [shifted]
+                } else if source.wheels.count == 2 {
+                    nextWheel.fulfill()
+                }
+            }
+            defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
+            session.start(globalInput: false)
+            let loop = try XCTUnwrap(session.captureLoopTask, label)
+            await fulfillment(of: [nextWheel], timeout: 5)
+            XCTAssertEqual(session.segmentCount, 1, label)
+            XCTAssertEqual(session.pixelHeight, box.selection.height + step, label)
+            if mode == 0 && source.reads == [false] && source.probes == 2 { wakes += 1 }
+            else { fallbacks += 1 }
+            if source.probes > 0 && mode == 1 { XCTAssertFalse(changes?.isObserving ?? true, label) }
+            if mode >= 2 { XCTAssertEqual(source.probes, 0, label) }
+            if index / 4 % 2 == 0 {
+                session.toggleAutoScroll()
+                XCTAssertFalse(changes?.isObserving ?? false, label)
+                var exported: PixelBufferRGBA?
+                session.onFinishCopy = { image, _ in exported = PixelBufferRGBA(cgImage: image) }
+                session.finishAndCopy()
+                let reference = page(0, width: box.width, height: box.height + step).context.image.cropped(
+                    to: PixelRect(x: box.selection.x, y: box.selection.y, width: box.selection.width, height: box.selection.height + step)
+                )
+                XCTAssertTrue(exported != nil && exported == reference, "Export shifted pixels: " + label)
+            } else {
+                let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                let board = NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
+                let app = AirSnipAppController(configURL: root.appendingPathComponent("config.json"), pinPasteboard: board)
+                app.registerLongshotSession(session)
+                app.beginQuit()
+                XCTAssertFalse(changes?.isObserving ?? false, label)
+            }
+            source.deliver(.failure(CancellationError()))
+            await waitForExit(loop)
+            XCTAssertEqual(source.wheels.count, 2, label)
+        }
+        print("[3C-random] seed=\(LongshotTestRandom.label) confirmedEarly=\(wakes) singleFrameFallback=\(fallbacks) teardown=16")
+    }
+
     func testROIWakeWithoutDisplacementRetiresObservationAndFallsBack() async throws {
         let source = ScriptedSource([page(0), page(0), page(16)])
         let changes = ScriptedChanges()
@@ -1046,13 +1244,21 @@ extension LongshotLifecycleTests {
         let origin = AccessibilityService.globalCGPoint(on: screen, localTopDownPoint: ASPoint(0, 0))
         let local = ASRect(x: global.x - origin.x, y: global.y - origin.y, width: global.width, height: global.height)
         let target = WindowSnapCandidate(windowID: id, rect: local, isMaximizedLike: false)
-        let roi = ASRect(x: local.x + 24, y: local.y + 24, width: 144, height: 96)
         let scale = screen.backingScaleFactor
-        let size = CGSize(width: roi.width * scale, height: roi.height * scale)
-        let source = try await LongshotCaptureSource(screen: screen, viewport: roi, size: size,
-                                                     targetWindow: target, excludingWindowNumbers: [])
+        var random = LongshotTestRandom(salt: 0x5C57)
+        print("[3C-random] seed=\(LongshotTestRandom.label) live ROI boxes=10")
         var starts: [Double] = [], changes: [Double] = []
         for round in 0..<10 {
+            let width = random.int(125...Int(local.width * 4 - 4))
+            let height = random.int(125...Int(local.height * 4 - 4))
+            let x = round.isMultiple(of: 2) ? random.int(0...3) : Int(local.width * 4) - width - random.int(0...3)
+            let y = random.int(0...Int(local.height * 4 - Double(height)))
+            let roi = ASRect(x: local.x + Double(x) / 4, y: local.y + Double(y) / 4,
+                             width: Double(width) / 4, height: Double(height) / 4)
+            let px = LongshotCrop.pixels(roi.cgRect, scale: scale)
+            let size = CGSize(width: px.width, height: px.height)
+            let source = try await LongshotCaptureSource(screen: screen, viewport: roi, size: size,
+                                                         targetWindow: target, excludingWindowNumbers: [])
             let start = DispatchTime.now().uptimeNanoseconds
             let limit = ContinuousClock.now + .seconds(1)
             var pending = source.observeScrollChanges()
