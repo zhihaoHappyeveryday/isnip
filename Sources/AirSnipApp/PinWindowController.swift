@@ -916,14 +916,32 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
             self.coldAssets = assets
             self.residentImage = nil
             self.pinAnnotationState = nil
-            // Drop the AppKit display cache, not just our own CGImage reference.
-            let canvas = self.contentView
-            self.window.contentView = nil
-            canvas.layer?.contents = nil
-            canvas.detach()
-            self.contentView = PinCanvasView(frame: canvas.frame)
-            self.contentView.owner = self
+            self.releaseHiddenBacking()
         }
+    }
+
+    private func releaseHiddenBacking() {
+        let canvas = contentView
+        window.contentView = nil
+        canvas.layer?.contents = nil
+        canvas.detach()
+        contentView = PinCanvasView(frame: canvas.frame)
+        contentView.owner = self
+
+        // Resizing an ordered-out panel unmaps the old surface but keeps it charged
+        // to the app. Flush a transparent 1×1 replacement without taking focus.
+        // The manager already has the full frame and ordering for reveal.
+        window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 1, height: 1)), display: false)
+        let alpha = window.alphaValue
+        let ignoresMouseEvents = window.ignoresMouseEvents
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.orderFrontRegardless()
+        window.display()
+        CATransaction.flush()
+        window.orderOut(nil)
+        window.alphaValue = alpha
+        window.ignoresMouseEvents = ignoresMouseEvents
     }
 
     fileprivate func cancelColdWrite() {
