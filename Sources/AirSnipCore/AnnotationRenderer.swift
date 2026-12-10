@@ -32,8 +32,8 @@ private struct BlurRegion {
                width: Double(rect.width) / scale.width, height: Double(rect.height) / scale.height)
     }
 
-    func forEachPreviewTile(in ctx: CGContext, sourceID: UUID, visible: CGRect, visit: (PreviewTile, CGRect) -> Void) {
-        let device = ctx.convertToDeviceSpace(CGRect(x: origin.x, y: origin.y, width: 1 / scale.width, height: 1 / scale.height))
+    func forEachPreviewTile(transform: CGAffineTransform, sourceID: UUID, visible: CGRect, visit: (PreviewTile, CGRect) -> Void) {
+        let device = CGRect(x: origin.x, y: origin.y, width: 1 / scale.width, height: 1 / scale.height).applying(transform)
         let grid = BlurGrid(source: sourceID, region: pixels, radius: radius, scaleX: device.width, scaleY: device.height,
                             phaseX: device.minX, phaseY: device.minY, originX: origin.x, originY: origin.y)
         let dx = Double(pixels.width) / Double(grid.width) / scale.width
@@ -243,6 +243,17 @@ public enum AnnotationRenderer {
                               pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage, preview: preview)
     }
 
+    // A layer's storage may cover only a fragment of the viewport. Derive
+    // tile keys from the viewport transform, not from the fragment's origin.
+    package static func drawAnnotations(
+        in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?, rawOrigin: ASPoint,
+        pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview?, viewportTransform: CGAffineTransform
+    ) {
+        _ = renderAnnotations(in: ctx, objects: objects, source: source, rawOrigin: rawOrigin,
+                              pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage,
+                              preview: preview, viewportTransform: viewportTransform)
+    }
+
     package static func prepareBlurPreview(
         in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource, rawOrigin: ASPoint,
         pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview
@@ -255,7 +266,7 @@ public enum AnnotationRenderer {
                   let region = BlurRegion(bounds: bounds, radiusInPoints: radius, source: source,
                                           origin: rawOrigin, scale: pixelsPerPoint) else { continue }
             let visible = clipBounds.cgRect.intersection(bounds.cgRect)
-            region.forEachPreviewTile(in: ctx, sourceID: preview.sourceID, visible: visible) { visibleTiles[$0] = $1 }
+            region.forEachPreviewTile(transform: ctx.ctm, sourceID: preview.sourceID, visible: visible) { visibleTiles[$0] = $1 }
         }
         // Keep the committed preview when this viewport cannot warm up without evicting its own tiles.
         let bytes = visibleTiles.keys.reduce(0) { $0 + $1.core.width * $1.core.height * 4 }
@@ -269,19 +280,17 @@ public enum AnnotationRenderer {
 
     private static func renderAnnotations(
         in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?, rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize, clipBounds: ASRect, blurImage: (PixelBufferRGBA, Int) -> CGImage?, preview: BlurPreview? = nil
+        pixelsPerPoint: CGSize, clipBounds: ASRect, blurImage: (PixelBufferRGBA, Int) -> CGImage?,
+        preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil
     ) -> Bool {
         ctx.saveGState()
+        defer { ctx.restoreGState() }
         ctx.clip(to: clipBounds.cgRect)
+        let visible = ctx.boundingBoxOfClipPath
+        guard !visible.isEmpty else { return true }
 
-        // 1. Spotlight (Glow): if one or more Glow objects exist, dim selection and punch bright holes
-        let holes = objects.compactMap { object -> CGPath? in
-            guard case .glow(let a, let b, let cornerRadius) = object.kind else { return nil }
-            let rect = ASRect.between(a, b)
-            guard rect.width > 0.5, rect.height > 0.5 else { return nil }
-            let radius = min(cornerRadius, min(rect.width, rect.height) * 0.5)
-            return CGPath(roundedRect: rect.cgRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-        }
+        // An offscreen spotlight still dims this tile. Only its hole can be culled.
+        let holes = objects.compactMap(spotlightHole)
         if !holes.isEmpty {
             ctx.saveGState()
             ctx.setBlendMode(.normal)
@@ -289,8 +298,8 @@ public enum AnnotationRenderer {
             ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.52))
             ctx.fill(clipBounds.cgRect)
             ctx.setBlendMode(.clear)
-            for path in holes {
-                ctx.addPath(path)
+            for (box, radius) in holes where box.cgRect.insetBy(dx: -1, dy: -1).intersects(visible) {
+                ctx.addPath(roundedPath(box, radius: radius))
                 ctx.fillPath()
             }
             ctx.setBlendMode(.normal)
@@ -298,20 +307,87 @@ public enum AnnotationRenderer {
             ctx.restoreGState()
         }
 
-        // 2. Render objects in Z-order
         var complete = true
-        for obj in objects {
-            if !drawSingleObject(
-                in: ctx,
-                object: obj,
-                source: source,
-                rawOrigin: rawOrigin,
-                pixelsPerPoint: pixelsPerPoint, blurImage: blurImage, preview: preview
-            ) { complete = false }
+        for object in objects where visualBounds(for: object).intersects(visible) {
+            if !drawSingleObject(in: ctx, object: object, source: source, rawOrigin: rawOrigin,
+                                 pixelsPerPoint: pixelsPerPoint, blurImage: blurImage, preview: preview,
+                                 viewportTransform: viewportTransform) {
+                complete = false
+            }
         }
-
-        ctx.restoreGState()
         return complete
+    }
+
+    /// The object's painted extent, including antialiasing. A spotlight's bound
+    /// is its hole; adding or removing the last spotlight affects the whole clip.
+    package static func visualBounds(for object: AnnotationObject, projection: AnnotationProjection = .identity,
+                                     includeGizmos: Bool = false) -> CGRect {
+        let width = object.style.lineWidth
+        let box: CGRect
+        let pad: CGFloat
+        switch object.kind {
+        case .arrow(let from, let c1, let c2, let to):
+            let shaft = CGMutablePath()
+            shaft.move(to: from.cgPoint)
+            shaft.addCurve(to: to.cgPoint, control1: c1.cgPoint, control2: c2.cgPoint)
+            let head = arrowHead(from: from, c1: c1, c2: c2, to: to, length: AnnotationKind.arrowHeadLength(lineWidth: width))
+            box = shaft.boundingBoxOfPath.insetBy(dx: -width * 0.5, dy: -width * 0.5).union(head.boundingBoxOfPath)
+            pad = 0
+        case .number(_, _, _, let size):
+            box = object.boundingBox.cgRect
+            pad = AnnotationKind.arrowHeadLength(lineWidth: max(2.5, size * 0.16)) * 1.1
+        case .text(_, _, let size, _, _, _, _, _, _):
+            // Italics, combining marks and fallback glyphs can overhang the layout box.
+            box = object.boundingBox.cgRect
+            pad = size
+        case .rect, .ellipse, .line, .freehand:
+            box = object.boundingBox.cgRect
+            pad = width * 0.5
+        case .highlight, .blur, .glow:
+            box = object.boundingBox.cgRect
+            pad = 0
+        }
+        let ink = box.insetBy(dx: -pad, dy: -pad).applying(projection.transform).insetBy(dx: -1, dy: -1)
+        return includeGizmos ? ink.union(gizmoBounds(for: object, projection: projection)) : ink
+    }
+
+    package static func gizmoBounds(for object: AnnotationObject, projection: AnnotationProjection) -> CGRect {
+        var box = projection.canvasRect(object.boundingBox).cgRect
+        let points = [object.cornerHandlePoint, object.curveControlPoints?.c1, object.curveControlPoints?.c2]
+        for point in points.compactMap({ $0 }) {
+            box = box.union(CGRect(origin: projection.canvasPoint(point).cgPoint, size: .zero))
+        }
+        return box.insetBy(dx: -12, dy: -12)
+    }
+
+    package static func spotlightHole(_ object: AnnotationObject) -> (ASRect, Double)? {
+        guard case .glow(let a, let b, let radius) = object.kind else { return nil }
+        let box = ASRect.between(a, b)
+        return box.width > 0.5 && box.height > 0.5 ? (box, radius) : nil
+    }
+
+    private static func roundedPath(_ box: ASRect, radius: Double) -> CGPath {
+        let r = min(radius, min(box.width, box.height) * 0.5)
+        return CGPath(roundedRect: box.cgRect, cornerWidth: r, cornerHeight: r, transform: nil)
+    }
+
+    private static func fillColor(_ color: RGBAColor, alpha: CGFloat) -> CGColor {
+        CGColor(srgbRed: CGFloat(color.r) / 255, green: CGFloat(color.g) / 255, blue: CGFloat(color.b) / 255, alpha: alpha)
+    }
+
+    private static func drawShape(_ path: CGPath, in ctx: CGContext, color: RGBAColor, width: CGFloat, filled: Bool) {
+        ctx.saveGState()
+        if filled {
+            ctx.addPath(path)
+            ctx.setFillColor(fillColor(color, alpha: 0.24))
+            ctx.fillPath()
+        }
+        ctx.addPath(path)
+        ctx.setStrokeColor(color.cgColor)
+        ctx.setLineWidth(width)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
+        ctx.restoreGState()
     }
 
     public static func drawSingleObject(
@@ -343,7 +419,8 @@ public enum AnnotationRenderer {
         object: AnnotationObject,
         source: ImagePixelSource?,
         rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize, blurImage: (PixelBufferRGBA, Int) -> CGImage?, preview: BlurPreview? = nil
+        pixelsPerPoint: CGSize, blurImage: (PixelBufferRGBA, Int) -> CGImage?,
+        preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil
     ) -> Bool {
         let color = object.style.color
         let lineW = CGFloat(object.style.lineWidth)
@@ -362,13 +439,12 @@ public enum AnnotationRenderer {
                                           origin: rawOrigin, scale: pixelsPerPoint) else { break }
 
             ctx.saveGState()
-            let r = CGFloat(min(cornerRadius, min(box.width, box.height) * 0.5))
-            ctx.addPath(CGPath(roundedRect: box.cgRect, cornerWidth: r, cornerHeight: r, transform: nil))
+            ctx.addPath(roundedPath(box, radius: cornerRadius))
             ctx.clip()
             defer { ctx.restoreGState() }
             let visible = ctx.boundingBoxOfClipPath
             if let preview {
-                region.forEachPreviewTile(in: ctx, sourceID: preview.sourceID, visible: visible) { key, dest in
+                region.forEachPreviewTile(transform: viewportTransform ?? ctx.ctm, sourceID: preview.sourceID, visible: visible) { key, dest in
                     if let tile = preview.request(key, source: raw, dest: dest) {
                         drawBlurTile(tile, at: dest, in: ctx)
                     } else if preview.missingTile == .coverSource {
@@ -404,59 +480,20 @@ public enum AnnotationRenderer {
             guard box.width >= 1 && box.height >= 1 else { break }
             ctx.saveGState()
             ctx.setBlendMode(.multiply)
-            let r = CGFloat(min(cornerRadius, min(box.width, box.height) * 0.5))
-            let path = CGPath(roundedRect: box.cgRect, cornerWidth: r, cornerHeight: r, transform: nil)
-            let fillCol = CGColor(
-                srgbRed: CGFloat(color.r) / 255.0,
-                green: CGFloat(color.g) / 255.0,
-                blue: CGFloat(color.b) / 255.0,
-                alpha: 0.42
-            )
-            ctx.addPath(path)
-            ctx.setFillColor(fillCol)
+            ctx.addPath(roundedPath(box, radius: cornerRadius))
+            ctx.setFillColor(fillColor(color, alpha: 0.42))
             ctx.fillPath()
             ctx.restoreGState()
 
         case .rect(let a, let b, let cornerRadius, let filled):
             let box = ASRect.between(a, b)
             guard box.width >= 1 || box.height >= 1 else { break }
-            ctx.saveGState()
-            let r = CGFloat(min(cornerRadius, min(box.width, box.height) * 0.5))
-            let path = CGPath(roundedRect: box.cgRect, cornerWidth: r, cornerHeight: r, transform: nil)
-            if filled {
-                ctx.addPath(path)
-                ctx.setFillColor(CGColor(
-                    srgbRed: CGFloat(color.r) / 255.0,
-                    green: CGFloat(color.g) / 255.0,
-                    blue: CGFloat(color.b) / 255.0,
-                    alpha: 0.24
-                ))
-                ctx.fillPath()
-            }
-            ctx.addPath(path)
-            ctx.setStrokeColor(color.cgColor)
-            ctx.setLineWidth(lineW)
-            ctx.setLineJoin(.round)
-            ctx.strokePath()
-            ctx.restoreGState()
+            drawShape(roundedPath(box, radius: cornerRadius), in: ctx, color: color, width: lineW, filled: filled)
 
         case .ellipse(let a, let b, let filled):
             let box = ASRect.between(a, b)
             guard box.width >= 1 && box.height >= 1 else { break }
-            ctx.saveGState()
-            if filled {
-                ctx.setFillColor(CGColor(
-                    srgbRed: CGFloat(color.r) / 255.0,
-                    green: CGFloat(color.g) / 255.0,
-                    blue: CGFloat(color.b) / 255.0,
-                    alpha: 0.24
-                ))
-                ctx.fillEllipse(in: box.cgRect)
-            }
-            ctx.setStrokeColor(color.cgColor)
-            ctx.setLineWidth(lineW)
-            ctx.strokeEllipse(in: box.cgRect)
-            ctx.restoreGState()
+            drawShape(CGPath(ellipseIn: box.cgRect, transform: nil), in: ctx, color: color, width: lineW, filled: filled)
 
         case .line(let from, let to):
             ctx.saveGState()
@@ -561,11 +598,6 @@ public enum AnnotationRenderer {
     ) {
         let pts = CubicCurve.flatten(p0: from, p1: c1, p2: c2, p3: to)
         let headLen = AnnotationKind.arrowHeadLength(lineWidth: lineWidth)
-        let headHalfWidth = headLen * 0.44
-        let tangent = CubicCurve.endTangent(p0: from, p1: c1, p2: c2, p3: to)
-        let nx = -tangent.y
-        let ny = tangent.x
-
         ctx.saveGState()
         // Truncate shaft at base of arrowhead (EDT-3a) so thick strokes don't poke past tip
         let totalArc = zip(pts, pts.dropFirst()).reduce(0.0) { $0 + $1.0.distance(to: $1.1) }
@@ -580,20 +612,24 @@ public enum AnnotationRenderer {
             ctx.strokePath()
         }
 
-        // Sleek swept arrowhead polygon
-        let baseCenter = ASPoint(to.x - tangent.x * headLen, to.y - tangent.y * headLen)
-        let notchCenter = ASPoint(to.x - tangent.x * (headLen * 0.82), to.y - tangent.y * (headLen * 0.82))
-        let wing1 = ASPoint(baseCenter.x + nx * headHalfWidth, baseCenter.y + ny * headHalfWidth)
-        let wing2 = ASPoint(baseCenter.x - nx * headHalfWidth, baseCenter.y - ny * headHalfWidth)
-
-        ctx.move(to: to.cgPoint)
-        ctx.addLine(to: wing1.cgPoint)
-        ctx.addLine(to: notchCenter.cgPoint)
-        ctx.addLine(to: wing2.cgPoint)
-        ctx.closePath()
+        ctx.addPath(arrowHead(from: from, c1: c1, c2: c2, to: to, length: headLen))
         ctx.setFillColor(color)
         ctx.fillPath()
         ctx.restoreGState()
+    }
+
+    private static func arrowHead(from: ASPoint, c1: ASPoint, c2: ASPoint, to: ASPoint, length: Double) -> CGPath {
+        let tangent = CubicCurve.endTangent(p0: from, p1: c1, p2: c2, p3: to)
+        let halfWidth = length * 0.44
+        let base = ASPoint(to.x - tangent.x * length, to.y - tangent.y * length)
+        let notch = ASPoint(to.x - tangent.x * (length * 0.82), to.y - tangent.y * (length * 0.82))
+        let path = CGMutablePath()
+        path.move(to: to.cgPoint)
+        path.addLine(to: CGPoint(x: base.x - tangent.y * halfWidth, y: base.y + tangent.x * halfWidth))
+        path.addLine(to: notch.cgPoint)
+        path.addLine(to: CGPoint(x: base.x + tangent.y * halfWidth, y: base.y - tangent.x * halfWidth))
+        path.closeSubpath()
+        return path
     }
 
     private static func drawUprightString(
@@ -628,9 +664,24 @@ public enum AnnotationRenderer {
         drawSelectionGizmos(in: ctx, for: object, projection: .identity)
     }
 
-    package static func drawSelectionGizmos(in ctx: CGContext, for object: AnnotationObject, projection: AnnotationProjection) {
+    package static func drawSelectionGizmos(in ctx: CGContext, for object: AnnotationObject, projection: AnnotationProjection,
+                                            shadowOffset: CGFloat = 1) {
         let accent = CGColor(srgbRed: 0.09, green: 0.56, blue: 1.0, alpha: 1.0)
         let box = projection.canvasRect(object.boundingBox)
+
+        func drawHandle(at point: CGPoint, diameter: CGFloat, fill: CGColor, rim: CGColor, width: CGFloat,
+                        shadowAlpha: CGFloat = 0.25) {
+            let rect = CGRect(x: point.x - diameter * 0.5, y: point.y - diameter * 0.5, width: diameter, height: diameter)
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: shadowOffset), blur: 2,
+                          color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: shadowAlpha))
+            ctx.setFillColor(fill)
+            ctx.fillEllipse(in: rect)
+            ctx.restoreGState()
+            ctx.setStrokeColor(rim)
+            ctx.setLineWidth(width)
+            ctx.strokeEllipse(in: rect)
+        }
 
         ctx.saveGState()
         let isText = if case .text = object.kind { true } else { false }
@@ -643,36 +694,15 @@ public enum AnnotationRenderer {
         // Keep small corner handles on the text frame for resizing.
         let handleDiameter: CGFloat = isText ? 5 : 6.8
         for handle in object.visibleResizeHandles(in: box) {
-            let p = handle.position(in: box)
-            let hr = CGRect(
-                x: CGFloat(p.x) - handleDiameter * 0.5,
-                y: CGFloat(p.y) - handleDiameter * 0.5,
-                width: handleDiameter,
-                height: handleDiameter
-            )
-            ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.25))
-            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-            ctx.fillEllipse(in: hr)
-            ctx.restoreGState()
-            ctx.setStrokeColor(accent)
-            ctx.setLineWidth(1.3)
-            ctx.strokeEllipse(in: hr)
+            drawHandle(at: handle.position(in: box).cgPoint, diameter: handleDiameter,
+                       fill: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), rim: accent, width: 1.3)
         }
 
-        // Corner radius circular handle (warm amber core to distinguish from resize handles)
+        // Amber core distinguishes the radius control from the resize handles.
         if let corner = object.cornerHandlePoint {
-            let cp = projection.canvasPoint(corner)
-            let r: CGFloat = 4.2
-            let cr = CGRect(x: CGFloat(cp.x) - r, y: CGFloat(cp.y) - r, width: r * 2, height: r * 2)
-            ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.25))
-            ctx.setFillColor(CGColor(srgbRed: 1.0, green: 0.96, blue: 0.84, alpha: 1))
-            ctx.fillEllipse(in: cr)
-            ctx.restoreGState()
-            ctx.setStrokeColor(CGColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1))
-            ctx.setLineWidth(1.4)
-            ctx.strokeEllipse(in: cr)
+            drawHandle(at: projection.canvasPoint(corner).cgPoint, diameter: 8.4,
+                       fill: CGColor(srgbRed: 1, green: 0.96, blue: 0.84, alpha: 1),
+                       rim: CGColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1), width: 1.4)
         }
 
         // Cubic arrow control handles + dashed guide lines (EDT-3)
@@ -690,16 +720,8 @@ public enum AnnotationRenderer {
             ctx.setLineDash(phase: 0, lengths: [])
 
             for pt in [control1, control2] {
-                let r: CGFloat = 4.6
-                let cr = CGRect(x: CGFloat(pt.x) - r, y: CGFloat(pt.y) - r, width: r * 2, height: r * 2)
-                ctx.saveGState()
-                ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.28))
-                ctx.setFillColor(accent)
-                ctx.fillEllipse(in: cr)
-                ctx.restoreGState()
-                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-                ctx.setLineWidth(1.4)
-                ctx.strokeEllipse(in: cr)
+                drawHandle(at: pt, diameter: 9.2, fill: accent,
+                           rim: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), width: 1.4, shadowAlpha: 0.28)
             }
         }
         ctx.restoreGState()
