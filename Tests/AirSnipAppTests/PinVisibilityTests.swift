@@ -7,6 +7,67 @@ import XCTest
 
 @MainActor
 final class PinVisibilityTests: XCTestCase {
+    func testQuitVetoKeepsTheVisibleColdPinAndCancelsItsPendingOriginalActions() async throws {
+        let fixture = try PinAnnotationFixture { $0.pinHistoryLimit = 2 }
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let manager = app.pinManager
+        let idle = PinIdleClock()
+        fixture.enableShrunkenSpill(schedulingWith: idle.schedule)
+        let image = try fixture.whiteImage(width: 256, height: 192)
+        let text = " retained\noriginal text  "
+        let pin = try XCTUnwrap(manager.reservePin(cgImage: image, backingScale: fixture.screen.backingScaleFactor * 2,
+                                                  preferredScreenOriginAppKit: nil, config: fixture.config, originalText: text))
+        pin.show()
+        idle.advance(by: 2_500)
+        await fixture.drainPinWriter()
+        let file = try XCTUnwrap(pin.originalLease?.raster)
+        let frame = pin.window.frame
+        let number = pin.window.windowNumber
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.historyRoot.path))
+        try pressPinKey(pin, kVK_ANSI_C, "c", modifiers: .command)
+        let version = fixture.board.changeCount
+
+        let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+        let vetoed = expectation(description: "Unwritable history vetoes quit")
+        delegate.quitReply = { _, saved in
+            XCTAssertFalse(saved)
+            vetoed.fulfill()
+        }
+        manager.history.canWrite = { _ in false }
+        manager.onRequestOCRPin = { _ in XCTFail("Do not replay an action after quit was vetoed") }
+        manager.coldStore.readQueue.suspend()
+        do {
+            defer { manager.coldStore.readQueue.resume() }
+            pin.requestAnnotation()
+            pin.requestOCR()
+            pin.savePin(forceDialog: true)
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await fulfillment(of: [vetoed], timeout: 5)
+        }
+        await fixture.drainPinReader()
+        XCTAssertTrue(manager.quitFailed)
+        XCTAssertFalse(manager.isQuitting)
+        XCTAssertNil(app.activeCaptureSession)
+        XCTAssertTrue(pin.originalLease?.raster === file)
+        XCTAssertTrue(pin.window.isVisible)
+        XCTAssertEqual(pin.window.frame, frame)
+        XCTAssertEqual(pin.window.windowNumber, number)
+        XCTAssertEqual(fixture.board.changeCount, version)
+        XCTAssertNotNil(fixture.board.data(forType: .png), "The promised item was fulfilled before the history veto")
+
+        manager.history.canWrite = { _ in true }
+        manager.history.willEncode = { XCTFail("Closing a cold pin should transfer its validated PNG") }
+        pin.closeSelf()
+        await fixture.finishHistoryWrites()
+        manager.history.willEncode = nil
+        fixture.board.clearContents()
+        await fixture.pressF3()
+        let restored = try XCTUnwrap(manager.windows.first)
+        XCTAssertEqual(restored.originalText, text)
+        XCTAssertEqual(PixelBufferRGBA(cgImage: restored.cgImage), PixelBufferRGBA(cgImage: image))
+    }
+
     func testBudgetedRevealDrainsOutOfOrderWithoutQueueingBehindStalledMain() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.activeProcessorCount >= 8, "Requires the four-read lane")
         let fixture = try makeFixture(configure: { $0.pinHistoryLimit = 0 })

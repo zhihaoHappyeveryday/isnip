@@ -259,7 +259,8 @@ final class PinColdStore: @unchecked Sendable {
 
         func loadPin() -> PinAnnotationOutput? {
             let state = draft?.load()
-            guard draft == nil || state != nil, let image = raster.decode() else { return nil }
+            guard draft == nil || state != nil, let image = raster.decode(),
+                  state?.recipe.matches(image) != false else { return nil }
             return PinAnnotationOutput(image: image, state: state)
         }
     }
@@ -297,6 +298,7 @@ final class PinColdStore: @unchecked Sendable {
     struct Preview {
         let image: CGImage
         let originalImage: CGImage
+        let clipboardSource: DeferredClipboard.Source
     }
 
     struct Assets {
@@ -317,10 +319,13 @@ final class PinColdStore: @unchecked Sendable {
         private var input: Input?
         private var cancelled = false
         let projection: PreviewProjection?
+        let clipboardScale: Double
 
-        init(raster: CGImage? = nil, annotation: PinAnnotationState? = nil, projection: PreviewProjection? = nil) {
+        init(raster: CGImage? = nil, annotation: PinAnnotationState? = nil, projection: PreviewProjection? = nil,
+             clipboardScale: Double = 1) {
             input = Input(raster: raster, annotation: annotation)
             self.projection = projection
+            self.clipboardScale = clipboardScale
         }
 
         func cancel() {
@@ -425,9 +430,10 @@ final class PinColdStore: @unchecked Sendable {
                 assets.draft = Draft(recipe: recipe, file: file)
             }
             if let projection = job.projection {
-                guard !job.isCancelled, let image = input.raster, let preview = projection.render(image),
-                      let original = assets.raster?.deferredImage() else { return nil }
-                assets.preview = Preview(image: preview, originalImage: original)
+                guard !job.isCancelled, let raster = assets.raster, let image = input.raster,
+                      let preview = projection.render(image), let original = raster.deferredImage(),
+                      let source = DeferredClipboard.Source(borrowing: raster, scale: job.clipboardScale) else { return nil }
+                assets.preview = Preview(image: preview, originalImage: original, clipboardSource: source)
             }
             return assets
         } catch {
