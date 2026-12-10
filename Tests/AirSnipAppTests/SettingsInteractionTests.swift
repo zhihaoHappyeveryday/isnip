@@ -720,6 +720,15 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testResetPermissionDoesNotRunBeforeConfirmation() async throws {
+        var resets: [PermissionReset] = []
+        try await withSettingsWindow(tab: .general, resetPermission: { resets.append($0) }) { window, _ in
+            try await pressSetting("Reset", in: window)
+            XCTAssertTrue(resets.isEmpty, "Pressing Reset in Settings must not change OS permissions before confirmation")
+        }
+    }
+
+    @MainActor
     func testCompressionOptionsCanBePreconfiguredInSearchButNotOnTheCapturePage() async throws {
         for query in ["", "compress"] {
             for enabled in [false, true] {
@@ -804,6 +813,7 @@ final class SettingsInteractionTests: XCTestCase {
         tab: SettingsTab = .toolbar, query: String = "", page: ToolbarSettingsPage = .visibility,
         recorder: ShortcutRecorder? = nil, login: LoginItemSettings? = nil,
         openURL: @escaping (URL) -> Void = { XCTFail("Unexpected URL: \($0)") },
+        resetPermission: @escaping @MainActor (PermissionReset) -> Void = { _ in XCTFail("Unexpected permission reset") },
         configure: (inout AirSnipConfig) -> Void = { _ in },
         _ check: (NSWindow, AirSnipAppController) async throws -> Void
     ) async throws {
@@ -831,7 +841,8 @@ final class SettingsInteractionTests: XCTestCase {
         let login = login ?? LoginItemSettings(read: { .notRegistered }, register: { XCTFail() }, unregister: { XCTFail() })
         let view = SettingsRootView(app: app, initialTab: tab, initialSearchQuery: query,
                                     initialToolbarPage: page,
-                                    recorder: recorder ?? ShortcutRecorder(), login: login, readPermissions: { (false, false) })
+                                    recorder: recorder ?? ShortcutRecorder(), login: login,
+                                    readPermissions: { (false, false) }, resetPermission: resetPermission)
         let window = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
                                     styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

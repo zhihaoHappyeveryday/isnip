@@ -46,6 +46,11 @@ package struct SaveTarget {
         Self(url: url, policy: .exclusiveCreate, parent: nil, numbered: true)
     }
 
+    package func creatingNewFile(at candidate: URL) -> Self? {
+        guard let parent, candidate.deletingLastPathComponent() == url.deletingLastPathComponent() else { return nil }
+        return Self(url: candidate, policy: .exclusiveCreate, parent: parent, numbered: false)
+    }
+
     package static func inspect(_ url: URL) -> Self? {
         guard let dir = try? Directory(url.deletingLastPathComponent()) else { return nil }
         var info = stat()

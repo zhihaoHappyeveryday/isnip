@@ -7,6 +7,48 @@ import XCTest
 
 @MainActor
 final class PinVisibilityTests: XCTestCase {
+    func testColdRevealPreservesOverlappingFittedPinBounds() async throws {
+        let fixture = try makeFixture()
+        let manager = fixture.app.pinManager
+        let viewport = fixture.screen.visibleFrame
+        let width = Int(viewport.width) + 37
+        let height = Int(viewport.height) + 19
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(CGColor(red: 0.1, green: 0.4, blue: 0.8, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = try XCTUnwrap(context.makeImage())
+        let pins = try (0..<6).map { _ in try fixture.openPin(image: image) }
+        let windowNumbers = Set(pins.map { $0.window.windowNumber })
+        func windowServerBounds() -> [CGRect] {
+            let entries = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+            return entries.compactMap { entry in
+                guard let number = entry[kCGWindowNumber as String] as? Int, windowNumbers.contains(number),
+                      let bounds = entry[kCGWindowBounds as String] as? [String: Any] else { return nil }
+                return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+            }
+        }
+        try await assertWindowServerOrder(pins.reversed(), comparedWith: pins)
+        for _ in 0..<2 {
+            try await Task.sleep(for: .milliseconds(250))
+            let frames = pins.map { $0.window.frame }
+            let bounds = windowServerBounds()
+            XCTAssertEqual(bounds.count, pins.count)
+            manager.changeVisibility(.hideAll)
+            await fixture.drainPinQueue(manager.annotationCompressionQueue)
+            XCTAssertEqual(fixture.coldFiles().count, pins.count)
+            manager.changeVisibility(.showAll)
+            try await assertWindowServerOrder(pins.reversed(), comparedWith: pins)
+            XCTAssertEqual(pins.map { $0.window.frame }, frames)
+            XCTAssertEqual(windowServerBounds(), bounds)
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(windowServerBounds(), bounds)
+        }
+    }
+
     func testColdAndHotWindowsReturnInOrderAndReuseTheirFrames() async throws {
         let fixture = try makeFixture()
         let pins = fixture.app.pinManager
