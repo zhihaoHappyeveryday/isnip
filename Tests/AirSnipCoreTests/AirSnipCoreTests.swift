@@ -1807,6 +1807,23 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertEqual(Double(info1x.ptSize.height), Double(pxH), accuracy: 0.5)
     }
 
+    func testHotkeyDescriptorsCoverEachBindingInSettingsOrder() {
+        let global: [WritableKeyPath<HotkeyConfig, HotkeyBinding>] = [
+            \.screenshot, \.windowCapture, \.longshotCapture, \.ocrCapture, \.translateSelection,
+            \.translateCapture, \.pin, \.togglePinsVisibility, \.pinBorderToggle,
+        ]
+        let overlay: [WritableKeyPath<HotkeyConfig, HotkeyBinding>] = [\.recapture, \.longshot, \.ocr]
+        let descriptors = HotkeyDescriptor.all
+        XCTAssertEqual(descriptors.filter { $0.scope == .global }.map { $0.keyPath }, global)
+        XCTAssertEqual(descriptors.filter { $0.scope == .overlay }.map { $0.keyPath }, overlay)
+        XCTAssertEqual(Set(descriptors.map(\.slotID)).count, descriptors.count)
+
+        let config = AirSnipConfig()
+        XCTAssertTrue(config.hotkeyConflicts().isEmpty)
+        XCTAssertEqual(AnnotationTool.allOrdered.map { config.toolKeys.binding(for: $0).displayString },
+                       AnnotationTool.allOrdered.map(\.defaultShortcutDigit))
+    }
+
     func testControlASDFDefaultHotkeysLegacyMigrationAndAppLanguageLocalization() throws {
         let fresh = AirSnipConfig()
         XCTAssertEqual(fresh.hotkeys.screenshot, HotkeyBinding(keyCode: kVK_ANSI_A, modifiers: [.control]))
@@ -1855,8 +1872,8 @@ final class AirSnipCoreTests: XCTestCase {
 
         var conflictCfg = AirSnipConfig(language: .en)
         conflictCfg.hotkeys.pin = conflictCfg.hotkeys.screenshot
-        XCTAssertTrue(conflictCfg.hotkeyConflicts(in: .en).first?.contains("conflicts with") == true)
-        XCTAssertTrue(conflictCfg.hotkeyConflicts(in: .zhHans).first?.contains("冲突") == true)
+        XCTAssertEqual(conflictCfg.hotkeyConflicts(in: .en), ["Capture Area conflicts with Pin or Restore (⌃A)"])
+        XCTAssertEqual(conflictCfg.hotkeyConflicts(in: .zhHans), ["截图 与 贴图或恢复 冲突（⌃A）"])
     }
 
     func testReleaseAssetSelectorMatchesArm64AndAmd64Architectures() {
