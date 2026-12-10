@@ -13,6 +13,7 @@ Cross-session historical record for the first-principles code-slimming and perfo
 - [wave2-integrated-results-2026-12-10.md](wave2-integrated-results-2026-12-10.md) — Integrated Wave 2 (1C + 1E) & full Stage 1 gate (479/479 passed, 7/7 smoke), real 20×4K −590.8 MiB pin spill, 11.4× PNG validation peak drop, and Stage 1 ledger at `isnip-integrated@b455d71`.
 - [stage2-deep-perf-results-2026-12-10.md](stage2-deep-perf-results-2026-12-10.md) — Integrated Stage 2 (2A + 2B) breakthroughs: 46.6×–55.8× real 20×4K hidden-pin memory drop (same `NSWindow` instances), 51.6× zero-diff 5K loupe, and 4.65× faster streaming PNG (202 ms, 51× lower peak than ImageIO) at `isnip-integrated@2eba7fb`.
 - [stage25-results-2026-12-10.md](stage25-results-2026-12-10.md) — Integrated Stage 2.5 (3A + 3B + 3C) results & zero-UX-degradation gate verdicts: 75× zero-diff 5K loupe, 4.6×–11.8× zero-diff vImage blur, 1.25×–3.63× randomized-rect SIMD longshot, 2.4×–2.6× parallel OCR, and empirical preservation of ADR 0004 at `isnip-integrated@35cf038`.
+- [stage3-final-summary-2026-12-10.md](stage3-final-summary-2026-12-10.md) — Stage 0 → Stage 3 final closure ledger after surgical cleanup (`Sources/` 28,390 → 25,100 SLOC, −11.6%), 512/512 gate pass, and ADR 0005 at `isnip-integrated@3863ace`.
 
 ## Execution Plan
 
