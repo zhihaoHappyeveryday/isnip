@@ -664,9 +664,24 @@ public enum AnnotationRenderer {
         drawSelectionGizmos(in: ctx, for: object, projection: .identity)
     }
 
-    package static func drawSelectionGizmos(in ctx: CGContext, for object: AnnotationObject, projection: AnnotationProjection) {
+    package static func drawSelectionGizmos(in ctx: CGContext, for object: AnnotationObject, projection: AnnotationProjection,
+                                            shadowOffset: CGFloat = 1) {
         let accent = CGColor(srgbRed: 0.09, green: 0.56, blue: 1.0, alpha: 1.0)
         let box = projection.canvasRect(object.boundingBox)
+
+        func drawHandle(at point: CGPoint, diameter: CGFloat, fill: CGColor, rim: CGColor, width: CGFloat,
+                        shadowAlpha: CGFloat = 0.25) {
+            let rect = CGRect(x: point.x - diameter * 0.5, y: point.y - diameter * 0.5, width: diameter, height: diameter)
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: shadowOffset), blur: 2,
+                          color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: shadowAlpha))
+            ctx.setFillColor(fill)
+            ctx.fillEllipse(in: rect)
+            ctx.restoreGState()
+            ctx.setStrokeColor(rim)
+            ctx.setLineWidth(width)
+            ctx.strokeEllipse(in: rect)
+        }
 
         ctx.saveGState()
         let isText = if case .text = object.kind { true } else { false }
@@ -679,36 +694,15 @@ public enum AnnotationRenderer {
         // Keep small corner handles on the text frame for resizing.
         let handleDiameter: CGFloat = isText ? 5 : 6.8
         for handle in object.visibleResizeHandles(in: box) {
-            let p = handle.position(in: box)
-            let hr = CGRect(
-                x: CGFloat(p.x) - handleDiameter * 0.5,
-                y: CGFloat(p.y) - handleDiameter * 0.5,
-                width: handleDiameter,
-                height: handleDiameter
-            )
-            ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.25))
-            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-            ctx.fillEllipse(in: hr)
-            ctx.restoreGState()
-            ctx.setStrokeColor(accent)
-            ctx.setLineWidth(1.3)
-            ctx.strokeEllipse(in: hr)
+            drawHandle(at: handle.position(in: box).cgPoint, diameter: handleDiameter,
+                       fill: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), rim: accent, width: 1.3)
         }
 
-        // Corner radius circular handle (warm amber core to distinguish from resize handles)
+        // Amber core distinguishes the radius control from the resize handles.
         if let corner = object.cornerHandlePoint {
-            let cp = projection.canvasPoint(corner)
-            let r: CGFloat = 4.2
-            let cr = CGRect(x: CGFloat(cp.x) - r, y: CGFloat(cp.y) - r, width: r * 2, height: r * 2)
-            ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.25))
-            ctx.setFillColor(CGColor(srgbRed: 1.0, green: 0.96, blue: 0.84, alpha: 1))
-            ctx.fillEllipse(in: cr)
-            ctx.restoreGState()
-            ctx.setStrokeColor(CGColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1))
-            ctx.setLineWidth(1.4)
-            ctx.strokeEllipse(in: cr)
+            drawHandle(at: projection.canvasPoint(corner).cgPoint, diameter: 8.4,
+                       fill: CGColor(srgbRed: 1, green: 0.96, blue: 0.84, alpha: 1),
+                       rim: CGColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1), width: 1.4)
         }
 
         // Cubic arrow control handles + dashed guide lines (EDT-3)
@@ -726,16 +720,8 @@ public enum AnnotationRenderer {
             ctx.setLineDash(phase: 0, lengths: [])
 
             for pt in [control1, control2] {
-                let r: CGFloat = 4.6
-                let cr = CGRect(x: CGFloat(pt.x) - r, y: CGFloat(pt.y) - r, width: r * 2, height: r * 2)
-                ctx.saveGState()
-                ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.28))
-                ctx.setFillColor(accent)
-                ctx.fillEllipse(in: cr)
-                ctx.restoreGState()
-                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-                ctx.setLineWidth(1.4)
-                ctx.strokeEllipse(in: cr)
+                drawHandle(at: pt, diameter: 9.2, fill: accent,
+                           rim: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), width: 1.4, shadowAlpha: 0.28)
             }
         }
         ctx.restoreGState()
