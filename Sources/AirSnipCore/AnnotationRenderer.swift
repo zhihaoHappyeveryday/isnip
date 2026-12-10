@@ -112,16 +112,28 @@ public enum AnnotationRenderer {
         pixelsPerPoint: CGSize
     ) -> CGImage? {
         bakeOutput(rawSelection: rawSelection, objects: objects, selectionOrigin: selectionOrigin,
-                   pixelsPerPoint: pixelsPerPoint, blurImage: makeBlurImage)
+                   pixelsPerPoint: pixelsPerPoint, blurTile: makeBlurTile)
     }
 
-    private static func makeBlurImage(_ pixels: PixelBufferRGBA, radius: Int) -> CGImage? {
-        BoxBlurEngine.blur(pixels, radius: radius).makeCGImage()
+    private typealias BlurTileRenderer = (PixelBufferRGBA, Int, PixelRect) -> CGImage?
+
+    private static func makeBlurTile(_ pixels: PixelBufferRGBA, radius: Int, core: PixelRect) -> CGImage? {
+        BoxBlurEngine.annotationTile(pixels, radius: radius, core: core)?.makeCGImage()
     }
 
     package static func bakeOutput(
         rawSelection: CGImage, objects: [AnnotationObject], selectionOrigin: ASPoint, pixelsPerPoint: CGSize,
         blurImage: (PixelBufferRGBA, Int) -> CGImage?
+    ) -> CGImage? {
+        bakeOutput(rawSelection: rawSelection, objects: objects, selectionOrigin: selectionOrigin,
+                   pixelsPerPoint: pixelsPerPoint, blurTile: { pixels, radius, core in
+            blurImage(pixels, radius)?.cropping(to: CGRect(x: core.x, y: core.y, width: core.width, height: core.height))
+        })
+    }
+
+    private static func bakeOutput(
+        rawSelection: CGImage, objects: [AnnotationObject], selectionOrigin: ASPoint, pixelsPerPoint: CGSize,
+        blurTile: BlurTileRenderer
     ) -> CGImage? {
         let outW = rawSelection.width
         let outH = rawSelection.height
@@ -163,7 +175,7 @@ public enum AnnotationRenderer {
             source: source,
             rawOrigin: selectionOrigin,
             pixelsPerPoint: pixelsPerPoint,
-            clipBounds: logicalRect, blurImage: blurImage
+            clipBounds: logicalRect, blurTile: blurTile
         )
 
         ctx.restoreGState()
@@ -240,7 +252,7 @@ public enum AnnotationRenderer {
         clipBounds: ASRect, preview: BlurPreview? = nil
     ) {
         _ = renderAnnotations(in: ctx, objects: objects, source: source, rawOrigin: rawOrigin,
-                              pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage, preview: preview)
+                              pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurTile: makeBlurTile, preview: preview)
     }
 
     // A layer's storage may cover only a fragment of the viewport. Derive
@@ -250,7 +262,7 @@ public enum AnnotationRenderer {
         pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview?, viewportTransform: CGAffineTransform
     ) {
         _ = renderAnnotations(in: ctx, objects: objects, source: source, rawOrigin: rawOrigin,
-                              pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage,
+                              pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurTile: makeBlurTile,
                               preview: preview, viewportTransform: viewportTransform)
     }
 
@@ -280,7 +292,7 @@ public enum AnnotationRenderer {
 
     private static func renderAnnotations(
         in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?, rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize, clipBounds: ASRect, blurImage: (PixelBufferRGBA, Int) -> CGImage?,
+        pixelsPerPoint: CGSize, clipBounds: ASRect, blurTile: BlurTileRenderer,
         preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil
     ) -> Bool {
         ctx.saveGState()
@@ -310,7 +322,7 @@ public enum AnnotationRenderer {
         var complete = true
         for object in objects where visualBounds(for: object).intersects(visible) {
             if !drawSingleObject(in: ctx, object: object, source: source, rawOrigin: rawOrigin,
-                                 pixelsPerPoint: pixelsPerPoint, blurImage: blurImage, preview: preview,
+                                 pixelsPerPoint: pixelsPerPoint, blurTile: blurTile, preview: preview,
                                  viewportTransform: viewportTransform) {
                 complete = false
             }
@@ -402,7 +414,7 @@ public enum AnnotationRenderer {
             object: object,
             source: source,
             rawOrigin: rawOrigin,
-            pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale), blurImage: makeBlurImage
+            pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale), blurTile: makeBlurTile
         )
     }
 
@@ -419,7 +431,7 @@ public enum AnnotationRenderer {
         object: AnnotationObject,
         source: ImagePixelSource?,
         rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize, blurImage: (PixelBufferRGBA, Int) -> CGImage?,
+        pixelsPerPoint: CGSize, blurTile: BlurTileRenderer,
         preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil
     ) -> Bool {
         let color = object.style.color
@@ -468,10 +480,11 @@ public enum AnnotationRenderer {
                     let top = max(pixels.y, ty - halo)
                     let sample = PixelRect(x: left, y: top, width: min(right + halo, pixels.maxX) - left,
                                            height: min(bottom + halo, pixels.maxY) - top)
-                    guard let samplePixels = raw.pixels(in: sample), let blurred = blurImage(samplePixels, region.radius),
-                          let core = blurred.cropping(to: CGRect(x: tx - left, y: ty - top, width: right - tx, height: bottom - ty))
+                    let core = PixelRect(x: tx - left, y: ty - top, width: right - tx, height: bottom - ty)
+                    guard BoxBlurEngine.fitsTile(sample), let samplePixels = raw.pixels(in: sample),
+                          let blurred = blurTile(samplePixels, region.radius, core)
                     else { return false }
-                    drawBlurTile(core, at: dest, in: ctx)
+                    drawBlurTile(blurred, at: dest, in: ctx)
                 }
             }
 

@@ -6,6 +6,9 @@ import AppKit
 final class FirstCapture {
     typealias FrameRead = @MainActor () async -> CapturedScreenSnapshot?
 
+    // A second framework call, if needed, stays inside this read's physical slot.
+    @TaskLocal static var frameReadIsCurrent: (@MainActor @Sendable () -> Bool)?
+
     struct Outcome {
         let snapshots: [CapturedScreenSnapshot]
         let hasMissingDisplays: Bool
@@ -96,7 +99,14 @@ final class FirstCapture {
             framesInFlight += 1
             attempt.running += 1
             Task { [self, attempt] in
-                let frame = acceptsResults(attempt) ? await read() : nil
+                let frame: CapturedScreenSnapshot? = if acceptsResults(attempt) {
+                    await Self.$frameReadIsCurrent.withValue({ [weak self, weak attempt] in
+                        guard let self, let attempt, self.current === attempt else { return false }
+                        let now = self.now()
+                        return now < attempt.deadline && now < (attempt.collectionDeadline ?? attempt.deadline)
+                            && self.unchangedDisplay(id, in: attempt) != nil
+                    }, operation: read)
+                } else { nil }
                 framesInFlight -= 1
                 // The result in hand still counts as pending while validating the collection
                 // deadline: a disconnected first screen must not seal out this live one.
@@ -122,11 +132,16 @@ final class FirstCapture {
         if attempt.running == 0 && attempt.pending.isEmpty { seal(attempt) }
     }
 
+    private func unchangedDisplay(_ id: CGDirectDisplayID, in attempt: Attempt) -> CaptureDisplay? {
+        guard let initial = attempt.displays.first(where: { $0.id == id }),
+              let live = displays().first(where: { $0.id == id }),
+              initial.frame == live.frame, initial.scale == live.scale else { return nil }
+        return live
+    }
+
     private func valid(_ frame: CapturedScreenSnapshot, id: CGDirectDisplayID, in attempt: Attempt) -> Bool {
-        guard frame.displayID == id, let initial = attempt.displays.first(where: { $0.id == id }),
-              let live = displays().first(where: { $0.id == id }) else { return false }
-        return initial.frame == live.frame && initial.scale == live.scale
-            && frame.frameInGlobalAppKit == live.frame && frame.backingScale == live.scale
+        guard frame.displayID == id, let live = unchangedDisplay(id, in: attempt) else { return false }
+        return frame.frameInGlobalAppKit == live.frame && frame.backingScale == live.scale
     }
 
     private func seal(_ attempt: Attempt, emptyFailure: Failure? = nil) {

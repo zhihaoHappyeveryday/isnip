@@ -1,5 +1,6 @@
 import AppKit
 import AirSnipCore
+import CryptoKit
 import XCTest
 @testable import AirSnipApp
 
@@ -84,6 +85,74 @@ final class OverlayChromeEngineTests: XCTestCase {
         XCTAssertTrue(dirtyMove.contains(left.frame(.magnifier).insetBy(dx: -50, dy: -50)))
         XCTAssertTrue(dirtyMove.contains(right.frame(.magnifier).insetBy(dx: -50, dy: -50)))
         XCTAssertLessThan(dirtyMove.width, 300)
+    }
+
+    func testMagnifierFramesMatchTheOrderedQuartzDraws() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 780, height: 620)
+        let cache = LoupeMaterialCache()
+        let repeats = ProcessInfo.processInfo.environment["ISNIP_RUN_BASELINE_BENCH"] == "1" ? 3 : 1
+        for _ in 0..<repeats {
+            for scale in [1, 2] {
+                for i in 0..<32 {
+                    let point = ASPoint(Double(40 + i * 127 % 700), Double(38 + i * 63 % 540))
+                    var state = OverlayChromeState(bounds: bounds, toolbarArea: bounds, backingScale: CGFloat(scale), dark: i.isMultiple(of: 2))
+                    state.magnifier = ChromeMagnifier(point: point, pixelX: Int(point.x), pixelY: Int(point.y),
+                                                     label: "(\(Int(point.x)), \(Int(point.y)))", copied: i % 7 == 0)
+                    try assertChromeParity(state, cache: cache, scale: scale)
+                }
+            }
+        }
+
+        // 5 preview cases: dark/light, clipped samples, alpha, ICC and pixel phase.
+        for i in 0..<5 {
+            let selection = ASRect(x: 20, y: 165, width: 235, height: 325)
+            var state = OverlayChromeState(bounds: bounds, toolbarArea: bounds, backingScale: 2,
+                                           dark: i.isMultiple(of: 2), selection: selection)
+            if i == 3 { state.activeTool = .text }
+            state.magnifier = ChromeMagnifier(point: ASPoint(730, 560), pixelX: i == 1 ? 0 : 730, pixelY: 5,
+                                             label: "235 × 325 px", copied: i == 0)
+            try assertChromeParity(state, cache: cache, scale: 2, wideGamut: i == 2,
+                                   phase: i == 4 ? 0.25 : 0, transparent: i == 3, png: true)
+        }
+    }
+
+    private func assertChromeParity(_ state: OverlayChromeState, cache: LoupeMaterialCache, scale: Int,
+                                    wideGamut: Bool = false, phase: CGFloat = 0,
+                                    transparent: Bool = false, png: Bool = false) throws {
+        let layout = OverlayChromeEngine.layout(state)
+        let name = wideGamut ? CGColorSpace.displayP3 : CGColorSpace.sRGB
+        func render(useRasterGrid: Bool) throws -> CGImage {
+            let bitmap = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: Int(state.bounds.width) * scale,
+                                             height: Int(state.bounds.height) * scale, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: XCTUnwrap(CGColorSpace(name: name)), bitmapInfo: bitmap))
+            ctx.translateBy(x: phase, y: CGFloat(ctx.height))
+            ctx.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            OverlayChromeEngine.draw(layout, in: ctx, dirtyRect: state.bounds, shadows: .detachedBitmap,
+                                     loupeCache: cache, useRasterGrid: useRasterGrid, backdrop: { nil }) { x, y in
+                guard x >= 0, y >= 0 else { return nil }
+                return RGBAColor(r: UInt8(truncatingIfNeeded: 13 * x - 29 * y), g: UInt8(truncatingIfNeeded: x * y),
+                                 b: UInt8(truncatingIfNeeded: 27 * x + 41 * y), a: transparent && x % 3 == 0 ? 93 : 255)
+            }
+            return try XCTUnwrap(ctx.makeImage())
+        }
+        let expected = try render(useRasterGrid: false), actual = try render(useRasterGrid: true)
+        let before = try XCTUnwrap(expected.dataProvider?.data) as Data
+        let after = try XCTUnwrap(actual.dataProvider?.data) as Data
+        XCTAssertTrue(before == after, "\(scale)x \(state.magnifier?.label ?? "") at \(state.magnifier?.point ?? ASPoint(0, 0)); whole frame")
+        if ProcessInfo.processInfo.environment["ISNIP_REPORT_LOUPE_PARITY"] == "1" {
+            print("[3B-01 frame] \(SHA256.hash(data: after))")
+        }
+        if png {
+            func decoded(_ image: CGImage) throws -> PixelBufferRGBA {
+                let data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+                return try XCTUnwrap(NSBitmapImageRep(data: data)?.cgImage.flatMap(PixelBufferRGBA.init(cgImage:)))
+            }
+            XCTAssertTrue(try decoded(expected) == decoded(actual), "Decoded preview PNG")
+        }
     }
 
     private func center(_ rect: CGRect) -> CGPoint { CGPoint(x: rect.midX, y: rect.midY) }

@@ -465,6 +465,10 @@ public final class CaptureSessionCoordinator: NSObject {
     public private(set) var mode: SessionMode
 
     private(set) var outputDisplayID: CGDirectDisplayID?
+    enum CopyStep {
+        case preparing, committedEditors, cropped, baked, prepared, overlayClosed, publicationReturned
+    }
+    var observeCopyStep: ((CopyStep) -> Void)?
     var copyOutput: ((PinAnnotationOutput, Double) -> Void)?
     public var onCompleteCopy: ((CGImage, Double) -> Void)? {
         get {
@@ -960,7 +964,11 @@ public final class CaptureSessionCoordinator: NSObject {
         let edited = pinBeingAnnotated
         finishSession {
             if let edited { applyAnnotation(output, to: edited) }
-            else { copyOutput?(output, scale) }
+            else {
+                observeCopyStep?(.overlayClosed)
+                copyOutput?(output, scale)
+                observeCopyStep?(.publicationReturned)
+            }
         }
     }
 
@@ -1607,7 +1615,7 @@ private struct OverlayPixelGrid {
     }
 }
 
-private enum OverlayShadowSpace {
+enum OverlayShadowSpace {
     case window, detachedBitmap
 
     // A detached view's bitmap has the opposite base-space offset from a
@@ -1622,7 +1630,7 @@ private enum OverlayShadowSpace {
 // Only the loupe's fixed shadow and a small neighborhood of its glass are cached.
 // The foreground pixels and labels still follow the live pointer.
 @MainActor
-private final class LoupeMaterialCache {
+final class LoupeMaterialCache {
     struct Grid: Equatable {
         let scale: CGFloat
         let colorSpace: CGColorSpace
@@ -1677,8 +1685,12 @@ private final class LoupeMaterialCache {
 
     private var shadow: (grid: Grid, size: CGSize, tile: Tile)?
     private var glass: (grid: Grid, format: UInt32, source: CGImage, projection: CGSize, tile: Tile)?
+    fileprivate let gridRaster = LoupeGridRaster()
 
-    func clearGlass() { glass = nil }
+    func clearGlass() {
+        glass = nil
+        gridRaster.clear()
+    }
 
     func drawShadow(in ctx: CGContext, grid: Grid, frame: CGRect, margin: CGFloat,
                     render: (CGContext, CGRect, CGPath) -> Void) -> Bool {
@@ -1735,6 +1747,136 @@ private final class LoupeMaterialCache {
             if dirty.intersects(edge) { paint(ctx, path, edge) }
         }
         return true
+    }
+}
+
+/// Interior cells of a 2x, opaque sRGB grid cover whole device pixels. Their
+/// final color depends only on their own fill and the strokes drawn after it.
+@MainActor
+private final class LoupeGridRaster {
+    static let stroke = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.05)
+    static let radius: CGFloat = 6.5
+    private static let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let format = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    private static let cell = Int(ChromeMagnifier.cellSize * 2)
+    private var last: (colors: [RGBAColor], image: CGImage)?
+
+    func clear() { last = nil }
+
+    // Three columns (left, interior, right) and two rows (with/without a
+    // following row) capture the ordered strokes, including their joins. Use
+    // Quartz itself to tabulate byte rounding, not a second blend equation.
+    private static let ramp: [UInt8]? = {
+        let width = cell * 3, height = cell * 2
+        guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: space, bitmapInfo: format.rawValue),
+              let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 2, y: -2)
+        ctx.setStrokeColor(stroke)
+        ctx.setLineWidth(0.5)
+        let size = ChromeMagnifier.cellSize
+        let positions = [0, 1, cell - 1]
+        var table = [UInt8](repeating: 0, count: 6 * 9 * 256)
+        for code in 0..<256 {
+            let value = CGFloat(code) / 255
+            ctx.setFillColor(CGColor(srgbRed: value, green: value, blue: value, alpha: 1))
+            for y in 0..<2 {
+                for x in 0..<3 {
+                    let rect = CGRect(x: CGFloat(x) * size, y: CGFloat(y) * size, width: size, height: size)
+                    ctx.fill(rect)
+                    ctx.stroke(rect)
+                }
+            }
+            for y in 0..<2 {
+                for x in 0..<3 {
+                    for (row, dy) in positions.enumerated() {
+                        for (column, dx) in positions.enumerated() {
+                            let offset = (y * cell + dy) * ctx.bytesPerRow + (x * cell + dx) * 4
+                            table[((y * 3 + x) * 9 + row * 3 + column) * 256 + code] = data[offset]
+                        }
+                    }
+                }
+            }
+        }
+        return table
+    }()
+
+    func draw(in ctx: CGContext, rect: CGRect, x: Int, y: Int,
+              sample: (Int, Int) -> RGBAColor?) -> [CGRect]? {
+        guard let grid = LoupeMaterialCache.Grid(ctx), grid.scale == 2, grid.isAligned(rect),
+              grid.colorSpace == Self.space, ctx.bitmapInfo == Self.format, ctx.bitsPerComponent == 8 else { return nil }
+        let cells = ChromeMagnifier.cells
+        let half = cells / 2
+        var colors: [RGBAColor] = []
+        colors.reserveCapacity(cells * cells)
+        for row in -half...half {
+            for column in -half...half {
+                // Partial fills depend on both the glass and earlier cells.
+                guard let color = sample(x + column, y + row), color.a == 255 else { return nil }
+                colors.append(color)
+            }
+        }
+        if last?.colors != colors { last = Self.image(colors: colors).map { (colors, $0) } }
+        guard let image = last?.image else { return nil }
+
+        // The rounded clip applies to every original fill/stroke. Keep those
+        // four corners and the trailing half-point overhang on the old path.
+        let corner = Self.radius + 0.5
+        let span = CGFloat(cells) * ChromeMagnifier.cellSize
+        let filled = CGRect(origin: rect.origin, size: CGSize(width: span, height: span))
+        ctx.saveGState()
+        ctx.clip(to: [filled.insetBy(dx: corner, dy: 0), filled.insetBy(dx: 0, dy: corner)])
+        ctx.interpolationQuality = .none
+        ctx.setBlendMode(.copy)
+        ctx.translateBy(x: filled.minX, y: filled.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(image, in: CGRect(origin: .zero, size: filled.size))
+        ctx.restoreGState()
+
+        let corners = [filled.minY, filled.maxY - corner].flatMap { y in
+            [filled.minX, filled.maxX - corner].map { x in CGRect(x: x, y: y, width: corner, height: corner) }
+        }
+        return corners + [CGRect(x: filled.maxX, y: rect.minY, width: rect.maxX - filled.maxX, height: rect.height),
+                          CGRect(x: rect.minX, y: filled.maxY, width: filled.width, height: rect.maxY - filled.maxY)]
+    }
+
+    private static func image(colors: [RGBAColor]) -> CGImage? {
+        guard let ramp else { return nil }
+        let cells = ChromeMagnifier.cells
+        let side = cells * cell
+        let bytesPerRow = side * MemoryLayout<UInt32>.stride
+        let positions = [0, 1, cell - 1]
+        var data = Data(count: side * bytesPerRow)
+        data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            let pixels = bytes.bindMemory(to: UInt32.self).baseAddress!
+            for row in 0..<cells {
+                let bottom = row == cells - 1 ? 3 : 0
+                let band = pixels + row * cell * side
+                for column in 0..<cells {
+                    let color = colors[row * cells + column]
+                    let edge = column == 0 ? 0 : column == cells - 1 ? 2 : 1
+                    let stamp = (bottom + edge) * 9 * 256
+                    func pixel(_ i: Int) -> UInt32 {
+                        let at = stamp + i * 256
+                        return 0xff_00_00_00 | UInt32(ramp[at + Int(color.r)]) << 16
+                            | UInt32(ramp[at + Int(color.g)]) << 8 | UInt32(ramp[at + Int(color.b)])
+                    }
+                    for (i, dy) in positions.enumerated() {
+                        let start = band + dy * side + column * cell
+                        start[0] = pixel(i * 3)
+                        (start + 1).update(repeating: pixel(i * 3 + 1), count: cell - 2)
+                        start[cell - 1] = pixel(i * 3 + 2)
+                    }
+                }
+                for line in 2..<(cell - 1) {
+                    (band + line * side).update(from: band + side, count: side)
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
+                       space: space, bitmapInfo: format, provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }
 
@@ -2026,9 +2168,9 @@ struct OverlayChromeEngine {
         return ChromeCard(kind: .picker, frame: frame, arrowX: anchor.midX, arrowOnTop: arrowOnTop, items: items)
     }
 
-    fileprivate static func draw(_ layout: OverlayChromeLayout, in ctx: CGContext, dirtyRect: CGRect,
-                                 shadows: OverlayShadowSpace, loupeCache: LoupeMaterialCache?,
-                                 backdrop: () -> CGImage?, sample: (Int, Int) -> RGBAColor?) {
+    static func draw(_ layout: OverlayChromeLayout, in ctx: CGContext, dirtyRect: CGRect,
+                     shadows: OverlayShadowSpace, loupeCache: LoupeMaterialCache?, useRasterGrid: Bool = true,
+                     backdrop: () -> CGImage?, sample: (Int, Int) -> RGBAColor?) {
         let engine = Self(layout: layout, shadows: shadows)
         var painted = CGRect.null
         for card in layout.cards {
@@ -2053,7 +2195,8 @@ struct OverlayChromeEngine {
                 }
             case .magnifier:
                 if let magnifier = layout.magnifier {
-                    engine.drawMagnifierHUD(in: ctx, magnifier: magnifier, cardRect: card.frame, sample: sample)
+                    engine.drawMagnifierHUD(in: ctx, magnifier: magnifier, cardRect: card.frame,
+                                            raster: useRasterGrid ? loupeCache?.gridRaster : nil, sample: sample)
                 }
             case .dimension, .tooltip, .banner:
                 if let label = card.label { engine.drawLabel(label, card: card) }
@@ -2718,16 +2861,35 @@ struct OverlayChromeEngine {
         }
     }
 
-    private static let magnifierHexFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
-    private static let magnifierPositionFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
-    private static let magnifierKeycapFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
+    private struct MagnifierFont {
+        let font: CTFont
+        let ascent: CGFloat
+        let metrics: [UInt16: (glyph: CGGlyph, advance: CGFloat)]
+
+        init(_ font: NSFont, alphabet: String) {
+            self.font = font as CTFont
+            ascent = CTFontGetAscent(self.font)
+            let characters = Array(alphabet.utf16)
+            var glyphs = [CGGlyph](repeating: 0, count: characters.count)
+            CTFontGetGlyphsForCharacters(self.font, characters, &glyphs, characters.count)
+            var advances = [CGSize](repeating: .zero, count: characters.count)
+            CTFontGetAdvancesForGlyphs(self.font, .horizontal, glyphs, &advances, glyphs.count)
+            metrics = Dictionary(uniqueKeysWithValues: characters.indices.compactMap { i in
+                glyphs[i] == 0 ? nil : (characters[i], (glyphs[i], advances[i].width))
+            })
+        }
+    }
+
+    private static let magnifierHexFont = MagnifierFont(.monospacedSystemFont(ofSize: 10.5, weight: .semibold), alphabet: "#0123456789ABCDEF—")
+    private static let magnifierPositionFont = MagnifierFont(.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium), alphabet: "0123456789(), ×px")
+    private static let magnifierKeycapFont = MagnifierFont(.monospacedSystemFont(ofSize: 8.5, weight: .semibold), alphabet: "C")
     private static let colorCopyCheckmark = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
         .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
             .applying(NSImage.SymbolConfiguration(paletteColors: [
                 NSColor(cgColor: RGBAColor(hex: 0xB4F8CB).cgColor) ?? .white
             ])))
 
-    private func drawMagnifierHUD(in ctx: CGContext, magnifier: ChromeMagnifier, cardRect: CGRect,
+    private func drawMagnifierHUD(in ctx: CGContext, magnifier: ChromeMagnifier, cardRect: CGRect, raster: LoupeGridRaster?,
                                   sample: (Int, Int) -> RGBAColor?) {
         let pxX = magnifier.pixelX, pxY = magnifier.pixelY
         let centerColor = sample(pxX, pxY)
@@ -2739,19 +2901,26 @@ struct OverlayChromeEngine {
         let gx0 = cardRect.minX + pad
         let gy0 = cardRect.minY + pad
         let gridRect = CGRect(x: gx0, y: gy0, width: gridSide, height: gridSide)
-        let gridClip = CGPath(roundedRect: gridRect, cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
+        let radius = LoupeGridRaster.radius
+        let gridClip = CGPath(roundedRect: gridRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
         ctx.saveGState()
+        let edges = raster?.draw(in: ctx, rect: gridRect, x: pxX, y: pxY, sample: sample)
         ctx.addPath(gridClip)
         ctx.clip()
         let half = gridCells / 2
+        if let edges {
+            ctx.saveGState()
+            ctx.clip(to: edges)
+        }
         let missing = CGColor(gray: 0.35, alpha: 1)
         var previousColor: RGBAColor?
         ctx.setFillColor(missing)
-        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.05))
+        ctx.setStrokeColor(LoupeGridRaster.stroke)
         ctx.setLineWidth(0.5)
         for y in -half...half {
             for x in -half...half {
+                if edges != nil, y != half, x != half, (x != -half || y != -half) { continue }
                 let color = sample(pxX + x, pxY + y)
                 if color != previousColor {
                     ctx.setFillColor(color?.cgColor ?? missing)
@@ -2763,6 +2932,7 @@ struct OverlayChromeEngine {
                 ctx.stroke(rect)
             }
         }
+        if edges != nil { ctx.restoreGState() }
         // Subtle optical crosshair bands + crisp center pixel reticle
         let centerRect = CGRect(
             x: gx0 + CGFloat(half) * cellSize,
@@ -2828,21 +2998,31 @@ struct OverlayChromeEngine {
 
     /// The magnifier only shows fixed-format labels, so it can draw glyphs without a typesetter.
     private func drawMagnifierLabel(
-        _ text: String, at point: CGPoint, font: NSFont, color: CGColor, in ctx: CGContext
+        _ text: String, at point: CGPoint, font: MagnifierFont, color: CGColor, in ctx: CGContext
     ) {
-        let font = font as CTFont
-        let characters = Array(text.utf16)
+        let characters = text.utf16
         guard !characters.isEmpty else { return }
-        var glyphs = [CGGlyph](repeating: 0, count: characters.count)
-        guard CTFontGetGlyphsForCharacters(font, characters, &glyphs, characters.count) else { return }
-
-        var advances = [CGSize](repeating: .zero, count: glyphs.count)
-        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
+        var glyphs: [CGGlyph] = []
+        var positions: [CGPoint] = []
+        glyphs.reserveCapacity(characters.count)
+        positions.reserveCapacity(characters.count)
         var x: CGFloat = 0
-        let positions = advances.map { advance in
-            let position = CGPoint(x: x, y: 0)
-            x += advance.width
-            return position
+        for character in characters {
+            guard let metric = font.metrics[character] else { break }
+            glyphs.append(metric.glyph)
+            positions.append(CGPoint(x: x, y: 0))
+            x += metric.advance
+        }
+        if glyphs.count != characters.count {
+            glyphs = [CGGlyph](repeating: 0, count: characters.count)
+            guard CTFontGetGlyphsForCharacters(font.font, Array(characters), &glyphs, characters.count) else { return }
+            var advances = [CGSize](repeating: .zero, count: glyphs.count)
+            CTFontGetAdvancesForGlyphs(font.font, .horizontal, glyphs, &advances, glyphs.count)
+            x = 0
+            positions = advances.map { advance in
+                defer { x += advance.width }
+                return CGPoint(x: x, y: 0)
+            }
         }
 
         let previousTextMatrix = ctx.textMatrix
@@ -2853,13 +3033,13 @@ struct OverlayChromeEngine {
             ctx.textMatrix = previousTextMatrix
             ctx.textPosition = previousTextPosition
         }
-        ctx.translateBy(x: point.x, y: point.y + CTFontGetAscent(font))
+        ctx.translateBy(x: point.x, y: point.y + font.ascent)
         ctx.scaleBy(x: 1, y: -1) // The overlay view is flipped.
         ctx.textMatrix = .identity
         ctx.textPosition = .zero
         ctx.setTextDrawingMode(.fill)
         ctx.setFillColor(color)
-        CTFontDrawGlyphs(font, glyphs, positions, glyphs.count, ctx)
+        CTFontDrawGlyphs(font.font, glyphs, positions, glyphs.count, ctx)
     }
 
     private func drawSymbol(_ name: String, in rect: CGRect, pointSize: CGFloat, color: NSColor) {
@@ -4871,6 +5051,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         case .pressingToolbarItem(let id):
             let wasActivePress = (pressedItemID == id)
             pressedItemID = nil
+            if wasActivePress, id == ToolbarSlot.copy.key, chromeLayout.item(id: id)?.action == .copy {
+                // Let output preparation own the inline commit, as it does
+                // for the keyboard path. Nothing has been handed off yet.
+                finishPrimaryAction()
+                return
+            }
             commitInlineEditorsIfNeeded()
             if wasActivePress, let hit = chromeLayout.item(id: id), let action = hit.action {
                 performChromeAction(action, from: hit.rect)
@@ -5680,14 +5866,20 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private func prepareOutput(_ purpose: OutputPurpose) -> PinAnnotationOutput? {
         document.endNudge()
         guard let coordinator, coordinator.phase == .editing else { return nil }
+        let observe = purpose == .clipboard ? coordinator.observeCopyStep : nil
+        observe?(.preparing)
         commitInlineEditorsIfNeeded()
-        defer { repaint() }
+        observe?(.committedEditors)
+        // Successful copy immediately tears down the canvas. Keep repainting
+        // for save/pin (which can keep editing) and for rejected copies.
+        defer { if purpose != .clipboard { repaint() } }
         guard let selection = drawableSelection else { return nil }
         let fixed = annotationImage
         guard let raw = cropRawSelectionImage() else {
             if purpose == .pin || document.isEmpty { warnPixelPreparation() }
             return nil
         }
+        observe?(.cropped)
         let scale = fixed?.pixelsPerPoint ?? CGSize(width: canvasBackingScale, height: canvasBackingScale)
         let rect = fixed?.projectedRect ?? selection
         let origin = fixed == nil ? selectionPixelOrigin : fixed?.pinProjection == nil ? ASPoint(rect.minX, rect.minY) : ASPoint(0, 0)
@@ -5721,6 +5913,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         } else {
             guard let baked = bakeAnnotations(on: raw, objects: document.objects, origin: origin, pixelsPerPoint: scale) else { return nil }
             output = baked
+            observe?(.baked)
         }
         if let fixed, fixed.window?.includeShadow == true {
             return PinAnnotationOutput(image: coordinator.addWindowShadow(output, fixed.outputScale) ?? output, state: nil)
@@ -5755,7 +5948,13 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private var outputBackingScale: Double { annotationImage?.outputScale ?? canvasBackingScale }
 
     private func finishPrimaryAction() {
-        guard let coordinator, let output = prepareOutput(coordinator.isPinAnnotation ? .pin : .clipboard) else { return }
+        guard let coordinator else { return }
+        let purpose: OutputPurpose = coordinator.isPinAnnotation ? .pin : .clipboard
+        guard let output = prepareOutput(purpose) else {
+            if purpose == .clipboard { repaint() }
+            return
+        }
+        if purpose == .clipboard { coordinator.observeCopyStep?(.prepared) }
         coordinator.finishPrimaryAction(output, scale: outputBackingScale, source: ownerController?.sourceID)
     }
 

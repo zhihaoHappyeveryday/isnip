@@ -1,6 +1,7 @@
 import AppKit
 import AirSnipCore
 import Carbon
+import CryptoKit
 import ObjectiveC
 import XCTest
 @testable import AirSnipApp
@@ -4157,8 +4158,9 @@ extension CaptureCursorTests {
             ms.sort()
             let mean = ms.reduce(0, +) / Double(ms.count)
             let combined = eventAndDraw.reduce(0, +) / Double(eventAndDraw.count)
-            let timings = String(format: "draw_mean_ms=%.3f draw_p50_ms=%.3f draw_p95_ms=%.3f event_and_draw_mean_ms=%.3f stage0_speedup=%.2f",
-                                 mean, ms[20], ms[38], combined, 37.515 / mean)
+            eventAndDraw.sort()
+            let timings = String(format: "draw_mean_ms=%.3f draw_p50_ms=%.3f draw_p95_ms=%.3f event_and_draw_mean_ms=%.3f event_p50_ms=%.3f event_p95_ms=%.3f stage0_speedup=%.2f",
+                                 mean, ms[20], ms[38], combined, eventAndDraw[20], eventAndDraw[38], 37.515 / mean)
             let countsReport = [CanvasPlane.backing, .mask, .committed, .active, .chrome].map { "\($0.rawValue):\(counts[$0, default: 0])" }
             print("[A1-layered] \(scenario) \(timings) max_dirty_pixels=\(pixels) draws=\(countsReport.joined(separator: ","))")
         }
@@ -4179,6 +4181,107 @@ extension CaptureCursorTests {
             try overlay.drag(to: CGPoint(x: start.x + 75 + CGFloat(i % 2) * 4, y: start.y + 50))
         }
         try overlay.up(at: CGPoint(x: start.x + 75, y: start.y + 50))
+    }
+
+    func testS25LiveMagnifierFrames() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_REPORT_LOUPE_PARITY"] == "1", "Opt-in full layer snapshot")
+        let fixture = try CursorFixture { $0.windowSnap = false; $0.theme = .light }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start(snapshot: fixture.colorSnapshot())
+        let layer = try XCTUnwrap(overlay.canvas.layer)
+        let scale = layer.contentsScale
+        overlay.canvas.displayPendingCanvasLayers()
+        var paints: [CanvasPlane] = []
+        overlay.canvas.observeLayerDraw = { plane, _ in paints.append(plane) }
+        defer { overlay.canvas.observeLayerDraw = nil }
+        for i in 0..<32 {
+            let point = CGPoint(x: 6 + i * 223 % (Int(layer.bounds.width) - 12), y: 5 + i * 131 % (Int(layer.bounds.height) - 10))
+            paints.removeAll()
+            try overlay.move(to: point)
+            overlay.canvas.displayPendingCanvasLayers()
+            XCTAssertEqual(paints, [.chrome])
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: Int(layer.bounds.width * scale), height: Int(layer.bounds.height * scale),
+                                              bitsPerComponent: 8, bytesPerRow: 0, space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.scaleBy(x: scale, y: scale)
+            layer.render(in: ctx)
+            let raw = try XCTUnwrap(ctx.makeImage()?.dataProvider?.data) as Data
+            print("[3B-01 live] \(scale)x \(i) \(SHA256.hash(data: raw))")
+        }
+    }
+
+    func testS25CopyPreparationTiming() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_RUN_BASELINE_BENCH"] == "1", "Opt-in Release timings")
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let snapshot = try fixture.colorSnapshot()
+        let fixed = try fixture.image(width: 640, height: 400)
+        for scenario in ["empty", "blur", "inline-edit", "fixed-image", "toolbar-click"] {
+            var runs: [[String: Double]] = []
+            for sample in 0..<23 {
+                try autoreleasepool {
+                    let session: CaptureSessionCoordinator, overlay: CursorOverlay
+                    if scenario == "fixed-image" {
+                        session = fixture.makeSession(.standaloneImageEdit(fixed, 2, fixture.screen))
+                        session.startStandaloneImageEdit(cgImage: fixed, backingScale: 2, screen: fixture.screen)
+                        overlay = try fixture.overlay(in: session)
+                    } else {
+                        (session, overlay) = try fixture.start(snapshot: snapshot)
+                        try overlay.select(CGRect(x: 45, y: 60, width: 560, height: 390))
+                    }
+                    if scenario == "blur" {
+                        try overlay.click(at: overlay.button("tool.blur").center)
+                        try overlay.stroke(from: CGPoint(x: 70, y: 95), to: CGPoint(x: 553, y: 411))
+                    }
+                    if scenario == "inline-edit" {
+                        try overlay.click(at: overlay.button("tool.text").center)
+                        try overlay.down(at: CGPoint(x: 320, y: 248))
+                        let editor = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
+                        editor.insertText("Uncommitted text", replacementRange: editor.selectedRange())
+                    }
+
+                    let key = try overlay.keyEvent(kVK_Return, type: .keyDown, characters: "\r")
+                    let button = try overlay.button(ToolbarSlot.copy.key).center
+                    let click = scenario == "toolbar-click" || scenario == "inline-edit"
+                    if click { try overlay.down(at: button) }
+                    overlay.canvas.displayPendingCanvasLayers()
+                    var steps: [(CaptureSessionCoordinator.CopyStep, UInt64)] = []
+                    session.observeCopyStep = { steps.append(($0, DispatchTime.now().uptimeNanoseconds)) }
+                    var publishes = 0
+                    session.onCompleteCopy = { [weak session] _, _ in
+                        XCTAssertEqual(session?.hasVisibleWindows, false)
+                        publishes += 1
+                    }
+                    defer {
+                        session.observeCopyStep = nil
+                        session.onCompleteCopy = nil
+                    }
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    if click { try overlay.up(at: button) }
+                    else { overlay.canvas.keyDown(with: key) }
+                    let end = DispatchTime.now().uptimeNanoseconds
+                    XCTAssertEqual(publishes, 1, scenario)
+                    XCTAssertEqual(steps.last?.0, .publicationReturned)
+                    let timestamps = Dictionary(uniqueKeysWithValues: steps)
+                    let preparing = try XCTUnwrap(timestamps[.preparing])
+                    let committed = try XCTUnwrap(timestamps[.committedEditors])
+                    let cropped = try XCTUnwrap(timestamps[.cropped])
+                    let baked = timestamps[.baked] ?? cropped
+                    let prepared = try XCTUnwrap(timestamps[.prepared])
+                    let closed = try XCTUnwrap(timestamps[.overlayClosed])
+                    let receipt = try XCTUnwrap(timestamps[.publicationReturned])
+                    let durations = ["editors": committed - preparing, "crop": cropped - committed, "bake": baked - cropped,
+                                     "handoff": prepared - baked, "prep": prepared - preparing, "close": closed - prepared,
+                                     "callback": receipt - closed, "event": end - start]
+                    if sample >= 3 { runs.append(durations.mapValues { Double($0) / 1_000_000 }) }
+                }
+            }
+            let summary = ["editors", "crop", "bake", "handoff", "prep", "close", "callback", "event"].map { stage in
+                let ordered = runs.compactMap { $0[stage] }.sorted()
+                return String(format: "%@_p50/p95=%.3f/%.3f", stage, ordered[10], ordered[18])
+            }
+            print("[3B-04] \(scenario) \(summary.joined(separator: " ")) ms")
+        }
     }
 
     private func seedLayeredAnnotations(_ overlay: CursorOverlay) throws {

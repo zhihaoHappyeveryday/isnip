@@ -14,6 +14,101 @@ final class BlurResourceTests: XCTestCase {
         }
         return .init(width: width, height: height, rgba: bytes)
     }
+
+    func testSixRoundedPassesMatchScalarForEveryRadiusAndClampedEdges() throws {
+        for size in [(width: 43, height: 31), (width: 1, height: 17), (width: 9, height: 1)] {
+            var state: UInt32 = 98_043
+            let bytes = (0..<(size.width * size.height * 4)).map { _ -> UInt8 in
+                state = state &* 1_664_525 &+ 1_013_904_223
+                return UInt8(state >> 24)
+            }
+            let input = PixelBufferRGBA(width: size.width, height: size.height, rgba: bytes)
+            for radius in 1...96 {
+                let scalar = BoxBlurEngine.blur(input, radius: radius)
+                #if arch(arm64)
+                let actual = try XCTUnwrap(BoxBlurEngine.accelerated(input, radius: radius))
+                #else
+                let core = PixelRect(x: 0, y: 0, width: size.width, height: size.height)
+                let actual = try XCTUnwrap(BoxBlurEngine.annotationTile(input, radius: radius, core: core))
+                #endif
+                XCTAssertTrue(actual == scalar, "\(size), \(radius): all four straight channels must match")
+            }
+        }
+        XCTAssertTrue(BoxBlurEngine.fitsTile(PixelRect(x: 0, y: 0, width: 832, height: 832)))
+        XCTAssertFalse(BoxBlurEngine.fitsTile(PixelRect(x: 0, y: 0, width: 4096, height: 2048)))
+    }
+
+    func testStrictOutputMatchesScalarWithTransparentEdgesAndOverlappingObjects() throws {
+        let input = try XCTUnwrap(transparentPattern(width: 547, height: 1029).makeCGImage())
+        let black = AnnotationStyle(color: RGBAColor(hex: 0x060514))
+        let objects = [
+            AnnotationObject(style: black, kind: .rect(a: ASPoint(39, 448), b: ASPoint(250, 498), cornerRadius: 5, filled: true)),
+            AnnotationObject(style: black, kind: .blur(a: ASPoint(1.5, 310.25), b: ASPoint(300, 535), blurRadius: 96, cornerRadius: 13)),
+            AnnotationObject(style: black, kind: .line(from: ASPoint(3, 400), to: ASPoint(240, 500)))
+        ]
+        let scale = CGSize(width: 2, height: 2)
+        let origin = ASPoint(0, 0)
+        let legacy = try XCTUnwrap(AnnotationRenderer.bakeOutput(rawSelection: input, objects: objects, selectionOrigin: origin,
+                                                                  pixelsPerPoint: scale, blurImage: { pixels, radius in
+            BoxBlurEngine.blur(pixels, radius: radius).makeCGImage()
+        }))
+        let accelerated = try XCTUnwrap(AnnotationRenderer.bakeOutput(rawSelection: input, objects: objects, selectionOrigin: origin,
+                                                                       pixelsPerPoint: scale))
+        XCTAssertTrue(try XCTUnwrap(legacy.dataProvider?.data) as Data == XCTUnwrap(accelerated.dataProvider?.data) as Data,
+                      "All pixels, including alpha, corners, seams, overlap and outside the blur, must match")
+    }
+
+    func testS25BlurTiming() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_RUN_BASELINE_BENCH"] == "1", "Opt-in Release timings")
+        func time<T>(_ operation: () -> T) -> Double {
+            let start = DispatchTime.now().uptimeNanoseconds
+            return withExtendedLifetime(operation()) { Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
+        }
+        func report(_ label: String, baseline: () -> Double, candidate: () -> Double) {
+            var old: [Double] = [], new: [Double] = []
+            for i in 0..<23 {
+                let a = baseline(), b = candidate()
+                if i >= 3 { old.append(a); new.append(b) }
+            }
+            let before = old.sorted(), after = new.sorted()
+            print(String(format: "[3B-02] %@ old/new P50=%.3f/%.3f ms P95=%.3f/%.3f ms speedup=%.2fx",
+                         label, before[10], after[10], before[18], after[18], before[10] / after[10]))
+        }
+        for (core, radius) in [(32, 1), (256, 8), (256, 32), (256, 96)] {
+            let edge = core + 6 * radius
+            let tile = transparentPattern(width: edge, height: edge)
+            let region = PixelRect(x: radius * 3, y: radius * 3, width: core, height: core)
+            let old = BoxBlurEngine.blur(tile, radius: radius).cropped(to: region)
+            XCTAssertTrue(old == BoxBlurEngine.annotationTile(tile, radius: radius, core: region))
+            report("core=\(core) radius=\(radius) halo=\(radius * 3)", baseline: {
+                time { BoxBlurEngine.blur(tile, radius: radius).cropped(to: region) }
+            }, candidate: {
+                time { BoxBlurEngine.annotationTile(tile, radius: radius, core: region) }
+            })
+        }
+        let input = try XCTUnwrap(transparentPattern(width: 1010, height: 650).makeCGImage())
+        let objects = [AnnotationObject(style: .init(color: RGBAColor(hex: 0)), kind: .blur(
+            a: ASPoint(21, 16), b: ASPoint(971, 617), blurRadius: 32, cornerRadius: 10))]
+        report("strict 1010x650", baseline: {
+            time {
+                AnnotationRenderer.bakeOutput(rawSelection: input, objects: objects, selectionOrigin: ASPoint(0, 0),
+                                              pixelsPerPoint: CGSize(width: 1, height: 1), blurImage: { pixels, radius in
+                    BoxBlurEngine.blur(pixels, radius: radius).makeCGImage()
+                })
+            }
+        }, candidate: {
+            time { AnnotationRenderer.bakeOutput(rawSelection: input, objects: objects, selectionOrigin: ASPoint(0, 0), pixelScale: 1) }
+        })
+    }
+
+    private func transparentPattern(width: Int, height: Int) -> PixelBufferRGBA {
+        var buffer = pattern(width: width, height: height)
+        for i in stride(from: 0, to: buffer.rgba.count, by: 4) {
+            buffer.rgba[i + 2] = UInt8(truncatingIfNeeded: (i / 4) * 131)
+            buffer.rgba[i + 3] = UInt8(truncatingIfNeeded: (i / 4) / width * 13)
+        }
+        return buffer
+    }
     func testExactTilesIncludeHaloAcrossBothSeamsAndUseClippedSourceOrigin() throws {
         let pixels = pattern(width: 521, height: 272)
         let cg = try XCTUnwrap(pixels.makeCGImage())
