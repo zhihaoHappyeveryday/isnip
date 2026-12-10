@@ -4756,64 +4756,140 @@ extension CaptureCursorTests {
         }
     }
 
-    func testDraggingBlurRendersImmediatelyBeforeMouseUpAndHandoffNeverFlashesUnblurred() throws {
-        let fixture = try CursorFixture { $0.windowSnap = false }
+    func testBlurDragKeepsSourceUntilAsyncCommittedTileWithoutLayerAnimations() async throws {
+        let seamX = 180, radius = 16
+        let fixture = try CursorFixture { $0.windowSnap = false; $0.defaultBlurRadius = Double(radius) }
         defer { fixture.cleanup() }
-        // High-contrast vertical black/white split at x = 180 so any real blur visibly softens
-        // the edge between black (0) and white (255) into intermediate grey values.
         let width = Int(fixture.frame.width), height = Int(fixture.frame.height)
         var rgba = [UInt8](repeating: 255, count: width * height * 4)
         for y in 0..<height {
-            for x in 0..<180 {
-                let i = (y * width + x) * 4
-                rgba[i] = 0; rgba[i + 1] = 0; rgba[i + 2] = 0
+            for x in 0..<seamX {
+                let offset = (y * width + x) * 4
+                rgba[offset] = 0; rgba[offset + 1] = 0; rgba[offset + 2] = 0
             }
         }
-        let stripeImage = try XCTUnwrap(PixelBufferRGBA(width: width, height: height, rgba: rgba).makeCGImage())
-        let stripeSnapshot = CapturedScreenSnapshot(
+        let source = PixelBufferRGBA(width: width, height: height, rgba: rgba)
+        let snapshot = CapturedScreenSnapshot(
             screen: fixture.screen, frameInGlobalAppKit: fixture.frame,
             frameTopDown: ASRect(x: 0, y: 0, width: fixture.frame.width, height: fixture.frame.height),
-            cgImage: stripeImage, backingScale: 1, windowsLocalTopDown: []
+            cgImage: try XCTUnwrap(source.makeCGImage()), backingScale: 1, windowsLocalTopDown: []
         )
-        let (session, overlay) = try fixture.start(snapshot: stripeSnapshot)
-        // Park the background blur worker on a suspended queue so async tiles cannot sneak in
-        // before we inspect the live drag frame and the immediate mouse-up handoff frame.
-        let pausedQueue = DispatchQueue(label: "test.blur-paused-worker")
-        pausedQueue.suspend()
-        session.blurPreviewQueue = pausedQueue
-        defer { pausedQueue.resume() }
+        let worker = DispatchQueue(label: "test.blur-drag-worker")
+        worker.suspend()
+        var suspended = true
+        defer { if suspended { worker.resume() } }
+        let session = fixture.makeSession(.normalCapture)
+        session.blurPreviewQueue = worker
+        session.startWithSnapshots([snapshot])
+        let overlay = try fixture.overlay(in: session)
+        try overlay.select(CGRect(x: 40, y: 40, width: 320, height: 220))
+        // Keep an actual underpaint mask installed through the entire sequence.
+        try overlay.key(kVK_ANSI_4)
+        try overlay.stroke(from: CGPoint(x: 66, y: 219), to: CGPoint(x: 85, y: 241))
 
-        let selection = CGRect(x: 40, y: 40, width: 320, height: 220)
-        try overlay.select(selection)
-        try overlay.click(at: overlay.button("tool.blur").center)
+        let host = try XCTUnwrap(overlay.canvas.layer)
+        var draws: [(CanvasPlane, CGRect)] = []
+        overlay.canvas.observeLayerDraw = { draws.append(($0, $1)) }
+        defer { overlay.canvas.observeLayerDraw = nil }
 
-        func renderLive() throws -> PixelBufferRGBA {
-            overlay.canvas.displayPendingCanvasLayers()
-            let host = try XCTUnwrap(overlay.canvas.layer)
-            let cs = CGColorSpaceCreateDeviceRGB()
-            let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                              bytesPerRow: width * 4, space: cs,
-                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-            ctx.translateBy(x: 0, y: CGFloat(height))
-            ctx.scaleBy(x: 1, y: -1)
-            host.render(in: ctx)
-            return try XCTUnwrap(PixelBufferRGBA(cgImage: XCTUnwrap(ctx.makeImage())))
+        func liveLayers(in layer: CALayer) -> [CALayer] {
+            var layers = [layer]
+            if let mask = layer.mask { layers += liveLayers(in: mask) }
+            for child in layer.sublayers ?? [] { layers += liveLayers(in: child) }
+            return layers
         }
 
-        // Start dragging a blur box straddling the x = 180 black/white boundary (mouse still down!).
-        try overlay.down(at: CGPoint(x: 120, y: 100))
-        try overlay.drag(to: CGPoint(x: 240, y: 190))
-        let midDrag = try renderLive()
-        let seamDuringDrag = midDrag.pixel(x: 180, y: 145)
-        XCTAssertGreaterThan(seamDuringDrag.r, 40, "Blur must render live while dragging, not wait for mouseUp")
-        XCTAssertLessThan(seamDuringDrag.r, 215, "Blur must soften the white side of the seam while dragging")
+        func frame(after step: String, _ event: () throws -> Void = {}) throws -> PixelBufferRGBA {
+            // AppKit displays pending layers after the event, outside repaint's inner transaction.
+            CATransaction.begin()
+            CATransaction.setDisableActions(false)
+            defer {
+                CATransaction.commit()
+                CATransaction.flush()
+                for layer in liveLayers(in: host) {
+                    XCTAssertEqual(layer.animationKeys() ?? [], [], "\(step): \(type(of: layer)) after commit")
+                }
+            }
+            try event()
+            let pixels = try overlay.liveCanvasPixels()
+            for layer in liveLayers(in: host) {
+                for key in ["contents", "bounds", "position", "hidden", "path", "mask"] {
+                    XCTAssertNil(layer.action(forKey: key), "\(step): \(type(of: layer)).\(key)")
+                }
+                XCTAssertEqual(layer.animationKeys() ?? [], [], "\(step): \(type(of: layer)) before commit")
+            }
+            return pixels
+        }
 
-        // Release mouseUp while async exact-tile worker is still suspended: committed layer must NOT flash unblurred.
-        try overlay.up(at: CGPoint(x: 240, y: 190))
-        let rightAfterUp = try renderLive()
-        let seamAfterUp = rightAfterUp.pixel(x: 180, y: 145)
-        XCTAssertGreaterThan(seamAfterUp.r, 40, "Committed blur must reuse cached interactive blur on mouseUp without flashing unblurred")
-        XCTAssertLessThan(seamAfterUp.r, 215, "Committed blur must stay blurred on the immediate mouseUp frame")
+        func crop(_ rect: CGRect, from pixels: PixelBufferRGBA) throws -> PixelBufferRGBA {
+            let scale = host.contentsScale
+            let area = rect.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+            return try XCTUnwrap(pixels.cropped(to: PixelRect(x: Int(area.minX), y: Int(area.minY),
+                                                              width: Int(area.width), height: Int(area.height))))
+        }
+
+        let raw = try frame(after: "select number") { try overlay.click(at: overlay.button("tool.number").center) }
+        XCTAssertTrue(liveLayers(in: host).contains { $0.mask != nil })
+        let first = CGPoint(x: 100.25, y: 100.25), second = CGPoint(x: 305.25, y: 213.25)
+        let badgeRects = [first, second].map { CGRect(x: $0.x - 20, y: $0.y - 20, width: 40, height: 40) }
+        _ = try frame(after: "number 1 mouseDown") { try overlay.down(at: first) }
+        draws.removeAll()
+        _ = try frame(after: "number 1 mouseUp") { try overlay.up(at: first) }
+        let firstFootprint = try XCTUnwrap(draws.last { $0.0 == .committed }?.1)
+        let beforeResize = try frame(after: "number 2 mouseDown") { try overlay.down(at: second) }
+        let firstBadge = try crop(badgeRects[0], from: beforeResize)
+        XCTAssertTrue(try firstBadge != crop(badgeRects[0], from: raw), "Number 1 must be visible before resize")
+        draws.removeAll()
+        let afterResize = try frame(after: "number 2 mouseUp") { try overlay.up(at: second) }
+        let expandedFootprint = try XCTUnwrap(draws.last { $0.0 == .committed }?.1)
+        XCTAssertGreaterThan(expandedFootprint.width, firstFootprint.width)
+        XCTAssertTrue(try crop(badgeRects[0], from: afterResize) == firstBadge, "Resize must not stretch number 1")
+
+        let beforeDrag = try frame(after: "select blur") { try overlay.click(at: overlay.button("tool.blur").center) }
+        let badges = try badgeRects.map { try crop($0, from: beforeDrag) }
+        XCTAssertTrue(badges[0] == firstBadge, "Switching tools must preserve number 1")
+        XCTAssertTrue(try badges[1] != crop(badgeRects[1], from: raw), "Number 2 must be visible")
+        let seam = CGRect(x: 150, y: 131, width: 60, height: 16)
+        let unblurred = try crop(seam, from: beforeDrag)
+        let start = CGPoint(x: 135, y: 105), end = CGPoint(x: 240, y: 190)
+        _ = try frame(after: "blur mouseDown") { try overlay.down(at: start) }
+        for (index, point) in [CGPoint(x: 216, y: 164), CGPoint(x: 228, y: 177), end].enumerated() {
+            let step = "blur drag \(index + 1)"
+            let dragging = try frame(after: step) { try overlay.drag(to: point) }
+            XCTAssertTrue(try crop(seam, from: dragging) == unblurred, "\(step): a held worker must leave the source visible")
+        }
+        let released = try frame(after: "blur mouseUp") { try overlay.up(at: end) }
+        XCTAssertTrue(try crop(seam, from: released) == unblurred, "Mouse-up must still wait for the worker")
+
+        func drainWorkerAndDelivery() async {
+            await withCheckedContinuation { continuation in
+                worker.async { DispatchQueue.main.async { continuation.resume() } }
+            }
+        }
+
+        draws.removeAll()
+        worker.resume()
+        suspended = false
+        // The cancelled drag request delivers first and schedules the single tile for the final box.
+        await drainWorkerAndDelivery()
+        await drainWorkerAndDelivery()
+        let blurred = try frame(after: "blurPreviewTileReady")
+        let inkDraws = draws.filter { $0.0 == .committed || $0.0 == .active }
+        XCTAssertEqual(inkDraws.map(\.0), [.committed], "Only the final tile may repaint, on committed ink")
+        XCTAssertTrue(try badgeRects.map { try crop($0, from: blurred) } == badges, "Both committed badges must keep every pixel")
+
+        let area = PixelRect(x: Int(start.x), y: Int(start.y), width: Int(end.x - start.x), height: Int(end.y - start.y))
+        let expected = BoxBlurEngine.blur(try XCTUnwrap(source.cropped(to: area)), radius: radius)
+        for y in [139, 181] { // The lower row is only inside the final box.
+            for x in [seamX - 12, seamX, seamX + 12] {
+                let pixel = blurred.pixel(at: CGPoint(x: x, y: y), in: overlay)
+                let reference = expected.pixel(x: x - area.x, y: y - area.y)
+                XCTAssertEqual(Double(pixel.r), Double(reference.r), accuracy: 4, "Final blur at (\(x), \(y))")
+                XCTAssertEqual(pixel, RGBAColor(r: pixel.r, g: pixel.r, b: pixel.r))
+            }
+        }
+        let outside = CGPoint(x: 253, y: 139)
+        XCTAssertEqual(blurred.pixel(at: outside, in: overlay), beforeDrag.pixel(at: outside, in: overlay))
     }
 
     private func seedLayeredAnnotations(_ overlay: CursorOverlay) throws {

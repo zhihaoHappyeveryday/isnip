@@ -4249,11 +4249,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 ctx.saveGState()
                 ctx.clip(to: activePatch)
                 drawCanvasBase(in: ctx)
-                drawAnnotations(visibleObjects, selection: selection, in: ctx, live: true, interactiveBlur: true)
+                drawAnnotations(visibleObjects, selection: selection, in: ctx, live: true)
                 ctx.restoreGState()
             }
         } else if firstBlurFrame == nil, let activeObject {
-            drawAnnotations([activeObject], selection: selection, in: ctx, live: true, interactiveBlur: true)
+            drawAnnotations([activeObject], selection: selection, in: ctx, live: true)
         }
         drawSelectionFrameAndHandles(in: ctx, selection: selection)
         drawSelectedAnnotationFrame(in: ctx, selection: selection)
@@ -4265,8 +4265,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         overlayMask?.draw(in: ctx, bounds: bounds, grid: grid)
     }
 
-    private func drawAnnotations(_ objects: [AnnotationObject], selection sel: ASRect, in ctx: CGContext,
-                                 live: Bool = false, interactiveBlur: Bool = false) {
+    private func drawAnnotations(_ objects: [AnnotationObject], selection sel: ASRect, in ctx: CGContext, live: Bool = false) {
         let projection = documentProjection
         let clip = projection.documentRect(sel)
         let transform = projection.transform.concatenating(live ? viewportTransform : ctx.ctm)
@@ -4291,8 +4290,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         ctx.saveGState()
         ctx.concatenate(projection.transform)
         AnnotationRenderer.drawAnnotations(in: ctx, objects: objects, source: source, rawOrigin: origin,
-                                           pixelsPerPoint: scale, clipBounds: clip, preview: preview,
-                                           viewportTransform: transform, interactiveBlur: interactiveBlur)
+                                           pixelsPerPoint: scale, clipBounds: clip, preview: preview, viewportTransform: transform)
         ctx.restoreGState()
     }
 

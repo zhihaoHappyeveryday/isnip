@@ -11,18 +11,6 @@ private struct BlurRegion {
     let origin: ASPoint
     let scale: CGSize
 
-    private init(pixels: PixelRect, radius: Int, origin: ASPoint, scale: CGSize) {
-        self.pixels = pixels
-        self.radius = radius
-        self.origin = origin
-        self.scale = scale
-    }
-
-    static func sourceGrid(for source: ImagePixelSource, radius: Int, origin: ASPoint, scale: CGSize) -> BlurRegion {
-        BlurRegion(pixels: PixelRect(x: 0, y: 0, width: source.width, height: source.height),
-                   radius: radius, origin: origin, scale: scale)
-    }
-
     init?(bounds: ASRect, radiusInPoints: Double, source: ImagePixelSource, origin: ASPoint, scale: CGSize) {
         // Map both endpoints so a partly visible source pixel isn't lost to rounding.
         func pixelRange(_ start: Double, _ end: Double, origin: Double, scale: Double, limit: Int) -> Range<Int> {
@@ -271,12 +259,11 @@ public enum AnnotationRenderer {
     // tile keys from the viewport transform, not from the fragment's origin.
     package static func drawAnnotations(
         in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?, rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview?, viewportTransform: CGAffineTransform,
-        interactiveBlur: Bool = false
+        pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview?, viewportTransform: CGAffineTransform
     ) {
         _ = renderAnnotations(in: ctx, objects: objects, source: source, rawOrigin: rawOrigin,
                               pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurTile: makeBlurTile,
-                              preview: preview, viewportTransform: viewportTransform, interactiveBlur: interactiveBlur)
+                              preview: preview, viewportTransform: viewportTransform)
     }
 
     package static func prepareBlurPreview(
@@ -306,7 +293,7 @@ public enum AnnotationRenderer {
     private static func renderAnnotations(
         in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?, rawOrigin: ASPoint,
         pixelsPerPoint: CGSize, clipBounds: ASRect, blurTile: BlurTileRenderer,
-        preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil, interactiveBlur: Bool = false
+        preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil
     ) -> Bool {
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -336,7 +323,7 @@ public enum AnnotationRenderer {
         for object in objects where visualBounds(for: object).intersects(visible) {
             if !drawSingleObject(in: ctx, object: object, source: source, rawOrigin: rawOrigin,
                                  pixelsPerPoint: pixelsPerPoint, blurTile: blurTile, preview: preview,
-                                 viewportTransform: viewportTransform, interactiveBlur: interactiveBlur) {
+                                 viewportTransform: viewportTransform) {
                 complete = false
             }
         }
@@ -445,7 +432,7 @@ public enum AnnotationRenderer {
         source: ImagePixelSource?,
         rawOrigin: ASPoint,
         pixelsPerPoint: CGSize, blurTile: BlurTileRenderer,
-        preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil, interactiveBlur: Bool = false
+        preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil
     ) -> Bool {
         let color = object.style.color
         let lineW = CGFloat(object.style.lineWidth)
@@ -469,46 +456,12 @@ public enum AnnotationRenderer {
             defer { ctx.restoreGState() }
             let visible = ctx.boundingBoxOfClipPath
             if let preview {
-                let transform = viewportTransform ?? ctx.ctm
-                if interactiveBlur {
-                    // Use a stable full-source tile grid during live drags so growing/moving
-                    // the box reuses cached tiles instead of cancelling an async worker each frame.
-                    let liveGrid = BlurRegion.sourceGrid(for: raw, radius: region.radius, origin: rawOrigin, scale: pixelsPerPoint)
-                    liveGrid.forEachPreviewTile(transform: transform, sourceID: preview.sourceID, visible: visible) { key, dest in
-                        if let tile = preview.renderImmediately(key, source: raw) {
-                            drawBlurTile(tile, at: dest, in: ctx)
-                        }
-                    }
-                    break
-                }
-                var missing: [CGRect] = []
-                region.forEachPreviewTile(transform: transform, sourceID: preview.sourceID, visible: visible) { key, dest in
+                region.forEachPreviewTile(transform: viewportTransform ?? ctx.ctm, sourceID: preview.sourceID, visible: visible) { key, dest in
                     if let tile = preview.request(key, source: raw, dest: dest) {
                         drawBlurTile(tile, at: dest, in: ctx)
-                    } else {
-                        missing.append(dest)
-                    }
-                }
-                if !missing.isEmpty {
-                    let liveGrid = BlurRegion.sourceGrid(for: raw, radius: region.radius, origin: rawOrigin, scale: pixelsPerPoint)
-                    for dest in missing {
-                        var hasTile = false
-                        var allCovered = true
-                        liveGrid.forEachPreviewTile(transform: transform, sourceID: preview.sourceID, visible: dest) { key, tileDest in
-                            hasTile = true
-                            if let tile = preview.cached(key) {
-                                ctx.saveGState()
-                                ctx.clip(to: dest)
-                                drawBlurTile(tile, at: tileDest, in: ctx)
-                                ctx.restoreGState()
-                            } else {
-                                allCovered = false
-                            }
-                        }
-                        if (!hasTile || !allCovered), preview.missingTile == .coverSource {
-                            ctx.setFillColor(CGColor(gray: 0.16, alpha: 1))
-                            ctx.fill(dest)
-                        }
+                    } else if preview.missingTile == .coverSource {
+                        ctx.setFillColor(CGColor(gray: 0.16, alpha: 1))
+                        ctx.fill(dest)
                     }
                 }
                 break
