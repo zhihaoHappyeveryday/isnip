@@ -709,6 +709,8 @@ final class CaptureCursorTests: XCTestCase {
             }
             let previousChange = fixture.board.changeCount
             let before = try overlay.canvasPixels()
+            var paint: [(CanvasPlane, CGRect)] = []
+            overlay.canvas.observeLayerDraw = { paint.append(($0, $1)) }
 
             try overlay.key(kVK_ANSI_C, characters: "c")
 
@@ -717,6 +719,9 @@ final class CaptureCursorTests: XCTestCase {
             XCTAssertTrue(session.hasVisibleWindows)
             XCTAssertFalse(ToastHUD.isShowing)
             try assertOnlyKeycapChanged(from: before, in: overlay)
+            XCTAssertEqual(paint.map(\.0), [.chrome])
+            XCTAssertLessThanOrEqual(try XCTUnwrap(paint.first?.1.width), 22)
+            overlay.canvas.observeLayerDraw = nil
             XCTAssertEqual(clock.pendingDeadlines, [0.5])
 
             clock.advance(to: 0.49)
@@ -3107,8 +3112,7 @@ private struct CursorOverlay {
     }
 
     func button(_ id: String) throws -> NSRect {
-        _ = try renderCanvas()
-        return try XCTUnwrap(canvas.toolbarItemRect(id: id), "Missing toolbar button \(id)")
+        try XCTUnwrap(canvas.toolbarItemRect(id: id), "Missing toolbar button \(id)")
     }
 
     func canvasPixels() throws -> PixelBufferRGBA {
@@ -3216,18 +3220,6 @@ final class CursorSystemProbe {
             }
             replace(callback, with: imp_implementationWithBlock(handler))
         }
-    }
-
-    func observeFullInvalidations(of canvas: NSView, _ invalidate: @escaping () -> Void) throws {
-        let selector = #selector(setter: NSView.needsDisplay)
-        let method = try XCTUnwrap(class_getInstanceMethod(NSView.self, selector))
-        typealias Setter = @convention(c) (NSView, Selector, Bool) -> Void
-        let original = unsafeBitCast(method_getImplementation(method), to: Setter.self)
-        let setter: @convention(block) (NSView, Bool) -> Void = { [weak canvas] view, dirty in
-            if dirty, view === canvas { invalidate() }
-            original(view, selector, dirty)
-        }
-        replace(method, with: imp_implementationWithBlock(setter))
     }
 
     func installPointerLocation() throws {
@@ -3474,7 +3466,11 @@ extension CaptureCursorTests {
         XCTAssertLessThan(highlighted.pixel(x: x, y: y).g, clearLeft.pixel(x: x, y: y).g)
 
         var leftInvalidations = 0
-        try fixture.probe.observeFullInvalidations(of: left.canvas) { leftInvalidations += 1 }
+        defer { left.canvas.observeLayerDraw = nil }
+        left.canvas.observeLayerDraw = { plane, _ in
+            XCTAssertNotEqual(plane, .backing)
+            if plane == .mask { leftInvalidations += 1 }
+        }
         samples = 0
         scans = 0
         location = right.screenPoint(candidate)
@@ -3483,7 +3479,7 @@ extension CaptureCursorTests {
         XCTAssertEqual(scans, 1, "Only the destination may scan")
         XCTAssertEqual(left.canvas.windowLayerLabel, "")
         XCTAssertEqual(right.canvas.windowLayerLabel, "1/3 ")
-        XCTAssertEqual(leftInvalidations, 1, "The old backing image must be invalidated")
+        XCTAssertEqual(leftInvalidations, 1, "Only the old mask must be cleared")
         XCTAssertTrue(try left.canvasPixels() == clearLeft, "Neither dimming nor the candidate outline may remain")
         XCTAssertFalse(try right.canvasPixels() == clearRight, "Only the destination shows its preview")
         XCTAssertEqual(samples, 1, "Drawing uses the resolved hover result")
@@ -3537,15 +3533,18 @@ extension CaptureCursorTests {
 
         try left.exit(at: leftExitPoint, timestamp: leftExitAt)
         XCTAssertTrue(try right.canvasPixels() == hoveredRight, "A delayed exit from the old window must not clear the new one")
-        var fullInvalidations = 0
-        try fixture.probe.observeFullInvalidations(of: right.canvas) { fullInvalidations += 1 }
-        right.canvas.needsDisplay = false
+        var dirtyRects: [CGRect] = []
+        defer { right.canvas.observeLayerDraw = nil }
+        right.canvas.observeLayerDraw = { plane, rect in
+            XCTAssertEqual(plane, .chrome, "A magnifier-only exit must not touch the background, mask or ink")
+            dirtyRects.append(rect)
+        }
         // Leaving the window need not produce another mouseMoved.
         location = beyondOverlays
         try right.exit(at: NSPoint(x: right.canvas.bounds.maxX + 2, y: point.y))
-        XCTAssertTrue(right.canvas.needsDisplay)
-        XCTAssertEqual(fullInvalidations, 0, "With no dim mask, only the loupe area needs to be redrawn")
         XCTAssertTrue(try right.canvasPixels() == clearRight)
+        XCTAssertEqual(dirtyRects.count, 1)
+        XCTAssertLessThan(try XCTUnwrap(dirtyRects.first).width, right.canvas.bounds.width)
         XCTAssertEqual(samples, 3, "An exit already names the canvas and does not route a new move")
         XCTAssertEqual(scans, 0)
 
@@ -3574,7 +3573,11 @@ extension CaptureCursorTests {
         // The press resolves its own blank point; an inactive overlay gets no cursor refresh.
         try fixture.probe.withoutAutomaticPointerCallbacks { try left.down(at: blank) }
         var invalidations = 0
-        try fixture.probe.observeFullInvalidations(of: left.canvas) { invalidations += 1 }
+        defer { left.canvas.observeLayerDraw = nil }
+        left.canvas.observeLayerDraw = { plane, _ in
+            XCTAssertNotEqual(plane, .backing)
+            if plane == .mask { invalidations += 1 }
+        }
         try left.exit(at: NSPoint(x: left.canvas.bounds.maxX + 2, y: hit.y))
         XCTAssertEqual(invalidations, 1, "Rebinding the press must not lose the damage from the painted mask")
         XCTAssertTrue(try left.canvasPixels() == clear)
@@ -3666,20 +3669,24 @@ extension CaptureCursorTests {
             XCTAssertEqual(overlay.canvas.windowLayerLabel, picker ? "1/2 " : "")
             _ = try overlay.renderCanvas()
             XCTAssertEqual(scans, 0)
-            var invalidations = 0
-            try fixture.probe.observeFullInvalidations(of: overlay.canvas) { invalidations += 1 }
+            var events: [(CanvasPlane, CGRect)] = []
+            overlay.canvas.observeLayerDraw = { events.append(($0, $1)) }
             try overlay.move(to: CGPoint(x: 150, y: 140))
+            _ = try overlay.renderCanvas()
             XCTAssertEqual(scans, picker || snap ? 1 : 0)
-            XCTAssertEqual(invalidations, picker ? 0 : 1)
+            XCTAssertEqual(events.map(\.0), picker ? [] : [.chrome])
+            if !picker { XCTAssertLessThan(try XCTUnwrap(events.first?.1).width, overlay.canvas.bounds.width) }
             if picker {
                 try overlay.key(kVK_Tab, flags: .shift)
                 XCTAssertEqual(overlay.canvas.windowLayerLabel, "2/2 ")
                 XCTAssertEqual(scans, 1)
-                XCTAssertEqual(invalidations, 1)
-                invalidations = 0
+                _ = try overlay.renderCanvas()
+                XCTAssertEqual(events.map(\.0), [.chrome], "Two equally sized candidates only change the depth label")
+                events.removeAll()
                 try overlay.move(to: CGPoint(x: 400, y: 280))
                 XCTAssertEqual(overlay.canvas.windowLayerLabel, "")
-                XCTAssertEqual(invalidations, 1)
+                XCTAssertEqual(events.filter { $0.0 == .mask }.count, 1)
+                XCTAssertFalse(events.contains { $0.0 == .backing || $0.0 == .committed })
             }
             session.cancelSession()
         }
@@ -3919,9 +3926,57 @@ extension CaptureCursorTests {
         try overlay.move(to: a)
         try overlay.down(at: a)
         try overlay.drag(to: b)
-        var invalidations = 0
-        try fixture.probe.observeFullInvalidations(of: overlay.canvas) { invalidations += 1 }
+        _ = try overlay.renderCanvas()
+        var dirtyRects: [CGRect] = []
+        defer { overlay.canvas.observeLayerDraw = nil }
+        overlay.canvas.observeLayerDraw = { plane, rect in
+            XCTAssertEqual(plane, .chrome)
+            dirtyRects.append(rect)
+        }
         try overlay.up(at: b)
-        XCTAssertGreaterThan(invalidations, 0)
+        _ = try overlay.renderCanvas()
+        XCTAssertEqual(dirtyRects.count, 1)
+        XCTAssertLessThan(try XCTUnwrap(dirtyRects.first).width, overlay.canvas.bounds.width)
+    }
+}
+
+extension CaptureCursorTests {
+    func testWindowedPinTransparentGutterUsesWindowServerHitTesting() throws {
+        let fixture = try CursorFixture {
+            $0.pinAnnotationCoversDesktop = false
+            $0.uiScale = .p100
+        }
+        defer { fixture.cleanup() }
+        let pixels = PixelBufferRGBA(width: 24, height: 120, rgba: [UInt8](repeating: 0, count: 24 * 120 * 4))
+        let image = try XCTUnwrap(pixels.makeCGImage())
+        let manager = fixture.controller.pinManager
+        XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 2,
+            preferredScreenOriginAppKit: fixture.frame.center, config: fixture.controller.config))
+        let pin = try XCTUnwrap(manager.windows.first)
+        pin.adjustZoom(delta: -1, anchorInWindow: .zero)
+        let pinFrame = pin.window.frame
+        let session = fixture.makeSession(.pinAnnotation(pin))
+        session.startPinAnnotation()
+        let overlay = try fixture.overlay(in: session)
+        XCTAssertNotNil(session.renderStandaloneAnnotatedOutputSample())
+        let gutter = CGPoint(x: overlay.window.frame.minX + 3, y: pinFrame.midY)
+        func panel(_ offset: Int) -> NSPanel {
+            let panel = NSPanel(contentRect: CGRect(x: gutter.x - 8, y: gutter.y - 8, width: 16, height: 16),
+                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.backgroundColor = .white
+            panel.level = .init(rawValue: overlay.window.level.rawValue + offset)
+            panel.orderFrontRegardless()
+            panel.display()
+            return panel
+        }
+        let underlying = panel(-1), ceiling = panel(1)
+        defer { ceiling.orderOut(nil); underlying.orderOut(nil) }
+        overlay.window.display()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        func check() -> Int { NSWindow.windowNumber(at: gutter, belowWindowWithWindowNumber: ceiling.windowNumber) }
+        XCTAssertEqual(check(), underlying.windowNumber)
+        XCTAssertEqual(NSWindow.windowNumber(at: pinFrame.center, belowWindowWithWindowNumber: ceiling.windowNumber),
+                       overlay.window.windowNumber)
+
     }
 }
