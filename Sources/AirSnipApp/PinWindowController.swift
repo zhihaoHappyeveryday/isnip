@@ -956,6 +956,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         window.orderFrontRegardless()
         window.display()
         CATransaction.flush()
+        // Synchronize with WindowServer so the 1×1 replacement commits before orderOut.
+        _ = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(window.windowNumber))
         window.orderOut(nil)
         window.alphaValue = alpha
         window.ignoresMouseEvents = ignoresMouseEvents
