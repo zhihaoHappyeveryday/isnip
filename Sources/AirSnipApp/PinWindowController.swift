@@ -8,6 +8,7 @@ public final class PinManager: ObservableObject {
     let annotationCompressionQueue = DispatchQueue(label: "io.zzusec.isnip.pin-base-png", qos: .background)
     var encodeAnnotationBase = PinBaseImagePNG.encode
     var decodeAnnotationBase = PinBaseImagePNG.decode
+    let coldStore: PinColdStore
 
     func compressAnnotationBase(_ job: PinBaseImageCompression, completion: @escaping @MainActor (Data?) -> Void) {
         let encode = encodeAnnotationBase
@@ -48,6 +49,7 @@ public final class PinManager: ObservableObject {
     // Front to back, independent of temporary window ordering or occlusion.
     private var hiddenPins: [HiddenPin] = []
     private var hideAllGeneration = UUID()
+    private var revealAttempt: UUID?
     var isCaptureBlockingPinVisibility: () -> Bool = { false }
     var onHiddenPinCountChanged: (() -> Void)?
     var visibilityDisplays: () -> [PinDisplay] = {
@@ -94,6 +96,9 @@ public final class PinManager: ObservableObject {
         writeOriginalText = { OutputService.copyStringToClipboard($0, to: pasteboard) }
         self.historyCloseTime = historyCloseTime
         self.historyRootURL = historyRootURL
+        let coldRoot = historyConfigURL?.deletingPathExtension().appendingPathExtension("pin-cold")
+            ?? FileManager.default.temporaryDirectory
+        coldStore = PinColdStore(root: coldRoot, writeQueue: annotationCompressionQueue)
         history = ClosedPinHistory(configURL: historyConfigURL, limit: historyLimit, beforeLoad: beforeLoad, readImage: readHistoryImage)
         history.onFailure = { [weak self] failure in
             guard let self else { return }
@@ -159,7 +164,10 @@ public final class PinManager: ObservableObject {
         return windowNumbers.compactMap { byNumber[$0.intValue] }
     }
 
+    func cancelShowingHiddenPins() { revealAttempt = nil }
+
     private func hideAllPins() {
+        cancelShowingHiddenPins()
         guard visibleCount > 0 else { return }
         let ordered = orderedVisiblePins()
         let orderedIDs = Set(ordered.map(ObjectIdentifier.init))
@@ -172,28 +180,71 @@ public final class PinManager: ObservableObject {
         hiddenPins.insert(contentsOf: batch, at: 0)
         for pin in hiding { pin.hide() }
         onHiddenPinCountChanged?()
+        for pin in hiding { pin.spillIfHidden() }
     }
 
     private func showAllPins() {
-        guard hiddenCount > 0 else { return }
+        guard hiddenCount > 0, revealAttempt == nil else { return }
+        let attempt = UUID()
+        revealAttempt = attempt
+        let order = hiddenPins
         let byID = Dictionary(uniqueKeysWithValues: windows.map { (ObjectIdentifier($0), $0) })
-        let displays = visibilityDisplays()
-        var windowAbove = orderedVisiblePins().last?.window.windowNumber
-        for hidden in hiddenPins {
-            guard let pin = byID[hidden.id] else { continue }
-            let layoutChanged = !displays.elementsEqual(hidden.displays) { $0.id == $1.id && $0.frame == $1.frame }
-            let recoveryFrames = layoutChanged ? displays.map(\.visibleFrame) : []
-            pin.restoreFrameAfterHiding(hidden.frame, on: recoveryFrames)
-            let window = pin.window
-            if let windowAbove {
-                window.order(.below, relativeTo: windowAbove)
-            } else {
-                window.orderFrontRegardless()
-            }
-            windowAbove = window.windowNumber
+        for hidden in order {
+            guard let pin = byID[hidden.id], pin.residentImage != nil else { continue }
+            pin.cancelColdWrite()
+            reveal(pin, hidden: hidden, order: order)
         }
-        hiddenPins.removeAll()
         onHiddenPinCountChanged?()
+        revealCold(order[...], order: order, attempt: attempt, failed: false)
+    }
+
+    private func revealCold(_ remaining: ArraySlice<HiddenPin>, order: [HiddenPin], attempt: UUID, failed: Bool) {
+        guard revealAttempt == attempt else { return }
+        guard allowsVisibilityChanges else { cancelShowingHiddenPins(); return }
+        for index in remaining.indices {
+            let hidden = remaining[index]
+            guard let pin = windows.first(where: { ObjectIdentifier($0) == hidden.id }),
+                  let cold = pin.coldRaster else { continue }
+            coldStore.read(cold) { [weak self, weak pin] image in
+                guard let self, self.revealAttempt == attempt else { return }
+                guard self.allowsVisibilityChanges else { self.cancelShowingHiddenPins(); return }
+                var unreadable = failed
+                if let pin, pin.coldRaster === cold, self.isUserHidden(pin) {
+                    if let image {
+                        pin.warm(image)
+                        self.reveal(pin, hidden: hidden, order: order)
+                        self.onHiddenPinCountChanged?()
+                    } else {
+                        unreadable = true
+                    }
+                }
+                self.revealCold(remaining[(index + 1)...], order: order, attempt: attempt, failed: unreadable)
+            }
+            return
+        }
+        cancelShowingHiddenPins()
+        if failed {
+            showHistoryWarning("部分隐藏贴图无法读取，可重试", "Some hidden pins could not be read. Try again.")
+        }
+    }
+
+    private func reveal(_ pin: PinWindowController, hidden: HiddenPin, order: [HiddenPin]) {
+        guard let hiddenIndex = hiddenPins.firstIndex(where: { $0.id == hidden.id }) else { return }
+        let displays = visibilityDisplays()
+        let layoutChanged = !displays.elementsEqual(hidden.displays) { $0.id == $1.id && $0.frame == $1.frame }
+        pin.restoreFrameAfterHiding(hidden.frame, on: layoutChanged ? displays.map(\.visibleFrame) : [])
+
+        // Hot members can come back before an earlier cold one, but never reorder the batch.
+        let lowerIDs = Set(order.drop(while: { $0.id != hidden.id }).dropFirst().map(\.id))
+        let visible = orderedVisiblePins()
+        if let below = visible.first(where: { lowerIDs.contains(ObjectIdentifier($0)) }) {
+            pin.window.order(.above, relativeTo: below.window.windowNumber)
+        } else if let above = visible.last {
+            pin.window.order(.below, relativeTo: above.window.windowNumber)
+        } else {
+            pin.window.orderFrontRegardless()
+        }
+        hiddenPins.remove(at: hiddenIndex)
     }
 
     @discardableResult
@@ -256,7 +307,7 @@ public final class PinManager: ObservableObject {
         let pin = windows.remove(at: index)
         let id = UUID()
         let config = getConfig?() ?? AirSnipConfig()
-        pendingTransfers[id] = ClosedPinHistory.Transfer(pin.snapshot(), ledger: history.ledger)
+        pendingTransfers[id] = pin.historyTransfer(ledger: history.ledger)
         pin.retire(alreadyClosing: alreadyClosing)
         if let hiddenIndex = hiddenPins.firstIndex(where: { $0.id == ObjectIdentifier(pin) }) {
             hiddenPins.remove(at: hiddenIndex)
@@ -393,7 +444,7 @@ public final class PinManager: ObservableObject {
     }
 
     func canPreparePin(config: AirSnipConfig, oversized: Bool) -> Bool {
-        if oversized, preparingOversizedRestore || windows.contains(where: { $0.backup == nil && Self.oversized($0.cgImage) }) {
+        if oversized, preparingOversizedRestore || windows.contains(where: { $0.backup == nil && $0.hasOversizedImage }) {
             showPinLimit(.oversizedImage, config: config)
             return false
         }
@@ -433,7 +484,7 @@ public final class PinManager: ObservableObject {
         }
     }
 
-    private static func oversized(_ image: CGImage) -> Bool {
+    fileprivate static func oversized(_ image: CGImage) -> Bool {
         (PixelCost.bytes(width: image.width, height: image.height, stride: image.bytesPerRow) ?? Int.max) > PixelCost.budget
     }
 
@@ -444,7 +495,11 @@ public final class PinManager: ObservableObject {
         while !windows.isEmpty { close(at: 0, date: date) }
     }
 
-    func stopAdmission() { isQuitting = true }
+    func stopAdmission() {
+        isQuitting = true
+        cancelShowingHiddenPins()
+        for pin in windows { pin.cancelColdWrite() }
+    }
 
     func saveOpenPinsOnQuit(completion: @escaping () -> Void) {
         let attempt = QuitAttempt()
@@ -462,8 +517,8 @@ public final class PinManager: ObservableObject {
             let config = self.getConfig?() ?? AirSnipConfig()
             let resolveRoot = self.historyRootURL
             self.history.prepareQuit(count: self.count, attempt: attempt, preparedForCommit: ready, root: { resolveRoot(config) },
-                                     date: self.historyCloseTime(), snapshot: { index in
-                self.windows.indices.contains(index) ? self.windows[index].snapshot() : nil
+                                     date: self.historyCloseTime(), transfer: { index in
+                self.windows.indices.contains(index) ? self.windows[index].historyTransfer() : nil
             }, completion: completion)
         }
     }
@@ -592,7 +647,14 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     private var fileSave: SaveCommitPermit?
     public let window: NSPanel
-    public private(set) var cgImage: CGImage
+    public var cgImage: CGImage {
+        precondition(coldRaster == nil, "A cold pin has no drawable image until it is revealed")
+        return residentImage ?? Self.retiredImage
+    }
+    fileprivate private(set) var residentImage: CGImage?
+    fileprivate private(set) var coldRaster: PinColdStore.File?
+    fileprivate private(set) var hasOversizedImage: Bool
+    private var coldWrite: PinColdStore.Write?
     private(set) var pinAnnotationState: PinAnnotationState?
     private var baseImageCompression: PinBaseImageCompression?
     private weak var annotationSession: CaptureSessionCoordinator?
@@ -665,7 +727,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
             display.frame, size: viewport.size, in: visibleFrame,
             keepPosition: !fitted
         )
-        self.cgImage = cgImage
+        self.residentImage = cgImage
+        self.hasOversizedImage = PinManager.oversized(cgImage)
         self.pinAnnotationState = annotationState?.matching(cgImage)
         self.baseSize = baseSize
         self.backingScale = backingScale
@@ -813,7 +876,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func show() {
-        guard let manager, !manager.isUserHidden(self) else { return }
+        guard let manager, !manager.isUserHidden(self), residentImage != nil else { return }
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(contentView)
     }
@@ -821,6 +884,32 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     func hide() {
         if let browsingHint { ToastHUD.dismiss(browsingHint) }
         window.orderOut(nil)
+    }
+
+    fileprivate func spillIfHidden() {
+        guard let manager, manager.isUserHidden(self), !manager.isQuitting, coldWrite == nil,
+              let image = residentImage, pinAnnotationState == nil, annotationSession == nil,
+              manager.saves.state(of: fileSave) == nil else { return }
+        let job = PinColdStore.Write(image)
+        coldWrite = job
+        manager.coldStore.write(job) { [weak self] file in
+            guard let self, self.coldWrite === job else { return }
+            self.coldWrite = nil
+            guard let file else { return }
+            self.coldRaster = file
+            self.residentImage = nil
+        }
+    }
+
+    fileprivate func cancelColdWrite() {
+        coldWrite?.cancel()
+        coldWrite = nil
+    }
+
+    fileprivate func warm(_ image: CGImage) {
+        residentImage = image
+        coldRaster = nil
+        contentView.needsDisplay = true
     }
 
     fileprivate func restoreFrameAfterHiding(_ original: CGRect, on recoveryFrames: [CGRect]) {
@@ -853,12 +942,14 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         annotationSession?.closeWithAllPins()
         annotationSession = nil
         acceptAnnotationState(nil)
+        cancelColdWrite()
         hide()
         contentView.detach()
         window.delegate = nil
         window.contentView = nil
         if !alreadyClosing { window.close() }
-        cgImage = Self.retiredImage
+        residentImage = nil
+        coldRaster = nil
         backup = nil
         originalText = nil
         manager = nil
@@ -871,9 +962,9 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         return false
     }
 
-    fileprivate func snapshot() -> PinSnapshot {
-        PinSnapshot(
-            image: cgImage, originalText: originalText,
+    fileprivate func historyTransfer(ledger: ClosedPinHistory.Ledger? = nil) -> ClosedPinHistory.Transfer {
+        ClosedPinHistory.Transfer(
+            image: residentImage, cold: coldRaster, text: originalText,
             displayState: PinDisplayState(
                 frame: manager?.frameBeforeHiding(self) ?? window.frame,
                 baseSize: baseSize, backingScale: backingScale, zoomScale: zoomScale,
@@ -881,7 +972,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
                 showBorder: showBorder, isClickThrough: isClickThrough,
                 imageOrigin: viewport.isClipped ? viewport.imageRect.origin : nil
             ),
-            backup: backup
+            backup: backup, ledger: ledger
         )
     }
 
@@ -890,8 +981,9 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     func finishAnnotation(_ output: PinAnnotationOutput?, preserveGeometry: Bool) {
-        guard manager?.windows.contains(where: { $0 === self }) == true else { return }
+        guard let manager, manager.windows.contains(where: { $0 === self }) else { return }
         annotationSession = nil
+        guard !manager.isUserHidden(self) else { return }
         var changed = false
         if let output {
             let image = output.image
@@ -905,12 +997,13 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     @discardableResult
     private func applyAnnotatedImage(_ output: PinAnnotationOutput) -> Bool {
-        if output.image === cgImage, output.state?.assetID == pinAnnotationState?.assetID,
+        if output.image === residentImage, output.state?.assetID == pinAnnotationState?.assetID,
            output.state?.document == pinAnnotationState?.document { return false }
-        if output.image !== cgImage { backup = nil }
-        cgImage = output.image
+        cancelColdWrite()
+        if output.image !== residentImage { backup = nil }
+        warm(output.image)
+        hasOversizedImage = PinManager.oversized(output.image)
         acceptAnnotationState(output.state)
-        contentView.needsDisplay = true
         return true
     }
 
@@ -918,6 +1011,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         applyAnnotatedImage(PinAnnotationOutput(image: newImage, state: nil))
         fitReplacementImage()
         annotationSession?.cancelSession()
+        spillIfHidden()
     }
 
     private func fitReplacementImage() {
@@ -1054,18 +1148,20 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func requestOCR() {
+        guard residentImage != nil else { return }
         manager?.onRequestOCRPin?(self)
     }
 
     public func copyToClipboard() {
+        guard let image = residentImage else { return }
         let source = window.screen?.captureID
         if let copy = manager?.copyAnnotationOutput {
-            copy(PinAnnotationOutput(image: cgImage, state: pinAnnotationState), backingScale, source)
+            copy(PinAnnotationOutput(image: image, state: pinAnnotationState), backingScale, source)
             return
         }
         let cfg = manager?.getConfig?()
         OutputService.copyImageToClipboard(
-            cgImage, backingScale: backingScale, config: cfg, to: manager?.pasteboard ?? .general
+            image, backingScale: backingScale, config: cfg, to: manager?.pasteboard ?? .general
         ) {
             guard cfg?.showCompletionToast ?? true else { return }
             ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success, sourceDisplayID: source)
@@ -1085,13 +1181,14 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     public func savePin(forceDialog: Bool = false) {
-        guard let manager, let config = manager.getConfig?() else { return }
+        guard let manager, let config = manager.getConfig?(), let image = residentImage else { return }
         let source = window.screen?.captureID
         guard !manager.saves.resumeIfPending(fileSave) else { return }
         let permit = SaveCommitPermit()
         fileSave = permit
-        manager.saves.save(image: cgImage, scale: backingScale, config: config, forceDialog: forceDialog, permit: permit) { [weak manager] result in
-            if case .saved(let outcome) = result { manager?.didSave(outcome, source: source) }
+        manager.saves.save(image: image, scale: backingScale, config: config, forceDialog: forceDialog, permit: permit) { [weak self] result in
+            if case .saved(let outcome) = result { self?.manager?.didSave(outcome, source: source) }
+            self?.spillIfHidden()
         }
     }
 
@@ -1156,7 +1253,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let owner, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        guard let owner, let image = owner.residentImage, let ctx = NSGraphicsContext.current?.cgContext else { return }
         let r: CGFloat = 6.5
         let clipPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
 
@@ -1164,7 +1261,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         ctx.addPath(clipPath)
         ctx.clip()
         ctx.interpolationQuality = .high
-        owner.cgImage.drawVisibleRegion(in: ctx, projectedTo: owner.viewport.imageRect, clippedTo: bounds)
+        image.drawVisibleRegion(in: ctx, projectedTo: owner.viewport.imageRect, clippedTo: bounds)
         if owner.canDragImageHorizontally {
             let grip = moveGrip.insetBy(dx: min(4, moveGrip.width / 4), dy: min(4, moveGrip.height / 4))
             ctx.setFillColor(CGColor(gray: 0.1, alpha: 0.7))

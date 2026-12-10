@@ -7,6 +7,164 @@ import XCTest
 
 @MainActor
 final class PinVisibilityTests: XCTestCase {
+    func testColdAndHotWindowsReturnInOrderAndReuseTheirFrames() async throws {
+        let fixture = try makeFixture()
+        let pins = fixture.app.pinManager
+        let origin = CGPoint(x: fixture.screen.visibleFrame.midX - 80, y: fixture.screen.visibleFrame.midY - 60)
+        let hot = try fixture.openPin(at: origin, text: "Hot")
+        let cold = try fixture.openPin(at: origin, text: "  Cold\n\t原文  ")
+        cold.adjustZoom(delta: 1, anchorInWindow: .zero)
+        cold.adjustOpacity(delta: -1)
+        cold.setShowBorder(false)
+        cold.setClickThrough(true)
+        let frame = cold.window.frame
+        let viewport = cold.projectedImageFrame
+        let alpha = cold.window.alphaValue
+        let number = cold.window.windowNumber
+        try await assertWindowServerOrder([cold, hot], comparedWith: pins.windows)
+
+        // Closing/reopening is not allowed to stand in for cold storage.
+        pins.changeVisibility(.hideAll)
+        XCTAssertFalse(cold.window.isVisible)
+        XCTAssertEqual(pins.hiddenWindowNumbers, [cold.window.windowNumber, hot.window.windowNumber])
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        XCTAssertEqual(fixture.coldFiles().count, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ClosedPinHistory.manifestURL(for: fixture.app.configURL).path))
+
+        pins.changeVisibility(.showAll)
+        try await assertWindowServerOrder([cold, hot], comparedWith: pins.windows)
+        // Now leave the back window hot during a mixed reveal.
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        hot.updateImage(fixture.image)
+        let top = try fixture.openPin(at: origin, text: "New visible")
+        let key = NSApp.keyWindow
+        pins.changeVisibility(.showAll)
+        XCTAssertTrue(hot.window.isVisible, "A queued replacement can show immediately")
+        XCTAssertTrue(hot.cgImage === fixture.image)
+        try await assertWindowServerOrder([top, cold, hot], comparedWith: pins.windows)
+        XCTAssertTrue(NSApp.keyWindow === key)
+        XCTAssertEqual(cold.window.windowNumber, number)
+        XCTAssertEqual(cold.window.frame, frame)
+        XCTAssertEqual(cold.projectedImageFrame, viewport)
+        XCTAssertEqual(cold.window.alphaValue, alpha)
+        XCTAssertFalse(cold.showBorder)
+        XCTAssertTrue(cold.isClickThrough)
+        XCTAssertEqual(cold.originalText, "  Cold\n\t原文  ")
+        XCTAssertEqual(PixelBufferRGBA(cgImage: cold.cgImage), PixelBufferRGBA(cgImage: fixture.image))
+        _ = try await fixture.waitFor("Revealed pins released their files") { fixture.coldFiles().isEmpty ? true : nil }
+    }
+
+    func testUnwritableSpillAndCancellationKeepTheRealImageImmediatelyAvailable() async throws {
+        let fixture = try makeFixture(configure: { $0.pinHistoryLimit = 0 })
+        let pins = fixture.app.pinManager
+        let pin = try fixture.openPin()
+        let blocked = DispatchSemaphore(value: 0)
+        pins.annotationCompressionQueue.async { blocked.wait() }
+        pins.changeVisibility(.hideAll)
+        XCTAssertFalse(pin.window.isVisible)
+        pins.changeVisibility(.showAll)
+        XCTAssertTrue(pin.window.isVisible)
+        XCTAssertTrue(pin.cgImage === fixture.image)
+        blocked.signal()
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.coldRoot.path))
+
+        let obstruction = Data("not a cold directory".utf8)
+        try obstruction.write(to: fixture.coldRoot)
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        XCTAssertEqual(try Data(contentsOf: fixture.coldRoot), obstruction)
+        pins.changeVisibility(.showAll)
+        XCTAssertTrue(pin.window.isVisible)
+        XCTAssertTrue(pin.cgImage === fixture.image)
+        try FileManager.default.removeItem(at: fixture.coldRoot)
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        XCTAssertEqual(fixture.coldFiles().count, 1)
+        pins.closeAll()
+        await fixture.finishHistoryWrites()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.historyRoot.path))
+        _ = try await fixture.waitFor("Disabled history did not retain the cold file") { fixture.coldFiles().isEmpty ? true : nil }
+    }
+
+    func testMissingColdFileStaysHiddenAndCaptureCancelsAnEarlierReveal() async throws {
+        let fixture = try makeFixture()
+        let pins = fixture.app.pinManager
+        let pin = try fixture.openPin()
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        let file = try XCTUnwrap(fixture.coldFiles().first)
+        let moved = fixture.root.appendingPathComponent("held.png")
+        try FileManager.default.moveItem(at: file, to: moved)
+        pins.changeVisibility(.showAll)
+        await fixture.drainPinQueue(pins.coldStore.readQueue)
+        XCTAssertFalse(pin.window.isVisible)
+        XCTAssertEqual(pins.hiddenCount, 1)
+        try FileManager.default.moveItem(at: moved, to: file)
+
+        let blocked = DispatchSemaphore(value: 0)
+        pins.coldStore.readQueue.async { blocked.wait() }
+        pins.changeVisibility(.showAll)
+        fixture.app.hasRecordingPermission = { false }
+        fixture.app.showRecordingGuidance = {}
+        fixture.app.triggerCapture()
+        fixture.app.cancelSnapshotAttempt()
+        blocked.signal()
+        await fixture.drainPinQueue(pins.coldStore.readQueue)
+        XCTAssertFalse(pin.window.isVisible, "The old read cannot appear even after capture ended")
+        pins.changeVisibility(.showAll)
+        pins.changeVisibility(.showAll)
+        _ = try await fixture.waitFor("Retry opened the original window") { pin.window.isVisible ? true : nil }
+        XCTAssertEqual(pins.hiddenCount, 0)
+        XCTAssertEqual(PixelBufferRGBA(cgImage: pin.cgImage), PixelBufferRGBA(cgImage: fixture.image))
+    }
+
+    func testCloseDoesNotWaitForAQueuedSpill() async throws {
+        let fixture = try makeFixture()
+        let pins = fixture.app.pinManager
+        let pin = try fixture.openPin(text: "Closed while still hot")
+        let blocked = DispatchSemaphore(value: 0)
+        pins.annotationCompressionQueue.async { blocked.wait() }
+        defer { blocked.signal() }
+        pins.changeVisibility(.hideAll)
+        pin.closeSelf()
+        await fixture.finishHistoryWrites()
+        await fixture.triggerF3()
+        let restored = try XCTUnwrap(pins.windows.first)
+        XCTAssertTrue(restored.window.isVisible)
+        XCTAssertEqual(restored.originalText, "Closed while still hot")
+        XCTAssertEqual(PixelBufferRGBA(cgImage: restored.cgImage), PixelBufferRGBA(cgImage: fixture.image))
+        blocked.signal()
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        XCTAssertTrue(fixture.coldFiles().isEmpty)
+    }
+
+    func testPendingCloseBorrowsOnlyColdPNGAndExactOriginalText() async throws {
+        let fixture = try makeFixture()
+        let pins = fixture.app.pinManager
+        let original = " \tfirst line\nsecond line  "
+        let pin = try fixture.openPin(text: original)
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        XCTAssertEqual(fixture.coldFiles().count, 1)
+        let blocked = DispatchSemaphore(value: 0)
+        pins.history.beforeWrite = { blocked.wait() }
+        defer { pins.history.beforeWrite = nil; blocked.signal() }
+        pins.history.willEncode = { XCTFail("Closing a cold pin must reuse the PNG") }
+        pin.closeSelf()
+        XCTAssertNil(pin.window.contentView)
+        XCTAssertEqual(pins.history.ledger.bytes, 0)
+        await fixture.triggerF3()
+        let restored = try XCTUnwrap(pins.windows.first)
+        XCTAssertEqual(restored.originalText, original)
+        XCTAssertEqual(PixelBufferRGBA(cgImage: restored.cgImage), PixelBufferRGBA(cgImage: fixture.image))
+        pins.history.beforeWrite = nil
+        blocked.signal()
+        await fixture.finishHistoryWrites()
+        _ = try await fixture.waitFor("Pending read and write released the cold PNG") { fixture.coldFiles().isEmpty ? true : nil }
+    }
+
     func testToggleAndLiteralStatusMenuActionsKeepTheSameLiveWindows() async throws {
         let fixture = try makeFixture()
         let app = fixture.app
@@ -248,8 +406,11 @@ final class PinVisibilityTests: XCTestCase {
         XCTAssertFalse(available.intersects(original))
 
         try fixture.selectStatusItem("Hide All Pins")
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        XCTAssertEqual(fixture.coldFiles().count, 1)
         pins.visibilityDisplays = { [surviving] }
         try fixture.selectStatusItem("Show All Pins (1)")
+        _ = try await fixture.waitFor("Cold pin on the surviving screen") { window.isVisible ? true : nil }
         XCTAssertTrue(pins.windows.first?.window === window)
         XCTAssertTrue(available.contains(window.frame))
         XCTAssertEqual(window.frame.size, original.size)
@@ -582,7 +743,7 @@ final class PinVisibilityTests: XCTestCase {
         XCTAssertFalse(old.window.isVisible)
         XCTAssertTrue(visible.window.isVisible)
         try fixture.selectStatusItem("Show All Pins (1)")
-        XCTAssertTrue(old.window.isVisible)
+        _ = try await fixture.waitFor("Reveal after longshot ended") { old.window.isVisible ? true : nil }
     }
 
     private func assertVisibilityBlocked(
@@ -691,6 +852,8 @@ final class PinVisibilityTests: XCTestCase {
                 if layout == .allHidden { try fixture.selectStatusItem("Hide All Pins") }
                 let hiddenBeforeQuit = layout == .mixed ? 2 : 3
                 XCTAssertEqual(pins.hiddenCount, hiddenBeforeQuit)
+                await fixture.drainPinQueue(pins.annotationCompressionQueue)
+                XCTAssertEqual(fixture.coldFiles().count, hiddenBeforeQuit)
 
                 if limit > 0 {
                     pins.history.canWrite = { _ in false }
@@ -883,6 +1046,19 @@ private final class PinVisibilityFixture {
         let item = app.setupStatusBarItem()
         statusItem = item
         return item
+    }
+
+    var coldRoot: URL { app.configURL.deletingPathExtension().appendingPathExtension("pin-cold") }
+
+    func coldFiles() -> [URL] {
+        let files = FileManager.default.enumerator(at: coldRoot, includingPropertiesForKeys: nil)
+        return (files?.allObjects as? [URL] ?? []).filter { $0.pathExtension == "png" }
+    }
+
+    func drainPinQueue(_ queue: DispatchQueue) async {
+        await withCheckedContinuation { done in
+            queue.async { DispatchQueue.main.async { done.resume() } }
+        }
     }
 
     func finishHistoryWrites() async {

@@ -171,20 +171,33 @@ final class ClosedPinHistory: @unchecked Sendable {
     let ledger = Ledger()
     final class Transfer {
         let image: CGImage?
+        let cold: PinColdStore.File?
         let text: String?
         let backup: PinBackup?
         let displayState: PinDisplayState
         private let ledger: Ledger?
-        init(_ snapshot: PinSnapshot, ledger: Ledger? = nil) {
-            image = snapshot.backup == nil ? snapshot.image : nil
-            text = snapshot.originalText
-            backup = snapshot.backup
-            displayState = snapshot.displayState
-            self.ledger = ledger
-            if let image { ledger?.retain(image) }
+
+        convenience init(_ snapshot: PinSnapshot, ledger: Ledger? = nil) {
+            self.init(image: snapshot.image, cold: nil, text: snapshot.originalText,
+                      displayState: snapshot.displayState, backup: snapshot.backup, ledger: ledger)
         }
+
+        init(image: CGImage?, cold: PinColdStore.File?, text: String?, displayState: PinDisplayState,
+             backup: PinBackup?, ledger: Ledger?) {
+            self.image = backup == nil ? image : nil
+            self.cold = cold
+            self.text = text
+            self.backup = backup
+            self.displayState = displayState
+            self.ledger = ledger
+            if let image = self.image { ledger?.retain(image) }
+        }
+
         deinit { if let image { ledger?.release(image) } }
-        func loadImage() -> CGImage? { image ?? backup.flatMap { ClosedPinHistory.readImageFile($0.image) } }
+
+        func loadImage() -> CGImage? {
+            image ?? cold?.decode() ?? backup.flatMap { ClosedPinHistory.readImageFile($0.image) }
+        }
     }
 
     private final class PendingClose {
@@ -525,6 +538,13 @@ final class ClosedPinHistory: @unchecked Sendable {
     func prepareQuit(count: Int, attempt: QuitAttempt = QuitAttempt(), preparedForCommit: @escaping @MainActor () -> Bool = { true }, root: @escaping () -> URL, date: Date,
                      snapshot: @escaping @MainActor (Int) -> PinSnapshot?,
                      completion: @escaping @MainActor (Bool) -> Void) {
+        prepareQuit(count: count, attempt: attempt, preparedForCommit: preparedForCommit, root: root, date: date,
+                    transfer: { snapshot($0).map { Transfer($0) } }, completion: completion)
+    }
+
+    func prepareQuit(count: Int, attempt: QuitAttempt, preparedForCommit: @escaping @MainActor () -> Bool, root: @escaping () -> URL, date: Date,
+                     transfer: @escaping @MainActor (Int) -> Transfer?,
+                     completion: @escaping @MainActor (Bool) -> Void) {
         queue.async {
             self.retryUnreadableManifest()
             guard !self.unreadableManifest else { Self.onMain { completion(false) }; return }
@@ -539,7 +559,7 @@ final class ClosedPinHistory: @unchecked Sendable {
                         Self.onMain { completion(false) }; return
                     }
                     self.prepareWindow(at: count - keep, count: count, attempt: attempt, ready: preparedForCommit, root: root, date: date,
-                                       previous: previous, prepared: [], snapshot: snapshot, completion: completion)
+                                       previous: previous, prepared: [], transfer: transfer, completion: completion)
                 }
             }
             self.writeNext()
@@ -547,7 +567,7 @@ final class ClosedPinHistory: @unchecked Sendable {
     }
 
     private func prepareWindow(at index: Int, count: Int, attempt: QuitAttempt, ready: @escaping @MainActor () -> Bool, root: @escaping () -> URL, date: Date, previous: [Entry], prepared: [Record],
-                               snapshot: @escaping @MainActor (Int) -> PinSnapshot?,
+                               transfer: @escaping @MainActor (Int) -> Transfer?,
                                completion: @escaping @MainActor (Bool) -> Void) {
         func abort() {
             for record in prepared { _ = Self.removeFiles(record.files) }
@@ -576,17 +596,17 @@ final class ClosedPinHistory: @unchecked Sendable {
             return
         }
         Self.onMain {
-            let current = snapshot(index)
+            let current = transfer(index)
             self.queue.async {
                 guard let current else { abort(); return }
-                let entry = Entry.pending(PendingClose(Transfer(current), root: root, date: date))
+                let entry = Entry.pending(PendingClose(current, root: root, date: date))
                 self.writeQueue.async {
                     self.beforeWrite?()
                     let record = self.store(entry)
                     self.queue.async {
                         guard let record else { abort(); return }
                         self.prepareWindow(at: index + 1, count: count, attempt: attempt, ready: ready, root: root, date: date, previous: previous,
-                                           prepared: prepared + [record], snapshot: snapshot, completion: completion)
+                                           prepared: prepared + [record], transfer: transfer, completion: completion)
                     }
                 }
             }
@@ -694,11 +714,15 @@ final class ClosedPinHistory: @unchecked Sendable {
             if let backup = payload.backup, clonefile(backup.image.path, temp.path, 0) == 0 {
                 if let text = backup.text, clonefile(text.path, textTemp.path, 0) != 0 { return false }
             } else {
-                guard let image = payload.loadImage(),
-                      let dest = CGImageDestinationCreateWithURL(temp as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
-                self.willEncode?()
-                CGImageDestinationAddImage(dest, image, nil)
-                guard CGImageDestinationFinalize(dest) else { return false }
+                if let cold = payload.cold {
+                    guard try cold.copy(to: temp) else { return false }
+                } else {
+                    guard let image = payload.loadImage(),
+                          let dest = CGImageDestinationCreateWithURL(temp as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
+                    self.willEncode?()
+                    CGImageDestinationAddImage(dest, image, nil)
+                    guard CGImageDestinationFinalize(dest) else { return false }
+                }
                 if let text = payload.text { try text.write(to: textTemp, atomically: true, encoding: .utf8) }
             }
             return true
@@ -800,8 +824,9 @@ final class ClosedPinHistory: @unchecked Sendable {
         switch entry {
         case .pending(let close):
             let transfer = close.transfer
-            // These pixels already belong to one registered history asset; do not duplicate them.
-            return ReadPlan {
+            // Pending hot pixels already belong to the ledger. A cold file is not a resident
+            // asset or a history backup, so opening an oversized one needs the normal reservation.
+            return ReadPlan(oversized: transfer.backup == nil && transfer.cold?.oversized == true) {
                 guard let image = transfer.loadImage() else { return .rootUnavailable }
                 return .loaded(PinSnapshot(image: image, originalText: transfer.text,
                                            displayState: transfer.displayState, backup: transfer.backup), files: nil)

@@ -791,6 +791,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let result: UUID?
         if case .directOCRCapture = mode { result = ocrBubbleManager.beginResult() } else { result = nil }
         let attempt = UUID()
+        pinManager.cancelShowingHiddenPins()
         snapshotAttempt = attempt
         let screens = firstCapture.displays()
         let pointer = firstCapture.pointer()
@@ -961,6 +962,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     func startPinAnnotation(pin: PinWindowController) {
         guard !saves.blocksNewEditor, !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        guard pin.canStartAnnotation else { return }
+        pinManager.cancelShowingHiddenPins()
         let coordinator = makeSessionCoordinator(mode: .pinAnnotation(pin))
         activeCaptureSession = coordinator
         coordinator.startPinAnnotation()
@@ -968,6 +971,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     func startStandaloneAnnotateSession(image: CGImage, scale: Double, screen: NSScreen) {
         guard !saves.blocksNewEditor, !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        pinManager.cancelShowingHiddenPins()
         let coordinator = makeSessionCoordinator(mode: .standaloneImageEdit(image, scale, screen))
         activeCaptureSession = coordinator
         coordinator.startStandaloneImageEdit(cgImage: image, backingScale: scale, screen: screen)
@@ -1139,6 +1143,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     func registerLongshotSession(_ session: LongshotSessionController) {
         activeLongshotSession?.stopAndCleanup()
+        pinManager.cancelShowingHiddenPins()
         activeLongshotSession = session
     }
 }
