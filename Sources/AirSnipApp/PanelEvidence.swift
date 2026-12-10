@@ -49,6 +49,7 @@ final class PanelEvidence: NSObject, NSOpenSavePanelDelegate {
     private var url: URL?
     var format: ExportImageFormat = .png
     private var ready: SaveTarget?
+    private var directoryEvidence: SaveTarget?
     private var confirmed: SaveTarget?
 
     init(read: @escaping Read = { url, receive in
@@ -72,10 +73,15 @@ final class PanelEvidence: NSObject, NSOpenSavePanelDelegate {
         read(candidate) { [weak self] result in
             guard let self, self.generation == token else { return }
             self.ready = result
+            if let result { self.directoryEvidence = result }
         }
     }
     func confirm(_ candidate: URL?, format: ExportImageFormat) {
-        confirmed = url == candidate && self.format == format ? ready : nil
+        guard let candidate, format.accepts(candidate) else { confirmed = nil; return }
+        let fileEvidence = url == candidate && self.format == format ? ready : nil
+        // A quick rename can outrun the file probe. The same verified directory
+        // allows creating the confirmed name, but never replacing an existing entry.
+        confirmed = fileEvidence ?? directoryEvidence?.creatingNewFile(at: candidate)
     }
     func authorized(_ final: URL, format: ExportImageFormat) -> SaveTarget? {
         guard confirmed?.url == final, self.format == format, format.accepts(final) else { return nil }

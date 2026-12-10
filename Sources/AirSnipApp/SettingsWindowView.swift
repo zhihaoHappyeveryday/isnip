@@ -257,6 +257,7 @@ public struct SettingsRootView: View {
     @StateObject private var recorder: ShortcutRecorder
     @StateObject private var login: LoginItemSettings
     private let readPermissions: @MainActor () -> (screenCapture: Bool, accessibility: Bool)
+    private let resetPermission: @MainActor (PermissionReset) -> Void
 
     public init(
         app: AirSnipAppController,
@@ -271,9 +272,10 @@ public struct SettingsRootView: View {
          recorder: ShortcutRecorder, login: LoginItemSettings = LoginItemSettings(),
          readPermissions: @escaping @MainActor () -> (screenCapture: Bool, accessibility: Bool) = {
              (ScreenCaptureService.hasScreenCapturePermission(), AccessibilityService.hasPermission())
-         }) {
+         }, resetPermission: @escaping @MainActor (PermissionReset) -> Void = { $0.resetAndRelaunch() }) {
         _login = StateObject(wrappedValue: login)
         self.readPermissions = readPermissions
+        self.resetPermission = resetPermission
         _recorder = StateObject(wrappedValue: recorder)
         self.app = app
         self._selectedTab = State(initialValue: initialTab)
@@ -389,7 +391,7 @@ public struct SettingsRootView: View {
 
     private func settings(_ mode: SettingsRenderer.Mode) -> some View {
         SettingsRenderer(app: app, updateState: updateState, toolbarPage: $toolbarPage,
-                         mode: mode, readPermissions: readPermissions) { destination in
+                         mode: mode, readPermissions: readPermissions, resetPermission: resetPermission) { destination in
             searchQuery = ""
             switch destination {
             case .tab(let tab):
@@ -1620,12 +1622,39 @@ private struct SettingsRenderer: View {
     @EnvironmentObject private var recorder: ShortcutRecorder
     let mode: Mode
     let readPermissions: @MainActor () -> (screenCapture: Bool, accessibility: Bool)
+    let resetPermission: @MainActor (PermissionReset) -> Void
     let onSelect: (SettingsSearchDestination) -> Void
     @State private var permissions = (screenCapture: false, accessibility: false)
+    @State private var pendingPermissionReset: PermissionReset?
 
     private var palette: MagpiePalette { MagpiePalette(colorScheme: colorScheme) }
 
     var body: some View {
+        content.alert(
+            L10n.tr("重置权限？", "Reset Permissions?", in: lang),
+            isPresented: Binding(
+                get: { pendingPermissionReset != nil },
+                set: { if !$0 { pendingPermissionReset = nil } }
+            ),
+            presenting: pendingPermissionReset
+        ) { scope in
+            Button(L10n.tr("取消", "Cancel", in: lang), role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+            Button(L10n.tr("重置并重启", "Reset and Relaunch", in: lang), role: .destructive) {
+                resetPermission(scope)
+            }
+        } message: { scope in
+            let message = scope == .screenRecordingAndAccessibility
+                ? L10n.tr("这会清除 iSnip 的录屏与辅助功能授权。重启后需要重新授权。",
+                          "This removes iSnip’s Screen Recording and Accessibility permissions. You’ll need to grant them again after relaunch.", in: lang)
+                : L10n.tr("这会清除 iSnip 的辅助功能授权。重启后需要重新授权。",
+                          "This removes iSnip’s Accessibility permission. You’ll need to grant it again after relaunch.", in: lang)
+            Text(message)
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
         switch mode {
         case .page(let tab):
             renderPage(SettingsCatalog.page(tab))
@@ -1894,8 +1923,7 @@ private struct SettingsRenderer: View {
                 }
                 if !granted {
                     MagpieTextAction(L10n.tr("重置权限", "Reset", in: lang)) {
-                        let reset: PermissionReset = screen ? .screenRecordingAndAccessibility : .accessibility
-                        reset.resetAndRelaunch()
+                        pendingPermissionReset = screen ? .screenRecordingAndAccessibility : .accessibility
                     }
                 }
             }

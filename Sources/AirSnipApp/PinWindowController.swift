@@ -784,6 +784,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         panel.hasShadow = true
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // Revealing a cold pin must not animate from its 1×1 storage backing.
+        panel.animationBehavior = .none
         panel.isMovableByWindowBackground = false
         panel.ignoresMouseEvents = display.isClickThrough
         panel.alphaValue = display.effectiveWindowOpacity

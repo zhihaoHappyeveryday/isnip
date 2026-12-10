@@ -549,6 +549,39 @@ final class ClipboardActionTests: XCTestCase {
         }
     }
 
+    func testConfirmingNewNameBeforeItsProbeSavesWithoutReplacingAnExistingFile() throws {
+        for nameTaken in [false, true] {
+            try withApp { app, _, directory in
+                let suggested = directory.appendingPathComponent("suggested.png")
+                let requested = directory.appendingPathComponent("my-capture.png")
+                let existing = Data("existing file".utf8)
+                if nameTaken { try existing.write(to: requested) }
+                let evidence = PanelEvidence { url, receive in
+                    if url == suggested { receive(SaveTarget.inspect(url)) }
+                }
+                var failures = 0
+                app.saves.reportFailure = { _, _ in failures += 1 }
+                let editor = app.makeSessionCoordinator(mode: .normalCapture) { _ in
+                    evidence.observe(suggested, format: .png)
+                    evidence.observe(requested, format: .png)
+                    evidence.confirm(requested, format: .png)
+                    let target = evidence.authorized(requested, format: .png)
+                    return .init(evidence: target, url: requested, format: .png, smartPngCompression: false, quality: .balanced)
+                }
+                editor.finishWithSave(image: try XCTUnwrap(pixels(16, 24).makeCGImage()), scale: 1, forceDialog: true)
+                waitForSave(app)
+                XCTAssertEqual(failures, nameTaken ? 1 : 0)
+                if nameTaken {
+                    XCTAssertEqual(try Data(contentsOf: requested), existing)
+                } else {
+                    let png = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: requested)))
+                    XCTAssertEqual(png.pixelsWide, 16)
+                    XCTAssertEqual(png.pixelsHigh, 24)
+                }
+            }
+        }
+    }
+
     func testUnchangedDefaultPanelFolderCannotOverwriteNewerDirectoryPreference() throws {
         try withApp { app, _, directory in
             let savedURL = directory.appendingPathComponent("confirmed.jpeg")
