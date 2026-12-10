@@ -939,7 +939,7 @@ public enum SmokeTestRunner {
             fputs("FAIL: Pin or Restore should handle plain text through the status menu\n", stderr)
             return false
         }
-        guard waitForPinHistoryWork({ pins.count == 1 }),
+        guard waitForSmokeWork({ pins.count == 1 }),
               let textPin = pins.windows.last, textPin !== older, textPin !== newer,
               textPin.window.isVisible, textPin.originalText == text, pasteboard.string(forType: .string) == text else {
             fputs("FAIL: New clipboard text should be pinned before restoring closed images\n", stderr)
@@ -1326,9 +1326,9 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func waitForPinHistoryWork(_ condition: () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(5)
-        while !condition(), Date() < deadline {
+    private static func waitForSmokeWork(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !condition(), ProcessInfo.processInfo.systemUptime < deadline {
             autoreleasepool { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
         }
         return condition()
@@ -1352,7 +1352,7 @@ public enum SmokeTestRunner {
 
     @MainActor
     private static func waitForFileAndPreferences(_ app: AirSnipAppController) {
-        precondition(waitForPinHistoryWork { !app.saves.busy })
+        precondition(waitForSmokeWork { !app.saves.busy })
         waitForPinOperation { app.flushPreferences($0) }
     }
 
@@ -1360,7 +1360,7 @@ public enum SmokeTestRunner {
     private static func waitForPinOperation(_ start: (@escaping () -> Void) -> Void) {
         var completed = false
         start { completed = true }
-        precondition(waitForPinHistoryWork({ completed }), "Timed out waiting for pin history")
+        precondition(waitForSmokeWork({ completed }), "Timed out waiting for pin history")
     }
 
     @MainActor
@@ -1500,7 +1500,7 @@ public enum SmokeTestRunner {
         app.pinManager.cleanMountedWorkspaces = { workspaceCleanupDispatched = true }
         let workspace = NSWorkspace.shared
         workspace.notificationCenter.post(name: NSWorkspace.didMountNotification, object: workspace)
-        guard waitForPinHistoryWork({ workspaceCleanupDispatched && (try? files.contentsOfDirectory(atPath: currentDay.path)) == ["notes.txt"] }) else {
+        guard waitForSmokeWork({ workspaceCleanupDispatched && (try? files.contentsOfDirectory(atPath: currentDay.path)) == ["notes.txt"] }) else {
             fputs("FAIL: Mounting an old history volume should finish deferred cleanup even when history is disabled\n", stderr)
             return false
         }
@@ -1602,7 +1602,7 @@ public enum SmokeTestRunner {
             pin.closeSelf()
             return pins.count == 0
         }
-        guard closedFirst, waitForPinHistoryWork({
+        guard closedFirst, waitForSmokeWork({
             firstImage == nil && firstWindow == nil && pinHistoryPNGCount(at: defaultDirectory) == 1
         }) else {
             fputs("FAIL: Closed pins should write under the screenshot save directory and release their windows and bitmaps\n", stderr)
@@ -1634,7 +1634,7 @@ public enum SmokeTestRunner {
             pin.closeSelf()
             return pins.count == 0
         }
-        guard closedSecond, waitForPinHistoryWork({ secondImage == nil && pinHistoryPNGCount(at: customDay) == 1 }),
+        guard closedSecond, waitForSmokeWork({ secondImage == nil && pinHistoryPNGCount(at: customDay) == 1 }),
               pinHistoryPNGCount(at: defaultDirectory) == 1 else {
             fputs("FAIL: Changing the history directory should apply to the next close and retain existing history\n", stderr)
             return false
@@ -1949,7 +1949,7 @@ public enum SmokeTestRunner {
             history.remember([snapshot(sample, text: "seed")], historyRoot: failingRoot, closedAt: closedAt)
             return true
         }
-        guard seeded, waitForPinHistoryWork({ seedImage == nil }),
+        guard seeded, waitForSmokeWork({ seedImage == nil }),
               restoreHistoryAndWait(history)?.originalText == "seed",
               let dayDirectory = try files.contentsOfDirectory(
                   at: failingRoot, includingPropertiesForKeys: nil
@@ -1967,7 +1967,7 @@ public enum SmokeTestRunner {
             historyRoot: workingRoot, closedAt: closedAt
         )
         history.remember([snapshot(image, text: "failed")], historyRoot: failingRoot, closedAt: closedAt)
-        guard waitForPinHistoryWork({ failures > 0 }), failures == 1,
+        guard waitForSmokeWork({ failures > 0 }), failures == 1,
               restoreHistoryAndWait(history)?.originalText == "failed",
               restoreHistoryAndWait(history)?.originalText == "newest", restoreHistoryAndWait(history) == nil,
               pinHistoryPNGCount(at: workingRoot) == 0 else {
@@ -2419,7 +2419,7 @@ public enum SmokeTestRunner {
         let reopenedSession = CaptureSessionCoordinator(config: config, mode: .pinAnnotation(pin))
         reopenedSession.startPinAnnotation()
         defer { reopenedSession.cancelSession() }
-        guard waitForPinHistoryWork({ reopenedSession.phase != .openingPin }),
+        guard waitForSmokeWork({ reopenedSession.phase != .openingPin }),
               let reopenedNumber = reopenedSession.activeWindowNumbers.first,
               let reopenedEditor = NSApp.window(withWindowNumber: reopenedNumber),
               let reopened = reopenedEditor.captureCanvas,
@@ -2449,7 +2449,7 @@ public enum SmokeTestRunner {
             let fullScreen = CaptureSessionCoordinator(config: AirSnipConfig(), mode: .pinAnnotation(pin))
             fullScreen.startPinAnnotation()
             defer { fullScreen.cancelSession() }
-            guard waitForPinHistoryWork({ fullScreen.phase != .openingPin }),
+            guard waitForSmokeWork({ fullScreen.phase != .openingPin }),
                   fullScreen.hasVisibleWindows, !pin.window.isVisible else {
                 fputs("FAIL: Pin annotation did not open in the default full-screen mode\n", stderr)
                 return false
@@ -2459,7 +2459,7 @@ public enum SmokeTestRunner {
         let closingSession = CaptureSessionCoordinator(config: config, mode: .pinAnnotation(pin))
         closingSession.startPinAnnotation()
         defer { closingSession.cancelSession() }
-        guard waitForPinHistoryWork({ closingSession.phase != .openingPin }) else { return false }
+        guard waitForSmokeWork({ closingSession.phase != .openingPin }) else { return false }
         var endedWithoutRestoringPin = false
         closingSession.onSessionEnded = { endedWithoutRestoringPin = !pin.window.isVisible }
         manager.onWillCloseAll = { [weak closingSession] in closingSession?.closeWithAllPins() }
@@ -2479,731 +2479,756 @@ public enum SmokeTestRunner {
         return true
     }
 
+    private struct SmokeArtwork {
+        let base: CGImage
+        let baked: CGImage
+        let document: AnnotationDocument.Snapshot
+    }
+
+    private final class SmokeFixtures {
+        lazy var artwork = SmokeTestRunner.makeSmokeArtwork()
+        lazy var ocrImage = SmokeTestRunner.makeOCRFixture()
+    }
+
+    private static func fail(_ message: String) -> Bool {
+        fputs("FAIL: \(message)\n", stderr)
+        return false
+    }
+
     public static func run() -> Bool {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-smoke-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fixtures = SmokeFixtures()
+        let stages: [(title: String, check: () throws -> Bool)] = [
+            ("验证配置往返、无损压缩默认开启与 24 项工具栏可见性...", {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                return try checkConfig(in: tempDir)
+            }),
+            ("验证 10 大矢量标注烘焙与三次盒式高斯模糊...", { fixtures.artwork != nil }),
+            ("验证 PNG / JPEG / 纯 Swift 无损 WebP 编码、144 DPI Retina 1:1 物理比例与逐像素无损校验...", {
+                guard let artwork = fixtures.artwork else { return false }
+                return try checkEncoding(artwork.baked)
+            }),
+            ("验证内置 pngquant + oxipng 智能无损 PNG 压缩管线（保留 144 DPI）...", {
+                guard let artwork = fixtures.artwork else { return false }
+                return try checkPNGTools(artwork.baked)
+            }),
+            ("验证长截图固定页眉页脚检测与滚动拼接引擎...", checkLongshot),
+            ("验证本地离线 Vision OCR 中英文识别与二维码解析...", {
+                guard let image = fixtures.ocrImage else { return false }
+                return try checkOCR(image)
+            }),
+            ("验证菜单栏常驻 (.accessory) 模式下零抖动覆盖层 NSPanel 与 Studio 设置视图...", {
+                guard let artwork = fixtures.artwork, let image = fixtures.ocrImage else { return false }
+                return MainActor.assumeIsolated { verifyAppBehavior(artwork, ocrImage: image, in: tempDir) }
+            }),
+        ]
+        for (index, stage) in stages.enumerated() {
+            let number = "\(index + 1)/\(stages.count)"
+            print("[smoke] \(number) \(stage.title)")
+            do {
+                guard try stage.check() else { return fail("Smoke stage \(number) failed") }
+            } catch {
+                return fail("Smoke stage \(number) threw error: \(error)")
+            }
+        }
+
+        // Opening and closing many pin windows can delay async OCR in the smoke process.
+        print("[smoke] 验证贴图关闭、恢复与历史设置...")
+        guard let artwork = fixtures.artwork else { return false }
         do {
-            print("[smoke] 1/7 验证配置往返、无损压缩默认开启与 24 项工具栏可见性...")
-            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-smoke-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: tempDir) }
-
-            let cfgURL = tempDir.appendingPathComponent("config.json")
-            var cfg = AirSnipConfig()
-            guard cfg.smartPngCompression == true,
-                  cfg.compressClipboardPng == true,
-                  cfg.askBeforeSave == false,
-                  cfg.autoCheckUpdate,
-                  cfg.longshotAutoScroll == true,
-                  cfg.longshotScrollSpeed == .normal,
-                  cfg.pinAnnotationCoversDesktop,
-                  cfg.swatchColors[1] == RGBAColor(r: 255, g: 0, b: 0),
-                  cfg.defaultLineWidth == 2.0,
-                  cfg.pngCompressionQuality == .visuallyLossless,
-                  cfg.nameStyle.formatBaseName().hasPrefix("isnip-") else {
-                fputs("FAIL: Default iSnip config or smartPngCompression default mismatch\n", stderr)
-                return false
-            }
-            cfg.toolbar.setVisible(.tool(.ellipse), false)
-            cfg.toolbar.setVisible(.ocr, false)
-            cfg.pinAnnotationCoversDesktop = false
-            cfg.autoCheckUpdate = false
-            try cfg.save(to: cfgURL)
-            let loaded = AirSnipConfig.load(from: cfgURL)
-            guard !loaded.toolbar.isVisible(.tool(.ellipse)),
-                  !loaded.toolbar.isVisible(.ocr),
-                  loaded.toolbar.isVisible(.tool(.rect)),
-                  !loaded.pinAnnotationCoversDesktop,
-                  !loaded.autoCheckUpdate,
-                  try JSONDecoder().decode(AirSnipConfig.self, from: Data("{}".utf8)).pinAnnotationCoversDesktop,
-                  loaded.smartPngCompression == true else {
-                fputs("FAIL: Config roundtrip mismatch\n", stderr)
-                return false
-            }
-
-            print("[smoke] 2/7 验证 10 大矢量标注烘焙与三次盒式高斯模糊...")
-            let baseW = 560
-            let baseH = 360
-            var rawBytes = [UInt8](repeating: 255, count: baseW * baseH * 4)
-            for y in 0..<baseH {
-                for x in 0..<baseW {
-                    let i = (y * baseW + x) * 4
-                    // Rich UI-like multi-band wallpaper + card backdrop so Liquid Glass blur & pngquant both shine
-                    if x > 60 && x < 500 && y > 48 && y < 300 {
-                        rawBytes[i] = UInt8(242 - (y / 12))
-                        rawBytes[i + 1] = UInt8(246 - (x / 40))
-                        rawBytes[i + 2] = 252
-                    } else {
-                        rawBytes[i] = UInt8(24 + (x * 90) / baseW)
-                        rawBytes[i + 1] = UInt8(72 + (y * 110) / baseH)
-                        rawBytes[i + 2] = UInt8(168 + ((x + y) * 60) / (baseW + baseH))
-                    }
-                    rawBytes[i + 3] = 255
-                }
-            }
-            guard let baseCG = PixelBufferRGBA(width: baseW, height: baseH, rgba: rawBytes).makeCGImage() else {
-                fputs("FAIL: Failed to create synthetic base CGImage\n", stderr)
-                return false
-            }
-
-            let doc = AnnotationDocument()
-            let red = AnnotationStyle(color: RGBAColor(r: 229, g: 57, b: 53), lineWidth: 4)
-            doc.add(AnnotationObject(style: red, kind: .rect(a: ASPoint(10, 10), b: ASPoint(90, 60), cornerRadius: 8, filled: true)))
-            doc.add(AnnotationObject(style: red, kind: .straightArrow(from: ASPoint(20, 80), to: ASPoint(140, 110))))
-            doc.add(AnnotationObject(style: red, kind: .highlight(a: ASPoint(30, 30), b: ASPoint(120, 55), cornerRadius: 4)))
-            doc.add(AnnotationObject(style: red, kind: .blur(a: ASPoint(40, 40), b: ASPoint(130, 100), blurRadius: 12, cornerRadius: 6)))
-            doc.add(AnnotationObject(style: red, kind: .glow(a: ASPoint(15, 15), b: ASPoint(160, 115), cornerRadius: 8)))
-            doc.add(AnnotationObject(style: red, kind: .number(center: ASPoint(50, 95), tip: ASPoint(95, 95), number: 1, fontSize: 20)))
-            doc.add(AnnotationObject(style: red, kind: .line(from: ASPoint(10, 110), to: ASPoint(180, 110))))
-            doc.add(AnnotationObject(style: red, kind: .ellipse(a: ASPoint(100, 20), b: ASPoint(180, 70), filled: false)))
-            doc.add(AnnotationObject(style: red, kind: .freehand(points: [ASPoint(20, 20), ASPoint(40, 35), ASPoint(75, 25)])))
-            let m = AnnotationRenderer.measureText("iSnip 极速截图", fontFamily: "PingFang SC", fontSize: 20, bold: true, italic: false)
-            doc.add(AnnotationObject(style: red, kind: .text(pos: ASPoint(20, 50), text: "iSnip 极速截图", fontSize: 20, fontFamily: "PingFang SC", bold: true, italic: false, measuredWidth: m.width, measuredHeight: m.height)))
-
-            guard let baked = AnnotationRenderer.bakeOutput(
-                rawSelection: baseCG,
-                objects: doc.objects,
-                selectionOrigin: ASPoint(0, 0),
-                pixelScale: 2.0
-            ), baked.width == baseW && baked.height == baseH else {
-                fputs("FAIL: AnnotationRenderer.bakeOutput failed\n", stderr)
-                return false
-            }
-
-            print("[smoke] 3/7 验证 PNG / JPEG / 纯 Swift 无损 WebP 编码、144 DPI Retina 1:1 物理比例与逐像素无损校验...")
-            let pngData = try ImageEncoder.encode(baked, format: .png, scale: 2.0)
-            let jpgData = try ImageEncoder.encode(baked, format: .jpeg, scale: 2.0)
-            let webpData = try ImageEncoder.encode(baked, format: .webp, scale: 2.0)
-            guard !pngData.isEmpty, !jpgData.isEmpty, !webpData.isEmpty else {
-                fputs("FAIL: Image encoding produced empty output\n", stderr)
-                return false
-            }
-            for (label, encodedData) in [("PNG", pngData), ("JPEG", jpgData), ("WebP", webpData)] {
-                guard let src = CGImageSourceCreateWithData(encodedData as CFData, nil),
-                      let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-                      let dpiW = props[kCGImagePropertyDPIWidth] as? Double,
-                      let dpiH = props[kCGImagePropertyDPIHeight] as? Double,
-                      abs(dpiW - 144.0) < 0.5,
-                      abs(dpiH - 144.0) < 0.5,
-                      let nsImg = NSImage(data: encodedData),
-                      abs(Double(nsImg.size.width) - Double(baseW) / 2.0) < 0.5,
-                      abs(Double(nsImg.size.height) - Double(baseH) / 2.0) < 0.5 else {
-                    fputs("FAIL: \(label) 2x Retina DPI / 1:1 NSImage.size check failed\n", stderr)
-                    return false
-                }
-            }
-            guard let webpSrc = CGImageSourceCreateWithData(webpData as CFData, nil),
-                  let webpDecoded = CGImageSourceCreateImageAtIndex(webpSrc, 0, nil),
-                  let origBuf = PixelBufferRGBA(cgImage: baked),
-                  let decBuf = PixelBufferRGBA(cgImage: webpDecoded),
-                  origBuf == decBuf else {
-                fputs("FAIL: Lossless WebP roundtrip pixel mismatch\n", stderr)
-                return false
-            }
-
-            print("[smoke] 4/7 验证内置 pngquant + oxipng 智能无损 PNG 压缩管线（保留 144 DPI）...")
-            let compRes = try ImageEncoder.encodePNGWithReport(
-                baked,
-                scale: 2.0,
-                smartCompression: true,
-                quality: .visuallyLossless,
-                mode: .fullPipeline(oxipngMax: true)
-            )
-            guard compRes.usedPngquant,
-                  compRes.usedOxipng,
-                  compRes.compressedBytes < compRes.originalBytes,
-                  let compSrc = CGImageSourceCreateWithData(compRes.data as CFData, nil),
-                  let compProps = CGImageSourceCopyPropertiesAtIndex(compSrc, 0, nil) as? [CFString: Any],
-                  let compDpiW = compProps[kCGImagePropertyDPIWidth] as? Double,
-                  abs(compDpiW - 144.0) < 0.5,
-                  let compDecoded = CGImageSourceCreateImageAtIndex(compSrc, 0, nil),
-                  compDecoded.width == baseW && compDecoded.height == baseH else {
-                fputs("FAIL: PngSmartCompressor pipeline failed (usedPngquant=\(compRes.usedPngquant), usedOxipng=\(compRes.usedOxipng), \(compRes.originalBytes) -> \(compRes.compressedBytes))\n", stderr)
-                return false
-            }
-            print("[smoke]   ↳ PNG 智能压缩实测：\(compRes.originalBytes) B → \(compRes.compressedBytes) B (-\(compRes.savedRatioPercent)%)")
-
-            print("[smoke] 5/7 验证长截图固定页眉页脚检测与滚动拼接引擎...")
-            let w = 80
-            let pageRows = 160
-            var page = [UInt8](repeating: 255, count: w * pageRows * 4)
-            for y in 0..<pageRows {
-                for x in 0..<w {
-                    let o = (y * w + x) * 4
-                    page[o] = UInt8(y & 0xFF)
-                    page[o + 1] = UInt8((x * 5 + y * 3) & 0xFF)
-                    page[o + 2] = UInt8((y * 11) & 0xFF)
-                    page[o + 3] = 255
-                }
-            }
-            func makeFrame(scrollY: Int) -> PixelBufferRGBA {
-                let fh = 60
-                var buf = [UInt8](repeating: 255, count: w * fh * 4)
-                for y in 0..<fh {
-                    for x in 0..<w {
-                        let dst = (y * w + x) * 4
-                        if y < 10 {
-                            buf[dst] = 20; buf[dst+1] = 80; buf[dst+2] = UInt8(x * 2); buf[dst+3] = 255
-                        } else if y >= 50 {
-                            buf[dst] = 90; buf[dst+1] = 30; buf[dst+2] = UInt8(x * 2); buf[dst+3] = 255
-                        } else {
-                            let srcY = scrollY + (y - 10)
-                            let src = (srcY * w + x) * 4
-                            buf[dst] = page[src]; buf[dst+1] = page[src+1]; buf[dst+2] = page[src+2]; buf[dst+3] = 255
-                        }
-                    }
-                }
-                return PixelBufferRGBA(width: w, height: fh, rgba: buf)
-            }
-
-            let lsCanvas = LongshotCanvas(width: w, frameHeight: 60)
-            lsCanvas.seed(makeFrame(scrollY: 0))
-            let s1 = lsCanvas.push(makeFrame(scrollY: 15))
-            let s2 = lsCanvas.push(makeFrame(scrollY: 30))
-            guard case .appended(15, 15) = s1,
-                  case .appended(15, 15) = s2,
-                  lsCanvas.headerHeight == 10,
-                  lsCanvas.footerHeight == 10,
-                  lsCanvas.totalHeight == 90 else {
-                fputs("FAIL: LongshotCanvas stitching height mismatch (got \(lsCanvas.totalHeight))\n", stderr)
-                return false
-            }
-
-            print("[smoke] 6/7 验证本地离线 Vision OCR 中英文识别与二维码解析...")
-            let ocrW = 680
-            let ocrH = 180
-            guard let ocrCtx = CGContext(
-                data: nil,
-                width: ocrW,
-                height: ocrH,
-                bitsPerComponent: 8,
-                bytesPerRow: ocrW * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else {
-                return false
-            }
-            ocrCtx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-            ocrCtx.fill(CGRect(x: 0, y: 0, width: ocrW, height: ocrH))
-            let nsGfx = NSGraphicsContext(cgContext: ocrCtx, flipped: false)
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = nsGfx
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 34, weight: .bold),
-                .foregroundColor: NSColor.black
-            ]
-            ("极速截图 iSnip 2026" as NSString).draw(at: NSPoint(x: 28, y: 65), withAttributes: attrs)
-            NSGraphicsContext.restoreGraphicsState()
-
-            if let qrFilter = CIFilter(name: "CIQRCodeGenerator") {
-                qrFilter.setValue(Data("https://github.com/zzusec/isnip".utf8), forKey: "inputMessage")
-                qrFilter.setValue("M", forKey: "inputCorrectionLevel")
-                if let ciOut = qrFilter.outputImage {
-                    let scaled = ciOut.transformed(by: CGAffineTransform(scaleX: 4, y: 4))
-                    let ciCtx = CIContext(options: nil)
-                    if let qrCG = ciCtx.createCGImage(scaled, from: scaled.extent) {
-                        ocrCtx.interpolationQuality = .none
-                        ocrCtx.draw(qrCG, in: CGRect(x: 510, y: 20, width: 140, height: 140))
-                    }
-                }
-            }
-
-            guard let ocrImg = ocrCtx.makeImage() else {
-                fputs("FAIL: Failed to create OCR fixture\n", stderr)
-                return false
-            }
-            for language in ["auto", "zh-Hans"] {
-                let detailed = try LocalVisionOCR.recognizeDetailed(
-                    cgImage: ocrImg,
-                    languagePreference: language,
-                    detectBarcodes: true
-                )
-                let textMatched = detailed.rawText.contains("极速截图") && detailed.rawText.contains("iSnip")
-                guard textMatched else {
-                    fputs("FAIL: LocalVisionOCR output missing expected text: \(detailed.rawText)\n", stderr)
-                    return false
-                }
-                guard detailed.barcodes.contains("https://github.com/zzusec/isnip") else {
-                    fputs("FAIL: LocalVisionOCR barcode missing expected payload: \(detailed.barcodes)\n", stderr)
-                    return false
-                }
-            }
-
-            print("[smoke] 7/7 验证菜单栏常驻 (.accessory) 模式下零抖动覆盖层 NSPanel 与 Studio 设置视图...")
-            let overlayOK: Bool = MainActor.assumeIsolated {
-                let app = NSApplication.shared
-                app.setActivationPolicy(.accessory)
-                guard let screen = NSScreen.main ?? NSScreen.screens.first,
-                      let rawBuf = PixelBufferRGBA(cgImage: baseCG) else {
-                    return false
-                }
-                for scale in [1, 2] {
-                    guard verifyMagnifierLabels(on: screen, scale: scale) else { return false }
-                }
-                print("[smoke] PASS: 放大镜标签在 1×、2× 下的悬停、框选、拖边和拖角绘制")
-                guard verifyPinAnnotation(on: screen) else {
-                    fputs("FAIL: Windowed pin annotation, click-through, or image update mismatch\n", stderr)
-                    return false
-                }
-                let sFrame = screen.frame
-                let snap = CapturedScreenSnapshot(
-                    screen: screen,
-                    frameInGlobalAppKit: sFrame,
-                    frameTopDown: ASRect(x: 0, y: 0, width: Double(sFrame.width), height: Double(sFrame.height)),
-                    cgImage: baseCG,
-                    backingScale: max(1.0, Double(screen.backingScaleFactor)),
-                    windowsLocalTopDown: []
-                )
-                var ended = false
-                var defaultCfg = AirSnipConfig()
-                defaultCfg.theme = .light
-                defaultCfg.lastSaveDirectory = tempDir.path
-                var saveCfg = defaultCfg
-                saveCfg.smartPngCompression = false
-                guard let quickSaved1 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
-                      FileManager.default.fileExists(atPath: quickSaved1.path),
-                      let saved1Img = NSImage(contentsOf: quickSaved1),
-                      abs(Double(saved1Img.size.width) - Double(baseW) / snap.backingScale) < 0.5,
-                      let quickSaved2 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
-                      FileManager.default.fileExists(atPath: quickSaved2.path),
-                      quickSaved1 != quickSaved2 else {
-                    return false
-                }
-
-                // Exercise the same asynchronous recognition and result panel used by F2 / clipboard OCR,
-                // not just the synchronous Vision engine. This test uses only the synthetic fixture above.
-                let existingWindows = Set(NSApp.windows.map(\.windowNumber))
-                let pasteboard = NSPasteboard.withUniqueName()
-                defer { pasteboard.releaseGlobally() }
-                let clipboardCount = pasteboard.changeCount
-                let ocrManager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
-                    OutputService.copyStringToClipboard($0, to: pasteboard)
-                })
-                ocrManager.text = "previous result must be replaced"
-                ocrManager.recognizeAndPresent(rawSelectionImage: ocrImg, anchorScreenPoint: nil, config: defaultCfg)
-                let ocrDeadline = Date().addingTimeInterval(60)
-                while ocrManager.isRecognizing && Date() < ocrDeadline {
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-                }
-                let panelTextOK = ocrManager.text.contains("极速截图") && ocrManager.text.contains("iSnip")
-                    && !ocrManager.text.contains("previous result")
-                let ocrPanelOK = !ocrManager.isRecognizing && ocrManager.errorMessage == nil
-                    && panelTextOK
-                    && ocrManager.barcodes.contains("https://github.com/zzusec/isnip")
-                    && pasteboard.changeCount == clipboardCount
-                defer { ocrManager.dismiss() }
-                if let previewPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_OCR_PREVIEW_PNG"] {
-                    guard let view = NSApp.windows.first(where: { !existingWindows.contains($0.windowNumber) })?.contentView else {
-                        fputs("FAIL: OCR result panel missing for preview\n", stderr)
-                        return false
-                    }
-                    view.layoutSubtreeIfNeeded()
-                    guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
-                    view.cacheDisplay(in: view.bounds, to: rep)
-                    guard let png = rep.representation(using: .png, properties: [:]) else { return false }
-                    do {
-                        try png.write(to: URL(fileURLWithPath: previewPath))
-                    } catch {
-                        fputs("FAIL: Could not save OCR panel preview: \(error)\n", stderr)
-                        return false
-                    }
-                }
-                ocrManager.dismiss()
-                guard ocrPanelOK else {
-                    fputs("FAIL: OCR result panel did not finish recognition successfully\n", stderr)
-                    return false
-                }
-
-                let coordinator = CaptureSessionCoordinator(config: defaultCfg, mode: .normalCapture)
-                coordinator.onSessionEnded = { ended = true }
-                coordinator.startWithSnapshots([snap])
-                let visibleAndPersistent = coordinator.hasVisibleWindows
-                    && coordinator.allPanelsPersistOnDeactivate
-                    && coordinator.allPanelsZeroAnimationAndExactFrame
-
-                let sampleSel = ASRect(
-                    x: max(20, Double(sFrame.width) * 0.15),
-                    y: max(20, Double(sFrame.height) * 0.20),
-                    width: min(640, Double(sFrame.width) * 0.65),
-                    height: min(320, Double(sFrame.height) * 0.45)
-                )
-                guard let sample = coordinator.renderToolbarVerificationSample(selection: sampleSel),
-                      sample.buttonIDs == defaultToolbarIDs, !sample.hasSecondaryBar,
-                      !hasUniformToolbarSpacing(sample) else {
-                    coordinator.cancelSession()
-                    fputs("FAIL: Default screenshot toolbar buttons or dividers changed\n", stderr)
-                    return false
-                }
-                coordinator.exportToolbarVerificationPreviews()
-
-                // Verify Isolated Window Capture baking (transparent rounded corners + red annotation + macOS drop shadow)
-                var isolatedWindowOK = false
-                let winPxW = 320
-                let winPxH = 200
-                if let winCtx = CGContext(
-                    data: nil,
-                    width: winPxW,
-                    height: winPxH,
-                    bitsPerComponent: 8,
-                    bytesPerRow: winPxW * 4,
-                    space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                ) {
-                    let rr = CGPath(roundedRect: CGRect(x: 0, y: 0, width: winPxW, height: winPxH), cornerWidth: 24, cornerHeight: 24, transform: nil)
-                    winCtx.addPath(rr)
-                    winCtx.setFillColor(CGColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0))
-                    winCtx.fillPath()
-                    if let mockWinCG = winCtx.makeImage(),
-                       let shadowedWinCG = coordinator.renderIsolatedWindowVerificationSample(
-                           windowImage: mockWinCG,
-                           rect: ASRect(x: 80, y: 80, width: 160, height: 100),
-                           includeShadow: true
-                       ),
-                       let shadowedBuf = PixelBufferRGBA(cgImage: shadowedWinCG) {
-                        let cornerAlpha = shadowedBuf.pixel(x: 0, y: 0).a
-                        let centerPixel = shadowedBuf.pixel(x: shadowedWinCG.width / 2, y: shadowedWinCG.height / 2)
-                        isolatedWindowOK = shadowedWinCG.width > winPxW
-                            && shadowedWinCG.height > winPxH
-                            && cornerAlpha == 0
-                            && centerPixel.a == 255
-                    }
-                }
-
-                coordinator.cancelSession()
-
-                var reorderedCfg = defaultCfg
-                reorderedCfg.toolbar.mainOrder = [.ocr, .copy] + defaultCfg.toolbar.mainOrder.filter { $0 != .ocr && $0 != .copy }
-                var windowedPinCfg = reorderedCfg
-                windowedPinCfg.pinAnnotationCoversDesktop = false
-                guard verifyReorderedScreenshotToolbar(snapshot: snap, config: reorderedCfg),
-                      verifyReorderedPinToolbar(image: baseCG, config: reorderedCfg),
-                      verifyReorderedPinToolbar(image: baseCG, config: windowedPinCfg),
-                      verifyToolbarPreferencesWriteback(image: baked, snapshot: snap, in: tempDir, toolbar: reorderedCfg.toolbar)
-                else {
-                    return false
-                }
-
-                // Verify Longshot first-mouse click acceptance, immediate smart-PNG disk write, and full-res tall Longshot annotation export
-                let firstMouseOK = FirstMouseHostingView(rootView: EmptyView()).acceptsFirstMouse(for: nil)
-                var smartSaveImmediateCfg = defaultCfg
-                smartSaveImmediateCfg.smartPngCompression = true
-                var smartSaveImmediateOK = false
-                if let immURL = smokeSave(for: baked, config: smartSaveImmediateCfg)?.url,
-                   let immData = try? Data(contentsOf: immURL),
-                   immData.count > 64 {
-                    smartSaveImmediateOK = true
-                }
-
-                var longshotSaveAndEditOK = false
-                let tallW = 800
-                let tallH = 2800
-                let tallBytes = [UInt8](repeating: 248, count: tallW * tallH * 4)
-                let tallBuf = PixelBufferRGBA(width: tallW, height: tallH, rgba: tallBytes)
-                if let tallCG = tallBuf.makeCGImage() {
-                    var lsSavedDims: (Int, Int)?
-                    let lsSession = LongshotSessionController(
-                        screen: screen,
-                        viewportTopDown: ASRect(x: 40, y: 40, width: 400, height: 300),
-                        initialCrop: tallBuf,
-                        config: defaultCfg,
-                        autoStartScroll: false
-                    )
-                    lsSession.onFinishSave = { cg, _, _ in
-                        lsSavedDims = (cg.width, cg.height)
-                    }
-                    lsSession.finishAndSave()
-
-                    let tallEditCoord = CaptureSessionCoordinator(
-                        config: reorderedCfg,
-                        mode: .standaloneImageEdit(tallCG, max(1.0, Double(screen.backingScaleFactor)), screen)
-                    )
-                    tallEditCoord.startStandaloneImageEdit(
-                        cgImage: tallCG,
-                        backingScale: max(1.0, Double(screen.backingScaleFactor)),
-                        screen: screen
-                    )
-                    defer { tallEditCoord.cancelSession() }
-                    let expectedEditOrder = reorderedToolbarIDs.filter { $0 != "output.longshot" }
-                    guard tallEditCoord.renderToolbarVerificationSample()?.buttonIDs == expectedEditOrder else {
-                        fputs("FAIL: Longshot result annotation toolbar did not follow the saved order\n", stderr)
-                        return false
-                    }
-                    if let tallBaked = tallEditCoord.renderStandaloneAnnotatedOutputSample() {
-                        longshotSaveAndEditOK = (lsSavedDims?.0 == tallW)
-                            && (lsSavedDims?.1 == tallH)
-                            && (tallBaked.width == tallW)
-                            && (tallBaked.height == tallH)
-                    }
-                }
-
-                // Optional Settings window snapshot dump when AIRSNIP_SMOKE_PREVIEW_DIR is active
-                if let dirPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_PREVIEW_DIR"] {
-                    let dirURL = URL(fileURLWithPath: dirPath)
-                    try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-                    let dummyApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("preview-config.json"),
-                                                       pinPasteboard: pasteboard)
-                    @MainActor func renderSettingsWindowSnapshot(
-                        tab: SettingsTab = .general,
-                        searchQuery: String = "",
-                        appearance: NSAppearance.Name,
-                        to outURL: URL
-                    ) {
-                        let rootView = SettingsRootView(
-                            app: dummyApp, initialTab: tab, initialSearchQuery: searchQuery,
-                            recorder: ShortcutRecorder(install: { _ in nil }, remove: { _ in }),
-                            login: LoginItemSettings(read: { .notRegistered }, register: {}, unregister: {}),
-                            readPermissions: { (false, false) }
-                        )
-                        let win = NSWindow(
-                            contentRect: NSRect(x: -5000, y: -5000, width: 880, height: 640),
-                            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                            backing: .buffered,
-                            defer: false
-                        )
-                        win.titleVisibility = .hidden
-                        win.titlebarAppearsTransparent = true
-                        let tb = NSToolbar(identifier: "preview.tb.\(UUID().uuidString)")
-                        tb.showsBaselineSeparator = false
-                        win.toolbar = tb
-                        win.toolbarStyle = .unified
-                        win.appearance = NSAppearance(named: appearance)
-                        let host = NSHostingView(rootView: rootView)
-                        host.frame = NSRect(x: 0, y: 0, width: 880, height: 640)
-                        host.appearance = NSAppearance(named: appearance)
-                        win.contentView = host
-                        win.layoutIfNeeded()
-                        host.layoutSubtreeIfNeeded()
-                        let targetView = win.contentView?.superview ?? host
-                        targetView.layoutSubtreeIfNeeded()
-                        if let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) {
-                            targetView.cacheDisplay(in: targetView.bounds, to: rep)
-                            if let png = rep.representation(using: .png, properties: [:]) {
-                                try? png.write(to: outURL)
-                            }
-                        }
-                        win.orderOut(nil)
-                    }
-
-                    dummyApp.updateConfig { $0.language = .zhHans }
-                    let tabsToDump: [(SettingsTab, String)] = [
-                        (.general, "01_general.png"),
-                        (.captureAndPin, "02_capture.png"),
-                        (.toolbar, "03_toolbar.png"),
-                        (.hotkeys, "04_hotkeys.png"),
-                        (.editor, "05_editor.png"),
-                        (.ocr, "06_ocr.png"),
-                        (.about, "07_about.png"),
-                    ]
-                    for (tab, fileName) in tabsToDump {
-                        renderSettingsWindowSnapshot(
-                            tab: tab,
-                            appearance: .aqua,
-                            to: dirURL.appendingPathComponent(fileName)
-                        )
-                    }
-
-                    // Dark appearance checks + Search filter + White (#FFFFFF) swatch preview contrast check
-                    renderSettingsWindowSnapshot(
-                        appearance: .darkAqua,
-                        to: dirURL.appendingPathComponent("01_general_dark.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        tab: .about,
-                        appearance: .darkAqua,
-                        to: dirURL.appendingPathComponent("07_about_dark.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        searchQuery: "压缩",
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("09_search.png")
-                    )
-
-                    dummyApp.updateConfig { $0.activeColorIndex = 0 } // #FFFFFF pure white swatch
-                    renderSettingsWindowSnapshot(
-                        tab: .editor,
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("05_editor_white_swatch.png")
-                    )
-
-                    // English UI verification snapshots
-                    dummyApp.updateConfig {
-                        $0.activeColorIndex = 1
-                        $0.language = .en
-                    }
-                    renderSettingsWindowSnapshot(
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("01_general_en.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        tab: .hotkeys,
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("04_hotkeys_en.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        tab: .about,
-                        appearance: .darkAqua,
-                        to: dirURL.appendingPathComponent("07_about_en_dark.png")
-                    )
-                    renderSettingsWindowSnapshot(
-                        searchQuery: "Project Info",
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("13_project_info_search_en.png")
-                    )
-                    dummyApp.updateConfig { $0.language = .zhHans }
-                    renderSettingsWindowSnapshot(
-                        searchQuery: "项目说明",
-                        appearance: .aqua,
-                        to: dirURL.appendingPathComponent("13_project_info_search.png")
-                    )
-
-                    let lsCtrl = LongshotSessionController(
-                        screen: screen,
-                        viewportTopDown: ASRect(x: 100, y: 100, width: 480, height: 320),
-                        initialCrop: rawBuf,
-                        config: defaultCfg,
-                        autoStartScroll: false
-                    )
-                    let lsPreviewRoot = ZStack {
-                        Color(white: 0.94)
-                        LongshotControlBarView(controller: lsCtrl)
-                            .padding(8)
-                    }
-                    let lsHost = NSHostingView(rootView: lsPreviewRoot)
-                    let size = NSSize(width: max(548, ceil(lsHost.fittingSize.width)), height: 58)
-                    lsHost.frame = NSRect(origin: .zero, size: size)
-                    lsHost.appearance = NSAppearance(named: .aqua)
-                    let offWin = NSWindow(
-                        contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
-                        styleMask: [.borderless],
-                        backing: .buffered,
-                        defer: false
-                    )
-                    offWin.appearance = NSAppearance(named: .aqua)
-                    offWin.contentView = lsHost
-                    lsHost.layoutSubtreeIfNeeded()
-                    if let rep = lsHost.bitmapImageRepForCachingDisplay(in: lsHost.bounds) {
-                        lsHost.cacheDisplay(in: lsHost.bounds, to: rep)
-                        if let png = rep.representation(using: .png, properties: [:]) {
-                            try? png.write(to: dirURL.appendingPathComponent("08_longshot_bar.png"))
-                        }
-                    }
-                    offWin.orderOut(nil)
-                }
-
-                guard visibleAndPersistent, !coordinator.hasVisibleWindows, ended else {
-                    fputs("FAIL: Capture overlay visibility or session lifecycle changed\n", stderr)
-                    return false
-                }
-                return isolatedWindowOK && firstMouseOK && smartSaveImmediateOK && longshotSaveAndEditOK
-            }
-            guard overlayOK else {
-                fputs("FAIL: App behavior verification failed\n", stderr)
-                return false
-            }
-
-            // Opening and closing many pin windows can delay async OCR in the smoke process.
-            print("[smoke] 验证贴图关闭、恢复与历史设置...")
-            let pinSaveConfigURL = tempDir.appendingPathComponent("pin-save", isDirectory: true).appendingPathComponent("config.json")
-            let pinRestoreOK = try MainActor.assumeIsolated {
-                guard let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
-                return try runCroppedPinStorageCheck(on: screen)
-                    && runPinZoomChecks(image: baseCG)
-                    && runRestoredPinZoomChecks(
-                        image: baseCG, configURL: tempDir.appendingPathComponent("pin-zoom-history/config.json")
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("clipboard-copy-before-close/config.json"),
-                        runClipboardCopyBeforePinCloseCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-config.json"),
-                        runPinRestoreChecks
-                    )
-                    && runUsedClipboardImageAfterRelaunchCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("used-clipboard-image/config.json")
-                    )
-                    && runLegacyClipboardRewriteAfterRelaunchCheck(
-                        output: PinAnnotationOutput(image: baked, state: PinAnnotationState(baseImage: baseCG,
-                            pixelsPerPoint: CGSize(width: 2, height: 2), document: doc.snapshot)),
-                        configURL: tempDir.appendingPathComponent("used-clipboard-compression/config.json")
-                    )
-                    && runUsedClipboardTextAfterRelaunchCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("used-clipboard-text/config.json")
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("text-pin-config.json"),
-                        runClipboardTextPinCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("text-pin-layout-config.json"),
-                        runTextPinLayoutCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("oversized-text-pin-config.json"),
-                        runOversizedTextPinCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("text-pin-copy-config.json"),
-                        runTextPinOriginalCopyCheck
-                    )
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-batch-config.json"),
-                        runBatchPinRestoreCheck
-                    )
-                    && runBatchCloseDuringPinAnnotationCheck(image: baseCG)
-                    && runClosedPinHistoryLimitCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-limit/config.json")
-                    )
-                    && runUnavailablePinHistoryCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-unavailable/config.json")
-                    )
-                    && runDiskPinHistoryCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-disk/config.json")
-                    )
-                    && runPinHistoryQuitCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-quit/config.json")
-                    )
-                    && runInterruptedPinHistoryWriteCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-interrupted/config.json")
-                    )
-                    && runPinHistoryLimitRecoveryCheck(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-limit-recovery/config.json")
-                    )
-                    && runFailedPinHistoryWriteCheck(image: baseCG, directory: tempDir)
-                    && withPinRestoreFixture(
-                        image: baseCG,
-                        configURL: tempDir.appendingPathComponent("pin-history-config/config.json"),
-                        runConfiguredPinHistoryCheck
-                    )
-                    && runPinHistoryCaptureSaveCheck(image: baseCG, configURL: pinSaveConfigURL)
-            }
-            guard pinRestoreOK else { return false }
-
-            guard MainActor.assumeIsolated({
-                checkUnfocusedPinAcceptsFirstMouse(image: baseCG)
-            }) else {
-                return false
-            }
-
-            print("smoke-test: ok (iSnip v\(UpdateChecker.currentVersion))")
-            return true
+            guard try MainActor.assumeIsolated({ try runPinChecks(artwork, in: tempDir) }) else { return false }
         } catch {
-            fputs("FAIL: Smoke test threw error: \(error)\n", stderr)
+            return fail("Smoke test threw error: \(error)")
+        }
+        print("smoke-test: ok (iSnip v\(UpdateChecker.currentVersion))")
+        return true
+    }
+
+    private static func checkConfig(in tempDir: URL) throws -> Bool {
+        let cfgURL = tempDir.appendingPathComponent("config.json")
+        var cfg = AirSnipConfig()
+        guard cfg.smartPngCompression == true,
+              cfg.compressClipboardPng == true,
+              cfg.askBeforeSave == false,
+              cfg.autoCheckUpdate,
+              cfg.longshotAutoScroll == true,
+              cfg.longshotScrollSpeed == .normal,
+              cfg.pinAnnotationCoversDesktop,
+              cfg.swatchColors[1] == RGBAColor(r: 255, g: 0, b: 0),
+              cfg.defaultLineWidth == 2.0,
+              cfg.pngCompressionQuality == .visuallyLossless,
+              cfg.nameStyle.formatBaseName().hasPrefix("isnip-") else {
+            return fail("Default iSnip config or smartPngCompression default mismatch")
+        }
+        cfg.toolbar.setVisible(.tool(.ellipse), false)
+        cfg.toolbar.setVisible(.ocr, false)
+        cfg.pinAnnotationCoversDesktop = false
+        cfg.autoCheckUpdate = false
+        try cfg.save(to: cfgURL)
+        let loaded = AirSnipConfig.load(from: cfgURL)
+        guard !loaded.toolbar.isVisible(.tool(.ellipse)),
+              !loaded.toolbar.isVisible(.ocr),
+              loaded.toolbar.isVisible(.tool(.rect)),
+              !loaded.pinAnnotationCoversDesktop,
+              !loaded.autoCheckUpdate,
+              try JSONDecoder().decode(AirSnipConfig.self, from: Data("{}".utf8)).pinAnnotationCoversDesktop,
+              loaded.smartPngCompression == true else {
+            return fail("Config roundtrip mismatch")
+        }
+        return true
+    }
+
+    private static func makeSmokeArtwork() -> SmokeArtwork? {
+        let baseW = 560
+        let baseH = 360
+        var rawBytes = [UInt8](repeating: 255, count: baseW * baseH * 4)
+        for y in 0..<baseH {
+            for x in 0..<baseW {
+                let i = (y * baseW + x) * 4
+                // Rich UI-like multi-band wallpaper + card backdrop so Liquid Glass blur & pngquant both shine
+                if x > 60 && x < 500 && y > 48 && y < 300 {
+                    rawBytes[i] = UInt8(242 - (y / 12))
+                    rawBytes[i + 1] = UInt8(246 - (x / 40))
+                    rawBytes[i + 2] = 252
+                } else {
+                    rawBytes[i] = UInt8(24 + (x * 90) / baseW)
+                    rawBytes[i + 1] = UInt8(72 + (y * 110) / baseH)
+                    rawBytes[i + 2] = UInt8(168 + ((x + y) * 60) / (baseW + baseH))
+                }
+                rawBytes[i + 3] = 255
+            }
+        }
+        guard let baseCG = PixelBufferRGBA(width: baseW, height: baseH, rgba: rawBytes).makeCGImage() else {
+            fputs("FAIL: Failed to create synthetic base CGImage\n", stderr)
+            return nil
+        }
+
+        let doc = AnnotationDocument()
+        let red = AnnotationStyle(color: RGBAColor(r: 229, g: 57, b: 53), lineWidth: 4)
+        doc.add(AnnotationObject(style: red, kind: .rect(a: ASPoint(10, 10), b: ASPoint(90, 60), cornerRadius: 8, filled: true)))
+        doc.add(AnnotationObject(style: red, kind: .straightArrow(from: ASPoint(20, 80), to: ASPoint(140, 110))))
+        doc.add(AnnotationObject(style: red, kind: .highlight(a: ASPoint(30, 30), b: ASPoint(120, 55), cornerRadius: 4)))
+        doc.add(AnnotationObject(style: red, kind: .blur(a: ASPoint(40, 40), b: ASPoint(130, 100), blurRadius: 12, cornerRadius: 6)))
+        doc.add(AnnotationObject(style: red, kind: .glow(a: ASPoint(15, 15), b: ASPoint(160, 115), cornerRadius: 8)))
+        doc.add(AnnotationObject(style: red, kind: .number(center: ASPoint(50, 95), tip: ASPoint(95, 95), number: 1, fontSize: 20)))
+        doc.add(AnnotationObject(style: red, kind: .line(from: ASPoint(10, 110), to: ASPoint(180, 110))))
+        doc.add(AnnotationObject(style: red, kind: .ellipse(a: ASPoint(100, 20), b: ASPoint(180, 70), filled: false)))
+        doc.add(AnnotationObject(style: red, kind: .freehand(points: [ASPoint(20, 20), ASPoint(40, 35), ASPoint(75, 25)])))
+        let m = AnnotationRenderer.measureText("iSnip 极速截图", fontFamily: "PingFang SC", fontSize: 20, bold: true, italic: false)
+        doc.add(AnnotationObject(style: red, kind: .text(pos: ASPoint(20, 50), text: "iSnip 极速截图", fontSize: 20, fontFamily: "PingFang SC", bold: true, italic: false, measuredWidth: m.width, measuredHeight: m.height)))
+
+        guard let baked = AnnotationRenderer.bakeOutput(
+            rawSelection: baseCG,
+            objects: doc.objects,
+            selectionOrigin: ASPoint(0, 0),
+            pixelScale: 2.0
+        ), baked.width == baseW && baked.height == baseH else {
+            fputs("FAIL: AnnotationRenderer.bakeOutput failed\n", stderr)
+            return nil
+        }
+        return SmokeArtwork(base: baseCG, baked: baked, document: doc.snapshot)
+    }
+
+    private static func checkEncoding(_ image: CGImage) throws -> Bool {
+        for format: ExportImageFormat in [.png, .jpeg, .webp] {
+            let data = try ImageEncoder.encode(image, format: format, scale: 2)
+            guard !data.isEmpty else { return fail("Image encoding produced empty output") }
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let dpiW = props[kCGImagePropertyDPIWidth] as? Double,
+                  let dpiH = props[kCGImagePropertyDPIHeight] as? Double,
+                  abs(dpiW - 144) < 0.5, abs(dpiH - 144) < 0.5,
+                  let decoded = NSImage(data: data),
+                  abs(decoded.size.width - CGFloat(image.width) / 2) < 0.5,
+                  abs(decoded.size.height - CGFloat(image.height) / 2) < 0.5 else {
+                return fail("\(format.displayName) 2x Retina DPI / 1:1 NSImage.size check failed")
+            }
+            if format == .webp {
+                guard let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                      let originalPixels = PixelBufferRGBA(cgImage: image),
+                      let decodedPixels = PixelBufferRGBA(cgImage: decoded),
+                      originalPixels == decodedPixels else {
+                    return fail("Lossless WebP roundtrip pixel mismatch")
+                }
+            }
+        }
+        return true
+    }
+
+    private static func checkPNGTools(_ baked: CGImage) throws -> Bool {
+        let compRes = try ImageEncoder.encodePNGWithReport(
+            baked,
+            scale: 2.0,
+            smartCompression: true,
+            quality: .visuallyLossless,
+            mode: .fullPipeline(oxipngMax: true)
+        )
+        guard compRes.usedPngquant,
+              compRes.usedOxipng,
+              compRes.compressedBytes < compRes.originalBytes,
+              let compSrc = CGImageSourceCreateWithData(compRes.data as CFData, nil),
+              let compProps = CGImageSourceCopyPropertiesAtIndex(compSrc, 0, nil) as? [CFString: Any],
+              let compDpiW = compProps[kCGImagePropertyDPIWidth] as? Double,
+              abs(compDpiW - 144.0) < 0.5,
+              let compDecoded = CGImageSourceCreateImageAtIndex(compSrc, 0, nil),
+              compDecoded.width == baked.width, compDecoded.height == baked.height else {
+            return fail("PngSmartCompressor pipeline failed (usedPngquant=\(compRes.usedPngquant), usedOxipng=\(compRes.usedOxipng), \(compRes.originalBytes) -> \(compRes.compressedBytes))")
+        }
+        print("[smoke]   ↳ PNG 智能压缩实测：\(compRes.originalBytes) B → \(compRes.compressedBytes) B (-\(compRes.savedRatioPercent)%)")
+        return true
+    }
+
+    private static func checkLongshot() -> Bool {
+        let w = 80
+        func makeFrame(scrollY: Int) -> PixelBufferRGBA {
+            let height = 60
+            var rgba = [UInt8](repeating: 255, count: w * height * 4)
+            for y in 0..<height {
+                let pageY = scrollY + y - 10
+                for x in 0..<w {
+                    let offset = (y * w + x) * 4
+                    if y < 10 || y >= 50 {
+                        rgba[offset] = y < 10 ? 20 : 90
+                        rgba[offset + 1] = y < 10 ? 80 : 30
+                        rgba[offset + 2] = UInt8(x * 2)
+                    } else {
+                        rgba[offset] = UInt8(pageY & 0xFF)
+                        rgba[offset + 1] = UInt8((x * 5 + pageY * 3) & 0xFF)
+                        rgba[offset + 2] = UInt8((pageY * 11) & 0xFF)
+                    }
+                }
+            }
+            return PixelBufferRGBA(width: w, height: height, rgba: rgba)
+        }
+
+        let lsCanvas = LongshotCanvas(width: w, frameHeight: 60)
+        lsCanvas.seed(makeFrame(scrollY: 0))
+        let s1 = lsCanvas.push(makeFrame(scrollY: 15))
+        let s2 = lsCanvas.push(makeFrame(scrollY: 30))
+        guard case .appended(15, 15) = s1,
+              case .appended(15, 15) = s2,
+              lsCanvas.headerHeight == 10,
+              lsCanvas.footerHeight == 10,
+              lsCanvas.totalHeight == 90 else {
+            return fail("LongshotCanvas stitching height mismatch (got \(lsCanvas.totalHeight))")
+        }
+        return true
+    }
+
+    private static let ocrFixturePayload = "https://github.com/zzusec/isnip"
+
+    private static func makeOCRFixture() -> CGImage? {
+        let ocrW = 680
+        let ocrH = 180
+        guard let ocrCtx = CGContext(
+            data: nil,
+            width: ocrW,
+            height: ocrH,
+            bitsPerComponent: 8,
+            bytesPerRow: ocrW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ocrCtx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        ocrCtx.fill(CGRect(x: 0, y: 0, width: ocrW, height: ocrH))
+        let nsGfx = NSGraphicsContext(cgContext: ocrCtx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsGfx
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 34, weight: .bold),
+            .foregroundColor: NSColor.black
+        ]
+        ("极速截图 iSnip 2026" as NSString).draw(at: NSPoint(x: 28, y: 65), withAttributes: attrs)
+        NSGraphicsContext.restoreGraphicsState()
+
+        if let qrFilter = CIFilter(name: "CIQRCodeGenerator") {
+            qrFilter.setValue(Data(ocrFixturePayload.utf8), forKey: "inputMessage")
+            qrFilter.setValue("M", forKey: "inputCorrectionLevel")
+            if let ciOut = qrFilter.outputImage {
+                let scaled = ciOut.transformed(by: CGAffineTransform(scaleX: 4, y: 4))
+                let ciCtx = CIContext(options: nil)
+                if let qrCG = ciCtx.createCGImage(scaled, from: scaled.extent) {
+                    ocrCtx.interpolationQuality = .none
+                    ocrCtx.draw(qrCG, in: CGRect(x: 510, y: 20, width: 140, height: 140))
+                }
+            }
+        }
+        return ocrCtx.makeImage()
+    }
+
+    private static func checkOCR(_ ocrImg: CGImage) throws -> Bool {
+        for language in ["auto", "zh-Hans"] {
+            let detailed = try LocalVisionOCR.recognizeDetailed(
+                cgImage: ocrImg,
+                languagePreference: language,
+                detectBarcodes: true
+            )
+            let textMatched = detailed.rawText.contains("极速截图") && detailed.rawText.contains("iSnip")
+            guard textMatched else {
+                return fail("LocalVisionOCR output missing expected text: \(detailed.rawText)")
+            }
+            guard detailed.barcodes.contains(ocrFixturePayload) else {
+                return fail("LocalVisionOCR barcode missing expected payload: \(detailed.barcodes)")
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    private static func verifyAppBehavior(_ artwork: SmokeArtwork, ocrImage ocrImg: CGImage, in tempDir: URL) -> Bool {
+        let baseCG = artwork.base
+        let baked = artwork.baked
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        guard let screen = NSScreen.main ?? NSScreen.screens.first,
+              let rawBuf = PixelBufferRGBA(cgImage: baseCG) else {
             return false
         }
+        for scale in [1, 2] {
+            guard verifyMagnifierLabels(on: screen, scale: scale) else { return false }
+        }
+        print("[smoke] PASS: 放大镜标签在 1×、2× 下的悬停、框选、拖边和拖角绘制")
+        guard verifyPinAnnotation(on: screen) else {
+            return fail("Windowed pin annotation, click-through, or image update mismatch")
+        }
+        let sFrame = screen.frame
+        let snap = CapturedScreenSnapshot(
+            screen: screen,
+            frameInGlobalAppKit: sFrame,
+            frameTopDown: ASRect(x: 0, y: 0, width: Double(sFrame.width), height: Double(sFrame.height)),
+            cgImage: baseCG,
+            backingScale: max(1.0, Double(screen.backingScaleFactor)),
+            windowsLocalTopDown: []
+        )
+        var ended = false
+        var defaultCfg = AirSnipConfig()
+        defaultCfg.theme = .light
+        defaultCfg.lastSaveDirectory = tempDir.path
+        var saveCfg = defaultCfg
+        saveCfg.smartPngCompression = false
+        guard let quickSaved1 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
+              FileManager.default.fileExists(atPath: quickSaved1.path),
+              let saved1Img = NSImage(contentsOf: quickSaved1),
+              abs(Double(saved1Img.size.width) - Double(baseCG.width) / snap.backingScale) < 0.5,
+              let quickSaved2 = smokeSave(for: baked, backingScale: snap.backingScale, config: saveCfg)?.url,
+              FileManager.default.fileExists(atPath: quickSaved2.path),
+              quickSaved1 != quickSaved2 else {
+            return false
+        }
+
+        // Exercise the same asynchronous recognition and result panel used by F2 / clipboard OCR,
+        // not just the synchronous Vision engine. This test uses only the synthetic fixture above.
+        let existingWindows = Set(NSApp.windows.map(\.windowNumber))
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let clipboardCount = pasteboard.changeCount
+        let ocrManager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
+            OutputService.copyStringToClipboard($0, to: pasteboard)
+        })
+        ocrManager.text = "previous result must be replaced"
+        ocrManager.recognizeAndPresent(rawSelectionImage: ocrImg, anchorScreenPoint: nil, config: defaultCfg)
+        _ = waitForSmokeWork(timeout: 60) { !ocrManager.isRecognizing }
+        let panelTextOK = ocrManager.text.contains("极速截图") && ocrManager.text.contains("iSnip")
+            && !ocrManager.text.contains("previous result")
+        let ocrPanelOK = !ocrManager.isRecognizing && ocrManager.errorMessage == nil
+            && panelTextOK
+            && ocrManager.barcodes.contains(ocrFixturePayload)
+            && pasteboard.changeCount == clipboardCount
+        defer { ocrManager.dismiss() }
+        if let previewPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_OCR_PREVIEW_PNG"] {
+            guard let view = NSApp.windows.first(where: { !existingWindows.contains($0.windowNumber) })?.contentView else {
+                return fail("OCR result panel missing for preview")
+            }
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            guard let png = rep.representation(using: .png, properties: [:]) else { return false }
+            do {
+                try png.write(to: URL(fileURLWithPath: previewPath))
+            } catch {
+                return fail("Could not save OCR panel preview: \(error)")
+            }
+        }
+        ocrManager.dismiss()
+        guard ocrPanelOK else {
+            return fail("OCR result panel did not finish recognition successfully")
+        }
+
+        let coordinator = CaptureSessionCoordinator(config: defaultCfg, mode: .normalCapture)
+        coordinator.onSessionEnded = { ended = true }
+        coordinator.startWithSnapshots([snap])
+        let visibleAndPersistent = coordinator.hasVisibleWindows
+            && coordinator.allPanelsPersistOnDeactivate
+            && coordinator.allPanelsZeroAnimationAndExactFrame
+
+        let sampleSel = ASRect(
+            x: max(20, Double(sFrame.width) * 0.15),
+            y: max(20, Double(sFrame.height) * 0.20),
+            width: min(640, Double(sFrame.width) * 0.65),
+            height: min(320, Double(sFrame.height) * 0.45)
+        )
+        guard let sample = coordinator.renderToolbarVerificationSample(selection: sampleSel),
+              sample.buttonIDs == defaultToolbarIDs, !sample.hasSecondaryBar,
+              !hasUniformToolbarSpacing(sample) else {
+            coordinator.cancelSession()
+            return fail("Default screenshot toolbar buttons or dividers changed")
+        }
+        coordinator.exportToolbarVerificationPreviews()
+
+        // Verify Isolated Window Capture baking (transparent rounded corners + red annotation + macOS drop shadow)
+        var isolatedWindowOK = false
+        let winPxW = 320
+        let winPxH = 200
+        if let winCtx = CGContext(
+            data: nil,
+            width: winPxW,
+            height: winPxH,
+            bitsPerComponent: 8,
+            bytesPerRow: winPxW * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            let rr = CGPath(roundedRect: CGRect(x: 0, y: 0, width: winPxW, height: winPxH), cornerWidth: 24, cornerHeight: 24, transform: nil)
+            winCtx.addPath(rr)
+            winCtx.setFillColor(CGColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0))
+            winCtx.fillPath()
+            if let mockWinCG = winCtx.makeImage(),
+               let shadowedWinCG = coordinator.renderIsolatedWindowVerificationSample(
+                   windowImage: mockWinCG,
+                   rect: ASRect(x: 80, y: 80, width: 160, height: 100),
+                   includeShadow: true
+               ),
+               let shadowedBuf = PixelBufferRGBA(cgImage: shadowedWinCG) {
+                let cornerAlpha = shadowedBuf.pixel(x: 0, y: 0).a
+                let centerPixel = shadowedBuf.pixel(x: shadowedWinCG.width / 2, y: shadowedWinCG.height / 2)
+                isolatedWindowOK = shadowedWinCG.width > winPxW
+                    && shadowedWinCG.height > winPxH
+                    && cornerAlpha == 0
+                    && centerPixel.a == 255
+            }
+        }
+
+        coordinator.cancelSession()
+
+        var reorderedCfg = defaultCfg
+        reorderedCfg.toolbar.mainOrder = [.ocr, .copy] + defaultCfg.toolbar.mainOrder.filter { $0 != .ocr && $0 != .copy }
+        var windowedPinCfg = reorderedCfg
+        windowedPinCfg.pinAnnotationCoversDesktop = false
+        guard verifyReorderedScreenshotToolbar(snapshot: snap, config: reorderedCfg),
+              verifyReorderedPinToolbar(image: baseCG, config: reorderedCfg),
+              verifyReorderedPinToolbar(image: baseCG, config: windowedPinCfg),
+              verifyToolbarPreferencesWriteback(image: baked, snapshot: snap, in: tempDir, toolbar: reorderedCfg.toolbar)
+        else {
+            return false
+        }
+
+        // Verify Longshot first-mouse click acceptance, immediate smart-PNG disk write, and full-res tall Longshot annotation export
+        let firstMouseOK = FirstMouseHostingView(rootView: EmptyView()).acceptsFirstMouse(for: nil)
+        var smartSaveImmediateCfg = defaultCfg
+        smartSaveImmediateCfg.smartPngCompression = true
+        var smartSaveImmediateOK = false
+        if let immURL = smokeSave(for: baked, config: smartSaveImmediateCfg)?.url,
+           let immData = try? Data(contentsOf: immURL),
+           immData.count > 64 {
+            smartSaveImmediateOK = true
+        }
+
+        var longshotSaveAndEditOK = false
+        let tallW = 800
+        let tallH = 2800
+        let tallBytes = [UInt8](repeating: 248, count: tallW * tallH * 4)
+        let tallBuf = PixelBufferRGBA(width: tallW, height: tallH, rgba: tallBytes)
+        if let tallCG = tallBuf.makeCGImage() {
+            var lsSavedDims: (Int, Int)?
+            let lsSession = LongshotSessionController(
+                screen: screen,
+                viewportTopDown: ASRect(x: 40, y: 40, width: 400, height: 300),
+                initialCrop: tallBuf,
+                config: defaultCfg,
+                autoStartScroll: false
+            )
+            lsSession.onFinishSave = { cg, _, _ in
+                lsSavedDims = (cg.width, cg.height)
+            }
+            lsSession.finishAndSave()
+
+            let tallEditCoord = CaptureSessionCoordinator(
+                config: reorderedCfg,
+                mode: .standaloneImageEdit(tallCG, max(1.0, Double(screen.backingScaleFactor)), screen)
+            )
+            tallEditCoord.startStandaloneImageEdit(
+                cgImage: tallCG,
+                backingScale: max(1.0, Double(screen.backingScaleFactor)),
+                screen: screen
+            )
+            defer { tallEditCoord.cancelSession() }
+            let expectedEditOrder = reorderedToolbarIDs.filter { $0 != "output.longshot" }
+            guard tallEditCoord.renderToolbarVerificationSample()?.buttonIDs == expectedEditOrder else {
+                return fail("Longshot result annotation toolbar did not follow the saved order")
+            }
+            if let tallBaked = tallEditCoord.renderStandaloneAnnotatedOutputSample() {
+                longshotSaveAndEditOK = (lsSavedDims?.0 == tallW)
+                    && (lsSavedDims?.1 == tallH)
+                    && (tallBaked.width == tallW)
+                    && (tallBaked.height == tallH)
+            }
+        }
+
+        // Optional Settings window snapshot dump when AIRSNIP_SMOKE_PREVIEW_DIR is active
+        if let dirPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_PREVIEW_DIR"] {
+            let dirURL = URL(fileURLWithPath: dirPath)
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            let dummyApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("preview-config.json"),
+                                               pinPasteboard: pasteboard)
+            @MainActor func renderSettingsWindowSnapshot(
+                tab: SettingsTab = .general,
+                searchQuery: String = "",
+                appearance: NSAppearance.Name,
+                to outURL: URL
+            ) {
+                let rootView = SettingsRootView(
+                    app: dummyApp, initialTab: tab, initialSearchQuery: searchQuery,
+                    recorder: ShortcutRecorder(install: { _ in nil }, remove: { _ in }),
+                    login: LoginItemSettings(read: { .notRegistered }, register: {}, unregister: {}),
+                    readPermissions: { (false, false) }
+                )
+                let win = NSWindow(
+                    contentRect: NSRect(x: -5000, y: -5000, width: 880, height: 640),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.titleVisibility = .hidden
+                win.titlebarAppearsTransparent = true
+                let tb = NSToolbar(identifier: "preview.tb.\(UUID().uuidString)")
+                tb.showsBaselineSeparator = false
+                win.toolbar = tb
+                win.toolbarStyle = .unified
+                win.appearance = NSAppearance(named: appearance)
+                let host = NSHostingView(rootView: rootView)
+                host.frame = NSRect(x: 0, y: 0, width: 880, height: 640)
+                host.appearance = NSAppearance(named: appearance)
+                win.contentView = host
+                win.layoutIfNeeded()
+                host.layoutSubtreeIfNeeded()
+                let targetView = win.contentView?.superview ?? host
+                targetView.layoutSubtreeIfNeeded()
+                if let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) {
+                    targetView.cacheDisplay(in: targetView.bounds, to: rep)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: outURL)
+                    }
+                }
+                win.orderOut(nil)
+            }
+
+            dummyApp.updateConfig { $0.language = .zhHans }
+            let tabsToDump: [(SettingsTab, String)] = [
+                (.general, "01_general.png"),
+                (.captureAndPin, "02_capture.png"),
+                (.toolbar, "03_toolbar.png"),
+                (.hotkeys, "04_hotkeys.png"),
+                (.editor, "05_editor.png"),
+                (.ocr, "06_ocr.png"),
+                (.about, "07_about.png"),
+            ]
+            for (tab, fileName) in tabsToDump {
+                renderSettingsWindowSnapshot(
+                    tab: tab,
+                    appearance: .aqua,
+                    to: dirURL.appendingPathComponent(fileName)
+                )
+            }
+
+            // Dark appearance checks + Search filter + White (#FFFFFF) swatch preview contrast check
+            renderSettingsWindowSnapshot(
+                appearance: .darkAqua,
+                to: dirURL.appendingPathComponent("01_general_dark.png")
+            )
+            renderSettingsWindowSnapshot(
+                tab: .about,
+                appearance: .darkAqua,
+                to: dirURL.appendingPathComponent("07_about_dark.png")
+            )
+            renderSettingsWindowSnapshot(
+                searchQuery: "压缩",
+                appearance: .aqua,
+                to: dirURL.appendingPathComponent("09_search.png")
+            )
+
+            dummyApp.updateConfig { $0.activeColorIndex = 0 } // #FFFFFF pure white swatch
+            renderSettingsWindowSnapshot(
+                tab: .editor,
+                appearance: .aqua,
+                to: dirURL.appendingPathComponent("05_editor_white_swatch.png")
+            )
+
+            // English UI verification snapshots
+            dummyApp.updateConfig {
+                $0.activeColorIndex = 1
+                $0.language = .en
+            }
+            renderSettingsWindowSnapshot(
+                appearance: .aqua,
+                to: dirURL.appendingPathComponent("01_general_en.png")
+            )
+            renderSettingsWindowSnapshot(
+                tab: .hotkeys,
+                appearance: .aqua,
+                to: dirURL.appendingPathComponent("04_hotkeys_en.png")
+            )
+            renderSettingsWindowSnapshot(
+                tab: .about,
+                appearance: .darkAqua,
+                to: dirURL.appendingPathComponent("07_about_en_dark.png")
+            )
+            renderSettingsWindowSnapshot(
+                searchQuery: "Project Info",
+                appearance: .aqua,
+                to: dirURL.appendingPathComponent("13_project_info_search_en.png")
+            )
+            dummyApp.updateConfig { $0.language = .zhHans }
+            renderSettingsWindowSnapshot(
+                searchQuery: "项目说明",
+                appearance: .aqua,
+                to: dirURL.appendingPathComponent("13_project_info_search.png")
+            )
+
+            let lsCtrl = LongshotSessionController(
+                screen: screen,
+                viewportTopDown: ASRect(x: 100, y: 100, width: 480, height: 320),
+                initialCrop: rawBuf,
+                config: defaultCfg,
+                autoStartScroll: false
+            )
+            let lsPreviewRoot = ZStack {
+                Color(white: 0.94)
+                LongshotControlBarView(controller: lsCtrl)
+                    .padding(8)
+            }
+            let lsHost = NSHostingView(rootView: lsPreviewRoot)
+            let size = NSSize(width: max(548, ceil(lsHost.fittingSize.width)), height: 58)
+            lsHost.frame = NSRect(origin: .zero, size: size)
+            lsHost.appearance = NSAppearance(named: .aqua)
+            let offWin = NSWindow(
+                contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            offWin.appearance = NSAppearance(named: .aqua)
+            offWin.contentView = lsHost
+            lsHost.layoutSubtreeIfNeeded()
+            if let rep = lsHost.bitmapImageRepForCachingDisplay(in: lsHost.bounds) {
+                lsHost.cacheDisplay(in: lsHost.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: dirURL.appendingPathComponent("08_longshot_bar.png"))
+                }
+            }
+            offWin.orderOut(nil)
+        }
+
+        guard visibleAndPersistent, !coordinator.hasVisibleWindows, ended else {
+            return fail("Capture overlay visibility or session lifecycle changed")
+        }
+        return isolatedWindowOK && firstMouseOK && smartSaveImmediateOK && longshotSaveAndEditOK
+    }
+
+    @MainActor
+    private static func runPinChecks(_ artwork: SmokeArtwork, in tempDir: URL) throws -> Bool {
+        let baseCG = artwork.base
+        let baked = artwork.baked
+        let pinSaveConfigURL = tempDir.appendingPathComponent("pin-save", isDirectory: true).appendingPathComponent("config.json")
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
+        let restored = try runCroppedPinStorageCheck(on: screen)
+            && runPinZoomChecks(image: baseCG)
+            && runRestoredPinZoomChecks(
+                image: baseCG, configURL: tempDir.appendingPathComponent("pin-zoom-history/config.json")
+            )
+            && withPinRestoreFixture(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("clipboard-copy-before-close/config.json"),
+                runClipboardCopyBeforePinCloseCheck
+            )
+            && withPinRestoreFixture(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("pin-config.json"),
+                runPinRestoreChecks
+            )
+            && runUsedClipboardImageAfterRelaunchCheck(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("used-clipboard-image/config.json")
+            )
+            && runLegacyClipboardRewriteAfterRelaunchCheck(
+                output: PinAnnotationOutput(image: baked, state: PinAnnotationState(baseImage: baseCG,
+                    pixelsPerPoint: CGSize(width: 2, height: 2), document: artwork.document)),
+                configURL: tempDir.appendingPathComponent("used-clipboard-compression/config.json")
+            )
+            && runUsedClipboardTextAfterRelaunchCheck(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("used-clipboard-text/config.json")
+            )
+            && withPinRestoreFixture(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("text-pin-config.json"),
+                runClipboardTextPinCheck
+            )
+            && withPinRestoreFixture(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("text-pin-layout-config.json"),
+                runTextPinLayoutCheck
+            )
+            && withPinRestoreFixture(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("oversized-text-pin-config.json"),
+                runOversizedTextPinCheck
+            )
+            && withPinRestoreFixture(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("text-pin-copy-config.json"),
+                runTextPinOriginalCopyCheck
+            )
+            && withPinRestoreFixture(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("pin-batch-config.json"),
+                runBatchPinRestoreCheck
+            )
+            && runBatchCloseDuringPinAnnotationCheck(image: baseCG)
+            && runClosedPinHistoryLimitCheck(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("pin-history-limit/config.json")
+            )
+            && runUnavailablePinHistoryCheck(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("pin-history-unavailable/config.json")
+            )
+            && runDiskPinHistoryCheck(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("pin-history-disk/config.json")
+            )
+            && runPinHistoryQuitCheck(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("pin-history-quit/config.json")
+            )
+            && runInterruptedPinHistoryWriteCheck(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("pin-history-interrupted/config.json")
+            )
+            && runPinHistoryLimitRecoveryCheck(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("pin-history-limit-recovery/config.json")
+            )
+            && runFailedPinHistoryWriteCheck(image: baseCG, directory: tempDir)
+            && withPinRestoreFixture(
+                image: baseCG,
+                configURL: tempDir.appendingPathComponent("pin-history-config/config.json"),
+                runConfiguredPinHistoryCheck
+            )
+            && runPinHistoryCaptureSaveCheck(image: baseCG, configURL: pinSaveConfigURL)
+        return restored && checkUnfocusedPinAcceptsFirstMouse(image: baseCG)
     }
 
     private static let defaultToolbarIDs = [
