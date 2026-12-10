@@ -41,13 +41,25 @@ final class PermissionResetTests: XCTestCase {
         ])
     }
 
-    func testPermissionTimeoutTerminatesAndReapsWithoutReportingSuccess() {
-        var remaining = true, terminated = 0, killed = 0, reaped = 0, time = 0.0
-        let ok = PermissionReset.waitForReset(running: { remaining }, status: { 0 }, terminate: { terminated += 1 },
-                                               kill: { killed += 1; remaining = false }, reap: { reaped += 1 },
-                                               now: { time }, pause: { time += 1 })
-        XCTAssertFalse(ok)
-        XCTAssertEqual([terminated, killed, reaped], [1, 1, 1])
+    func testResetProcessReportsEarlyExitAndNonzeroStatus() throws {
+        for code in [0, 7] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", "exit \(code)"]
+            XCTAssertEqual(try PermissionReset.runResetProcess(process), code == 0)
+            XCTAssertFalse(process.isRunning)
+            XCTAssertEqual(process.terminationStatus, Int32(code))
+        }
+    }
+
+    func testPermissionTimeoutTerminatesAndReapsWithoutReportingSuccess() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "trap '' TERM; exec /bin/sleep 30"]
+        XCTAssertFalse(try PermissionReset.runResetProcess(process, timeout: .seconds(1)))
+        XCTAssertFalse(process.isRunning)
+        XCTAssertEqual(process.terminationReason, .uncaughtSignal)
+        XCTAssertEqual(process.terminationStatus, SIGKILL)
     }
 
     func testWaiterNeedsPermissionAndActualExitAndNeverLaunchesTwice() {
