@@ -52,7 +52,7 @@ final class LongshotSavePNG: @unchecked Sendable {
         return (workspace, url, stamp)
     }
 
-    /// 3C-03 can prepare this off-main, then publish without borrowing the save panel.
+    /// The clipboard lease keeps the same original alive independently of the save.
     func clipboardSource() throws -> DeferredClipboard.Source {
         let (owner, url, _) = try preparedFile()
         guard let source = DeferredClipboard.Source(validatingPNG: url, ownedBy: owner, scale: scale) else {
@@ -61,8 +61,14 @@ final class LongshotSavePNG: @unchecked Sendable {
         return source
     }
 
-    @MainActor func publish(config: AirSnipConfig, to board: NSPasteboard) {
+    @MainActor func publish(config: AirSnipConfig, to board: NSPasteboard, using clipboard: DeferredClipboard,
+                            mode: DeferredClipboard.Mode?) {
         autoreleasepool {
+            if let mode {
+                guard let source = try? clipboardSource() else { return }
+                clipboard.publish(source, to: board, config: config, mode: mode)
+                return
+            }
             _ = OutputService.copyImageToClipboard(image, backingScale: scale, config: config, to: board, encodePNG: { _, _ in
                 let (_, url, stamp) = try self.preparedFile()
                 let data = try self.files.read(url)

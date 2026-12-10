@@ -242,7 +242,7 @@ public enum ScreenCaptureService {
                 cfg.showsCursor = false
                 cfg.capturesAudio = false
 
-                guard let cgImg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) else { return nil }
+                guard let cgImg = await FrozenPreviewFrame.read(display: display, filter: filter, configuration: cfg) else { return nil }
 
                 // Convert AppKit screen frame (bottom-left origin) to CG global top-down coordinates
                 let topDownY = primaryHeight - display.frame.maxY

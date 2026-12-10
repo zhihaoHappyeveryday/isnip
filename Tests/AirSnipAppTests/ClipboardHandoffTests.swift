@@ -974,9 +974,13 @@ extension ClipboardHandoffTests {
         let base = try fixture.whiteImage(width: image.width, height: image.height)
         let state = PinAnnotationState(baseImage: base, pixelsPerPoint: CGSize(width: 2.5, height: 2.501), document: document)
         let app = fixture.app
+        app.clipboardDeliveryMode = .promised
         app.readClipboardOffer = { _, _, _ in XCTFail("F3 read public bytes for a hot copy"); return nil }
-        XCTAssertNotNil(app.deferredClipboard.publish(.init(image, scale: 2), annotation: .hot(state),
-                                                        to: fixture.board, config: app.config, mode: .promised))
+        app.writeClipboardImage = { _, _, _, _, _ in XCTFail("The real copy must use deferred publication"); return nil }
+        let before = fixture.board.changeCount
+        let session = app.makeSessionCoordinator(mode: .normalCapture)
+        try XCTUnwrap(session.copyOutput)(PinAnnotationOutput(image: image, state: state), 2)
+        XCTAssertEqual(fixture.board.changeCount, before + 1)
         let start = DispatchTime.now().uptimeNanoseconds
         await fixture.pressF3()
         print("[3C-02] hot F3 to shown pin ms=\(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)")

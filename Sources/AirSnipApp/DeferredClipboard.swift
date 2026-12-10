@@ -2,11 +2,10 @@ import AirSnipCore
 import AppKit
 import ImageIO
 
-/// Candidate publication seam. The caller chooses prepared delivery or an experimentally
-/// qualified promise; the regular copy actions still use ADR 0004 until 3C-03/08.
+/// Lossless publication. A caller can prepare PNG first or let a qualified source provide it on demand.
 @MainActor
 final class DeferredClipboard {
-    enum Mode { case prepared, promised }
+    enum Mode: String { case prepared, promised }
 
     /// An independent lease on the final (flattened) pixels, not the annotation base.
     /// Borrowers may retain it after the board changes. Cold loading is synchronous I/O.

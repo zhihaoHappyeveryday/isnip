@@ -771,17 +771,19 @@ public enum SmokeTestRunner {
         var app = fixture.open()
         updateConfigAndWait(app) { $0.lastSaveDirectory = fixture.directory.path }
         defer { fixture.cleanUp(app, waitForWrites: false) }
+        app.clipboardDeliveryMode = .prepared
         let session = app.makeSessionCoordinator(mode: .normalCapture)
+        let before = pasteboard.changeCount
         session.copyOutput?(output, 2)
         let originalRevision = pasteboard.changeCount
-        guard let raw = try? ImageEncoder.encode(image, format: .png, scale: 2),
+        guard originalRevision == before + 1, pasteboard.pasteboardItems?.map(\.types) == [[.png]],
               let originalPNG = pasteboard.data(forType: .png),
-              let clip = OutputService.readPinFromClipboard(from: pasteboard, excluding: nil) else { return false }
-        let copyID = clip.copyID
-        guard originalPNG.count < raw.count, let expectedAsset = output.state?.assetID else {
-            return fail("Packaged quantizer did not supply the clipboard image")
+              let clip = OutputService.readPinFromClipboard(from: pasteboard, excluding: nil),
+              PixelBufferRGBA(cgImage: clip.cgImage) == PixelBufferRGBA(cgImage: image),
+              let expectedAsset = output.state?.assetID else {
+            return fail("Prepared clipboard output must be a single lossless PNG with a reversible draft")
         }
-        print("[smoke] Clipboard publication: original \(raw.count) bytes, published \(originalPNG.count) bytes")
+        let copyID = clip.copyID
         triggerPinAndWait(app)
         guard let opened = app.pinManager.windows.last, opened.cgImage.width == image.width,
               opened.pinAnnotationState?.assetID == expectedAsset,
