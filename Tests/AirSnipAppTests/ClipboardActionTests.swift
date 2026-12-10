@@ -1178,25 +1178,19 @@ extension ClipboardActionTests {
             }()
             let small = try XCTUnwrap(pixels(480, 320).makeCGImage())
             let input = dir.appendingPathComponent("quantizer-input.png")
-            let script = dir.appendingPathComponent("quantizer-replay")
-            let replay = script.appendingPathExtension("png")
+            let compressed = dir.appendingPathComponent("quantizer-output.png")
+            let quantizer = try XCTUnwrap(PngSmartCompressor.resolveHelperBinary(named: "pngquant"))
             try ImageEncoder.writeOriginalPNG(small, scale: 2, to: input)
             let prepare = Process()
-            prepare.executableURL = try XCTUnwrap(PngSmartCompressor.resolveHelperBinary(named: "pngquant"))
-            prepare.arguments = ["--speed", "11", "--output", replay.path, "--", input.path]
+            prepare.executableURL = quantizer
+            prepare.arguments = PngSmartCompressor.quantizeArguments(speed: 11, quality: .visuallyLossless, input: input, output: compressed)
             try prepare.run()
             prepare.waitUntilExit()
             XCTAssertEqual(prepare.terminationStatus, 0)
-            XCTAssertLessThan(try Data(contentsOf: replay).count, try Data(contentsOf: input).count)
-            try """
-            #!/bin/sh
-            while [ "$1" != "--output" ]; do shift; done
-            exec /bin/cp "$0.png" "$2"
-            """.write(to: script, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+            XCTAssertLessThan(try Data(contentsOf: compressed).count, try Data(contentsOf: input).count)
             for route in ["explicit", "preference", "fallback", "cancel"] {
                 let quantize = route == "preference"
-                app.longshotSaveIO.resolveQuantizer = { script }
+                app.longshotSaveIO.resolveQuantizer = { quantizer }
                 let expected = dir.appendingPathComponent(UUID().uuidString)
                 let target = dir.appendingPathComponent(UUID().uuidString + ".png")
                 let unavailable = dir.appendingPathComponent("not-a-folder")
@@ -1241,7 +1235,7 @@ extension ClipboardActionTests {
                     XCTAssertEqual(encodes, 1)
                     XCTAssertEqual(released.sorted(), quantize ? ["original.png", "quant.png"] : ["original.png"])
                     if quantize {
-                        XCTAssertEqual(board.data(forType: .png), try? Data(contentsOf: replay))
+                        XCTAssertEqual(board.data(forType: .png), try? Data(contentsOf: compressed))
                     }
                     XCTAssertNil(publishedObject)
                     XCTAssertEqual(board.changeCount, baseline + 1)
