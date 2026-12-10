@@ -84,6 +84,7 @@ sh scripts/install-local.sh --no-pull
 | **Global** | `⌃F` | Capture & OCR |
 | **Global** | `⌥D` / `⌥S` | Translate Selection / Capture & Translate (macOS 15+) |
 | **Global** | `F3` / `⌃F3` | Pin or Restore / Toggle All Pin Borders |
+| **Capture selection** | Right-click / `Esc` | Right-click to withdraw an unfinished selection or clear an unannotated one and select again. Annotations and edit history are kept. With no selection, right-click exits. Esc requests cancellation. |
 | **Selection & Output** | `Enter` / Double-Click | Copy capture to clipboard and finish |
 | **Selection & Output** | `⌘S` / `⇧⌘S` | Silent save to default folder / Save As… |
 | **Selection & Output** | `S` / `T` | Start Scrolling Capture (`Space` pause/resume, `Enter` save & copy) / OCR selection |

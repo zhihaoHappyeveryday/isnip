@@ -106,6 +106,7 @@ public final class LongshotSessionController: ObservableObject {
     private(set) var captureLoopTask: Task<Void, Never>?
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
+    private var keyFocusObservers: [NSObjectProtocol] = []
     private var globalScrollMonitor: Any?
     private var lifecycle = Lifecycle.ready
     private static var hotkeyOwners: [ObjectIdentifier: ObjectIdentifier] = [:]
@@ -236,6 +237,8 @@ public final class LongshotSessionController: ObservableObject {
         }
         if let g = globalKeyMonitor { NSEvent.removeMonitor(g); globalKeyMonitor = nil }
         if let l = localKeyMonitor { NSEvent.removeMonitor(l); localKeyMonitor = nil }
+        keyFocusObservers.forEach(NotificationCenter.default.removeObserver)
+        keyFocusObservers.removeAll()
         if let s = globalScrollMonitor { NSEvent.removeMonitor(s); globalScrollMonitor = nil }
         removeActivationObserver()
         for observer in hintPlacementObservers { NotificationCenter.default.removeObserver(observer) }
@@ -554,36 +557,62 @@ public final class LongshotSessionController: ObservableObject {
         }
     }
 
+    private static func ownsEditShortcuts(_ window: NSWindow?) -> Bool {
+        window is KeyableBubblePanel || window is SettingsWindow
+    }
+
     private func installKeyMonitors(globalInput: Bool) {
         // 1. Register Carbon session hotkeys so `Space`, `Enter`, `Esc`, `⌘S`, `⌘C`, `⌘Z` are reliably intercepted
         //    and consumed even when Chrome/Safari is focused (preventing browser PageDown / link click / Save Page As).
         let batch = HotkeyBatch()
-        let carbonSpecs = batch.registrations.map { (id: $0.id, keyCode: $0.keyCode, modifiers: $0.modifiers.carbonFlags) }
-        let hotkeyManager = globalInput ? GlobalHotkeyManager.shared : nil
-        if let hotkeyManager {
+        var registeredIDs = Set<UInt32>()
+        if globalInput, let hotkeyManager = GlobalHotkeyManager.shared {
+            func carbonSpecs() -> [(id: UInt32, keyCode: Int, modifiers: UInt32)] {
+                let editing = NSApp.isActive && Self.ownsEditShortcuts(NSApp.keyWindow)
+                return batch.registrations.filter { !editing || ($0.action != .copy && $0.action != .undo) }
+                    .map { ($0.id, $0.keyCode, $0.modifiers.carbonFlags) }
+            }
+
             installedHotkeyManager = hotkeyManager
             Self.hotkeyOwners[ObjectIdentifier(hotkeyManager)] = ObjectIdentifier(self)
-        }
-        let registeredIDs = hotkeyManager?.registerTransientHotKeys(carbonSpecs) { [weak self] id in
-            guard let self, self.lifecycle == .running, let action = batch.action(for: id) else { return }
-            switch action {
-            case .toggleScroll: self.toggleAutoScroll()
-            case .save: self.finishAndSave()
-            case .saveWithDialog: self.finishAndSave(forceDialog: true)
-            case .cancel: self.cancel()
-            case .copy: self.finishAndCopy()
-            case .undo: self.undoLastSegment()
+            registeredIDs = hotkeyManager.registerTransientHotKeys(carbonSpecs()) { [weak self] id in
+                guard let self, self.lifecycle == .running, registeredIDs.contains(id),
+                      let action = batch.action(for: id) else { return }
+                switch action {
+                case .toggleScroll: self.toggleAutoScroll()
+                case .save: self.finishAndSave()
+                case .saveWithDialog: self.finishAndSave(forceDialog: true)
+                case .cancel: self.cancel()
+                case .copy: self.finishAndCopy()
+                case .undo: self.undoLastSegment()
+                }
             }
-        } ?? []
-        let registeredKeys = batch.registrations.filter { registeredIDs.contains($0.id) }
+            // A registered Carbon hotkey consumes the key before the local monitor can yield it.
+            let center = NotificationCenter.default
+            for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                         NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+                keyFocusObservers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self, weak hotkeyManager] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let hotkeyManager,
+                              Self.hotkeyOwners[ObjectIdentifier(hotkeyManager)] == ObjectIdentifier(self) else { return }
+                        registeredIDs = hotkeyManager.updateTransientHotKeys(carbonSpecs())
+                    }
+                })
+            }
+        }
 
         let handleKey: (NSEvent, Bool) -> Bool = { [weak self] ev, fromGlobalMonitor in
             guard let self, self.lifecycle == .running else { return false }
             let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let keyCode = Int(ev.keyCode)
+            if !fromGlobalMonitor, Self.ownsEditShortcuts(ev.window ?? NSApp.keyWindow),
+               keyCode == kVK_ANSI_C || keyCode == kVK_ANSI_Z,
+               flags.intersection([.command, .control, .option]) == .command { return false }
 
             func handledByCarbon(_ modifiers: HotkeyModifiers = []) -> Bool {
-                fromGlobalMonitor && registeredKeys.contains { $0.keyCode == keyCode && $0.modifiers == modifiers }
+                fromGlobalMonitor && batch.registrations.contains {
+                    registeredIDs.contains($0.id) && $0.keyCode == keyCode && $0.modifiers == modifiers
+                }
             }
 
             let cmdOrCtrl = flags.contains(.command) || flags.contains(.control)

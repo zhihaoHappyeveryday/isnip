@@ -35,12 +35,23 @@ enum ToastHUD {
         let reduceTransparency: Bool
     }
 
-    private struct ActiveToast {
+    private struct Request {
         let content: Content
+        let lifetime: TimeInterval
+        weak var window: NSWindow?
+        let sourceDisplayID: CGDirectDisplayID?
+        let isConfirmation: Bool
+        let onEnd: ((Presentation) -> Void)?
+        let presentation = Presentation()
+
+        func end() { onEnd?(presentation) }
+    }
+
+    private struct ActiveToast {
+        var request: Request
         let style: SurfaceStyle
         let panel: NSPanel
         let card: CardView
-        var presentation: Presentation
         var isFadingOut = false
     }
 
@@ -54,6 +65,7 @@ enum ToastHUD {
     }
     static var scheduleDismissal: FeedbackScheduler = scheduleFeedback
 
+    private static var deferred: Request?
     private static var active: ActiveToast?
     private static var cancelDismissal: (@MainActor () -> Void)?
     private static let entranceDuration: TimeInterval = 0.14
@@ -73,14 +85,29 @@ enum ToastHUD {
         symbol: String? = nil,
         duration: TimeInterval? = nil,
         above window: NSWindow? = nil,
-        sourceDisplayID: CGDirectDisplayID? = nil
+        sourceDisplayID: CGDirectDisplayID? = nil,
+        isConfirmation: Bool = false,
+        onEnd: ((Presentation) -> Void)? = nil
     ) -> Presentation {
-        let previousFrame = presentedFrame
-        let presentation = Presentation()
         let content = Content(title: title, kind: kind, detail: detail == "" ? nil : detail,
                               countText: countText, symbol: symbol ?? kind.symbol)
-        let lifetime = duration ?? content.defaultDuration
-        let origin = sourceDisplayID.flatMap(resolveDisplay)
+        let request = Request(content: content, lifetime: duration ?? content.defaultDuration, window: window,
+                              sourceDisplayID: sourceDisplayID, isConfirmation: isConfirmation, onEnd: onEnd)
+        if active?.request.isConfirmation == true, !isConfirmation {
+            let superseded = deferred
+            deferred = request
+            superseded?.end()
+        } else {
+            present(request)
+        }
+        return request.presentation
+    }
+
+    private static func present(_ request: Request) {
+        let previousFrame = presentedFrame
+        let content = request.content
+        let window = request.window
+        let origin = request.sourceDisplayID.flatMap(resolveDisplay)
         let screen = origin?.screen ?? window?.screen ?? NSScreen.main ?? NSScreen.screens.first
         let screenFrame = origin?.visibleFrame ?? screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let maxWidth = max(1, floor(screenFrame.width - 48))
@@ -98,10 +125,11 @@ enum ToastHUD {
 
         cancelDismissal?()
         cancelDismissal = nil
-        if var current = active, current.content == content, current.style == style,
+        let previous = active?.request
+        if var current = active, current.request.content == content, current.style == style,
            current.panel.frame.width == min(maxWidth, current.card.preferredWidth) {
             let wasFadingOut = current.isFadingOut
-            current.presentation = presentation
+            current.request = request
             current.isFadingOut = false
             active = current // Retire the previous presentation before stopping its animation.
             current.card.updateBackingScale(backingScale)
@@ -137,26 +165,42 @@ enum ToastHUD {
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             panel.contentView = card
             position(panel, on: screenFrame)
-            active = ActiveToast(content: content, style: style, panel: panel, card: card, presentation: presentation)
+            active = ActiveToast(request: request, style: style, panel: panel, card: card)
             animateEntrance(panel, card: card)
         }
 
-        if lifetime.isFinite {
-            cancelDismissal = scheduleDismissal(lifetime) { beginFadeOut(of: presentation) }
+        if request.lifetime.isFinite {
+            let presentation = request.presentation
+            cancelDismissal = scheduleDismissal(request.lifetime) {
+                // A confirmation must not remain readable after its input deadline.
+                if request.isConfirmation { dismiss(presentation) }
+                else { beginFadeOut(of: presentation) }
+            }
         }
+        previous?.end()
         if previousFrame != presentedFrame {
             NotificationCenter.default.post(name: presentedFrameDidChange, object: nil)
         }
-        return presentation
     }
 
     static func dismiss(_ presentation: Presentation) {
-        guard let active, active.presentation == presentation else { return }
+        if let pending = deferred, pending.presentation == presentation {
+            deferred = nil
+            pending.end()
+            return
+        }
+        guard let active, active.request.presentation == presentation else { return }
         Self.active = nil
         cancelDismissal?()
         cancelDismissal = nil
         active.panel.orderOut(nil)
-        NotificationCenter.default.post(name: presentedFrameDidChange, object: nil)
+        active.request.end()
+        if let pending = deferred {
+            deferred = nil
+            present(pending)
+        } else {
+            NotificationCenter.default.post(name: presentedFrameDidChange, object: nil)
+        }
     }
 
     private static func position(_ panel: NSPanel, on screen: NSRect) {
@@ -197,7 +241,7 @@ enum ToastHUD {
     }
 
     private static func beginFadeOut(of presentation: Presentation) {
-        guard let current = active, current.presentation == presentation, !current.isFadingOut else { return }
+        guard let current = active, current.request.presentation == presentation, !current.isFadingOut else { return }
         cancelDismissal = nil
         active?.isFadingOut = true
         current.card.layer?.removeAnimation(forKey: scaleInKey)

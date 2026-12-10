@@ -412,6 +412,51 @@ final class LongshotLifecycleTests: XCTestCase {
         XCTAssertEqual(source.wheels, wheels)
     }
 
+    func testResultCopyShortcutTakesPriorityOverTheLongshotLocalMonitor() async throws {
+        let restoreMenu = useStandardEditMenu()
+        defer { restoreMenu() }
+        let seed = page(0)
+        var config = AirSnipConfig()
+        config.ocr.autoCopy = false
+        config.showCompletionToast = false
+        let session = LongshotSessionController(
+            screen: try screen(), viewportTopDown: viewport, initialCrop: seed.image, targetWindow: nil,
+            config: config, autoStartScroll: false, frameReader: { _ in seed }
+        )
+        session.hasRecordingPermission = { true }
+        var images = 0
+        session.onFinishCopy = { _, _ in images += 1 }
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        session.start(globalInput: false)
+        defer { session.stopAndCleanup() }
+        let controls = try XCTUnwrap(visiblePanels(excluding: existing).first {
+            $0.contentView is NSHostingView<LongshotControlBarView>
+        })
+        await session.captureLoopTask?.value
+
+        var copies: [String] = []
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            .init(rawText: "Result text", paragraphText: "Result text")
+        }, writeText: { copies.append($0); return true })
+        let panels = Set(NSApp.windows.map(ObjectIdentifier.init))
+        manager.recognizeAndPresent(rawSelectionImage: try XCTUnwrap(seed.image.makeCGImage()),
+                                    anchorScreenPoint: nil, config: config)
+        defer { manager.dismiss() }
+        let result = try XCTUnwrap(visiblePanels(excluding: panels).first)
+        try await waitForEditWindow(result)
+        try await waitForEditRecognition(manager)
+        try sendEditKey(kVK_ANSI_C, "C", to: result, modifiers: [.command, .shift])
+        XCTAssertEqual(copies, ["Result text"])
+        XCTAssertEqual(images, 0)
+        XCTAssertTrue(controls.isVisible)
+
+        controls.makeKeyAndOrderFront(nil)
+        try await waitForEditWindow(controls)
+        try sendEditKey(kVK_ANSI_C, "c", to: controls)
+        XCTAssertEqual(images, 1)
+        XCTAssertFalse(controls.isVisible)
+    }
+
     private func sendKey(_ code: Int, text: String, modifiers: NSEvent.ModifierFlags = []) throws {
         let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
             timestamp: 0, windowNumber: 0, context: nil, characters: text, charactersIgnoringModifiers: text,

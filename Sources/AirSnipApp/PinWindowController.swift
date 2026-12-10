@@ -522,7 +522,7 @@ private final class TemporaryPinHistoryDirectory {
     deinit { try? FileManager.default.removeItem(at: url) }
 }
 
-private final class PinPanel: NSPanel {
+final class PinPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }

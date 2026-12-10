@@ -6,6 +6,116 @@ import AirSnipCore
 
 final class TextAnnotationTests: XCTestCase {
     @MainActor
+    func testTextEditingShortcutsInScreenshotAndPinAnnotations() async throws {
+        let restoreMenu = useStandardEditMenu()
+        defer { restoreMenu() }
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let screenshot = try fixture.capture()
+        defer { screenshot.session.cancelSession() }
+        try await waitForEditWindow(screenshot.window)
+        try withIsolatedTextPasteboard { board in
+            try assertTextEditingShortcuts(in: screenshot, at: NSPoint(x: 105, y: 140), board: board)
+            let draft = try XCTUnwrap(screenshot.window.firstResponder as? NSTextView)
+            draft.insertText("Copy this mark", replacementRange: draft.selectedRange())
+            try screenshot.button(.tool(.text)) // Commit the draft and return focus to the canvas.
+            XCTAssertTrue(screenshot.window.firstResponder === screenshot.canvas)
+            try sendEditKey(kVK_ANSI_C, "c", to: screenshot.window)
+            XCTAssertNotNil(fixture.board.data(forType: .png))
+        }
+
+        let pin = try fixture.makeMarkedPin()
+        for coversDesktop in [false, true] {
+            fixture.app.updateConfig { $0.pinAnnotationCoversDesktop = coversDesktop }
+            let annotation = try fixture.reopen(pin)
+            defer { annotation.session.cancelSession() }
+            try await waitForEditWindow(annotation.window)
+            try withIsolatedTextPasteboard { board in
+                try assertTextEditingShortcuts(in: annotation, at: annotation.location(on: pin, x: 60, y: 65), board: board)
+            }
+        }
+    }
+
+    @MainActor
+    func testTextEditingShortcutsInLongshotAnnotation() async throws {
+        let restoreMenu = useStandardEditMenu()
+        defer { restoreMenu() }
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let image = try fixture.whiteImage(width: 300, height: 450)
+        fixture.app.startStandaloneAnnotateSession(image: image, scale: 1, screen: fixture.screen)
+        let annotation = try PinAnnotationEditor(XCTUnwrap(fixture.app.activeCaptureSession))
+        try await waitForEditWindow(annotation.window)
+        let selection = try XCTUnwrap(annotation.canvas.selection)
+        try withIsolatedTextPasteboard { board in
+            try assertTextEditingShortcuts(in: annotation, at: NSPoint(x: selection.midX, y: selection.midY), board: board)
+        }
+    }
+
+    @MainActor
+    func testNumberFieldCanPasteClipboardText() async throws {
+        let restoreMenu = useStandardEditMenu()
+        defer { restoreMenu() }
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let screenshot = try fixture.capture()
+        defer { screenshot.session.cancelSession() }
+        try await waitForEditWindow(screenshot.window)
+        try screenshot.button(.tool(.number))
+        let point = NSPoint(x: 155, y: 165)
+        try screenshot.click(at: point)
+        try screenshot.click(at: point, count: 2)
+        let editor = try XCTUnwrap(screenshot.window.firstResponder as? NSTextView)
+        XCTAssertTrue(editor.isFieldEditor)
+        try withIsolatedTextPasteboard { board in
+            XCTAssertTrue(board.setString("42", forType: .string))
+            NSApp.sendEvent(try screenshot.keyEvent(kVK_ANSI_A, "a", modifiers: .command))
+            NSApp.sendEvent(try screenshot.keyEvent(kVK_ANSI_V, "v", modifiers: .command))
+            XCTAssertEqual(editor.string, "42")
+        }
+    }
+
+    @MainActor
+    private func assertTextEditingShortcuts(in annotation: PinAnnotationEditor, at point: NSPoint, board: NSPasteboard) throws {
+        try annotation.button(.tool(.text))
+        try annotation.click(at: point)
+        let editor = try XCTUnwrap(annotation.window.firstResponder as? NSTextView)
+
+        func shortcut(_ keyCode: Int, _ characters: String, modifiers: NSEvent.ModifierFlags = .command) throws {
+            NSApp.sendEvent(try annotation.keyEvent(keyCode, characters, modifiers: modifiers))
+            // Close the event's native undo group before sending another synthetic key.
+            _ = RunLoop.current.run(mode: .default, before: .now)
+        }
+
+        let original = "Replace me"
+        let external = "外部文本 👋\nSecond line"
+        try shortcut(kVK_ANSI_Z, "z")
+        XCTAssertTrue(annotation.window.firstResponder === editor)
+        XCTAssertEqual(editor.string, "", "An empty draft must not fall back to the canvas history")
+        editor.insertText(original, replacementRange: editor.selectedRange())
+        try shortcut(kVK_ANSI_A, "a")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: original.utf16.count), "Select All")
+        try shortcut(kVK_ANSI_C, "c")
+        XCTAssertEqual(board.string(forType: .string), original, "Copy")
+        XCTAssertEqual(editor.string, original, "Copy should not change the draft")
+
+        board.clearContents()
+        XCTAssertTrue(board.setString(external, forType: .string))
+        try shortcut(kVK_ANSI_V, "v")
+        XCTAssertEqual(editor.string, external, "Paste should replace the selection")
+        try shortcut(kVK_ANSI_A, "a")
+        board.clearContents()
+        try shortcut(kVK_ANSI_X, "x")
+        XCTAssertEqual(board.string(forType: .string), external, "Cut should publish the selection")
+        XCTAssertEqual(editor.string, "", "Cut should remove the selection")
+        try shortcut(kVK_ANSI_Z, "z")
+        XCTAssertEqual(editor.string, external, "Undo should restore the text")
+        try shortcut(kVK_ANSI_Z, "Z", modifiers: [.command, .shift])
+        XCTAssertEqual(editor.string, "", "Redo should remove the selection again")
+        XCTAssertTrue(annotation.window.firstResponder === editor)
+    }
+
+    @MainActor
     func testNumberEditorPreservesLargeInputsAndExhaustionDoesNotRecordAnEdit() throws {
         let shot = try AnnotationWindow()
         defer { shot.session.cancelSession() }

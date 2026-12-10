@@ -159,6 +159,13 @@ public final class CaptureSessionCoordinator: NSObject {
         return pin
     }
 
+    fileprivate var isScreenCapture: Bool {
+        switch mode {
+        case .pinAnnotation, .standaloneImageEdit: return false
+        default: return true
+        }
+    }
+
     public var canToggleWindowPickerWithSpace: Bool {
         switch mode {
         case .normalCapture, .directWindowCapture:
@@ -252,29 +259,89 @@ public final class CaptureSessionCoordinator: NSObject {
         let canvas: OverlayCanvasView
         let revision: UInt64
         let deadline: TimeInterval
+
+        @MainActor func isValid(for draft: OverlayCanvasView, at time: TimeInterval) -> Bool {
+            canvas === draft && revision == draft.editRevision && time < deadline
+        }
     }
+    private static let draftNoticeDuration: TimeInterval = 1.8
+    private var draftNotice: ToastHUD.Presentation?
+    fileprivate private(set) weak var noticeCanvas: OverlayCanvasView?
     private var discardConfirmation: DiscardConfirmation?
     var discardClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
-    fileprivate func draftInputChanged() {
-        discardConfirmation?.canvas.dismissDiscardBanner()
-        discardConfirmation = nil
+    fileprivate func draftInputChanged(on canvas: OverlayCanvasView? = nil) {
+        guard let discardConfirmation, canvas == nil || canvas === discardConfirmation.canvas else { return }
+        dismissDraftNotice()
     }
 
-    fileprivate func attemptDiscard() {
+    fileprivate func attemptDiscard(on canvas: OverlayCanvasView) {
         guard config.confirmCancel,
               let draft = screenControllers.first(where: { $0.canvasView.requiresDiscardConfirmation })?.canvasView else {
             cancelSession()
             return
         }
         let now = discardClock()
-        if let last = discardConfirmation, last.canvas === draft, last.revision == draft.editRevision, now <= last.deadline {
+        if discardConfirmation?.isValid(for: draft, at: now) == true {
             cancelSession()
         } else {
-            discardConfirmation = DiscardConfirmation(canvas: draft, revision: draft.editRevision, deadline: now + 1.8)
-            draft.showDiscardBanner()
+            showDraftNotice(L10n.tr("再按一次 Esc 退出", "Press Esc again to discard annotations"),
+                            on: canvas, isConfirmation: true)
+            discardConfirmation = DiscardConfirmation(canvas: draft, revision: draft.editRevision,
+                                                       deadline: discardClock() + Self.draftNoticeDuration)
         }
     }
+
+    private func showDraftNotice(_ message: String, on canvas: OverlayCanvasView, isConfirmation: Bool = false) {
+        draftNotice = ToastHUD.show(message, kind: isConfirmation ? .warning : .information,
+                                    duration: Self.draftNoticeDuration, above: canvas.window,
+                                    sourceDisplayID: canvas.ownerController?.hostID, isConfirmation: isConfirmation) { [weak self] ended in
+            guard let self, self.draftNotice == ended else { return }
+            self.draftNotice = nil
+            self.discardConfirmation = nil
+            self.noticeCanvas?.needsDisplay = true
+            self.noticeCanvas = nil
+        }
+        noticeCanvas = canvas
+        canvas.needsDisplay = true
+    }
+
+    private func dismissDraftNotice() {
+        if let draftNotice { ToastHUD.dismiss(draftNotice) }
+    }
+
+    fileprivate func handleRightClick(on canvas: OverlayCanvasView) {
+        guard phase == .editing, trackingMenus.isEmpty, NSApp.modalWindow == nil,
+              canvas.window?.attachedSheet == nil else { return }
+        guard isScreenCapture else {
+            if !canvas.finishLocalRightClick() { attemptDiscard(on: canvas) }
+            return
+        }
+        if let drag = draggingCanvas {
+            drag.handleRightClickDuringDrag()
+            return
+        }
+        if windowRequest != nil {
+            invalidateSelection()
+            return
+        }
+        if canvas.finishLocalRightClick() { return }
+        let canvases = screenControllers.map(\.canvasView)
+        if let draft = canvases.first(where: { $0.hasDraft }) {
+            if discardConfirmation?.isValid(for: draft, at: discardClock()) == true { return }
+            draftInputChanged()
+            showDraftNotice(draft.retentionMessage, on: canvas)
+            return
+        }
+        if let selected = canvases.first(where: { $0.hasCommittedSelection }) {
+            // A different canvas cannot dismiss an open palette by clearing its frame.
+            if selected.hasOpenColorPicker { return }
+            selected.clearForReselection()
+            return
+        }
+        attemptDiscard(on: canvas)
+    }
+
     fileprivate func interact(with canvas: OverlayCanvasView) {
         guard permitsFocus(canvas), interactionCanvas !== canvas,
               screenControllers.contains(where: { $0.canvasView === canvas }) else { return }
@@ -842,6 +909,7 @@ public final class CaptureSessionCoordinator: NSObject {
         guard phase == .editing else { return }
         outputDisplayID = source ?? interactionCanvas?.ownerController?.sourceID
         let attempt = UUID()
+        dismissDraftNotice()
         phase = .saving(attempt)
         pendingPinState = output.state
         let image = output.image
@@ -954,7 +1022,7 @@ public final class CaptureSessionCoordinator: NSObject {
 
     private func closeAllWindows() {
         if let saveProgress { ToastHUD.dismiss(saveProgress); self.saveProgress = nil }
-        draftInputChanged()
+        dismissDraftNotice()
         phase = .terminated
         pinDecode?.cancel()
         pinDecode = nil
@@ -1176,6 +1244,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             }
         }
     }
+    private var windowPickerBeforeSelection = false
     private var selectionLocked: Bool
     fileprivate private(set) var windowPickerMode: Bool {
         didSet { if windowPickerMode != oldValue { resetWindowHits() } }
@@ -1228,9 +1297,15 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private var textItalic: Bool = false
 
     // Interaction state machine
+    private struct SelectionStart {
+        let point: ASPoint
+        let selection: ASRect?
+        let windowPickerMode: Bool
+    }
+
     private enum DragOperation {
         case none
-        case creatingSelection(origin: ASPoint, moved: Bool)
+        case creatingSelection(SelectionStart, moved: Bool)
         case movingSelection(startMouse: ASPoint, initialRect: ASRect)
         case resizingSelection(handle: ResizeHandle, initialRect: ASRect)
         case drawingNewAnnotation(origin: ASPoint, draftObjectID: UUID?, hitCandidateID: UUID?)
@@ -1284,6 +1359,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         var hueRect: CGRect = .zero
         var quickRects: [(CGRect, RGBAColor)] = []
     }
+    fileprivate var hasOpenColorPicker: Bool { colorPicker != nil }
     private var colorPicker: ColorPickerState?
 
     private struct TextEdit {
@@ -1302,13 +1378,16 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     fileprivate var hasCommittedSelection: Bool { selection != nil && !isProvisional }
     fileprivate var editRevision: UInt64 { document.revision }
     fileprivate var hasDraft: Bool { !document.isEmpty || hasInlineEditor || document.canUndo || document.canRedo }
+    fileprivate var retentionMessage: String {
+        hasInlineEditor || !document.isEmpty
+            ? L10n.tr("已保留标注，按 Esc 可退出", "Annotations kept. Press Esc to exit")
+            : L10n.tr("已保留编辑历史，按 Esc 可退出", "Edit history kept. Press Esc to exit")
+    }
     fileprivate var requiresDiscardConfirmation: Bool {
         guard let entryState else { return hasDraft }
         return document.objects != entryState.document.objects || hasInlineEditor
     }
     fileprivate var protectsSource: Bool { selectionLocked || hasDraft }
-    private var cancelConfirmBanner: String?
-    private var cancelBannerTask: Task<Void, Never>?
 
     // Cached full-screen Gaussian-approximated backdrop for 120Hz Liquid Glass translucency
     private var blurredBackdropCGImage: CGImage?
@@ -1385,6 +1464,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         let initPt = ASPoint(initX, initY)
         self.cursorPoint = initPt
         super.init(frame: NSRect(origin: .zero, size: frameInGlobalAppKit.size))
+        document.onRevisionChange = { [weak self] in
+            guard let self else { return }
+            self.coordinator?.draftInputChanged(on: self)
+        }
         hasPointerHover = bounds.contains(localMouse)
         if hasPointerHover { updateWindowHits(at: initPt) }
 
@@ -1476,7 +1559,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         cancelInlineEditors()
         endDrag()
         clearTransientHover()
-        cancelBannerTask?.cancel()
         foregroundImage = nil
         source = .released
         entryState = nil
@@ -1484,6 +1566,13 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         document.clearAll()
         blurredBackdropCGImage = nil
         coordinator = nil
+    }
+
+    fileprivate func clearForReselection() {
+        clearTransientHover()
+        selectionLocked = false
+        windowPickerMode = windowPickerBeforeSelection
+        resetSelectionState()
     }
 
     func resetSelectionState() {
@@ -2007,17 +2096,14 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 hoverPreviewDrawRect = hoverPreviewDrawRect.union(magnifierRect)
             }
 
-            if windowPickerMode, cancelConfirmBanner == nil {
-                drawCancelConfirmBanner(in: ctx, message: L10n.tr("点击窗口截图 · Space 切换框选", "Click a window to capture · Space for area"))
-            } else if coordinator?.isDirectOCRCapture == true, cancelConfirmBanner == nil {
-                drawCancelConfirmBanner(in: ctx, message: L10n.tr("框选或点击窗口识字", "Select an area or click a window for OCR"))
-            } else if coordinator?.isDirectLongshotCapture == true, cancelConfirmBanner == nil {
-                drawCancelConfirmBanner(in: ctx, message: L10n.tr("框选区域或点击窗口长截图", "Select an area or click a window for Longshot"))
+            guard coordinator?.noticeCanvas !== self else { return }
+            if windowPickerMode {
+                drawBanner(in: ctx, message: L10n.tr("点击窗口截图 · Space 切换框选", "Click a window to capture · Space for area"))
+            } else if coordinator?.isDirectOCRCapture == true {
+                drawBanner(in: ctx, message: L10n.tr("框选或点击窗口识字", "Select an area or click a window for OCR"))
+            } else if coordinator?.isDirectLongshotCapture == true {
+                drawBanner(in: ctx, message: L10n.tr("框选区域或点击窗口长截图", "Select an area or click a window for Longshot"))
             }
-        }
-
-        if let banner = cancelConfirmBanner {
-            drawCancelConfirmBanner(in: ctx, message: banner)
         }
     }
 
@@ -3636,7 +3722,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         )
     }
 
-    private func drawCancelConfirmBanner(in ctx: CGContext, message: String) {
+    private func drawBanner(in ctx: CGContext, message: String) {
         let dark = isDarkTheme
         let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         let fg = dark
@@ -3970,14 +4056,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             coordinator?.draftInputChanged()
         }
 
-        // Commit inline text/number editor if user clicks outside it
-        if textEdit != nil || activeNumberField != nil {
-            commitInlineEditorsIfNeeded()
-            needsDisplay = true
-        }
         // 1. Color picker popover interaction
         if let picker = colorPicker {
             if picker.panelRect.contains(pt.cgPoint) {
+                commitInlineEditorsIfNeeded()
                 ownerController?.focusWindow()
                 if picker.svRect.contains(pt.cgPoint) {
                     document.recordSnapshotForMutation()
@@ -4010,14 +4092,17 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
         // 2. Toolbar hit check (with tactile press state & drag-out cancellation)
         if let hit = toolbarHitItems.first(where: { $0.rect.contains(pt.cgPoint) }) {
+            if coordinator?.isScreenCapture != true { commitInlineEditorsIfNeeded() }
             ownerController?.focusWindow()
             if event.clickCount == 2, let dbl = hit.doubleClickAction {
                 pressedItemID = nil
                 dragOp = .none
+                commitInlineEditorsIfNeeded()
                 dbl()
             } else if hit.id == "text.family" {
                 pressedItemID = nil
                 dragOp = .none
+                commitInlineEditorsIfNeeded()
                 hit.action()
             } else {
                 pressedItemID = hit.id
@@ -4025,6 +4110,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 needsDisplay = true
             }
             return
+        }
+
+        if hasInlineEditor {
+            commitInlineEditorsIfNeeded()
+            needsDisplay = true
         }
 
         // Becoming key may refresh hover on a different window. Bind a new selection first.
@@ -4035,6 +4125,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             if event.clickCount == 2 {
                 if let owner = ownerController { coordinator?.clearSelectionOnOtherScreens(except: owner) }
                 coordinator?.interact(with: self)
+                windowPickerBeforeSelection = windowPickerMode
                 selection = ASRect(x: 0, y: 0, width: Double(bounds.width), height: Double(bounds.height))
                 needsDisplay = true
                 return
@@ -4207,7 +4298,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func beginSelection(at point: ASPoint) {
-        dragOp = .creatingSelection(origin: point, moved: false)
+        let start = SelectionStart(point: point, selection: selection, windowPickerMode: windowPickerMode)
+        dragOp = .creatingSelection(start, moved: false)
         updateWindowHits(at: point, forClick: true)
         clickCandidate = resolvedWindowCandidate
         clickVersion = coordinator?.selectionVersion
@@ -4247,11 +4339,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         case .adjustingColorHue(let idx):
             applyColorPickerHue(at: rawPt.cgPoint, swatchIndex: idx)
 
-        case .creatingSelection(let origin, let alreadyMoved):
+        case .creatingSelection(let start, let alreadyMoved):
+            let origin = start.point
             let endPt = shift ? GeometrySnap.squareCorner(from: origin, to: clampedPt) : clampedPt
             let threshold = windowPickerMode ? 5.0 : 3.0
             let moved = alreadyMoved || origin.distance(to: clampedPt) >= threshold
-            dragOp = .creatingSelection(origin: origin, moved: moved)
+            dragOp = .creatingSelection(start, moved: moved)
             if moved {
                 cursorPoint = clampedPt
                 clickCandidate = nil
@@ -4387,12 +4480,13 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         case .pressingToolbarItem(let id):
             let wasActivePress = (pressedItemID == id)
             pressedItemID = nil
+            commitInlineEditorsIfNeeded()
             if wasActivePress, let hit = toolbarHitItems.first(where: { $0.id == id }) {
                 hit.action()
             }
             needsDisplay = true
 
-        case .creatingSelection(_, let moved):
+        case .creatingSelection(let start, let moved):
             if isProvisional {
                 isProvisional = false
                 let minimum: Double = coordinator?.isDirectLongshotCapture == true ? 24 : 4
@@ -4411,13 +4505,14 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 if windowPickerMode || coordinator?.canToggleWindowPickerWithSpace == true {
                     let defaultShadow = coordinator?.config.windowCaptureShadow ?? true
                     let includeShadow = event.modifierFlags.contains(.option) ? !defaultShadow : defaultShadow
-                    captureAndPresentIsolatedWindow(candidate: candidate, includeShadow: includeShadow)
+                    captureAndPresentIsolatedWindow(candidate: candidate, includeShadow: includeShadow, picker: start.windowPickerMode)
                     return
                 }
                 selection = candidate.rect
             } else if let sel = selection, (sel.width < 4 || sel.height < 4) {
                 selection = nil
             }
+            windowPickerBeforeSelection = start.windowPickerMode
             if coordinator?.isDirectOCRCapture == true, let sel = selection, sel.width >= 4, sel.height >= 4 {
                 triggerOCR()
                 return
@@ -4454,22 +4549,37 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        guard ownerController != nil, coordinator?.phase == .editing else { return }
-        coordinator?.interact(with: self)
-        if textEdit != nil || activeNumberField != nil {
-            // Right-click during text input = finish & keep text (OUT-3)
+        guard let coordinator else { return }
+        coordinator.handleRightClick(on: self)
+        refreshCursor(for: event)
+    }
+
+    fileprivate func handleRightClickDuringDrag() {
+        switch dragOp {
+        case .pressingToolbarItem:
+            endDrag()
+        case .creatingSelection(let start, _):
+            endDrag()
+            selection = start.selection
+            windowPickerMode = start.windowPickerMode
+            toolbarHitItems.removeAll()
+            needsDisplay = true
+            displayCursorHitRegions()
+        default:
+            break // The left button still owns the edit.
+        }
+    }
+
+    fileprivate func finishLocalRightClick() -> Bool {
+        if hasInlineEditor {
             commitInlineEditorsIfNeeded()
-            needsDisplay = true
-            refreshCursor(for: event)
-            return
-        }
-        if colorPicker != nil {
+        } else if colorPicker != nil {
             colorPicker = nil
-            needsDisplay = true
-            refreshCursor(for: event)
-            return
+        } else {
+            return false
         }
-        attemptCancel()
+        needsDisplay = true
+        return true
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -4984,6 +5094,14 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(tf)
     }
 
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard coordinator?.isScreenCapture == true, control === activeNumberField,
+              commandSelector == #selector(cancelOperation(_:)), !textView.hasMarkedText() else { return false }
+        cancelInlineEditors()
+        needsDisplay = true
+        return true
+    }
+
     func controlTextDidChange(_ notification: Notification) { coordinator?.draftInputChanged() }
 
     @objc private func onCommitNumberField(_ sender: NSTextField) {
@@ -5087,7 +5205,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
-    private func captureAndPresentIsolatedWindow(candidate: WindowSnapCandidate, includeShadow: Bool) {
+    private func captureAndPresentIsolatedWindow(candidate: WindowSnapCandidate, includeShadow: Bool, picker: Bool) {
         guard let snapshot = screenSnapshot, let coordinator else { return }
         let fallbackScale = snapshot.backingScale
         let screenW = Double(bounds.width)
@@ -5141,6 +5259,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 outputScale: captured.scale,
                 window: (ownerName: candidate.ownerName, includeShadow: includeShadow)
             )
+            self.windowPickerBeforeSelection = picker
             self.selection = displayRect
             self.selectionLocked = true
             self.needsDisplay = true
@@ -5361,25 +5480,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         )
     }
 
-    private func attemptCancel() { coordinator?.attemptDiscard() }
-
-    fileprivate func showDiscardBanner() {
-        cancelConfirmBanner = L10n.tr("再按一次 Esc 退出", "Press Esc again to discard annotations")
-        needsDisplay = true
-        cancelBannerTask?.cancel()
-        cancelBannerTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            guard !Task.isCancelled else { return }
-            self?.dismissDiscardBanner()
-        }
-    }
-
-    fileprivate func dismissDiscardBanner() {
-        cancelBannerTask?.cancel()
-        cancelBannerTask = nil
-        cancelConfirmBanner = nil
-        needsDisplay = true
-    }
+    private func attemptCancel() { coordinator?.attemptDiscard(on: self) }
 
     // MARK: - Geometry Helpers
 

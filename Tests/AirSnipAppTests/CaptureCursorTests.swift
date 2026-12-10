@@ -114,7 +114,7 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertEqual(NSCursor.current, .pointingHand)
         XCTAssertFalse(right.window.isKeyWindow)
 
-        fixture.probe.withoutAutomaticPointerCallbacks {
+        try fixture.probe.withoutAutomaticPointerCallbacks {
             NSCursor.iBeam.set()
             session.refocus()
             XCTAssertTrue(right.window.isKeyWindow)
@@ -129,6 +129,8 @@ final class CaptureCursorTests: XCTestCase {
                 let notifications = NotificationCenter.default
                 notifications.post(name: NSMenu.didBeginTrackingNotification, object: menu)
                 defer { notifications.post(name: NSMenu.didEndTrackingNotification, object: menu) }
+                try right.rightDown(at: rightPoint)
+                XCTAssertTrue(session.hasVisibleWindows)
                 NSCursor.iBeam.set()
                 let checkpoint = fixture.probe.writes.count
                 session.refocus()
@@ -306,6 +308,9 @@ final class CaptureCursorTests: XCTestCase {
         try overlay.cursorUpdate(at: selection.center)
         XCTAssertEqual(NSCursor.current, .openHand)
         try assertDrag(.closedHand, on: overlay, from: selection.center, through: toolbar)
+        let priorToast = visibleToastWindow
+        try overlay.rightDown(at: toolbar)
+        XCTAssertTrue(visibleToastWindow === priorToast)
         try overlay.up(at: NSPoint(x: 30, y: 40))
         XCTAssertEqual(NSCursor.current, .crosshair)
         movingSession.cancelSession()
@@ -326,6 +331,7 @@ final class CaptureCursorTests: XCTestCase {
         let resizeToolbar = try resize.button("tool.rect").center
         try assertDrag(horizontal, on: resize, from: right,
                        through: NSPoint(x: right.x + 30, y: resizeToolbar.y), cursorUpdateAt: resizeToolbar)
+        try resize.rightDown(at: top)
         try resize.up(at: top)
         XCTAssertEqual(NSCursor.current, vertical)
 
@@ -370,6 +376,9 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertEqual(NSCursor.current, .pointingHand)
         let blank = NSPoint(x: 490, y: 70)
         try assertDrag(.pointingHand, on: overlay, from: corner, through: NSPoint(x: 235, y: 183), cursorUpdateAt: blank)
+        let priorToast = visibleToastWindow
+        try overlay.rightDown(at: blank)
+        XCTAssertTrue(visibleToastWindow === priorToast)
         try overlay.up(at: blank)
         XCTAssertEqual(NSCursor.current, .crosshair)
 
@@ -412,12 +421,18 @@ final class CaptureCursorTests: XCTestCase {
         let (_, overlay) = try fixture.start()
         try overlay.select(CGRect(x: 95, y: 100, width: 340, height: 180))
         try overlay.key(kVK_ANSI_2)
-        try overlay.stroke(from: NSPoint(x: 120, y: 120), to: NSPoint(x: 360, y: 240))
+        try overlay.down(at: NSPoint(x: 120, y: 120))
+        try overlay.rightDown(at: NSPoint(x: 120, y: 120))
+        try overlay.drag(to: NSPoint(x: 360, y: 240))
+        try overlay.up(at: NSPoint(x: 360, y: 240))
         let control = NSPoint(x: 200, y: 160) // first third of the straight arrow
         try overlay.cursorUpdate(at: control)
         XCTAssertEqual(NSCursor.current, .pointingHand)
         try assertDrag(.pointingHand, on: overlay, from: control, through: NSPoint(x: 205, y: 155),
                        cursorUpdateAt: NSPoint(x: 95, y: 100))
+        let priorToast = visibleToastWindow
+        try overlay.rightDown(at: control)
+        XCTAssertTrue(visibleToastWindow === priorToast)
         try overlay.up(at: NSPoint(x: 490, y: 85))
         XCTAssertEqual(NSCursor.current, .crosshair)
     }
@@ -562,6 +577,9 @@ final class CaptureCursorTests: XCTestCase {
         let number = NSPoint(x: 275, y: 210)
         try overlay.down(at: number)
         XCTAssertEqual(NSCursor.current, .crosshair, "Placing a badge is a draw, not field editing")
+        let priorToast = visibleToastWindow
+        try overlay.rightDown(at: number)
+        XCTAssertTrue(visibleToastWindow === priorToast)
         try overlay.up(at: number)
         try overlay.down(at: number, count: 2)
         let fieldEditor = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
@@ -1054,13 +1072,17 @@ final class CaptureCursorTests: XCTestCase {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
         let point = NSPoint(x: 135, y: 100)
-        for change in ["down", "other canvas", "text", "save", "exit"] {
+        for change in ["down", "other canvas", "withdraw here", "withdraw elsewhere", "text", "save", "exit"] {
             for reply in ["image", "empty", "permission lost"] {
                 let (session, left, right) = try makeTwoOverlays(fixture)
                 let read = WindowReply()
                 var preflights = 0
                 session.hasWindowCapturePermission = { preflights += 1; return true }
                 session.captureIsolatedWindow = read.read
+                if change == "withdraw elsewhere" {
+                    try right.select(CGRect(x: 40, y: 330, width: 230, height: 100))
+                }
+                let original = right.canvas.selection
                 try right.click(at: point)
                 let task = try XCTUnwrap(session.windowTask)
                 await fulfillment(of: [read.requested], timeout: 3)
@@ -1069,6 +1091,17 @@ final class CaptureCursorTests: XCTestCase {
                 switch change {
                 case "down": try right.down(at: point)
                 case "other canvas": try left.key(kVK_Space)
+                case "withdraw here", "withdraw elsewhere":
+                    let receiver = change == "withdraw here" ? right : left
+                    try receiver.rightDown(at: point)
+                    XCTAssertTrue(session.hasVisibleWindows)
+                    XCTAssertEqual(right.canvas.selection, original)
+                    if original == nil {
+                        try right.cursorUpdate(at: point)
+                        XCTAssertEqual(NSCursor.current, .pointingHand)
+                    }
+                    try receiver.select(CGRect(x: 20, y: 70, width: 250, height: 150))
+                    XCTAssertEqual(receiver.canvas.selection?.width, 250)
                 case "text":
                     try right.select(NSRect(x: 25, y: 70, width: 280, height: 190))
                     try right.click(at: right.button("tool.text").center)
@@ -1801,6 +1834,13 @@ final class CaptureCursorTests: XCTestCase {
             }
 
             try overlay.down(at: selection.origin)
+            try overlay.drag(to: selection.center)
+            try overlay.rightDown(at: selection.center)
+            try overlay.up(at: selection.center)
+            XCTAssertTrue(session.hasVisibleWindows)
+            XCTAssertEqual(handoffs, 0)
+
+            try overlay.down(at: selection.origin)
             let end = NSPoint(x: selection.maxX, y: selection.maxY)
             try overlay.drag(to: end)
             NSCursor.iBeam.set()
@@ -2010,7 +2050,7 @@ final class CaptureCursorTests: XCTestCase {
     func testForeignClickAndNewEntryCannotDisplaceInlineDraftOrStealKeyWindow() throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
-        let (session, left, right) = try makeTwoOverlays(fixture)
+        let (session, left, right) = try makeTwoOverlays(fixture, separateToastDisplays: true)
         try left.select(CGRect(x: 20, y: 60, width: 335, height: 280))
         try left.click(at: left.button("tool.text").center)
         try left.click(at: CGPoint(x: 105, y: 147))
@@ -2028,7 +2068,164 @@ final class CaptureCursorTests: XCTestCase {
         session.refocus()
         XCTAssertTrue(left.window.firstResponder === editor)
         XCTAssertEqual(editor.string, "keep")
+        editor.setMarkedText("拼", selectedRange: NSRange(location: 1, length: 0), replacementRange: editor.selectedRange())
+        let composing = editor.string
+        try right.rightDown(at: point)
+        XCTAssertTrue(editor.hasMarkedText())
+        XCTAssertTrue(left.window.firstResponder === editor)
+        XCTAssertEqual(editor.string, composing)
+        XCTAssertEqual(right.toastTitleOnDisplay, L10n.tr("已保留标注，按 Esc 可退出", "Annotations kept. Press Esc to exit"))
         XCTAssertNil(right.canvas.selection)
+    }
+
+    func testRightClickClearsAcrossScreensBeforeExiting() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        let rect = CGRect(x: 25, y: 70, width: 280, height: 190)
+        try left.select(rect)
+        try left.click(at: left.button("tool.rect").center)
+        try right.rightDown(at: rect.center)
+        XCTAssertTrue(session.hasVisibleWindows)
+        XCTAssertNil(left.canvas.selection)
+        XCTAssertNil(left.canvas.toolbarItemRect(id: "tool.text"))
+        try right.select(rect)
+        XCTAssertEqual(right.canvas.selection?.cgRect, rect)
+        try right.rightDown(at: rect.center)
+        try right.click(at: rect.center, count: 2)
+        XCTAssertEqual(right.canvas.selection?.width, right.canvas.bounds.width)
+        try right.rightDown(at: rect.center)
+        XCTAssertNil(right.canvas.selection)
+        XCTAssertTrue(session.hasVisibleWindows)
+        try right.rightDown(at: rect.center)
+        XCTAssertFalse(session.hasVisibleWindows)
+    }
+
+    func testClearOrWithdrawRestoresPickerWithoutMovingPointer() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let point = CGPoint(x: 130, y: 110), end = CGPoint(x: 208, y: 184)
+        for mode in ["region", "space", "direct"] {
+            let (session, overlay) = try fixture.start(mode == "direct" ? .directWindowCapture : .normalCapture,
+                                                       at: point, candidates: [pickerCandidate()])
+            if mode == "space" { try overlay.key(kVK_Space) }
+            let cursor: NSCursor = mode == "region" ? .crosshair : .pointingHand
+            for commit in [false, true] {
+                try overlay.down(at: point)
+                try overlay.drag(to: end)
+                if commit { try overlay.up(at: end) }
+                try overlay.rightDown(at: point)
+                XCTAssertNil(overlay.canvas.selection)
+                XCTAssertEqual(NSCursor.current, cursor)
+                if !commit { try overlay.up(at: end) }
+            }
+            session.hasWindowCapturePermission = { true }
+            session.captureIsolatedWindow = { _, _ in CapturedWindowImage(image: fixture.snapshotImage, scale: 1) }
+            try overlay.click(at: point)
+            await session.windowTask?.value
+            XCTAssertNotNil(overlay.canvas.selection)
+            try overlay.rightDown(at: point)
+            XCTAssertNil(overlay.canvas.selection)
+            XCTAssertEqual(NSCursor.current, cursor)
+            try overlay.rightDown(at: point)
+            XCTAssertFalse(session.hasVisibleWindows)
+        }
+    }
+
+    func testOnlyThePaletteCanvasCanCloseItsPalette() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture)
+        defer { session.cancelSession() }
+        try left.select(CGRect(x: 20, y: 60, width: 320, height: 165))
+        try left.click(at: left.button("tool.rect").center)
+        try left.click(at: left.button("swatch.1").center, count: 2)
+        let point = CGPoint(x: 135, y: 110)
+        try right.rightDown(at: point)
+        XCTAssertNotNil(left.canvas.selection)
+        try left.rightDown(at: point)
+        XCTAssertNotNil(left.canvas.selection, "The first local click only closes the palette")
+        try right.rightDown(at: point)
+        XCTAssertNil(left.canvas.selection)
+        XCTAssertTrue(session.hasVisibleWindows)
+    }
+
+    func testRightClickDisarmsToolbarWithoutCommittingInlineText() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 30, y: 60, width: 540, height: 220))
+        try overlay.click(at: overlay.button("tool.text").center)
+        try overlay.click(at: CGPoint(x: 160, y: 125))
+        let editor = try XCTUnwrap(overlay.window.firstResponder as? NSTextView)
+        editor.insertText("keep editing", replacementRange: editor.selectedRange())
+        let before = fixture.board.changeCount
+        session.onSaveImage = { _, _, _, _ in XCTFail("Disarmed save fired"); return .cancelled }
+        for id in ["file.copy", "file.save", "file.cancel"] {
+            let button = try overlay.button(id).center
+            let priorToast = visibleToastWindow
+            try overlay.down(at: button)
+            try overlay.rightDown(at: button)
+            try overlay.up(at: button)
+            XCTAssertTrue(session.hasVisibleWindows)
+            XCTAssertTrue(overlay.window.firstResponder === editor)
+            XCTAssertEqual(editor.string, "keep editing")
+            XCTAssertTrue(visibleToastWindow === priorToast)
+            XCTAssertEqual(fixture.board.changeCount, before)
+        }
+        let button = try overlay.button("file.cancel").center
+        try overlay.down(at: button)
+        try overlay.drag(to: .zero)
+        try overlay.up(at: .zero)
+        XCTAssertFalse(overlay.window.firstResponder === editor)
+        XCTAssertTrue(session.hasVisibleWindows)
+    }
+
+    func testWithdrawOutsideRedoOnlyFramePreservesHistory() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture, separateToastDisplays: true)
+        defer { session.cancelSession() }
+        try left.select(CGRect(x: 20, y: 50, width: 250, height: 180))
+        let old = left.canvas.selection
+        try left.click(at: left.button("tool.number").center)
+        try left.click(at: CGPoint(x: 130, y: 120))
+        try left.key(kVK_ANSI_Z, flags: .command)
+        let point = CGPoint(x: 65, y: 400)
+        try left.down(at: point)
+        try left.drag(to: CGPoint(x: 210, y: 480))
+        try right.rightDown(at: point)
+        try left.up(at: point)
+        XCTAssertNil(right.toastTitleOnDisplay)
+        XCTAssertEqual(left.canvas.selection, old)
+        try left.key(kVK_ANSI_Z, flags: [.shift, .command])
+        try right.rightDown(at: point)
+        XCTAssertEqual(right.toastTitleOnDisplay, L10n.tr("已保留标注，按 Esc 可退出", "Annotations kept. Press Esc to exit"))
+    }
+
+    func testUnfinishedReselectionRestoresOldFrameAndIgnoresStaleRelease() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        for existing in [false, true] {
+            for foreign in [false, true] {
+                let (session, left, right) = try makeTwoOverlays(fixture)
+                if existing { try left.select(CGRect(x: 20, y: 60, width: 255, height: 160)) }
+                let old = left.canvas.selection
+                let drawing = foreign ? right : left
+                let attempt = CGPoint(x: 82, y: 380), end = CGPoint(x: 260, y: 480)
+                for path in [[], [end], [end, attempt]] {
+                    try drawing.down(at: attempt)
+                    for point in path { try drawing.drag(to: point) }
+                    try right.rightDown(at: end)
+                    try drawing.drag(to: end)
+                    try drawing.up(at: end)
+                    XCTAssertTrue(session.hasVisibleWindows)
+                    XCTAssertEqual(left.canvas.selection, old)
+                    XCTAssertNil(right.canvas.selection)
+                }
+                session.cancelSession()
+            }
+        }
     }
 
     func testRedoOnlyDraftSurvivesMenuHotkeysAndForeignColorUntilConfirmedDiscard() async throws {
@@ -2037,8 +2234,9 @@ final class CaptureCursorTests: XCTestCase {
         let app = fixture.controller
         let a = fixture.frame
         let b = fixture.frame.offsetBy(dx: fixture.frame.width, dy: 0)
+        installToastDisplays(left: a, right: b, screen: fixture.screen)
         app.hasRecordingPermission = { true }
-        app.captureDisplays = { try [fixture.snapshot(in: a), fixture.snapshot(in: b)] }
+        app.captureDisplays = { try [fixture.snapshot(in: a, displayID: 41), fixture.snapshot(in: b, displayID: 42)] }
         app.triggerCapture()
         await app.snapshotTask?.value
         let session = try XCTUnwrap(app.activeCaptureSession)
@@ -2075,17 +2273,30 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertTrue(session.hasVisibleWindows)
         try right.rightDown(at: CGPoint(x: 120, y: 150))
         XCTAssertTrue(session.hasVisibleWindows)
+        XCTAssertEqual(right.toastTitleOnDisplay, L10n.tr("已保留编辑历史，按 Esc 可退出", "Edit history kept. Press Esc to exit"))
+        try left.key(kVK_Escape)
+        XCTAssertNotNil(left.toastTitleOnDisplay)
         try left.key(kVK_ANSI_Z, flags: [.shift, .command])
+        XCTAssertNil(visibleToastWindow, "Editing ends the confirmation along with the exit permission")
         try right.rightDown(at: CGPoint(x: 120, y: 150))
         XCTAssertTrue(session.hasVisibleWindows, "Redo invalidates the previous discard confirmation")
         try right.rightDown(at: CGPoint(x: 120, y: 150))
+        XCTAssertTrue(session.hasVisibleWindows)
+        XCTAssertEqual(right.toastTitleOnDisplay, L10n.tr("已保留标注，按 Esc 可退出", "Annotations kept. Press Esc to exit"))
+        try left.key(kVK_Escape)
+        let confirmation = L10n.tr("再按一次 Esc 退出", "Press Esc again to discard annotations")
+        XCTAssertEqual(left.toastTitleOnDisplay, confirmation)
+        try right.rightDown(at: CGPoint(x: 120, y: 150))
+        XCTAssertNil(right.toastTitleOnDisplay)
+        XCTAssertEqual(left.toastTitleOnDisplay, confirmation)
+        try left.key(kVK_Escape)
         XCTAssertNil(app.activeCaptureSession)
     }
 
     func testTypingInNumberFieldInvalidatesForeignDiscardConfirmation() throws {
         let fixture = try CursorFixture { $0.confirmCancel = true }
         defer { fixture.cleanup() }
-        let (session, left, right) = try makeTwoOverlays(fixture)
+        let (session, left, right) = try makeTwoOverlays(fixture, separateToastDisplays: true)
         try left.select(CGRect(x: 20, y: 60, width: 335, height: 280))
         try left.click(at: left.button("tool.number").center)
         let point = CGPoint(x: 118, y: 150)
@@ -2094,10 +2305,27 @@ final class CaptureCursorTests: XCTestCase {
         let field = try XCTUnwrap(left.canvas.subviews.compactMap { $0 as? NSTextField }.first)
         let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
         try right.rightDown(at: point)
+        XCTAssertTrue(left.window.firstResponder === editor)
+        XCTAssertEqual(editor.string, "1")
+        try right.key(kVK_Escape)
+        XCTAssertEqual(right.toastTitleOnDisplay, L10n.tr("再按一次 Esc 退出", "Press Esc again to discard annotations"))
+        XCTAssertNil(left.toastTitleOnDisplay)
         editor.insertText("71", replacementRange: editor.selectedRange())
         try right.rightDown(at: point)
-        XCTAssertTrue(session.hasVisibleWindows, "The second click must confirm the new value, not discard it")
+        XCTAssertTrue(session.hasVisibleWindows, "A right-click must not confirm discarding the new value")
+        XCTAssertEqual(right.toastTitleOnDisplay, L10n.tr("已保留标注，按 Esc 可退出", "Annotations kept. Press Esc to exit"))
+        XCTAssertNil(left.toastTitleOnDisplay)
         try right.rightDown(at: point)
+        XCTAssertTrue(session.hasVisibleWindows)
+        XCTAssertTrue(left.window.firstResponder === editor)
+        XCTAssertEqual(editor.string, "71")
+        editor.insertText("2", replacementRange: editor.selectedRange())
+        XCTAssertEqual(editor.string, "712")
+        editor.keyDown(with: try left.keyEvent(kVK_Escape, characters: "\u{1b}"))
+        XCTAssertFalse(left.window.firstResponder === editor)
+        try left.key(kVK_Escape)
+        XCTAssertTrue(session.hasVisibleWindows, "Typing invalidated the previous exit request")
+        try left.key(kVK_Escape)
         XCTAssertFalse(session.hasVisibleWindows)
     }
 
@@ -2191,6 +2419,9 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertEqual(overlay.window.frame, b.frame, "Reconnection must not take the draft back")
         try overlay.key(kVK_Escape)
         try overlay.key(kVK_ANSI_Z, flags: [.command, .shift])
+        try overlay.rightDown(at: CGPoint(x: 90, y: 100))
+        XCTAssertEqual(toastTextFields(in: visibleToastWindow?.contentView).first?.stringValue,
+                       L10n.tr("已保留标注，按 Esc 可退出", "Annotations kept. Press Esc to exit"))
         let bake = session.bakeAnnotations
         var restoredObjects = 0
         session.bakeAnnotations = { image, objects, origin, scale in
@@ -2348,6 +2579,127 @@ final class CaptureCursorTests: XCTestCase {
         XCTAssertTrue(visible.insetBy(dx: -0.01, dy: -0.01).contains(projected))
     }
 
+    func testMigratedFrozenCanvasCanClearAndReselect() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let session = fixture.makeSession(.normalCapture)
+        var live = CaptureDisplay(id: 101, screen: fixture.screen, frame: fixture.frame, scale: 1)
+        session.liveDisplays = { [live] }
+        let snapshot = CapturedScreenSnapshot(screen: live.screen, frameInGlobalAppKit: live.frame,
+            frameTopDown: .init(x: 0, y: 0, width: live.frame.width, height: live.frame.height),
+            cgImage: fixture.snapshotImage, backingScale: 1, windowsLocalTopDown: [], displayID: live.id)
+        session.startWithSnapshots([snapshot])
+        let overlay = try fixture.overlay(in: session)
+        let rect = CGRect(x: 75, y: 80, width: 250, height: 160)
+        try overlay.select(rect)
+        let makePixels = session.makePixelSource
+        var recaptured: CGImage?
+        session.makePixelSource = { image in
+            recaptured = image
+            return makePixels(image)
+        }
+        try overlay.key(kVK_F1, flags: .shift)
+        session.makePixelSource = makePixels
+        let frozen = try XCTUnwrap(recaptured)
+        try overlay.select(rect)
+        live = CaptureDisplay(id: 102, screen: fixture.screen, frame: fixture.frame.insetBy(dx: 35, dy: 40), scale: 2)
+        session.reconcileDisplays()
+        XCTAssertEqual(overlay.window.frame, live.frame)
+        try overlay.rightDown(at: rect.center)
+        XCTAssertNil(overlay.canvas.selection)
+        XCTAssertNil(overlay.canvas.toolbarItemRect(id: "tool.text"))
+        try overlay.select(rect)
+        XCTAssertEqual(try XCTUnwrap(overlay.canvas.selection).width, rect.width, accuracy: 0.000001)
+        try overlay.rightDown(at: rect.center)
+        try overlay.click(at: rect.center, count: 2)
+        var copied: CGImage?
+        session.onCompleteCopy = { image, _ in copied = image }
+        try overlay.key(kVK_Return)
+        let output = try XCTUnwrap(copied)
+        XCTAssertTrue(PixelBufferRGBA(cgImage: output) == PixelBufferRGBA(cgImage: frozen),
+                      "Clearing interactive chrome must not erase pixels already frozen by Shift-F1")
+    }
+
+    func testDraftToastsUseTheOperatingDisplayAndOnlyReplayTheLatestNotice() throws {
+        let fixture = try CursorFixture { $0.confirmCancel = true; $0.showCompletionToast = false }
+        defer { fixture.cleanup() }
+        let (session, left, right) = try makeTwoOverlays(fixture, separateToastDisplays: true)
+        let clock = FeedbackTestClock()
+        clock.installForToastDismissal(in: self)
+        session.discardClock = { clock.now }
+        let point = CGPoint(x: 120, y: 110)
+        try left.select(CGRect(x: 25, y: 60, width: 260, height: 190))
+        try left.click(at: left.button("tool.number").center)
+        try left.click(at: point)
+        try right.rightDown(at: point)
+        let retained = try XCTUnwrap(visibleToastWindow)
+        XCTAssertEqual(toastTextFields(in: retained.contentView).first?.stringValue,
+                       L10n.tr("已保留标注，按 Esc 可退出", "Annotations kept. Press Esc to exit"))
+        XCTAssertEqual(retained.frame.midX, right.window.frame.midX, accuracy: 1)
+        XCTAssertEqual(clock.pendingDeadlines, [1.8])
+        XCTAssertTrue(left.window.isKeyWindow)
+        XCTAssertTrue(retained.ignoresMouseEvents)
+
+        clock.advance(to: 0.2)
+        try right.key(kVK_Escape)
+        let confirmation = try XCTUnwrap(visibleToastWindow)
+        XCTAssertEqual(toastTextFields(in: confirmation.contentView).first?.stringValue,
+                       L10n.tr("再按一次 Esc 退出", "Press Esc again to discard annotations"))
+        XCTAssertFalse(retained.isVisible)
+        XCTAssertEqual(confirmation.frame.midX, right.window.frame.midX, accuracy: 1)
+        XCTAssertTrue(left.window.isKeyWindow)
+        XCTAssertFalse(confirmation.canBecomeKey)
+        let copied = ToastHUD.show("Copied", kind: .success)
+        let saved = ToastHUD.show("Saved", kind: .success)
+        defer { ToastHUD.dismiss(saved) }
+        clock.advance(to: 1.9, deliveringCancelled: true)
+        try left.rightDown(at: point)
+        XCTAssertTrue(visibleToastWindow === confirmation)
+        XCTAssertEqual(clock.pendingDeadlines, [2])
+        clock.advance(to: 2)
+        XCTAssertFalse(confirmation.isVisible)
+        ToastHUD.dismiss(copied)
+        XCTAssertEqual(toastTextFields(in: visibleToastWindow?.contentView).first?.stringValue, "Saved")
+        XCTAssertEqual(clock.pendingDeadlines, [3])
+        try left.key(kVK_Escape)
+        XCTAssertTrue(session.hasVisibleWindows, "The expired confirmation cannot authorize an exit")
+        XCTAssertEqual(try XCTUnwrap(visibleToastWindow).frame.midX, left.window.frame.midX, accuracy: 1)
+        try left.key(kVK_Escape)
+        XCTAssertFalse(session.hasVisibleWindows)
+        XCTAssertNil(visibleToastWindow)
+    }
+
+    func testRightClickDoesNotExtendExitDeadlineOrDependOnConfirmationPreference() throws {
+        for confirm in [true, false] {
+            let fixture = try CursorFixture { $0.confirmCancel = confirm }
+            defer { fixture.cleanup() }
+            let (session, left, right) = try makeTwoOverlays(fixture, separateToastDisplays: true)
+            var now = 0.0
+            session.discardClock = { now }
+            let point = CGPoint(x: 120, y: 110)
+            try left.select(CGRect(x: 25, y: 60, width: 260, height: 190))
+            try left.click(at: left.button("tool.number").center)
+            try left.click(at: point)
+            try right.rightDown(at: point)
+            XCTAssertEqual(right.toastTitleOnDisplay, L10n.tr("已保留标注，按 Esc 可退出", "Annotations kept. Press Esc to exit"))
+            try left.key(kVK_ANSI_Z, flags: .command)
+            try right.rightDown(at: point)
+            XCTAssertEqual(right.toastTitleOnDisplay, L10n.tr("已保留编辑历史，按 Esc 可退出", "Edit history kept. Press Esc to exit"))
+            try left.key(kVK_Escape)
+            if confirm {
+                now = 1.7
+                try right.rightDown(at: point)
+                XCTAssertNil(right.toastTitleOnDisplay)
+                now = 1.9
+                try left.key(kVK_Escape)
+                XCTAssertTrue(session.hasVisibleWindows)
+                try left.key(kVK_Escape)
+            }
+            XCTAssertFalse(session.hasVisibleWindows)
+            XCTAssertNil(visibleToastWindow, "Neither direct exit nor confirmed exit may leave a protection notice behind")
+        }
+    }
+
     func testReconnectedDisplayDoesNotReviveHoverWhenThePointerIsElsewhere() throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }
@@ -2400,6 +2752,8 @@ final class CaptureCursorTests: XCTestCase {
             let overlay = try fixture.overlay(in: session)
             try overlay.select(CGRect(x: 45, y: 65, width: 300, height: 240))
             session.onSaveImage = { _, _, _, _ in
+                try? overlay.rightDown(at: CGPoint(x: 90, y: 100))
+                XCTAssertEqual(overlay.canvas.selection?.width, 300)
                 live = [b]
                 NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
                 XCTAssertFalse(session.hasVisibleWindows)
@@ -2417,19 +2771,33 @@ final class CaptureCursorTests: XCTestCase {
         }
     }
 
+    private func installToastDisplays(left: CGRect, right: CGRect, screen: NSScreen) {
+        let resolve = ToastHUD.resolveDisplay
+        ToastHUD.resolveDisplay = { id in
+            switch id {
+            case 41: return (screen, left)
+            case 42: return (screen, right)
+            default: return resolve(id)
+            }
+        }
+        addTeardownBlock { await MainActor.run { ToastHUD.resolveDisplay = resolve } }
+    }
+
     private func makeTwoOverlays(
         _ fixture: CursorFixture,
         mode: CaptureSessionCoordinator.SessionMode = .directWindowCapture,
         leftCandidates: [WindowSnapCandidate] = [],
-        rightCandidates: [WindowSnapCandidate]? = nil
+        rightCandidates: [WindowSnapCandidate]? = nil,
+        separateToastDisplays: Bool = false
     ) throws -> (CaptureSessionCoordinator, CursorOverlay, CursorOverlay) {
         let frame = fixture.frame
         let half = floor(frame.width / 2)
         let left = CGRect(x: frame.minX, y: frame.minY, width: half, height: frame.height)
         let right = CGRect(x: left.maxX, y: frame.minY, width: frame.width - half, height: frame.height)
         let session = fixture.makeSession(mode)
-        let snapshots = try [fixture.snapshot(in: left, candidates: leftCandidates),
-                             fixture.snapshot(in: right, candidates: rightCandidates ?? [pickerCandidate()])]
+        if separateToastDisplays { installToastDisplays(left: left, right: right, screen: fixture.screen) }
+        let snapshots = try [fixture.snapshot(in: left, candidates: leftCandidates, displayID: separateToastDisplays ? 41 : nil),
+                             fixture.snapshot(in: right, candidates: rightCandidates ?? [pickerCandidate()], displayID: separateToastDisplays ? 42 : nil)]
         fixture.probe.location = left.screenPoint(NSPoint(x: 90, y: 110))
         fixture.probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots(snapshots) }
         return (session, try fixture.overlay(in: session, frame: left), try fixture.overlay(in: session, frame: right))
@@ -2457,6 +2825,10 @@ final class CaptureCursorTests: XCTestCase {
             XCTAssertEqual(NSCursor.current, .crosshair, "Blank space in a locked image should not start moving it")
             try overlay.up(at: center)
             try inspect(overlay)
+            let fixed = overlay.canvas.selection
+            try overlay.rightDown(at: center)
+            XCTAssertFalse(session.hasVisibleWindows, "An empty fixed-image editor keeps its normal exit action")
+            XCTAssertEqual(overlay.canvas.selection, fixed)
         }
     }
 
@@ -2496,6 +2868,10 @@ final class CaptureCursorTests: XCTestCase {
         _ overlay: CursorOverlay, at point: NSPoint, session: CaptureSessionCoordinator, editor: NSTextView,
         file: StaticString = #filePath, line: UInt = #line
     ) throws {
+        let content = try XCTUnwrap(overlay.window.contentView)
+        let hit = try XCTUnwrap(content.hitTest(overlay.canvas.convert(point, to: content.superview)))
+        XCTAssertTrue(hit === editor || hit.isDescendant(of: editor), "AppKit routes this point to the native editor",
+                      file: file, line: line)
         // A seeded I-beam alone could hide an erroneous canvas I-beam write.
         // Check that AppKit callbacks don't invoke any cursor-set path here.
         NSCursor.iBeam.set()
@@ -2604,13 +2980,13 @@ private final class CursorFixture {
         return session
     }
 
-    func snapshot(in bounds: CGRect? = nil, candidates: [WindowSnapCandidate] = []) throws -> CapturedScreenSnapshot {
+    func snapshot(in bounds: CGRect? = nil, candidates: [WindowSnapCandidate] = [], displayID: CGDirectDisplayID? = nil) throws -> CapturedScreenSnapshot {
         let bounds = bounds ?? frame
         return CapturedScreenSnapshot(
             screen: screen, frameInGlobalAppKit: bounds,
             frameTopDown: ASRect(x: 0, y: 0, width: bounds.width, height: bounds.height),
             cgImage: snapshotImage, backingScale: 1,
-            windowsLocalTopDown: candidates
+            windowsLocalTopDown: candidates, displayID: displayID
         )
     }
 
@@ -2666,6 +3042,11 @@ private struct CursorOverlay {
     let window: NSWindow
     let canvas: OverlayCanvasView
     let probe: CursorSystemProbe
+
+    var toastTitleOnDisplay: String? {
+        guard let toast = visibleToastWindow, abs(toast.frame.midX - window.frame.midX) <= 1 else { return nil }
+        return toastTextFields(in: toast.contentView).first?.stringValue
+    }
 
     func placePointer(at point: NSPoint) {
         probe.location = screenPoint(point)

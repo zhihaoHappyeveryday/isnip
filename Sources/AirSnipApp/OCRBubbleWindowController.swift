@@ -28,16 +28,65 @@ struct TextTranslationRequest: Equatable {
     }
 }
 
-private final class KeyableBubblePanel: NSPanel {
+final class KeyableBubblePanel: NSPanel {
     var onEscape: (() -> Void)?
-    var copyVisibleTranslation: (() -> Bool)?
+    var copyFullResult: (() -> Bool)?
+    var onSelectionCopied: (() -> Void)?
+    private var selectionCopy: (item: NSMenuItem, selection: String, version: Int)?
+    fileprivate var selectionCopyToast: ToastHUD.Presentation?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        if flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "c",
-           copyVisibleTranslation?() == true { return true }
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if key == "c" {
+            if flags == [.command, .shift], copyFullResult?() == true { return true }
+            if flags == .command, isKeyWindow {
+                let target = NSApp.target(forAction: #selector(NSText.copy(_:)))
+                if target == nil || (target as? NSTextView)?.selectedRange().length == 0 { return true }
+            }
+        }
+        // The read-only translation can otherwise fall through to the window's source-text history.
+        if key == "z", flags == .command || flags == [.command, .shift],
+           let editor = firstResponder as? NSTextView, !editor.isEditable { return true }
         return super.performKeyEquivalent(with: event)
     }
+
+    func observeSelectionCopies() {
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(willSendMenuAction), name: NSMenu.willSendActionNotification, object: nil)
+        center.addObserver(self, selector: #selector(didSendMenuAction), name: NSMenu.didSendActionNotification, object: nil)
+    }
+
+    @objc private func willSendMenuAction(_ note: Notification) {
+        selectionCopy = nil
+        guard isVisible, let item = note.userInfo?["MenuItem"] as? NSMenuItem,
+              item.action == #selector(NSText.copy(_:)),
+              let editor = NSApp.target(forAction: #selector(NSText.copy(_:)), to: item.target, from: item) as? NSTextView,
+              editor.window === self, editor.selectedRange().length > 0 else { return }
+        let selection = (editor.string as NSString).substring(with: editor.selectedRange())
+        selectionCopy = (item, selection, NSPasteboard.general.changeCount)
+    }
+
+    @objc private func didSendMenuAction(_ note: Notification) {
+        guard let copy = selectionCopy, note.userInfo?["MenuItem"] as? NSMenuItem === copy.item else { return }
+        selectionCopy = nil
+        let board = NSPasteboard.general
+        guard board.changeCount != copy.version,
+              board.string(forType: .string)?.utf16.elementsEqual(copy.selection.utf16) == true else { return }
+        onSelectionCopied?()
+    }
+
+    fileprivate func retireSelectionCopyToast() {
+        guard let toast = selectionCopyToast else { return }
+        selectionCopyToast = nil
+        ToastHUD.dismiss(toast)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        retireSelectionCopyToast()
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
@@ -129,7 +178,9 @@ public final class OCRBubbleManager: ObservableObject {
     private var recognitionProgressTask: Task<Void, Never>?
     private var recognitionProgressToast: ToastHUD.Presentation?
     private var copyFeedbackTask: Task<Void, Never>?
-    var showCompletionToast = true
+    var showCompletionToast = true {
+        didSet { if !showCompletionToast { panel?.retireSelectionCopyToast() } }
+    }
     var closeAfterCopy = true
     public var onConfigChanged: ((_ language: String, _ autoCopy: Bool, _ mergeLineBreaks: Bool) -> Void)?
     public var onTranslationTargetChanged: ((String) -> Void)?
@@ -227,6 +278,7 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     private func startRecognition(on image: CGImage, showFallbackPanel: (() -> Void)? = nil) {
+        panel?.retireSelectionCopyToast()
         let interval = Self.timing.beginInterval("OCR request to result", id: Self.timing.makeSignpostID())
         prewarmTask?.cancel()
         prewarmTask = nil
@@ -330,6 +382,21 @@ public final class OCRBubbleManager: ObservableObject {
         copyOriginalText(text, closePanel: shouldCloseAfterCopy)
     }
 
+    fileprivate var hasSourceText: Bool {
+        !isRecognizing && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    fileprivate var canCopyFullResult: Bool {
+        isTranslationVisible ? !isTranslating && !translatedText.isEmpty : hasSourceText
+    }
+
+    @discardableResult
+    fileprivate func copyFullResult() -> Bool {
+        guard canCopyFullResult else { return false }
+        if isTranslationVisible { copyTranslation() } else { copyCurrentText() }
+        return true
+    }
+
     private var shouldCloseAfterCopy: Bool {
         closeAfterCopy && !isTranslationVisible
     }
@@ -379,6 +446,7 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     public func requestTranslation() {
+        panel?.retireSelectionCopyToast()
         let wasVisible = isTranslationVisible
         clearTranslation()
         isTranslationVisible = true
@@ -518,6 +586,7 @@ public final class OCRBubbleManager: ObservableObject {
 
     public func dismiss() {
         resultID = UUID()
+        panel?.retireSelectionCopyToast()
         selectionResult = false
         fileTask?.cancel()
         fileTask = nil
@@ -539,7 +608,8 @@ public final class OCRBubbleManager: ObservableObject {
         // Hidden TextEditor / translation views can still own a document and a session.
         // Retire their actions too: a late close from this panel cannot close its successor.
         panel?.onEscape = nil
-        panel?.copyVisibleTranslation = nil
+        panel?.copyFullResult = nil
+        panel?.onSelectionCopied = nil
         panel?.orderOut(nil)
         panel?.contentView = nil
         panel = nil
@@ -611,11 +681,15 @@ public final class OCRBubbleManager: ObservableObject {
         newPanel.minSize = NSSize(width: isTranslationVisible ? 400 : 380, height: isTranslationVisible ? 350 : 250)
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         newPanel.onEscape = { [weak self] in self?.dismiss() }
-        newPanel.copyVisibleTranslation = { [weak self] in
-            guard let self, isTranslationVisible, !isTranslating, !translatedText.isEmpty else { return false }
-            copyTranslation()
-            return true
+        newPanel.copyFullResult = { [weak self] in self?.copyFullResult() == true }
+        newPanel.onSelectionCopied = { [weak self, weak newPanel] in
+            guard let self, let newPanel, panel === newPanel, newPanel.isVisible, showCompletionToast else { return }
+            newPanel.selectionCopyToast = ToastHUD.show(
+                L10n.tr("已复制", "Copied", in: appLanguage), kind: .success,
+                above: newPanel, sourceDisplayID: newPanel.screen?.captureID
+            )
         }
+        newPanel.observeSelectionCopies()
         applyTheme(theme, to: newPanel)
 
         newPanel.contentView = NSHostingView(rootView: OCRBubbleCardView(manager: self))
@@ -798,14 +872,9 @@ private struct OCRBubbleCardView: View {
             )
 
             // Footer Action Bar
-            let copyDisabled = manager.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || manager.isRecognizing
             HStack(spacing: 8) {
                 Button {
-                    if manager.isTranslationVisible {
-                        manager.copyTranslation()
-                    } else {
-                        manager.copyCurrentText()
-                    }
+                    manager.copyFullResult()
                 } label: {
                     let copied = manager.isTranslationVisible ? manager.copiedTranslationFeedback : manager.copiedFeedback
                     let labelStr: String = {
@@ -822,8 +891,7 @@ private struct OCRBubbleCardView: View {
                 }
                 .buttonStyle(MagpiePillButtonStyle(role: .primary))
                 .fixedSize(horizontal: true, vertical: false)
-                .keyboardShortcut("c", modifiers: [.command, .shift])
-                .disabled(manager.isTranslationVisible ? (manager.translatedText.isEmpty || manager.isTranslating) : copyDisabled)
+                .disabled(!manager.canCopyFullResult)
                 .help(
                     manager.isTranslationVisible
                         ? L10n.tr("复制完整译文 (⇧⌘C)", "Copy Translation (⇧⌘C)", in: lang)
@@ -853,7 +921,7 @@ private struct OCRBubbleCardView: View {
                 }
                 .buttonStyle(MagpiePillButtonStyle(role: .bordered))
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(copyDisabled || manager.isTranslating)
+                .disabled(!manager.hasSourceText || manager.isTranslating)
                 .help(L10n.tr("翻译原文 (⌘Enter)", "Translate (⌘Enter)", in: lang))
             }
         }

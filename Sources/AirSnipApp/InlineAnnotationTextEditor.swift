@@ -10,6 +10,7 @@ final class InlineAnnotationTextEditor: NSView, NSTextViewDelegate {
     func textDidChange(_ notification: Notification) { onChange?() }
     var onCancel: (() -> Void)?
     private let layout: AnnotationTextLayout
+    private let draftUndoManager = UndoManager()
 
     init(origin: NSPoint, clip: NSRect, displayScale: CGSize, layout: AnnotationTextLayout, text: String, font: NSFont, color: NSColor) {
         self.layout = layout
@@ -26,6 +27,7 @@ final class InlineAnnotationTextEditor: NSView, NSTextViewDelegate {
         textView.delegate = self
         textView.drawsBackground = false
         textView.isRichText = false
+        textView.allowsUndo = true
         textView.textContainerInset = .zero
         textView.isHorizontallyResizable = true
         textView.isVerticallyResizable = true
@@ -46,6 +48,8 @@ final class InlineAnnotationTextEditor: NSView, NSTextViewDelegate {
         guard frame.contains(point), let hit = super.hitTest(point), hit !== self else { return nil }
         return hit
     }
+
+    func undoManager(for view: NSTextView) -> UndoManager? { draftUndoManager }
 
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         guard commandSelector == #selector(cancelOperation(_:)), !textView.hasMarkedText() else { return false }

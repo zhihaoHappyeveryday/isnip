@@ -1038,7 +1038,7 @@ public final class GlobalHotkeyManager {
 
     private var eventHandlerRef: EventHandlerRef?
     private var hotKeyRefs: [EventHotKeyRef] = []
-    private var transientHotKeyRefs: [EventHotKeyRef] = []
+    private var transientHotKeyRefs: [UInt32: EventHotKeyRef] = [:]
     private var transientHandler: ((UInt32) -> Void)?
     private var mouseMonitor: Any?
     private var boundMouseActions: [MouseExtraButton: Action] = [:]
@@ -1098,8 +1098,16 @@ public final class GlobalHotkeyManager {
     ) -> Set<UInt32> {
         unregisterTransientHotKeys()
         transientHandler = onPress
-        var registered = Set<UInt32>()
-        for spec in specs {
+        return updateTransientHotKeys(specs)
+    }
+
+    func updateTransientHotKeys(_ specs: [(id: UInt32, keyCode: Int, modifiers: UInt32)]) -> Set<UInt32> {
+        let desired = Set(specs.map(\.id))
+        for (id, ref) in transientHotKeyRefs where !desired.contains(id) {
+            UnregisterEventHotKey(ref)
+            transientHotKeyRefs.removeValue(forKey: id)
+        }
+        for spec in specs where transientHotKeyRefs[spec.id] == nil {
             let hkID = EventHotKeyID(signature: Self.transientSignature, id: spec.id)
             var ref: EventHotKeyRef?
             let st = RegisterEventHotKey(
@@ -1111,15 +1119,14 @@ public final class GlobalHotkeyManager {
                 &ref
             )
             if st == noErr, let ref {
-                transientHotKeyRefs.append(ref)
-                registered.insert(spec.id)
+                transientHotKeyRefs[spec.id] = ref
             }
         }
-        return registered
+        return Set(transientHotKeyRefs.keys)
     }
 
     public func unregisterTransientHotKeys() {
-        for ref in transientHotKeyRefs {
+        for ref in transientHotKeyRefs.values {
             UnregisterEventHotKey(ref)
         }
         transientHotKeyRefs.removeAll()

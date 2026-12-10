@@ -1143,6 +1143,38 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 }
 
+@MainActor
+func installStandardEditMenu() {
+    let mainMenu = EditMainMenu()
+    let editMenu = NSMenu(title: "Edit")
+    let editItem = NSMenuItem()
+    editItem.submenu = editMenu
+    mainMenu.addItem(editItem)
+
+    let actions: [(String, Selector, String)] = [
+        ("Undo", Selector(("undo:")), "z"),
+        ("Redo", Selector(("redo:")), "Z"),
+        ("Cut", #selector(NSText.cut(_:)), "x"),
+        ("Copy", #selector(NSText.copy(_:)), "c"),
+        ("Paste", #selector(NSText.paste(_:)), "v"),
+        ("Select All", #selector(NSText.selectAll(_:)), "a"),
+    ]
+    for (title, action, key) in actions {
+        editMenu.addItem(withTitle: title, action: action, keyEquivalent: key)
+    }
+    NSApp.mainMenu = mainMenu
+}
+
+private final class EditMainMenu: NSMenu {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // Canvases own their copy and history keys. A key-only pin must also
+        // keep untargeted actions from falling back to the main window.
+        let window = NSApp.keyWindow
+        if window is PinPanel || window?.firstResponder is OverlayCanvasView { return false }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
     private var supervisor = HelperSupervisor.shared
     var quitReply: (NSApplication, Bool) -> Void = { $0.reply(toApplicationShouldTerminate: $1) }
@@ -1174,6 +1206,7 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        installStandardEditMenu()
         let ctrl = AirSnipAppController()
         self.controller = ctrl
         ctrl.bootstrap()

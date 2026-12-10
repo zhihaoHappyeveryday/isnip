@@ -660,7 +660,13 @@ public final class AnnotationDocument {
         }
     }
 
-    public private(set) var objects: [AnnotationObject] = [] { didSet { revision &+= 1 } }
+    public private(set) var objects: [AnnotationObject] = [] {
+        didSet {
+            revision &+= 1
+            onRevisionChange?()
+        }
+    }
+    public var onRevisionChange: (() -> Void)?
     public private(set) var revision: UInt64 = 0
     public var selectedID: UUID? { didSet { if selectedID != oldValue { endNudge() } } }
     private struct Nudge {

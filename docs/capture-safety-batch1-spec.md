@@ -163,3 +163,7 @@
 | C1 | 保留[普通截图复制动作](../Tests/AirSnipAppTests/ClipboardActionTests.swift#L61)及 [`testLongshotCopySaveAndCancelAndOrdinarySave`](../Tests/AirSnipAppTests/ClipboardActionTests.swift#L116)。长截图夹具经 App 的同一会话登记入口后再调用导出，可保持未启动（避免真实 TCC）。 | 合成成功仍先退场再同步发布；成功的图片复制板版本恰好 +1，返回后不改写。长截图保存取消仍留本次复制，无「已复制」和「已保存」。普通文件保存不复制。 |
 
 验收先跑上述定向测试，再跑项目现有全量回归；真实输入法和跨屏交互若另行人工验证，使用独立测试环境。不把 GPU、内存峰值、量化速度或新版提示外观列为 Batch 1 的通过条件。
+
+## 撤回正在等待的窗口图
+
+同屏或跨屏右键均先撤回未完成的窗口请求，不必等待即可重选。迟到的成功、普通错误或失权结果不补图、不提示、不退出，也不能覆盖后来选好的区域。仍有效的请求沿用原规则。

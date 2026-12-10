@@ -188,6 +188,29 @@ final class ToastHUDTests: XCTestCase {
     }
 
     @MainActor
+    func testDeferredProgressCanBeWithdrawnBeforeOrAfterConfirmationEnds() throws {
+        _ = NSApplication.shared
+        let clock = FeedbackTestClock()
+        clock.installForToastDismissal(in: self)
+        for withdrawEarly in [true, false] {
+            let confirmation = ToastHUD.show("Press Esc again", kind: .warning, duration: 1.8, isConfirmation: true)
+            let panel = try XCTUnwrap(visibleToast)
+            let progress = ToastHUD.show("Saving", kind: .information, duration: .infinity)
+            if withdrawEarly { ToastHUD.dismiss(progress) }
+            XCTAssertTrue(visibleToast === panel)
+            ToastHUD.dismiss(confirmation)
+            if !withdrawEarly {
+                XCTAssertEqual(toastTextFields(in: visibleToast?.contentView).first?.stringValue, "Saving")
+                clock.advance(to: clock.now + 2, deliveringCancelled: true)
+                XCTAssertTrue(ToastHUD.isShowing)
+                ToastHUD.dismiss(progress)
+            }
+            XCTAssertNil(visibleToast)
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+        }
+    }
+
+    @MainActor
     func testDwellDefaultsStartAtPresentationAndExplicitDurationsWin() {
         _ = NSApplication.shared
         let clock = FeedbackTestClock()
