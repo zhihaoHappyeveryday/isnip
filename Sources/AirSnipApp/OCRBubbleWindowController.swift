@@ -213,22 +213,11 @@ public final class OCRBubbleManager: ObservableObject {
         sourceDisplayID: CGDirectDisplayID? = nil,
         request: UUID? = nil
     ) {
-        if let request { guard resultID == request else { return } }
-        else { beginResult() }
+        guard adoptResult(request) else { return }
         recognitionDisplayID = sourceDisplayID ?? anchorScreenPoint.flatMap { point in
             NSScreen.screens.first { $0.frame.contains(point) }?.captureID
         }
-        suppressCallback = true
-        self.appLanguage = config.language
-        self.showCompletionToast = config.showCompletionToast
-        self.autoCopy = config.ocr.autoCopy
-        self.closeAfterCopy = config.ocr.closeAfterCopy
-        self.mergeLineBreaks = config.ocr.mergeLineBreaks
-        self.selectedLanguage = config.ocr.language
-        self.detectBarcodesEnabled = config.ocr.detectBarcodes
-        self.translationTargetLanguage = config.translation.targetLanguage
-        self.translationSourceLanguage = "auto"
-        suppressCallback = false
+        applyConfig(config, forOCR: true)
         self.translateAfterRecognition = translateOnCompletion
         self.isTranslationVisible = translateOnCompletion
         clearTranslation()
@@ -236,7 +225,6 @@ public final class OCRBubbleManager: ObservableObject {
         self.sourceImage = rawSelectionImage
         self.text = ""
         self.copiedFeedback = false
-        self.copiedTranslationFeedback = false
         let showPanel: () -> Void = { [weak self, theme = config.theme] in
             self?.ensurePanel(near: anchorScreenPoint, theme: theme)
         }
@@ -250,16 +238,10 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     public func presentSelectedText(_ selectedText: String, anchorScreenPoint: NSPoint?, config: AirSnipConfig, request: UUID? = nil) {
-        if let request { guard request == resultID else { return } }
-        else { beginResult(selection: true) }
+        guard adoptResult(request, selection: true) else { return }
         recognitionDisplayID = nil
         cancelRecognition()
-        suppressCallback = true
-        appLanguage = config.language
-        showCompletionToast = config.showCompletionToast
-        translationTargetLanguage = config.translation.targetLanguage
-        translationSourceLanguage = "auto"
-        suppressCallback = false
+        applyConfig(config, forOCR: false)
         sourceImage = nil
         isRecognizing = false
         errorMessage = nil
@@ -270,6 +252,28 @@ public final class OCRBubbleManager: ObservableObject {
         isTranslationVisible = true
         ensurePanel(near: anchorScreenPoint, theme: config.theme)
         requestTranslation()
+    }
+
+    private func adoptResult(_ request: UUID?, selection: Bool = false) -> Bool {
+        if let request { return request == resultID }
+        beginResult(selection: selection)
+        return true
+    }
+
+    private func applyConfig(_ config: AirSnipConfig, forOCR: Bool) {
+        suppressCallback = true
+        appLanguage = config.language
+        showCompletionToast = config.showCompletionToast
+        if forOCR {
+            autoCopy = config.ocr.autoCopy
+            closeAfterCopy = config.ocr.closeAfterCopy
+            mergeLineBreaks = config.ocr.mergeLineBreaks
+            selectedLanguage = config.ocr.language
+            detectBarcodesEnabled = config.ocr.detectBarcodes
+        }
+        translationTargetLanguage = config.translation.targetLanguage
+        translationSourceLanguage = "auto"
+        suppressCallback = false
     }
 
     public func rerunRecognitionIfPossible() {
@@ -308,11 +312,14 @@ public final class OCRBubbleManager: ObservableObject {
 
         recognitionTask = Task { [weak self] in
             defer { Self.timing.endInterval("OCR request to result", interval) }
-            do {
-                let result = try await recognizeImage(image, lang, wantBarcodes)
-                guard !Task.isCancelled, let self, self.resultID == request else { return }
-                self.stopRecognitionProgress()
-                self.isRecognizing = false
+            let recognition: Result<OCRRecognitionResult, Error>
+            do { recognition = .success(try await recognizeImage(image, lang, wantBarcodes)) }
+            catch { recognition = .failure(error) }
+            guard !Task.isCancelled, let self, self.resultID == request else { return }
+            self.stopRecognitionProgress()
+            self.isRecognizing = false
+            switch recognition {
+            case .success(let result):
                 self.barcodes = result.barcodes
                 self.rawRecognizedText = result.rawText
                 self.paragraphRecognizedText = result.paragraphText
@@ -337,10 +344,7 @@ public final class OCRBubbleManager: ObservableObject {
                 if copied && closePanel { return }
                 showFallbackPanel?()
                 if self.translateAfterRecognition { self.requestTranslation() }
-            } catch {
-                guard !Task.isCancelled, let self, self.resultID == request else { return }
-                self.stopRecognitionProgress()
-                self.isRecognizing = false
+            case .failure(let error):
                 self.errorMessage = L10n.tr("识别失败：\(error.localizedDescription)", "OCR failed: \(error.localizedDescription)", in: self.appLanguage)
                 showFallbackPanel?()
             }
@@ -365,15 +369,9 @@ public final class OCRBubbleManager: ObservableObject {
     private func applyLineBreakModeAfterToggle() {
         guard !rawRecognizedText.isEmpty else { return }
         if mergeLineBreaks {
-            if text == rawRecognizedText {
-                text = paragraphRecognizedText
-            } else {
-                text = OCRLinesJoiner.mergeWrappedParagraphs(text)
-            }
-        } else {
-            if text == paragraphRecognizedText {
-                text = rawRecognizedText
-            }
+            text = text == rawRecognizedText ? paragraphRecognizedText : OCRLinesJoiner.mergeWrappedParagraphs(text)
+        } else if text == paragraphRecognizedText {
+            text = rawRecognizedText
         }
     }
 
@@ -603,7 +601,6 @@ public final class OCRBubbleManager: ObservableObject {
         copyFeedbackTask?.cancel()
         copyFeedbackTask = nil
         copiedFeedback = false
-        copiedTranslationFeedback = false
         clearTranslation()
         // Hidden TextEditor / translation views can still own a document and a session.
         // Retire their actions too: a late close from this panel cannot close its successor.
@@ -651,14 +648,12 @@ public final class OCRBubbleManager: ObservableObject {
             near: anchor, visibleFrame: vis
         )
 
+        let minimum = isTranslationVisible ? NSSize(width: 400, height: 350) : NSSize(width: 380, height: 250)
         if let existing = panel {
-            existing.minSize = NSSize(width: isTranslationVisible ? 400 : 380, height: isTranslationVisible ? 350 : 250)
+            existing.minSize = minimum
             applyTheme(theme, to: existing)
             existing.setFrame(frame, display: true)
-            NSApp.activate(ignoringOtherApps: true)
-            existing.orderFrontRegardless()
-            existing.makeKeyAndOrderFront(nil)
-            if isTranslationVisible { existing.makeFirstResponder(nil) }
+            revealPanel(existing)
             return
         }
 
@@ -678,7 +673,7 @@ public final class OCRBubbleManager: ObservableObject {
         newPanel.standardWindowButton(.zoomButton)?.isHidden = true
         newPanel.isMovableByWindowBackground = true
         newPanel.level = isPinnedOnTop ? .floating : .normal
-        newPanel.minSize = NSSize(width: isTranslationVisible ? 400 : 380, height: isTranslationVisible ? 350 : 250)
+        newPanel.minSize = minimum
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         newPanel.onEscape = { [weak self] in self?.dismiss() }
         newPanel.copyFullResult = { [weak self] in self?.copyFullResult() == true }
@@ -696,10 +691,14 @@ public final class OCRBubbleManager: ObservableObject {
         newPanel.setFrame(frame, display: false)
         self.panel = newPanel
 
+        revealPanel(newPanel)
+    }
+
+    private func revealPanel(_ window: KeyableBubblePanel) {
         NSApp.activate(ignoringOtherApps: true)
-        newPanel.orderFrontRegardless()
-        newPanel.makeKeyAndOrderFront(nil)
-        if isTranslationVisible { newPanel.makeFirstResponder(nil) }
+        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
+        if isTranslationVisible { window.makeFirstResponder(nil) }
     }
 
     private func applyTheme(_ theme: ThemeSetting, to win: NSWindow) {
@@ -1014,29 +1013,24 @@ private struct OCRBubbleCardView: View {
     }
 
     private func languageBar(palette p: MagpiePalette, lang: AppLanguage) -> some View {
-        HStack(spacing: 8) {
-            MagpieMenuPicker(
-                L10n.tr("原文语言", "Source Language", in: lang),
-                options: [("auto", L10n.tr("自动检测", "Auto Detect", in: lang))] + OCRBubbleManager.sourceLanguages.map { ($0.tag, $0.label) },
-                selection: $manager.translationSourceLanguage,
-                minWidth: 112,
-                compact: true
-            )
-            .help(L10n.tr("原文语言", "Source Language", in: lang))
+        func picker(_ title: String, options: [(String, String)], selection: Binding<String>) -> some View {
+            MagpieMenuPicker(title, options: options, selection: selection, minWidth: 112, compact: true)
+                .help(title)
+        }
+
+        return HStack(spacing: 8) {
+            picker(L10n.tr("原文语言", "Source Language", in: lang),
+                   options: [("auto", L10n.tr("自动检测", "Auto Detect", in: lang))] + OCRBubbleManager.sourceLanguages.map { ($0.tag, $0.label) },
+                   selection: $manager.translationSourceLanguage)
 
             Image(systemName: "arrow.right")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(p.inkTertiary)
                 .accessibilityHidden(true)
 
-            MagpieMenuPicker(
-                L10n.tr("目标语言", "Target Language", in: lang),
-                options: TranslationConfig.languageOptions.map { ($0.tag, $0.label) },
-                selection: $manager.translationTargetLanguage,
-                minWidth: 112,
-                compact: true
-            )
-            .help(L10n.tr("目标语言", "Target Language", in: lang))
+            picker(L10n.tr("目标语言", "Target Language", in: lang),
+                   options: TranslationConfig.languageOptions.map { ($0.tag, $0.label) },
+                   selection: $manager.translationTargetLanguage)
 
             Spacer(minLength: 0)
         }

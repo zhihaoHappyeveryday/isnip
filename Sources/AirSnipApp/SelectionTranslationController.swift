@@ -81,6 +81,10 @@ enum SelectedTextService {
             guard remaining > 0 else { throw SelectionError.slow }
             return try attribute(node, key, argument, remaining)
         }
+        func trimmed(_ text: String) -> String? {
+            let selected = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return selected.isEmpty ? nil : selected
+        }
         var node = focused
         var verified: [CFTypeRef] = []
         // A child may expose selected text for its owning secure input. Authenticate the
@@ -101,8 +105,7 @@ enum SelectedTextService {
         for element in verified {
             if let value = try get(element, kAXSelectedTextAttribute) {
                 guard let text = value as? String else { throw SelectionError.noSelection }
-                let selected = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !selected.isEmpty { return selected }
+                if let selected = trimmed(text) { return selected }
             }
             if let range = try get(element, kAXSelectedTextRangeAttribute) {
                 guard CFGetTypeID(range) == AXValueGetTypeID() else { throw SelectionError.noSelection }
@@ -110,9 +113,9 @@ enum SelectedTextService {
                 var selection = CFRange()
                 guard AXValueGetType(value) == .cfRange, AXValueGetValue(value, .cfRange, &selection) else { throw SelectionError.noSelection }
                 if selection.location >= 0, selection.length > 0,
-                   let text = try get(element, kAXStringForRangeParameterizedAttribute, value) as? String {
-                    let selected = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !selected.isEmpty { return selected }
+                   let text = try get(element, kAXStringForRangeParameterizedAttribute, value) as? String,
+                   let selected = trimmed(text) {
+                    return selected
                 }
             }
         }
@@ -212,14 +215,15 @@ final class SelectionTranslationController {
     }
 
     private func handleMouse(_ event: NSEvent) {
-        if event.type != .leftMouseDown && event.type != .leftMouseUp {
-            clearButton()
-            mouseDownPoint = nil
-            return
-        }
-        if event.type == .leftMouseDown {
+        switch event.type {
+        case .leftMouseDown:
             clearButton()
             mouseDownPoint = NSEvent.mouseLocation
+            return
+        case .leftMouseUp:
+            break
+        default:
+            clearButton()
             return
         }
         guard let start = mouseDownPoint else { return }
@@ -231,15 +235,14 @@ final class SelectionTranslationController {
         let pid = app.processIdentifier
         selectionTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled, let self, self.canShowButton?() != false,
-                  self.frontPID() == pid else { return }
+            guard !Task.isCancelled, let self, self.canPresentSelection(from: pid) else { return }
             self.offerSelection(pid: pid, near: end)
         }
     }
 
     func offerSelection(pid: pid_t, near point: NSPoint) {
         reads.submit(pid, passive: true) { [weak self] result in
-            guard let self, self.frontPID() == pid, self.canShowButton?() != false,
+            guard let self, self.canPresentSelection(from: pid),
                   case .success(let text) = result else { return }
             self.selectedText = text
             self.selectedProcessID = pid
@@ -284,10 +287,13 @@ final class SelectionTranslationController {
 
     func translateSelection() {
         defer { clearButton() }
-        guard !selectedText.isEmpty,
-              frontPID() == selectedProcessID, canShowButton?() != false else { return }
+        guard !selectedText.isEmpty, canPresentSelection(from: selectedProcessID) else { return }
         onTranslate?(selectedText, NSEvent.mouseLocation)
     }
+    private func canPresentSelection(from pid: pid_t?) -> Bool {
+        frontPID() == pid && canShowButton?() != false
+    }
+
 }
 
 private struct SelectionTranslatePillView: View {

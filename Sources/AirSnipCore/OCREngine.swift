@@ -483,14 +483,7 @@ public enum LocalVisionOCR {
         if languagePreference == "auto" || languagePreference.isEmpty {
             request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
         } else {
-            switch languagePreference {
-            case "zh-Hans":
-                request.recognitionLanguages = ["zh-Hans", "en-US"]
-            case "zh-Hant":
-                request.recognitionLanguages = ["zh-Hant", "en-US"]
-            default:
-                request.recognitionLanguages = [languagePreference, "en-US"]
-            }
+            request.recognitionLanguages = [languagePreference, "en-US"]
         }
     }
 
@@ -510,27 +503,29 @@ public enum LocalVisionOCR {
         languagePreference: String,
         perform: (VNRecognizeTextRequest) throws -> Void
     ) throws -> [VNRecognizedTextObservation] {
-        // Tier 1: Default hardware-accelerated .accurate (GPU/ANE on Apple Silicon & supported Intel/AMD GPUs)
-        let primary = VNRecognizeTextRequest()
-        configure(primary, languagePreference: languagePreference)
-        do {
-            try perform(primary)
-            return primary.results ?? []
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {}
+        func accurateRequest() -> VNRecognizeTextRequest {
+            let request = VNRecognizeTextRequest()
+            configure(request, languagePreference: languagePreference)
+            return request
+        }
 
-        // Tier 2: Fresh .accurate pinned to MLCPUComputeDevice (handles unsupported Radeon/Metal shader drivers on amd64 Macs)
+        func recognize(_ request: VNRecognizeTextRequest) throws -> [VNRecognizedTextObservation] {
+            try perform(request)
+            return request.results ?? []
+        }
+
+        // A fresh request for each tier: hardware accurate, CPU accurate, then CPU fast.
+        let primary = accurateRequest()
+        do { return try recognize(primary) }
+        catch is CancellationError { throw CancellationError() }
+        catch {}
+
         try Task.checkCancellation()
-        let cpuAccurate = VNRecognizeTextRequest()
-        configure(cpuAccurate, languagePreference: languagePreference)
+        let cpuAccurate = accurateRequest()
         pinToCPU(cpuAccurate)
-        do {
-            try perform(cpuAccurate)
-            return cpuAccurate.results ?? []
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
+        do { return try recognize(cpuAccurate) }
+        catch is CancellationError { throw CancellationError() }
+        catch {
             try Task.checkCancellation()
             let fastFallback = VNRecognizeTextRequest()
             fastFallback.recognitionLevel = .fast
@@ -547,8 +542,7 @@ public enum LocalVisionOCR {
             }
             fastFallback.recognitionLanguages = primary.recognitionLanguages
             pinToCPU(fastFallback)
-            try perform(fastFallback)
-            return fastFallback.results ?? []
+            return try recognize(fastFallback)
         }
     }
 
