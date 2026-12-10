@@ -464,7 +464,7 @@ public enum OutputService {
 
     typealias ChooseSaveDestination = @MainActor (AirSnipConfig) -> SavePanelSelection?
 
-    public struct ClipboardCopyID: Codable, Equatable {
+    public struct ClipboardCopyID: Codable, Equatable, Sendable {
         let bootSessionID: UUID
         fileprivate let pasteboardName: String
         fileprivate let originalCopyRevision: Int
@@ -499,7 +499,7 @@ public enum OutputService {
 
     private static let clipboardRewriteType = NSPasteboard.PasteboardType("io.zzusec.airsnip.clipboard-rewrite")
 
-    struct ClipboardVersion: Equatable {
+    struct ClipboardVersion: Equatable, Sendable {
         let pasteboardName: String
         let changeCount: Int
 
@@ -517,9 +517,15 @@ public enum OutputService {
 
     static let publicationBegan = Notification.Name("io.zzusec.isnip.clipboard-publication-began")
 
+    // Clipboard publications are initiated on the main thread, including legacy callers.
+    private static var currentClipboardToken: UUID?
+
+    static func isCurrentClipboardPublication(_ token: UUID) -> Bool { currentClipboardToken == token }
+
     @discardableResult
-    private static func beginClipboardPublication() -> UUID {
+    static func beginClipboardPublication() -> UUID {
         let token = UUID()
+        currentClipboardToken = token
         NotificationCenter.default.post(name: publicationBegan, object: token)
         return token
     }
@@ -573,6 +579,7 @@ public enum OutputService {
             object = NSImage(cgImage: image, size: size)
             allowsAnnotationHandoff = true
         }
+        guard isCurrentClipboardPublication(token) else { return nil }
         let version = ClipboardVersion(pasteboard, changeCount: pasteboard.clearContents())
         guard write(pasteboard, object) else { return nil }
         onPublished?()
@@ -582,7 +589,8 @@ public enum OutputService {
 
     @discardableResult
     public static func copyStringToClipboard(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
-        beginClipboardPublication()
+        let token = beginClipboardPublication()
+        guard isCurrentClipboardPublication(token) else { return false }
         pasteboard.clearContents()
         return pasteboard.setString(text, forType: .string)
     }
@@ -630,6 +638,11 @@ public enum OutputService {
     static func readPinFromClipboard(from pasteboard: NSPasteboard, excluding previousCopy: ClipboardCopyID?) -> ClipboardPin? {
         let version = ClipboardVersion(pasteboard)
         return clipboardOffer(from: pasteboard, version: version, excluding: previousCopy)?.prepare()
+    }
+
+    static func directClipboardCopyID(_ version: ClipboardVersion) -> ClipboardCopyID {
+        ClipboardCopyID(bootSessionID: clipboardBootSessionID, pasteboardName: version.pasteboardName,
+                        originalCopyRevision: version.changeCount)
     }
 
     static func clipboardCopyID(for pasteboard: NSPasteboard, currentRevision: Int) -> ClipboardCopyID {

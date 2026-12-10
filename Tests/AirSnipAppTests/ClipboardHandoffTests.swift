@@ -919,3 +919,72 @@ final class ClipboardHandoffTests: XCTestCase {
         }
     }
 }
+
+extension ClipboardHandoffTests {
+    func testDeferredF3NeverReadsPublicBytesAndRetriesTheColdOriginal() async throws {
+        let fixture = try PinAnnotationFixture { $0.pinMaxCount = 1 }
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let source = try fixture.makeMarkedPin()
+        let state = try XCTUnwrap(source.pinAnnotationState)
+        let image = source.cgImage
+        let scale = source.backingScale
+        app.readClipboardOffer = { _, _, _ in XCTFail("F3 requested public PNG"); return nil }
+        let assets: PinColdStore.Assets? = await withCheckedContinuation { done in
+            app.pinManager.coldStore.write(.init(raster: image), encodeBase: { _ in nil }) {
+                done.resume(returning: $0)
+            }
+        }
+        let original = try XCTUnwrap(assets?.raster)
+        let url = original.url
+        let cold = try XCTUnwrap(DeferredClipboard.Source(borrowing: original, scale: scale))
+        let start = fixture.board.changeCount
+        XCTAssertNotNil(app.deferredClipboard.publish(cold, annotation: .hot(state), to: fixture.board, config: app.config, mode: .promised))
+        await fixture.pressF3()
+        XCTAssertEqual(app.pinManager.count, 1, "Capacity refusal must not consume the source")
+        source.closeSelf()
+        await fixture.finishHistoryWrites()
+        let saved = url.deletingLastPathComponent().appendingPathComponent("temporarily-unavailable.png")
+        try FileManager.default.moveItem(at: url, to: saved)
+        await fixture.pressF3()
+        XCTAssertEqual(app.pinManager.count, 0, "Unreadable copies must not fall through to history")
+        try FileManager.default.moveItem(at: saved, to: url)
+        await fixture.pressF3()
+        let pin = try XCTUnwrap(app.pinManager.windows.first)
+        XCTAssertEqual(pin.pinAnnotationState?.assetID, state.assetID)
+        XCTAssertEqual(pin.backingScale, scale)
+        XCTAssertTrue(PixelBufferRGBA(cgImage: pin.cgImage) == PixelBufferRGBA(cgImage: image))
+        let editor = try await fixture.reopenAfterDecoding(pin)
+        try editor.key(kVK_ANSI_Z, "z", modifiers: .command)
+        try editor.key(kVK_ANSI_Z, "z", modifiers: [.command, .shift])
+        try editor.key(kVK_Return, "\r")
+        XCTAssertEqual(pin.pinAnnotationState?.document, state.document)
+        XCTAssertEqual(fixture.board.changeCount, start + 1)
+        XCTAssertNotNil(fixture.board.data(forType: .png), "Eating F3's recipe must not retire public delivery")
+    }
+}
+
+extension ClipboardHandoffTests {
+    func testDeferredHotF3BorrowsTheOriginalAndKeepsFittedRecipeGeometry() async throws {
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let original = try fixture.makeMarkedPin()
+        let image = original.cgImage
+        let document = try XCTUnwrap(original.pinAnnotationState?.document)
+        let base = try fixture.whiteImage(width: image.width, height: image.height)
+        let state = PinAnnotationState(baseImage: base, pixelsPerPoint: CGSize(width: 2.5, height: 2.501), document: document)
+        let app = fixture.app
+        app.readClipboardOffer = { _, _, _ in XCTFail("F3 read public bytes for a hot copy"); return nil }
+        XCTAssertNotNil(app.deferredClipboard.publish(.init(image, scale: 2), annotation: .hot(state),
+                                                        to: fixture.board, config: app.config, mode: .promised))
+        let start = DispatchTime.now().uptimeNanoseconds
+        await fixture.pressF3()
+        print("[3C-02] hot F3 to shown pin ms=\(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)")
+        let pinned = try XCTUnwrap(app.pinManager.windows.last)
+        XCTAssertFalse(pinned === original)
+        XCTAssertTrue(pinned.cgImage === image)
+        XCTAssertEqual(pinned.pinAnnotationState?.pixelsPerPoint, state.pixelsPerPoint)
+        XCTAssertEqual(pinned.pinAnnotationState?.assetID, state.assetID)
+        XCTAssertEqual(pinned.backingScale, 2)
+    }
+}

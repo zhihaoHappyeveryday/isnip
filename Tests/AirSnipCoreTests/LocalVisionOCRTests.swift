@@ -311,3 +311,145 @@ final class LocalVisionOCRTests: XCTestCase {
         CTLineDraw(line, context)
     }
 }
+
+extension LocalVisionOCRTests {
+    func testTiledVisionMatchesSerialTextParagraphsAndBarcodeOrder() throws {
+        let image = try tiledFixture()
+        let ref = try LocalVisionOCR.recognizeDetailed(cgImage: image, languagePreference: "zh-Hans", execution: .reference)
+        XCTAssertTrue(ref.rawText.contains("截图识字"), ref.rawText)
+        XCTAssertTrue(ref.rawText.contains("Boundary 456"), ref.rawText)
+        XCTAssertEqual(ref.barcodes, ["first", "second"])
+        let actual = try LocalVisionOCR.recognizeDetailed(cgImage: image, languagePreference: "zh-Hans")
+        XCTAssertEqual(actual, ref)
+    }
+
+    private func tiledFixture(dense: Bool = false) throws -> CGImage {
+        let width = 830, height = dense ? 12_000 : 30_000
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        draw("截图识字 Hello 123", at: CGPoint(x: 25, y: 30), in: context)
+        draw("Boundary 456", at: CGPoint(x: 22, y: 1860), in: context)
+        draw("Low contrast 789", at: CGPoint(x: 23, y: 3530), in: context, fontSize: 19, color: CGColor(gray: 0.87, alpha: 1))
+        // A single changed pixel in a tile, and distinct QR codes (one in a seam).
+        context.setFillColor(CGColor(gray: 0.99, alpha: 1))
+        context.fill(CGRect(x: 271, y: height - 5_500, width: 1, height: 1))
+        context.interpolationQuality = .none
+        let ci = CIContext()
+        for (top, value) in [(1810, "first"), (height - 1000, "second")] {
+            let filter = try XCTUnwrap(CIFilter(name: "CIQRCodeGenerator"))
+            filter.setValue(Data(value.utf8), forKey: "inputMessage")
+            let qr = try XCTUnwrap(filter.outputImage)
+            context.draw(try XCTUnwrap(ci.createCGImage(qr, from: qr.extent)),
+                         in: CGRect(x: 610, y: height - top - 160, width: 160, height: 160))
+        }
+        if dense {
+            for top in stride(from: 90, to: height - 70, by: 75) {
+                draw("截图识字 line \(top) English", at: CGPoint(x: 25, y: top), in: context, fontSize: 30)
+            }
+        }
+        return try XCTUnwrap(context.makeImage())
+    }
+}
+
+extension LocalVisionOCRTests {
+    func testUniformProofUsesAllPixelChannelsAndDoesNotQuantizeHighDepth() throws {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        func image(bits: Int = 8, varied: Bool = false, alpha: Bool = false) throws -> CGImage {
+            let context = try XCTUnwrap(CGContext(data: nil, width: 129, height: 99, bitsPerComponent: bits,
+                bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 129, height: 99))
+            if varied {
+                context.setBlendMode(.copy)
+                context.setFillColor(CGColor(gray: alpha ? 1 : 0.995, alpha: alpha ? 0.95 : 1))
+                context.fill(CGRect(x: 71, y: 49, width: 1, height: 1))
+            }
+            return try XCTUnwrap(context.makeImage())
+        }
+        XCTAssertTrue(LocalVisionOCR.isUniformOpaque(try image(), checkpoint: {}))
+        XCTAssertFalse(LocalVisionOCR.isUniformOpaque(try image(varied: true), checkpoint: {}))
+        XCTAssertFalse(LocalVisionOCR.isUniformOpaque(try image(varied: true, alpha: true), checkpoint: {}))
+        XCTAssertFalse(LocalVisionOCR.isUniformOpaque(try image(bits: 16, varied: true), checkpoint: {}))
+    }
+
+    func testCancellingTiledOCRDoesNotReturnPartialTextOrBarcodes() async throws {
+        let image = try tiledFixture(dense: true)
+        let recognition = Task {
+            try await LocalVisionOCR.recognizeInBackground(cgImage: image, languagePreference: "zh-Hans", detectBarcodes: true)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        recognition.cancel()
+        do {
+            _ = try await recognition.value
+            XCTFail("Cancelled OCR must not deliver a result")
+        } catch is CancellationError {}
+    }
+
+    func testBenchmarkTiledOCRWorkerCounts() async throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["ISNIP_RUN_3C_BENCH"] == "1", "Opt-in paired Vision benchmark")
+        let shift = Int(env["ISNIP_3C_BENCH_ORDER"] ?? "") ?? 0
+        let warmupStart = DispatchTime.now().uptimeNanoseconds
+        let warmup = LocalVisionOCR.prewarm(languagePreference: "zh-Hans")
+        await warmup.value
+        print("[3C-06] startup prewarm=\(Double(DispatchTime.now().uptimeNanoseconds - warmupStart) / 1e6) ms")
+        let small = try makeContext(width: 800, height: 200)
+        draw("截图识字 Hello 123", at: CGPoint(x: 20, y: 60), in: small)
+        let smallImage = try XCTUnwrap(small.makeImage())
+        var smallTimes: [Double] = []
+        var smallReferenceTimes: [Double] = []
+        for i in 0..<40 {
+            for reference in i.isMultiple(of: 2) ? [true, false] : [false, true] {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let result = try LocalVisionOCR.recognizeDetailed(cgImage: smallImage, languagePreference: "zh-Hans", detectBarcodes: false,
+                                                                   execution: reference ? .reference : .automatic)
+                XCTAssertTrue(result.rawText.contains("Hello 123"))
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+                if reference { smallReferenceTimes.append(elapsed) } else { smallTimes.append(elapsed) }
+            }
+        }
+        print("[3C-06] first small after prewarm=\(smallReferenceTimes[0]) ms")
+        reportOCR("small reference", smallReferenceTimes)
+        reportOCR("small candidate", smallTimes)
+        var memory = rusage_info_v4()
+        for dense in [false, true] {
+            let image = try tiledFixture(dense: dense)
+            let tiles = LocalVisionOCR.recognitionTiles(width: image.width, height: image.height)
+            let blank = tiles.filter { tile in
+                image.cropping(to: tile).map { LocalVisionOCR.isUniformOpaque($0, checkpoint: {}) } == true
+            }.count
+            print("[3C-06] dense=\(dense) size=\(image.width)x\(image.height) pure tiles=\(blank)/\(tiles.count)")
+            let reference = try LocalVisionOCR.recognizeDetailed(cgImage: image, languagePreference: "zh-Hans", execution: .reference)
+            var samples = [[Double]](repeating: [], count: 4)
+            for i in 0..<3 {
+                for lane in 0..<4 {
+                    let index = (i + lane + shift) % 4
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let actual = try LocalVisionOCR.recognizeDetailed(
+                        cgImage: image, languagePreference: "zh-Hans",
+                        execution: index == 0 ? .reference : .workers(1 << (index - 1))
+                    )
+                    samples[index].append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+                    XCTAssertEqual(actual, reference)
+                }
+            }
+            for index in samples.indices {
+                reportOCR("dense=\(dense) \(["reference", "1", "2", "4"][index])", samples[index])
+            }
+            let rc = withUnsafeMutablePointer(to: &memory) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) }
+            }
+            if rc == 0 {
+                print("[3C-06] phys=\(memory.ri_phys_footprint) rss=\(memory.ri_resident_size) phys peak=\(memory.ri_lifetime_max_phys_footprint) bytes (all worker counts)")
+            }
+        }
+    }
+
+    private func reportOCR(_ label: String, _ values: [Double]) {
+        let samples = values.sorted()
+        let index95 = Int(ceil(Double(samples.count) * 0.95)) - 1
+        print("[3C-06] \(label) n=\(samples.count) P50=\(samples[samples.count / 2]) P95=\(samples[index95]) max=\(samples.last!) ms")
+    }
+}

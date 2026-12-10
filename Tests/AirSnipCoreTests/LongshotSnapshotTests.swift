@@ -155,3 +155,109 @@ final class LongshotSnapshotTests: XCTestCase {
     }
 
 }
+
+extension LongshotSnapshotTests {
+    func testVectorReplayMatchesScalarAtEveryStepAndAfterUndo() throws {
+        var verifiedUndo = 0
+        for width in [7, 101, 1231, 4097] {
+            let height = 111, stride = (width + 9) * 4
+            let offsets = [0, 0, 25, 52, 75, 52, 90, 118, 127]
+            let frames = offsets.map { top -> LongshotContext in
+                var bytes = [UInt8]()
+                bytes.reserveCapacity(height * stride)
+                for y in 0..<height {
+                    for x in 0..<(width + 9) {
+                        let row = x < 9 || y < 12 || y >= height - 5 ? y : y + top
+                        let value = (row * 299 + x * 69 + (row / 5) * (x / 3)) & 255
+                        bytes += [UInt8(value), UInt8(255 - value), UInt8(value ^ (x & 255)), UInt8((x + y) & 255)]
+                    }
+                }
+                return LongshotContext(image: PixelBufferRGBA(width: width + 9, height: height, rgba: bytes),
+                                       selection: PixelRect(x: 3, y: 1, width: width, height: height - 2),
+                                       scrollRegion: PixelRect(x: 0, y: 0, width: width + 9, height: height))
+            }
+            func replay() -> (steps: [LongshotStepResult], pixels: [PixelBufferRGBA?], offsets: [Int], undone: Bool) {
+                let canvas = LongshotCanvas(width: width, frameHeight: height - 2)
+                canvas.seed(context: frames[0])
+                var steps: [LongshotStepResult] = []
+                var outputs = [canvas.exportBuffer()]
+                var offsets: [Int] = []
+                var undone = false
+                for (i, frame) in frames.dropFirst().enumerated() {
+                    if i == 4 {
+                        undone = canvas.undoLast()
+                        outputs.append(canvas.exportBuffer())
+                        offsets.append(canvas.viewportOffset)
+                    }
+                    steps.append(canvas.push(context: frame))
+                    outputs.append(canvas.exportBuffer())
+                    offsets.append(canvas.viewportOffset)
+                }
+                return (steps, outputs, offsets, undone)
+            }
+            let scalar = RowSignatures.$useScalar.withValue(true) { replay() }
+            let vector = replay()
+            if vector.undone { verifiedUndo += 1 }
+            XCTAssertEqual(vector.undone, scalar.undone)
+            XCTAssertEqual(vector.offsets, scalar.offsets)
+            XCTAssertEqual(vector.steps, scalar.steps, "width \(width)")
+            for (actual, expected) in zip(vector.pixels, scalar.pixels) {
+                XCTAssertTrue(actual == expected, "pixel difference, width \(width)")
+            }
+        }
+        XCTAssertGreaterThan(verifiedUndo, 0)
+    }
+}
+
+extension LongshotSnapshotTests {
+    func testBenchmarkSIMDExactRowSignaturesAndFullPush() throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["ISNIP_RUN_3C_BENCH"] == "1", "Opt-in paired longshot benchmark")
+        let phase = Int(env["ISNIP_3C_BENCH_ORDER"] ?? "") ?? 0
+        let height = 660
+        for width in [1839, 4097] {
+            func frame(top: Int) -> PixelBufferRGBA {
+                var bytes = [UInt8](repeating: 255, count: width * height * 4)
+                for y in 0..<height {
+                    let row = y + top
+                    for x in 0..<width {
+                        let i = (y * width + x) * 4
+                        bytes[i] = UInt8(truncatingIfNeeded: row * 89 + x * 7 + row / 9 * (x / 7))
+                        bytes[i + 1] = UInt8(truncatingIfNeeded: row * 17 + x / 8 * 29)
+                        bytes[i + 2] = UInt8(truncatingIfNeeded: row * 51 + x * 11)
+                    }
+                }
+                return PixelBufferRGBA(width: width, height: height, rgba: bytes)
+            }
+            let first = frame(top: 0), next = frame(top: 221)
+            let (reference, expected) = RowSignatures.$useScalar.withValue(true) {
+                let canvas = LongshotCanvas(width: width, frameHeight: height)
+                canvas.seed(first)
+                return (RowSignatures(rgba: first.rgba, width: width, height: height).data, canvas.push(next))
+            }
+            var samples = [Bool: (signature: [Double], push: [Double])]()
+            for i in 0..<40 {
+                for scalar in (i + phase).isMultiple(of: 2) ? [true, false] : [false, true] {
+                    RowSignatures.$useScalar.withValue(scalar) {
+                        let start = DispatchTime.now().uptimeNanoseconds
+                        let signature = RowSignatures(rgba: first.rgba, width: width, height: height)
+                        samples[scalar, default: ([], [])].signature.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+                        XCTAssertTrue(signature.data == reference)
+                        let canvas = LongshotCanvas(width: width, frameHeight: height)
+                        canvas.seed(first)
+                        let push = DispatchTime.now().uptimeNanoseconds
+                        let step = canvas.push(next)
+                        samples[scalar, default: ([], [])].push.append(Double(DispatchTime.now().uptimeNanoseconds - push) / 1e6)
+                        XCTAssertEqual(step, expected)
+                    }
+                }
+            }
+            for (scalar, measured) in samples {
+                for (op, values) in [("signature", measured.signature), ("push", measured.push)] {
+                    let sorted = values.sorted()
+                    print("[3C-04] \(width)x\(height) \(op) scalar=\(scalar) n=\(sorted.count) P50=\(sorted[20]) P95=\(sorted[37]) max=\(sorted.last!) ms")
+                }
+            }
+        }
+    }
+}

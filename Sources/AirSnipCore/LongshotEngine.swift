@@ -1,6 +1,6 @@
 import Foundation
 import CoreGraphics
-import zlib
+import simd
 
 public struct LongshotParams: Equatable, Sendable {
     public var minRatio: Double
@@ -95,6 +95,14 @@ fileprivate struct PixelView: Sendable {
 /// Resilient to macOS Retina ColorSync/compositor subpixel noise, right-edge scrollbars, fixed sidebars, and animated avatars,
 /// while remaining strict against false matches on sparse white webpages.
 struct RowSignatures: Sendable {
+    // Keep an exact scalar reference for unqualified architectures and replay tests.
+    #if arch(arm64)
+    @TaskLocal static var useScalar = false
+    #else
+    @TaskLocal static var useScalar = true
+    #endif
+
+    private let scalar: Bool
     let width: Int
     let height: Int
     let binCount: Int
@@ -116,6 +124,8 @@ struct RowSignatures: Sendable {
          row: (Int) -> ArraySlice<UInt8>) {
         self.width = width
         self.height = height
+        let scalar = Self.useScalar
+        self.scalar = scalar
         guard width > 0, height > 0, valid else {
             self.binCount = 0
             self.startX = 0
@@ -136,15 +146,14 @@ struct RowSignatures: Sendable {
 
         var out = [UInt16](repeating: 0, count: height * bins * 4)
 
-        // Precompute `[bx0, bx1, xStep]` per bin
-        var binRanges: [(bx0: Int, bx1: Int, step: Int)] = []
+        var binRanges: [(start: Int, step: Int, count: Int)] = []
         binRanges.reserveCapacity(bins)
         for b in 0..<bins {
             let bx0 = x0 + (b * innerW) / bins
             let bx1 = max(bx0 + 1, x0 + ((b + 1) * innerW) / bins)
             let bw = bx1 - bx0
             let step = max(1, bw / 32)
-            binRanges.append((bx0, bx1, step))
+            binRanges.append((bx0, step, (bw - 1) / step + 1))
         }
 
         for y in 0..<height {
@@ -154,48 +163,84 @@ struct RowSignatures: Sendable {
 
                 for b in 0..<bins {
                     let range = binRanges[b]
-                    var rSum = 0
-                    var gSum = 0
-                    var bSum = 0
-                    var edgeSum = 0
-                    var samples = 0
-                    var prevR = 0
-                    var prevG = 0
-                    var prevB = 0
-
-                    var x = range.bx0
-                    while x < range.bx1 {
-                        let o = x * 4
-                        let cr = Int(rowPtr[o])
-                        let cg = Int(rowPtr[o + 1])
-                        let cb = Int(rowPtr[o + 2])
-                        rSum += cr
-                        gSum += cg
-                        bSum += cb
-                        if samples > 0 {
-                            edgeSum += abs(cr - prevR) + abs(cg - prevG) + abs(cb - prevB)
-                        }
-                        prevR = cr
-                        prevG = cg
-                        prevB = cb
-                        samples += 1
-                        x += range.step
-                    }
-
+                    let stats = Self.sample(rowPtr + range.start * 4, count: range.count, stride: range.step * 4, scalar: scalar)
                     let dst = rowOutBase + b * 4
-                    if samples > 0 {
-                        out[dst] = UInt16((rSum * 8) / samples)
-                        out[dst + 1] = UInt16((gSum * 8) / samples)
-                        out[dst + 2] = UInt16((bSum * 8) / samples)
-                        let edgeDenom = max(1, samples - 1) * 3
-                        out[dst + 3] = UInt16(min(2040, (edgeSum * 8) / edgeDenom))
-                    }
+                    let count = Int32(range.count)
+                    let averages = (stats.rgb &* 8) / count
+                    out[dst] = UInt16(averages.x)
+                    out[dst + 1] = UInt16(averages.y)
+                    out[dst + 2] = UInt16(averages.z)
+                    let edgeDenom = max(1, range.count - 1) * 3
+                    out[dst + 3] = UInt16(min(2040, stats.edge * 8 / edgeDenom))
                 }
-
             }
         }
-
         self.data = out
+    }
+
+    @inline(__always)
+    private static func sample(_ row: UnsafePointer<UInt8>, count: Int, stride: Int, scalar: Bool)
+        -> (rgb: SIMD4<Int32>, edge: Int) {
+        var previous = UnsafeRawPointer(row)
+        var rgb = SIMD4<Int32>(wideningAt: previous)
+        var edge = 0
+        var remaining = count - 1
+
+        if !scalar {
+            // Two pairs of packed RGBA samples per load. Widen before subtracting
+            // and keep the predecessor from the same bin, including at a group seam.
+            var colors = SIMD8<Int16>.zero
+            var edges = SIMD8<Int16>.zero
+            while remaining >= 4 {
+                let current = pixels(previous + stride, stride: stride)
+                let prior = pixels(previous, stride: stride)
+                let low = SIMD8<Int16>(truncatingIfNeeded: current.lowHalf)
+                let high = SIMD8<Int16>(truncatingIfNeeded: current.highHalf)
+                let beforeLow = SIMD8<Int16>(truncatingIfNeeded: prior.lowHalf)
+                let beforeHigh = SIMD8<Int16>(truncatingIfNeeded: prior.highHalf)
+                colors &+= low &+ high
+                edges &+= simd_abs(low &- beforeLow) &+ simd_abs(high &- beforeHigh)
+                previous += stride * 4
+                remaining -= 4
+            }
+            // A bin has at most 63 samples: 63 × 255 fits in signed 16 bits.
+            rgb &+= SIMD4<Int32>(truncatingIfNeeded: colors.lowHalf &+ colors.highHalf)
+            edge = (edges.lowHalf &+ edges.highHalf).rgbSum
+        }
+        var red = Int32(rgb.x), green = Int32(rgb.y), blue = Int32(rgb.z)
+        var prior = previous.assumingMemoryBound(to: UInt8.self)
+        while remaining > 0 {
+            let pixel = prior + stride
+            let r = Int32(pixel[0]), g = Int32(pixel[1]), b = Int32(pixel[2])
+            red &+= r
+            green &+= g
+            blue &+= b
+            edge += abs(Int(r) - Int(prior[0])) + abs(Int(g) - Int(prior[1])) + abs(Int(b) - Int(prior[2]))
+            prior = pixel
+            remaining -= 1
+        }
+        return (SIMD4(red, green, blue, 0), edge)
+    }
+
+    @inline(__always)
+    private static func pixels(_ bytes: UnsafeRawPointer, stride: Int) -> SIMD16<UInt8> {
+        if stride == 4 { return bytes.loadUnaligned(as: SIMD16<UInt8>.self) }
+        let samples = SIMD4<UInt32>(bytes.loadUnaligned(as: UInt32.self),
+                                   bytes.loadUnaligned(fromByteOffset: stride, as: UInt32.self),
+                                   bytes.loadUnaligned(fromByteOffset: stride * 2, as: UInt32.self),
+                                   bytes.loadUnaligned(fromByteOffset: stride * 3, as: UInt32.self))
+        return unsafeBitCast(samples, to: SIMD16<UInt8>.self)
+    }
+
+    @inline(__always)
+    private func difference(_ left: UnsafePointer<UInt16>, _ right: UnsafePointer<UInt16>) -> SIMD4<Int32> {
+        if scalar {
+            return SIMD4(abs(Int32(left[0]) - Int32(right[0])), abs(Int32(left[1]) - Int32(right[1])),
+                         abs(Int32(left[2]) - Int32(right[2])), abs(Int32(left[3]) - Int32(right[3])))
+        }
+        let a = SIMD4<Int32>(truncatingIfNeeded: UnsafeRawPointer(left).loadUnaligned(as: SIMD4<UInt16>.self))
+        let b = SIMD4<Int32>(truncatingIfNeeded: UnsafeRawPointer(right).loadUnaligned(as: SIMD4<UInt16>.self))
+        return simd_abs(a &- b)
     }
 
     /// Mean per-channel RGB difference (in `0..255` scale) between `self[rowA]` and `other[rowB]` across `bins`.
@@ -204,13 +249,13 @@ struct RowSignatures: Sendable {
         guard !bins.isEmpty else { return 255.0 }
         let baseA = rowA * binCount * 4
         let baseB = rowB * other.binCount * 4
-        var diff8 = 0
-        for b in bins {
-            let ia = baseA + b * 4
-            let ib = baseB + b * 4
-            diff8 += abs(Int(data[ia]) - Int(other.data[ib]))
-            diff8 += abs(Int(data[ia + 1]) - Int(other.data[ib + 1]))
-            diff8 += abs(Int(data[ia + 2]) - Int(other.data[ib + 2]))
+        let diff8 = data.withUnsafeBufferPointer { left in
+            other.data.withUnsafeBufferPointer { right in
+                let a = left.baseAddress! + baseA, b = right.baseAddress! + baseB
+                return bins.reduce(0) { sum, bin in
+                    sum + difference(a + bin * 4, b + bin * 4).rgbSum
+                }
+            }
         }
         return Double(diff8) / Double(bins.count * 24)
     }
@@ -239,25 +284,26 @@ struct RowSignatures: Sendable {
         var matchedDiffSum8 = 0
         let hardMaxOutliers = count >= 16 ? max(1, count / 12) : 0
 
-        for b in bins {
-            let ia = baseA + b * 4
-            let ib = baseB + b * 4
-            let rgbDiff = rgbDifference(data, ia, other.data, ib)
-            let de = abs(Int(data[ia + 3]) - Int(other.data[ib + 3]))
-
-            if rgbDiff <= binRGBTol8 && de <= binEdgeTol8 {
-                matchedDiffSum8 += rgbDiff
-                let dev = abs(Int(data[ia]) - bgR) + abs(Int(data[ia + 1]) - bgG) + abs(Int(data[ia + 2]) - bgB)
-                if dev > 64 || data[ia + 3] > 24 {
-                    structuredMatchingBins += 1
+        let survived = data.withUnsafeBufferPointer { left in
+            other.data.withUnsafeBufferPointer { right in
+                let a = left.baseAddress! + baseA, b = right.baseAddress! + baseB
+                for bin in bins {
+                    let ia = bin * 4
+                    let delta = difference(a + ia, b + ia)
+                    let rgbDiff = delta.rgbSum
+                    if rgbDiff <= binRGBTol8 && delta.w <= binEdgeTol8 {
+                        matchedDiffSum8 += rgbDiff
+                        let dev = abs(Int(a[ia]) - bgR) + abs(Int(a[ia + 1]) - bgG) + abs(Int(a[ia + 2]) - bgB)
+                        if dev > 64 || a[ia + 3] > 24 { structuredMatchingBins += 1 }
+                    } else {
+                        outlierBins += 1
+                        if outlierBins > hardMaxOutliers { return false }
+                    }
                 }
-            } else {
-                outlierBins += 1
-                if outlierBins > hardMaxOutliers {
-                    return false
-                }
+                return true
             }
         }
+        guard survived else { return false }
 
         if outlierBins > 0 && structuredMatchingBins < 3 {
             // Prevent a short 1-2 word line on a white page from ever falsely matching a blank white row!
@@ -389,6 +435,16 @@ struct RowSignatures: Sendable {
         }
         return movingBins
     }
+}
+
+private extension SIMD4 where Scalar == Int32 {
+    init(wideningAt bytes: UnsafeRawPointer) {
+        self.init(truncatingIfNeeded: bytes.loadUnaligned(as: SIMD4<UInt8>.self))
+    }
+}
+
+private extension SIMD4 where Scalar: FixedWidthInteger {
+    var rgbSum: Int { Int(x) + Int(y) + Int(z) }
 }
 
 public enum LongshotStitcher {
@@ -1171,91 +1227,12 @@ extension LongshotOutput {
     /// ImageIO expands a tall provider image into a full raster for PNG. Write the
     /// same sRGB pixels and physical scale from short bands instead.
     package static func writePNG(_ image: CGImage, scale: Double, to url: URL) throws {
-        guard image.colorSpace?.name == CGColorSpace.sRGB else {
+        if StreamingPNG.acceptsRaster(image) {
+            try StreamingPNG.writeRaster(image, scale: scale, compression: .fast, to: url)
+        } else {
             try ImageEncoder.writeOriginalPNG(image, scale: scale, to: url)
-            return
         }
-
-        let file = try FileHandle(forWritingTo: url)
-        defer { try? file.close() }
-
-        func writeChunk(_ type: String, _ payload: ArraySlice<UInt8> = []) throws {
-            var chunk = Data()
-            chunk.append(contentsOf: UInt32(payload.count).bigEndianBytes)
-            chunk.append(contentsOf: type.utf8)
-            chunk.append(contentsOf: payload)
-            let checksum = chunk.withUnsafeBytes {
-                crc32(0, $0.bindMemory(to: UInt8.self).baseAddress! + 4, uInt($0.count - 4))
-            }
-            chunk.append(contentsOf: UInt32(checksum).bigEndianBytes)
-            try file.write(contentsOf: chunk)
-        }
-
-        var stream = z_stream()
-        guard deflateInit_(&stream, Z_BEST_SPEED, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK
-        else { throw ImageEncodingError.finalizeFailed }
-        defer { deflateEnd(&stream) }
-
-        var compressed = [UInt8](repeating: 0, count: 64 * 1024)
-        func deflateBand(_ band: inout [UInt8], count: Int, flush: Int32) throws {
-            try band.withUnsafeMutableBufferPointer { input in
-                stream.next_in = input.baseAddress
-                stream.avail_in = uInt(count)
-                var status = Z_OK
-                repeat {
-                    let written = compressed.withUnsafeMutableBufferPointer { output in
-                        stream.next_out = output.baseAddress
-                        stream.avail_out = uInt(output.count)
-                        status = deflate(&stream, flush)
-                        return output.count - Int(stream.avail_out)
-                    }
-                    guard status == Z_OK || status == Z_STREAM_END else { throw ImageEncodingError.finalizeFailed }
-                    if written > 0 { try writeChunk("IDAT", compressed.prefix(written)) }
-                } while stream.avail_in > 0 || (flush == Z_FINISH && status != Z_STREAM_END)
-            }
-        }
-
-        let width = image.width, height = image.height
-        let density = UInt32((ImageEncoder.dpiForBackingScale(scale) / 0.0254).rounded()).bigEndianBytes
-        try file.write(contentsOf: Data([137, 80, 78, 71, 13, 10, 26, 10]))
-        try writeChunk("IHDR", (UInt32(width).bigEndianBytes + UInt32(height).bigEndianBytes + [8, 6, 0, 0, 0])[...])
-        try writeChunk("sRGB", [0])
-        try writeChunk("pHYs", (density + density + [1])[...])
-
-        let source = ImagePixelSource(image)
-        let stride = width * 4
-        let bandRows = 32
-        let scanline = stride + 1
-        var band = [UInt8](repeating: 0, count: min(bandRows, height) * scanline)
-        for top in Swift.stride(from: 0, to: height, by: bandRows) {
-            try autoreleasepool {
-                let rows = min(bandRows, height - top)
-                guard let pixels = source.pixels(in: PixelRect(x: 0, y: top, width: width, height: rows))
-                else { throw ImageEncodingError.finalizeFailed }
-                band.withUnsafeMutableBufferPointer { output in
-                    pixels.rgba.withUnsafeBufferPointer { input in
-                        for y in 0..<rows {
-                            let row = input.baseAddress! + y * stride
-                            let line = output.baseAddress! + y * scanline
-                            line[0] = 1 // PNG Sub: copy the first pixel, then subtract the pixel to its left.
-                            let dest = line + 1
-                            memcpy(dest, row, 4)
-                            // A branch-free loop over bytes lets the compiler vectorize Sub.
-                            for i in 4..<stride {
-                                dest[i] = row[i] &- row[i - 4]
-                            }
-                        }
-                    }
-                }
-                try deflateBand(&band, count: rows * scanline, flush: top + rows == height ? Z_FINISH : Z_NO_FLUSH)
-            }
-        }
-        try writeChunk("IEND")
     }
-}
-
-private extension UInt32 {
-    var bigEndianBytes: [UInt8] { withUnsafeBytes(of: bigEndian) { Array($0) } }
 }
 
 public final class LongshotCanvas {

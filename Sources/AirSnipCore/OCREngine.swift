@@ -218,24 +218,37 @@ public enum LocalVisionOCR {
 
     private final class VisionWork: @unchecked Sendable {
         private let lock = NSLock()
-        private var activeRequest: VNRequest?
+        private var active: [ObjectIdentifier: VNRequest] = [:]
+        private var cancelled = false
+
+        func check() throws {
+            try Task.checkCancellation()
+            if lock.withLock({ cancelled }) { throw CancellationError() }
+        }
 
         func perform(_ request: VNRequest, using handler: VNImageRequestHandler) throws {
-            lock.withLock { activeRequest = request }
-            defer { lock.withLock { activeRequest = nil } }
-            try Task.checkCancellation()
+            let key = ObjectIdentifier(request)
+            try lock.withLock {
+                guard !cancelled else { throw CancellationError() }
+                active[key] = request
+            }
+            defer { lock.withLock { active[key] = nil } }
+            try check()
             do {
                 try handler.perform([request])
             } catch {
-                try Task.checkCancellation()
+                try check()
                 throw error
             }
-            try Task.checkCancellation()
+            try check()
         }
 
         func cancel() {
-            let request = lock.withLock { activeRequest }
-            request?.cancel()
+            let requests = lock.withLock {
+                cancelled = true
+                return Array(active.values)
+            }
+            for request in requests { request.cancel() }
         }
     }
 
@@ -500,7 +513,7 @@ public enum LocalVisionOCR {
     }
 
     static func performTextRecognition(
-        languagePreference: String,
+        languagePreference: String, allowFallback: Bool = true, checkpoint: () throws -> Void = Task.checkCancellation,
         perform: (VNRecognizeTextRequest) throws -> Void
     ) throws -> [VNRecognizedTextObservation] {
         func accurateRequest() -> VNRecognizeTextRequest {
@@ -518,15 +531,15 @@ public enum LocalVisionOCR {
         let primary = accurateRequest()
         do { return try recognize(primary) }
         catch is CancellationError { throw CancellationError() }
-        catch {}
+        catch { if !allowFallback { throw error } }
 
-        try Task.checkCancellation()
+        try checkpoint()
         let cpuAccurate = accurateRequest()
         pinToCPU(cpuAccurate)
         do { return try recognize(cpuAccurate) }
         catch is CancellationError { throw CancellationError() }
         catch {
-            try Task.checkCancellation()
+            try checkpoint()
             let fastFallback = VNRecognizeTextRequest()
             fastFallback.recognitionLevel = .fast
             fastFallback.usesLanguageCorrection = true
@@ -600,9 +613,21 @@ public enum LocalVisionOCR {
         languagePreference: String = "auto",
         detectBarcodes: Bool = true
     ) throws -> OCRRecognitionResult {
-        try recognizeDetailed(cgImage: cgImage, languagePreference: languagePreference, detectBarcodes: detectBarcodes) {
-            try $1.perform([$0])
-        }
+        try recognizeDetailed(cgImage: cgImage, languagePreference: languagePreference,
+                              detectBarcodes: detectBarcodes, execution: .automatic)
+    }
+
+    enum TileExecution {
+        case automatic
+        case reference                  // The old serial traversal, including pure color.
+        case workers(Int)               // Paired release benchmark (1 / 2 / 4).
+    }
+
+    static func recognizeDetailed(
+        cgImage: CGImage, languagePreference: String, detectBarcodes: Bool = true, execution: TileExecution
+    ) throws -> OCRRecognitionResult {
+        try recognizeDetailed(cgImage: cgImage, languagePreference: languagePreference, detectBarcodes: detectBarcodes,
+                              execution: execution, work: VisionWork())
     }
 
     public static func recognizeInBackground(
@@ -613,109 +638,228 @@ public enum LocalVisionOCR {
         try await runInBackground(priority: .userInitiated) { work in
             let interval = timing.beginInterval("OCR recognition", id: timing.makeSignpostID())
             defer { timing.endInterval("OCR recognition", interval) }
-            return try recognizeDetailed(
-                cgImage: cgImage, languagePreference: languagePreference, detectBarcodes: detectBarcodes
-            ) { try work.perform($0, using: $1) }
+            return try recognizeDetailed(cgImage: cgImage, languagePreference: languagePreference,
+                                         detectBarcodes: detectBarcodes, execution: .automatic, work: work)
         }
     }
 
+    private struct TileResult {
+        var lines: [RecognizedLine] = []
+        var barcodes: [String] = []
+    }
+
+    private final class TileFeeder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextIndex = 0
+        private var failed = false
+        private var results: [TileResult?]
+
+        init(count: Int) { results = Array(repeating: nil, count: count) }
+
+        func take() -> Int? {
+            lock.withLock {
+                guard !failed, nextIndex < results.count else { return nil }
+                defer { nextIndex += 1 }
+                return nextIndex
+            }
+        }
+
+        func finish(_ index: Int, with result: TileResult?) {
+            lock.withLock {
+                results[index] = result
+                failed = failed || result == nil
+            }
+        }
+
+        func orderedResults() -> [TileResult]? {
+            lock.withLock { failed ? nil : results.compactMap { $0 } }
+        }
+    }
+
+    private static func workerCount(for image: CGImage) -> Int {
+        // Bound our contribution; Vision allocates intermediates in addition to the
+        // input tile. Formats with larger or unknown native layouts stay serial.
+        let info = ProcessInfo.processInfo
+        let tileBytes = UInt64(min(2048, image.width) * min(2048, image.height) * 4)
+        let sourceBytes = UInt64(PixelCost.bytes(width: image.width, height: image.height, stride: image.bytesPerRow) ?? Int.max)
+        let required = sourceBytes + tileBytes * 8
+        guard info.activeProcessorCount >= 4, image.bitsPerComponent == 8, image.bitsPerPixel <= 32,
+              required <= min(UInt64(256 * 1024 * 1024), info.physicalMemory / 64) else { return 1 }
+
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        var memory = vm_statistics64_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &memory) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        let reclaimable = (UInt64(memory.free_count) + UInt64(memory.inactive_count)) * UInt64(vm_kernel_page_size)
+        return status == KERN_SUCCESS && required <= reclaimable / 8 ? 2 : 1
+    }
+
     private static func recognizeDetailed(
-        cgImage: CGImage,
-        languagePreference: String,
-        detectBarcodes: Bool,
-        perform: (VNRequest, VNImageRequestHandler) throws -> Void
+        cgImage: CGImage, languagePreference: String, detectBarcodes: Bool, execution: TileExecution, work: VisionWork
     ) throws -> OCRRecognitionResult {
-        try Task.checkCancellation()
-        // There cannot be legible text or a barcode in a one-/two-pixel-wide image. Vision throws
-        // VNErrorInvalidImage for these inputs; return the normal empty result instead.
+        try work.check()
+        // Vision rejects images whose short edge collapses to two pixels.
         guard cgImage.width > 2, cgImage.height > 2 else {
             return OCRRecognitionResult(rawText: "", paragraphText: "")
         }
-
-        var lines: [RecognizedLine] = []
-        var detectedPayloads: [String] = []
         let tiles = recognitionTiles(width: cgImage.width, height: cgImage.height)
         let hasHorizontalSeams = tiles.contains { $0.minX > 0 }
+        let workers: Int, skipPure: Bool
+        switch execution {
+        case .automatic: (workers, skipPure) = (tiles.count > 1 ? workerCount(for: cgImage) : 1, true)
+        case .reference: (workers, skipPure) = (1, false)
+        case .workers(let count): (workers, skipPure) = (max(1, count), true)
+        }
 
-        for (tileIndex, tile) in tiles.enumerated() {
-            try Task.checkCancellation()
-            // Release Vision's intermediate images after every tile, not after the entire longshot.
-            try autoreleasepool {
+        @Sendable func recognizeTile(_ index: Int, serial: Bool, skipPure: Bool) throws -> TileResult {
+            try work.check()
+            return try autoreleasepool {
+                let tile = tiles[index]
                 let image: CGImage
                 if tiles.count == 1 {
                     image = cgImage
                 } else if let crop = cgImage.cropping(to: tile) {
                     image = crop
+                    if skipPure, try isUniformOpaque(crop, checkpoint: work.check) { return TileResult() }
                 } else {
                     throw NSError(domain: VNErrorDomain, code: VNErrorCode.invalidImage.rawValue,
                                   userInfo: [NSLocalizedDescriptionKey: L10n.tr("无法读取识别图片，请重新截图。", "Unable to read image for OCR. Please capture again.")])
                 }
-
-                let handler = VNImageRequestHandler(cgImage: image, options: [:])
-                let observations: [VNRecognizedTextObservation]
-                do {
-                    let interval = timing.beginInterval("OCR text", id: timing.makeSignpostID())
-                    defer { timing.endInterval("OCR text", interval) }
-                    observations = try performTextRecognition(languagePreference: languagePreference) {
-                        try perform($0, handler)
-                    }
-                }
-
-                for observation in observations {
-                    guard let candidate = observation.topCandidates(1).first else { continue }
-                    let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { continue }
-                    try Task.checkCancellation()
-                    let bounds = imageBox(observation.boundingBox, in: tile)
-                    if hasHorizontalSeams {
-                        lines.append(try line(candidate.string, bounds: bounds, confidence: candidate.confidence, tile: tileIndex) { range in
-                            try Task.checkCancellation()
-                            return (try? candidate.boundingBox(for: range)).map { imageBox($0.boundingBox, in: tile) }
-                        })
-                    } else {
-                        lines.append(RecognizedLine(text: text, bounds: bounds, confidence: candidate.confidence, tileIndex: tileIndex))
-                    }
-                }
-
-                if detectBarcodes {
-                    try Task.checkCancellation()
-                    let interval = timing.beginInterval("OCR barcodes", id: timing.makeSignpostID())
-                    defer { timing.endInterval("OCR barcodes", interval) }
-                    // Barcode detection is optional: a failure must not discard successfully recognized text.
-                    let barcodeRequest = VNDetectBarcodesRequest()
-                    let barcodes: [VNBarcodeObservation]
-                    do {
-                        try perform(barcodeRequest, handler)
-                        barcodes = barcodeRequest.results ?? []
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        try Task.checkCancellation()
-                        let cpuBarcodeRequest = VNDetectBarcodesRequest()
-                        pinToCPU(cpuBarcodeRequest)
-                        _ = try? perform(cpuBarcodeRequest, handler)
-                        try Task.checkCancellation()
-                        barcodes = cpuBarcodeRequest.results ?? []
-                    }
-                    for item in barcodes {
-                        try Task.checkCancellation()
-                        if let hit = barcode(item.payloadStringValue, normalizedBox: item.boundingBox, in: tile),
-                           !detectedPayloads.contains(hit.payload) {
-                            detectedPayloads.append(hit.payload)
-                        }
-                    }
-                }
+                return try recognizeTileImage(image, tile: tile, index: index, hasHorizontalSeams: hasHorizontalSeams,
+                                              languagePreference: languagePreference, detectBarcodes: detectBarcodes,
+                                              serial: serial, work: work)
             }
         }
 
-        try Task.checkCancellation()
-        let segments = try tiles.count == 1 ? lines.map { try Task.checkCancellation(); return $0.segment } : mergeTileLines(lines, tiles: tiles)
-        let rawText = try OCRLinesJoiner.joinSegments(segments, checkpoint: Task.checkCancellation)
-        let paragraphText = try OCRLinesJoiner.mergeWrappedParagraphs(rawText, checkpoint: Task.checkCancellation)
-        return OCRRecognitionResult(
-            rawText: rawText,
-            paragraphText: paragraphText,
-            barcodes: detectedPayloads
-        )
+        var parallel: [TileResult]?
+        let concurrent = workers > 1 && tiles.count > 1
+        if concurrent {
+            let feeder = TileFeeder(count: tiles.count)
+            DispatchQueue.concurrentPerform(iterations: min(workers, tiles.count)) { _ in
+                while (try? work.check()) != nil, let index = feeder.take() {
+                    feeder.finish(index, with: try? recognizeTile(index, serial: false, skipPure: skipPure))
+                }
+            }
+            try work.check()
+            parallel = feeder.orderedResults()
+        }
+        // If simultaneous Vision calls fail, retry in old traversal order. Don't
+        // degrade to fast recognition (or silently lose barcodes) under contention.
+        let results = try parallel ?? tiles.indices.map { try recognizeTile($0, serial: true, skipPure: skipPure && !concurrent) }
+        var lines: [RecognizedLine] = []
+        var barcodes: [String] = []
+        var seen = Set<String>()
+        for tile in results {
+            try work.check()
+            lines.append(contentsOf: tile.lines)
+            for payload in tile.barcodes where seen.insert(payload).inserted { barcodes.append(payload) }
+        }
+        let segments = try tiles.count == 1 ? lines.map { try work.check(); return $0.segment }
+            : mergeTileLines(lines, tiles: tiles, checkpoint: work.check)
+        let raw = try OCRLinesJoiner.joinSegments(segments, checkpoint: work.check)
+        let paragraphs = try OCRLinesJoiner.mergeWrappedParagraphs(raw, checkpoint: work.check)
+        try work.check()
+        return OCRRecognitionResult(rawText: raw, paragraphText: paragraphs, barcodes: barcodes)
+    }
+
+    /// Only prove equality on an exact 8-bit sRGB crop in native-size opaque RGBA.
+    /// Color conversion, straight alpha, and higher precisions are not proof.
+    static func isUniformOpaque(_ image: CGImage, checkpoint: () throws -> Void) rethrows -> Bool {
+        guard image.bitsPerComponent == 8, image.bitsPerPixel == 32, image.decode == nil,
+              image.bitmapInfo.rawValue == CGImageAlphaInfo.premultipliedLast.rawValue,
+              let space = image.colorSpace, space == CGColorSpace(name: CGColorSpace.sRGB) else { return false }
+        // A short stripe can cheaply disprove equality on dense pages, but never
+        // authorizes a skip. The full tile is checked at identical native precision.
+        if image.height >= 64, let stripe = image.cropping(to: CGRect(x: 0, y: image.height / 2 - 8, width: image.width, height: 16)),
+           try !uniformOpaquePixels(stripe, space: space, checkpoint: checkpoint) { return false }
+        return try uniformOpaquePixels(image, space: space, checkpoint: checkpoint)
+    }
+
+    private static func uniformOpaquePixels(_ image: CGImage, space: CGColorSpace,
+                                            checkpoint: () throws -> Void) rethrows -> Bool {
+        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { return false }
+        try checkpoint()
+        context.setBlendMode(.copy)
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let first = data.assumingMemoryBound(to: UInt32.self)
+        guard data.load(fromByteOffset: 3, as: UInt8.self) == 255 else { return false }
+        let pixel = first.pointee
+        for x in 1..<image.width where first[x] != pixel { return false }
+        let rowBytes = image.width * 4
+        for y in 1..<image.height {
+            if y.isMultiple(of: 32) { try checkpoint() }
+            if memcmp(data, data + y * context.bytesPerRow, rowBytes) != 0 { return false }
+        }
+        return true
+    }
+
+    private static func recognizeTileImage(
+        _ image: CGImage, tile: CGRect, index: Int, hasHorizontalSeams: Bool,
+        languagePreference: String, detectBarcodes: Bool, serial: Bool, work: VisionWork
+    ) throws -> TileResult {
+        var result = TileResult()
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        let observations: [VNRecognizedTextObservation]
+        do {
+            let interval = timing.beginInterval("OCR text", id: timing.makeSignpostID())
+            defer { timing.endInterval("OCR text", interval) }
+            observations = try performTextRecognition(languagePreference: languagePreference,
+                                                      allowFallback: serial, checkpoint: work.check) {
+                try work.perform($0, using: handler)
+            }
+        }
+        for observation in observations {
+            try work.check()
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let bounds = imageBox(observation.boundingBox, in: tile)
+            if hasHorizontalSeams {
+                result.lines.append(try line(candidate.string, bounds: bounds, confidence: candidate.confidence, tile: index) { range in
+                    try work.check()
+                    return (try? candidate.boundingBox(for: range)).map { imageBox($0.boundingBox, in: tile) }
+                })
+            } else {
+                result.lines.append(RecognizedLine(text: text, bounds: bounds, confidence: candidate.confidence, tileIndex: index))
+            }
+        }
+
+        if detectBarcodes {
+            try work.check()
+            let interval = timing.beginInterval("OCR barcodes", id: timing.makeSignpostID())
+            defer { timing.endInterval("OCR barcodes", interval) }
+            let request = VNDetectBarcodesRequest()
+            let barcodes: [VNBarcodeObservation]
+            do {
+                try work.perform(request, using: handler)
+                barcodes = request.results ?? []
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                guard serial else { throw error }
+                try work.check()
+                // Barcode detection remains optional on the original serial path.
+                let cpuRequest = VNDetectBarcodesRequest()
+                pinToCPU(cpuRequest)
+                _ = try? work.perform(cpuRequest, using: handler)
+                try work.check()
+                barcodes = cpuRequest.results ?? []
+            }
+            for item in barcodes {
+                try work.check()
+                if let hit = barcode(item.payloadStringValue, normalizedBox: item.boundingBox, in: tile) {
+                    result.barcodes.append(hit.payload)
+                }
+            }
+        }
+        return result
     }
 }
