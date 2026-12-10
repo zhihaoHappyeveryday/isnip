@@ -23,12 +23,14 @@ On **2026-12-10**, detailed specs and 16 tracer-bullet tickets were reviewed and
 
 **Wave 1 Integration Gate (Completed on 2026-12-10 at `isnip-integrated@e225c4f`)**: Merged 1A (`0da3317`), 1D (`fbe85cd`), and 1B (`5b81e61`) sequentially with zero conflicts. Integrated `swift test -j 4` passed **465/465** (6 opt-in skipped, 0 failures), `scripts/test-app-smoke.sh` passed **7/7**, and `codesign --verify --deep --strict` passed. See [wave1-integrated-results-2026-12-10.md](wave1-integrated-results-2026-12-10.md) for exact SLOC (`27,442`, `-948`) and Tier A benchmark results.
 
-## Wave 2 — Two Parallel Tracks (After Wave 1 Integration)
+## Wave 2 — Two Parallel Tracks (Approved on 2026-12-10 at `isnip-integrated@6ed16bd`)
 
-| Track | Scope | Primary File Ownership (`Sources/`) | Target Goals |
-| --- | --- | --- | --- |
-| **Batch 1C** | Cold-State Lossless Disk Spill for Hidden Pins & Pending F3 Draft | `PinWindowController.swift`, `AppMain.swift`, `ClosedPinHistory.swift`, `PinAnnotationState.swift` | Spill hidden-pin bitmaps and pending `copy -> F3` reversible draft to lossless temp disk files with fail-safe RAM fallback on write error; decode on demand (targeting A2 ~86x residency drop). |
-| **Batch 1E** | Table-Driven Smoke Runner + Shared Codec/OCR/System Glue | `SmokeTestRunner.swift`, `ImageCodecs.swift`, `SystemServices.swift`, `OCRBubbleWindowController.swift`, `SelectionTranslationController.swift`, `PNGFileDelivery.swift`, `PNGFileValidation.swift` | Compress `SmokeTestRunner` in place via table-driven fixtures (preserving all `--smoke-test` entry points); consolidate shared encoding/validation/controller glue without altering publication timing (ADR 0004). |
+On **2026-12-10**, detailed Wave 2 specs and 12 tickets were reviewed and approved by the user, published locally under `.scratch/wave2-1c-pins/` (5 tickets) and `.scratch/wave2-1e-smoke-services/` (7 tickets), with zero overlapping files across both `Sources/` and `Tests/`.
+
+| Track | Scope | Primary File Ownership (`Sources/`) | Specs & Tickets | Target Goals (Estimated on 2026-12-10 vs `6ed16bd`) |
+| --- | --- | --- | --- | --- |
+| **Batch 1C** | Cold-State Lossless Disk Spill for Hidden Pins & Pending F3 Draft + Startup/Menu Cleanup | `PinWindowController.swift`, `AppMain.swift` (preserving 1B zero-150ms menu gate), `ClosedPinHistory.swift`, `PinAnnotationState.swift` | `.scratch/wave2-1c-pins/` (5 tickets) | Shared cold-state temp file module for hidden pins (`hideAll`) and pending `copy -> F3` draft with fail-safe RAM fallback, preserving same window/scroll/undo state & ADR 0002 #05; retain startup Vision OCR warmup per user decision; est. **+255 to -55 SLOC**; candidate for ADR 0005 in Stage 3. |
+| **Batch 1E** | Table-Driven Smoke Runner + Shared Codec/OCR/System Glue | `SmokeTestRunner.swift`, `ImageCodecs.swift`, `SystemServices.swift`, `OCRBubbleWindowController.swift`, `SelectionTranslationController.swift`, `OCREngine.swift`, `PNGFileDelivery.swift`, `PNGFileValidation.swift` | `.scratch/wave2-1e-smoke-services/` (7 tickets) | In-place table-driven compression of `SmokeTestRunner` (-550 to -830 SLOC) preserving 7/7 smoke, 23 pin scenarios, standalone CLIs, and all 22+ previews; share PNG codec/validation mechanisms without mixing ADR 0004 clipboard timing; empirically replace 75 ms save-panel poll only if zero-regression proven; est. **-751 to -1,243 SLOC**. |
 
 ## Per-Batch Verification Gate
 
