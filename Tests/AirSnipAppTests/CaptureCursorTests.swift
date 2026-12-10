@@ -4713,6 +4713,109 @@ extension CaptureCursorTests {
         XCTAssertGreaterThan(bottomRed, 100, "Bottom-half committed annotation must stay in bottom half, not jump to top")
     }
 
+    func testLiveLayerTreeSuppressesImplicitAnimationsOnCommittedResizeAndToolClicks() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        let selection = CGRect(x: 40, y: 40, width: 340, height: 220)
+        try overlay.select(selection)
+        let host = try XCTUnwrap(overlay.canvas.layer)
+
+        func walk(_ layer: CALayer, _ visit: (CALayer) -> Void) {
+            visit(layer)
+            if let mask = layer.mask { walk(mask, visit) }
+            for child in layer.sublayers ?? [] { walk(child, visit) }
+        }
+
+        // Simulate AppKit's outer implicit CATransaction (disableActions == false) so deferred
+        // CALayer.display() runs during outer commit, exactly as it does during real user clicks.
+        func inEventTransaction(_ body: () throws -> Void) throws {
+            CATransaction.begin()
+            defer {
+                CATransaction.commit()
+                CATransaction.flush()
+            }
+            try body()
+        }
+
+        try inEventTransaction { try overlay.click(at: overlay.button("tool.number").center) }
+        try inEventTransaction { try overlay.click(at: CGPoint(x: 100, y: 100)) }
+        try inEventTransaction { try overlay.click(at: CGPoint(x: 310, y: 210)) }
+        try inEventTransaction { try overlay.click(at: overlay.button("tool.blur").center) }
+        try inEventTransaction { try overlay.stroke(from: CGPoint(x: 140, y: 120), to: CGPoint(x: 240, y: 180)) }
+
+        walk(host) { layer in
+            if layer !== host {
+                for key in ["contents", "bounds", "position", "hidden", "path", "mask"] {
+                    XCTAssertNil(layer.action(forKey: key),
+                                 "Manual overlay sublayer \(type(of: layer)) must suppress implicit '\(key)' animation")
+                }
+            }
+            XCTAssertEqual(layer.animationKeys() ?? [], [],
+                           "Layer \(type(of: layer)) must not attach implicit animations on annotation/tool redraws")
+        }
+    }
+
+    func testDraggingBlurRendersImmediatelyBeforeMouseUpAndHandoffNeverFlashesUnblurred() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        // High-contrast vertical black/white split at x = 180 so any real blur visibly softens
+        // the edge between black (0) and white (255) into intermediate grey values.
+        let width = Int(fixture.frame.width), height = Int(fixture.frame.height)
+        var rgba = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<180 {
+                let i = (y * width + x) * 4
+                rgba[i] = 0; rgba[i + 1] = 0; rgba[i + 2] = 0
+            }
+        }
+        let stripeImage = try XCTUnwrap(PixelBufferRGBA(width: width, height: height, rgba: rgba).makeCGImage())
+        let stripeSnapshot = CapturedScreenSnapshot(
+            screen: fixture.screen, frameInGlobalAppKit: fixture.frame,
+            frameTopDown: ASRect(x: 0, y: 0, width: fixture.frame.width, height: fixture.frame.height),
+            cgImage: stripeImage, backingScale: 1, windowsLocalTopDown: []
+        )
+        let (session, overlay) = try fixture.start(snapshot: stripeSnapshot)
+        // Park the background blur worker on a suspended queue so async tiles cannot sneak in
+        // before we inspect the live drag frame and the immediate mouse-up handoff frame.
+        let pausedQueue = DispatchQueue(label: "test.blur-paused-worker")
+        pausedQueue.suspend()
+        session.blurPreviewQueue = pausedQueue
+        defer { pausedQueue.resume() }
+
+        let selection = CGRect(x: 40, y: 40, width: 320, height: 220)
+        try overlay.select(selection)
+        try overlay.click(at: overlay.button("tool.blur").center)
+
+        func renderLive() throws -> PixelBufferRGBA {
+            overlay.canvas.displayPendingCanvasLayers()
+            let host = try XCTUnwrap(overlay.canvas.layer)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                              bytesPerRow: width * 4, space: cs,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.translateBy(x: 0, y: CGFloat(height))
+            ctx.scaleBy(x: 1, y: -1)
+            host.render(in: ctx)
+            return try XCTUnwrap(PixelBufferRGBA(cgImage: XCTUnwrap(ctx.makeImage())))
+        }
+
+        // Start dragging a blur box straddling the x = 180 black/white boundary (mouse still down!).
+        try overlay.down(at: CGPoint(x: 120, y: 100))
+        try overlay.drag(to: CGPoint(x: 240, y: 190))
+        let midDrag = try renderLive()
+        let seamDuringDrag = midDrag.pixel(x: 180, y: 145)
+        XCTAssertGreaterThan(seamDuringDrag.r, 40, "Blur must render live while dragging, not wait for mouseUp")
+        XCTAssertLessThan(seamDuringDrag.r, 215, "Blur must soften the white side of the seam while dragging")
+
+        // Release mouseUp while async exact-tile worker is still suspended: committed layer must NOT flash unblurred.
+        try overlay.up(at: CGPoint(x: 240, y: 190))
+        let rightAfterUp = try renderLive()
+        let seamAfterUp = rightAfterUp.pixel(x: 180, y: 145)
+        XCTAssertGreaterThan(seamAfterUp.r, 40, "Committed blur must reuse cached interactive blur on mouseUp without flashing unblurred")
+        XCTAssertLessThan(seamAfterUp.r, 215, "Committed blur must stay blurred on the immediate mouseUp frame")
+    }
+
     private func seedLayeredAnnotations(_ overlay: CursorOverlay) throws {
         try overlay.click(at: overlay.button("tool.rect").center)
         for i in 0..<24 {

@@ -124,12 +124,22 @@ public final class BlurPreview {
         }
         batch.removeAll(keepingCapacity: true)
     }
-    func request(_ tile: PreviewTile, source: ImagePixelSource, dest: CGRect) -> CGImage? {
+    func cached(_ tile: PreviewTile) -> CGImage? {
+        guard let hit = tiles[tile] else { return nil }
         use &+= 1
-        if let hit = tiles[tile] {
-            tiles[tile]?.use = use
-            return hit.image
-        }
+        tiles[tile]?.use = use
+        return hit.image
+    }
+
+    func renderImmediately(_ tile: PreviewTile, source: ImagePixelSource) -> CGImage? {
+        if let hit = cached(tile) { return hit }
+        guard !stopped, let image = autoreleasepool(invoking: { tile.render(source) }) else { return nil }
+        install(image, for: tile)
+        return image
+    }
+
+    func request(_ tile: PreviewTile, source: ImagePixelSource, dest: CGRect) -> CGImage? {
+        if let hit = cached(tile) { return hit }
         batch[tile] = (source, dest)
         return nil
     }
@@ -159,18 +169,22 @@ public final class BlurPreview {
         }
     }
 
+    private func install(_ image: CGImage, for key: PreviewTile) {
+        let cost = image.bytesPerRow * image.height
+        while bytes + cost > Self.byteBudget, let least = tiles.min(by: { $0.value.use < $1.value.use }) {
+            bytes -= least.value.cost
+            tiles.removeValue(forKey: least.key)
+        }
+        use &+= 1
+        tiles[key] = (image, cost, use)
+        bytes += cost
+    }
+
     private func receive(_ image: CGImage?, for key: PreviewTile) {
         let accepted = running?.1.current == true
         running = nil
         if accepted, !stopped, let (_, rect) = pending.removeValue(forKey: key), let image {
-            let cost = image.bytesPerRow * image.height
-            while bytes + cost > Self.byteBudget, let least = tiles.min(by: { $0.value.use < $1.value.use }) {
-                bytes -= least.value.cost
-                tiles.removeValue(forKey: least.key)
-            }
-            use &+= 1
-            tiles[key] = (image, cost, use)
-            bytes += cost
+            install(image, for: key)
             invalidate(rect)
         }
         schedule()

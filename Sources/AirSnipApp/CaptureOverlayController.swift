@@ -3101,7 +3101,18 @@ private struct CanvasDamage {
     var chrome = CGRect.null
 }
 
-private final class OverlayPaintLayer: CALayer {
+// Manual sublayers under an NSView have no AppKit CALayerDelegate, so deferred
+// display() during AppKit's outer implicit CATransaction would otherwise attach
+// 0.25s CoreAnimation actions (stretching resized backing stores on `contents`).
+private class OverlayLayer: CALayer {
+    override func action(forKey event: String) -> (any CAAction)? { nil }
+}
+
+private final class OverlayShapeLayer: CAShapeLayer {
+    override func action(forKey event: String) -> (any CAAction)? { nil }
+}
+
+private final class OverlayPaintLayer: OverlayLayer {
     var paint: ((CGContext, CGRect) -> Void)?
 
     override func draw(in ctx: CGContext) {
@@ -3178,19 +3189,19 @@ private struct OverlayMask: Equatable {
 
 @MainActor
 private final class LayeredOverlaySurface {
-    let root = CALayer()
-    let underpaint = CALayer()
-    let backing = CALayer()
+    let root = OverlayLayer()
+    let underpaint = OverlayLayer()
+    let backing = OverlayLayer()
     let foreground = OverlayPaintLayer()
-    let dim = CAShapeLayer()
-    let outerRim = CAShapeLayer()
-    let innerRim = CAShapeLayer()
+    let dim = OverlayShapeLayer()
+    let outerRim = OverlayShapeLayer()
+    let innerRim = OverlayShapeLayer()
     let committed = OverlayPaintLayer()
     let active = OverlayPaintLayer()
     let chrome = OverlayPaintLayer()
-    private let windowedFootprint = CAShapeLayer()
-    private let underpaintMask = CAShapeLayer()
-    private let committedMask = CAShapeLayer()
+    private let windowedFootprint = OverlayShapeLayer()
+    private let underpaintMask = OverlayShapeLayer()
+    private let committedMask = OverlayShapeLayer()
     private var footprintRects: [CGRect] = []
 
     init() {
@@ -4157,9 +4168,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         newActivePatch = pixelAligned(newActivePatch)
         let footprint = committed.contains { AnnotationRenderer.spotlightHole($0) != nil } ? sel
             : committed.reduce(CGRect.null) { $0.union(inkBounds($1)) }.intersection(sel)
+        let committedBounds = pixelAligned(footprint)
         // If CoreAnimation needs to rebuild its backing store, it only has to
         // allocate around the current ink, not an otherwise empty viewport.
-        let resized = surface.setCommittedFootprint(pixelAligned(footprint))
+        let resized = surface.setCommittedFootprint(committedBounds)
         if resized || newActivePatch != activePatch || newCommittedPatch != committedPatch || damage.reproject {
             surface.replacePatches(committed: newCommittedPatch, active: newActivePatch)
         }
@@ -4170,7 +4182,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         }
         let selectionChanged = selection != displayedSelection || damage.reproject
         if resized || selectionChanged || replacingBacking {
-            damage.committed = footprint
+            damage.committed = committedBounds
         } else {
             damage.committed = committedDamage(from: committedObjects, to: committed, selection: sel)
         }
@@ -4237,11 +4249,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 ctx.saveGState()
                 ctx.clip(to: activePatch)
                 drawCanvasBase(in: ctx)
-                drawAnnotations(visibleObjects, selection: selection, in: ctx, live: true)
+                drawAnnotations(visibleObjects, selection: selection, in: ctx, live: true, interactiveBlur: true)
                 ctx.restoreGState()
             }
         } else if firstBlurFrame == nil, let activeObject {
-            drawAnnotations([activeObject], selection: selection, in: ctx, live: true)
+            drawAnnotations([activeObject], selection: selection, in: ctx, live: true, interactiveBlur: true)
         }
         drawSelectionFrameAndHandles(in: ctx, selection: selection)
         drawSelectedAnnotationFrame(in: ctx, selection: selection)
@@ -4253,7 +4265,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         overlayMask?.draw(in: ctx, bounds: bounds, grid: grid)
     }
 
-    private func drawAnnotations(_ objects: [AnnotationObject], selection sel: ASRect, in ctx: CGContext, live: Bool = false) {
+    private func drawAnnotations(_ objects: [AnnotationObject], selection sel: ASRect, in ctx: CGContext,
+                                 live: Bool = false, interactiveBlur: Bool = false) {
         let projection = documentProjection
         let clip = projection.documentRect(sel)
         let transform = projection.transform.concatenating(live ? viewportTransform : ctx.ctm)
@@ -4278,7 +4291,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         ctx.saveGState()
         ctx.concatenate(projection.transform)
         AnnotationRenderer.drawAnnotations(in: ctx, objects: objects, source: source, rawOrigin: origin,
-                                           pixelsPerPoint: scale, clipBounds: clip, preview: preview, viewportTransform: transform)
+                                           pixelsPerPoint: scale, clipBounds: clip, preview: preview,
+                                           viewportTransform: transform, interactiveBlur: interactiveBlur)
         ctx.restoreGState()
     }
 
