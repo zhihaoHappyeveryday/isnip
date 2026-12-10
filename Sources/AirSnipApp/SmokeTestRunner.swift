@@ -13,8 +13,7 @@ public enum SmokeTestRunner {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         guard CGPreflightScreenCaptureAccess(), let screen = NSScreen.main else {
-            fputs("FAIL: Window capture self-test requires screen recording permission\n", stderr)
-            return false
+            return fail("Window capture self-test requires screen recording permission")
         }
         let sourceWindow = NSWindow(
             contentRect: NSRect(x: screen.visibleFrame.minX + 100, y: screen.visibleFrame.minY + 100, width: 260, height: 180),
@@ -54,17 +53,14 @@ public enum SmokeTestRunner {
             let canvas = overlay.canvasView
             let startPoint = NSPoint(x: candidateRect.midX, y: candidateRect.midY)
             func mouseEvent(_ type: NSEvent.EventType, point: NSPoint) -> NSEvent {
-                NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil), modifierFlags: option ? [.option] : [], timestamp: 0,
-                                   windowNumber: overlay.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                Self.mouseEvent(type, at: canvas.convert(point, to: nil), in: overlay.panel,
+                                modifiers: option ? [.option] : [])!
             }
             canvas.mouseDown(with: mouseEvent(.leftMouseDown, point: startPoint))
             let endPoint = drag ? NSPoint(x: startPoint.x + 60, y: startPoint.y + 40) : startPoint
             if drag { canvas.mouseDragged(with: mouseEvent(.leftMouseDragged, point: endPoint)) }
             canvas.mouseUp(with: mouseEvent(.leftMouseUp, point: endPoint))
-            let deadline = Date().addingTimeInterval(15)
-            while canvas.isCapturingIsolatedWindow && Date() < deadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
+            _ = waitForSmokeWork(timeout: 15) { !canvas.isCapturingIsolatedWindow }
             canvas.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                                  windowNumber: overlay.panel.windowNumber, context: nil, characters: "\r",
                                                  charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!)
@@ -83,38 +79,32 @@ public enum SmokeTestRunner {
                   let png = try? ImageEncoder.encode(image, format: .png, smartPngCompression: true),
                   let source = CGImageSourceCreateWithData(png as CFData, nil),
                   let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil), hasTransparentCorners(decoded) else {
-                fputs("FAIL: Window click or compressed PNG lost native transparent corners\n", stderr)
-                return false
+                return fail("Window click or compressed PNG lost native transparent corners")
             }
             let shadowed = capture(mode: mode, windowID: windowID, shadow: true)
             let toggled = capture(mode: mode, windowID: windowID, shadow: true, option: true)
             guard let shadowImage = shadowed.image, hasTransparentCorners(shadowImage), shadowImage.width > image.width,
                   let toggledImage = toggled.image, hasTransparentCorners(toggledImage), toggledImage.width == image.width else {
-                fputs("FAIL: Window shadow setting or Option override changed\n", stderr)
-                return false
+                return fail("Window shadow setting or Option override changed")
             }
             let failed = capture(mode: mode, windowID: 0)
             guard failed.completed, failed.image == nil else {
-                fputs("FAIL: Failed window capture silently exported the desktop crop\n", stderr)
-                return false
+                return fail("Failed window capture silently exported the desktop crop")
             }
             let dragged = capture(mode: mode, windowID: 0, drag: true)
             guard let region = dragged.image, region.width == 60, region.height == 40,
                   PixelBufferRGBA(cgImage: region)?.pixel(x: 0, y: 0).a == 255 else {
-                fputs("FAIL: Manual region capture changed\n", stderr)
-                return false
+                return fail("Manual region capture changed")
             }
         }
         for mode: CaptureSessionCoordinator.SessionMode in [.directOCRCapture, .directLongshotCapture] {
             guard let image = capture(mode: mode, windowID: 0).image,
                   image.width == Int(candidateRect.width), PixelBufferRGBA(cgImage: image)?.pixel(x: 0, y: 0).a == 255 else {
-                fputs("FAIL: Direct OCR or longshot no longer uses its original screen region\n", stderr)
-                return false
+                return fail("Direct OCR or longshot no longer uses its original screen region")
             }
         }
         guard capture(mode: .normalCapture, windowID: windowID, snapEnabled: false).image == nil else {
-            fputs("FAIL: Disabled window snap still captured a window\n", stderr)
-            return false
+            return fail("Disabled window snap still captured a window")
         }
         print("[window-capture] PASS: 原生透明四角、PNG 压缩、窗口吸附、独立捕获、阴影切换、失败不回退及手动框选/OCR/长截图边界")
         return true
@@ -145,20 +135,21 @@ public enum SmokeTestRunner {
         ] {
             let request = TextTranslationRequest(text: input, sourceLanguage: "auto", targetLanguage: "en")
             guard request.sourceLanguage == expectedLanguage, request.text == input else {
-                fputs("FAIL: Translation language detection: expected=\(expectedLanguage), actual=\(request.sourceLanguage)\n", stderr)
-                return false
+                return fail("Translation language detection: expected=\(expectedLanguage), actual=\(request.sourceLanguage)")
             }
         }
         let manualRequest = TextTranslationRequest(text: mixedText, sourceLanguage: "ja", targetLanguage: "en")
         guard manualRequest.sourceLanguage == "ja", manualRequest.text == mixedText else {
-            fputs("FAIL: Translation must preserve explicit source language and original text\n", stderr)
-            return false
+            return fail("Translation must preserve explicit source language and original text")
         }
         print("[translation] PASS: 中英混排、网址、路径、空文本和手选源语言")
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         let clipboardCount = pasteboard.changeCount
         let previousWindows = Set(app.windows.map(\.windowNumber))
+        func resultPanel() -> NSWindow? {
+            app.windows.first { $0.isVisible && !previousWindows.contains($0.windowNumber) }
+        }
         let manager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
             OutputService.copyStringToClipboard($0, to: pasteboard)
         }, usesSystemTranslation: true)
@@ -166,20 +157,15 @@ public enum SmokeTestRunner {
         var config = AirSnipConfig()
         config.translation.targetLanguage = "en"
         manager.presentSelectedText("Hello world", anchorScreenPoint: nil, config: config)
-        let deadline = Date().addingTimeInterval(20)
-        while manager.isTranslating && Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-        }
+        _ = waitForSmokeWork(timeout: 20) { !manager.isTranslating }
         guard manager.translatedText == "Hello world", !manager.isTranslating,
               pasteboard.changeCount == clipboardCount else {
-            fputs("FAIL: Same-language translation or clipboard preservation failed\n", stderr)
-            return false
+            return fail("Same-language translation or clipboard preservation failed")
         }
-        guard let panel = app.windows.first(where: { !previousWindows.contains($0.windowNumber) }),
+        guard let panel = resultPanel(),
               panel.frame.height < 420,
               !(panel.firstResponder is NSTextView) else {
-            fputs("FAIL: Short selection should open compactly without focusing the source editor\n", stderr)
-            return false
+            return fail("Short selection should open compactly without focusing the source editor")
         }
         for screen in [
             NSRect(x: 0, y: 0, width: 1440, height: 900),
@@ -193,8 +179,7 @@ public enum SmokeTestRunner {
             ] {
                 let frame = OCRBubbleManager.panelFrame(size: NSSize(width: 440, height: 560), near: anchor, visibleFrame: screen)
                 guard screen.insetBy(dx: 12, dy: 12).contains(frame), !frame.contains(anchor) else {
-                    fputs("FAIL: Translation panel obscures anchor or escapes visible screen\n", stderr)
-                    return false
+                    return fail("Translation panel obscures anchor or escapes visible screen")
                 }
             }
         }
@@ -209,8 +194,7 @@ public enum SmokeTestRunner {
         panel.contentView?.layoutSubtreeIfNeeded()
         guard let contentView = panel.contentView, let split = findSplitView(in: contentView),
               !split.isVertical, split.arrangedSubviews.count == 2 else {
-            fputs("FAIL: Translation requires a native horizontal split view\n", stderr)
-            return false
+            return fail("Translation requires a native horizontal split view")
         }
         let panes = split.arrangedSubviews
         let sourceHeight = panes[0].frame.height
@@ -218,39 +202,31 @@ public enum SmokeTestRunner {
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         guard abs(panes[0].frame.height - 300) < 2,
               abs(panes[0].frame.height - sourceHeight) > 10 else {
-            fputs("FAIL: Translation divider did not resize source pane\n", stderr)
-            return false
+            return fail("Translation divider did not resize source pane")
         }
         manager.requestTranslation()
-        let splitDeadline = Date().addingTimeInterval(10)
-        while manager.isTranslating && Date() < splitDeadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-        }
+        _ = waitForSmokeWork(timeout: 10) { !manager.isTranslating }
         guard abs(panes[0].frame.height - 300) < 2 else {
-            fputs("FAIL: Retranslating reset the divider position\n", stderr)
-            return false
+            return fail("Retranslating reset the divider position")
         }
         for position in [CGFloat(0), split.bounds.height] {
             split.setPosition(position, ofDividerAt: 0)
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             guard panes[0].frame.height >= 88, panes[1].frame.height >= 96 else {
-                fputs("FAIL: Translation split panes collapsed below minimum height\n", stderr)
-                return false
+                return fail("Translation split panes collapsed below minimum height")
             }
         }
         panel.setContentSize(NSSize(width: 400, height: 350))
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         guard panes[0].frame.height >= 88, panes[1].frame.height >= 96,
               panes[1].frame.maxY <= split.bounds.height + 1 else {
-            fputs("FAIL: Translation split panes escaped the compact window\n", stderr)
-            return false
+            return fail("Translation split panes escaped the compact window")
         }
         print("[translation] PASS: 原文/译文分隔线可调整、重译保留位置、最小高度和紧凑窗口")
         let resizedFrame = panel.frame
         manager.text = "A new selection"
         guard manager.translatedText.isEmpty, manager.translationRequest == nil else {
-            fputs("FAIL: Editing source text retained a stale translation\n", stderr)
-            return false
+            return fail("Editing source text retained a stale translation")
         }
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         guard let translateKey = NSEvent.keyEvent(
@@ -259,20 +235,17 @@ public enum SmokeTestRunner {
             context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
             isARepeat: false, keyCode: 36
         ), panel.performKeyEquivalent(with: translateKey), manager.translationRequest != nil else {
-            fputs("FAIL: Command-Return did not request translation\n", stderr)
-            return false
+            return fail("Command-Return did not request translation")
         }
         let previousRequestID = manager.translationRequest?.id
         manager.translationTargetLanguage = "zh-Hans"
         guard let newRequestID = manager.translationRequest?.id, newRequestID != previousRequestID,
               panel.frame == resizedFrame else {
-            fputs("FAIL: Retranslating must replace the request and preserve the resized window\n", stderr)
-            return false
+            return fail("Retranslating must replace the request and preserve the resized window")
         }
         panel.cancelOperation(nil)
         guard manager.translationRequest == nil, !manager.isTranslating else {
-            fputs("FAIL: Dismissing the panel retained an active translation\n", stderr)
-            return false
+            return fail("Dismissing the panel retained an active translation")
         }
         print("[translation] PASS: 紧凑窗口、焦点、屏幕边界、重译保留尺寸、⌘Enter、原文编辑、目标切换、Esc 关闭和剪贴板保护")
 
@@ -288,17 +261,13 @@ public enum SmokeTestRunner {
         guard let image = fixture.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return false }
         config.ocr.language = "en-US"
         manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config, translateOnCompletion: true)
-        let ocrDeadline = Date().addingTimeInterval(30)
-        while (manager.isRecognizing || manager.isTranslating) && Date() < ocrDeadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-        }
+        _ = waitForSmokeWork(timeout: 30) { !manager.isRecognizing && !manager.isTranslating }
         guard !manager.isRecognizing, !manager.isTranslating,
               manager.errorMessage == nil, manager.translationError == nil,
               manager.text.contains("Hello world"),
               manager.translatedText == manager.text.trimmingCharacters(in: .whitespacesAndNewlines),
               pasteboard.changeCount == clipboardCount else {
-            fputs("FAIL: OCR translation: recognizing=\(manager.isRecognizing), translating=\(manager.isTranslating), text=\(manager.text.debugDescription), result=\(manager.translatedText.debugDescription), error=\(manager.errorMessage ?? manager.translationError ?? "none")\n", stderr)
-            return false
+            return fail("OCR translation: recognizing=\(manager.isRecognizing), translating=\(manager.isTranslating), text=\(manager.text.debugDescription), result=\(manager.translatedText.debugDescription), error=\(manager.errorMessage ?? manager.translationError ?? "none")")
         }
         print("[translation] PASS: 截图 OCR 后自动进入翻译流程（同语言）")
         manager.dismiss()
@@ -307,14 +276,10 @@ public enum SmokeTestRunner {
         let availabilityTask = Task { @MainActor in
             languageStatus = await LanguageAvailability().status(from: Locale.Language(identifier: "en"), to: Locale.Language(identifier: "zh-Hans"))
         }
-        let languageDeadline = Date().addingTimeInterval(15)
-        while languageStatus == nil && Date() < languageDeadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-        }
+        _ = waitForSmokeWork(timeout: 15) { languageStatus != nil }
         availabilityTask.cancel()
         guard let languageStatus else {
-            fputs("FAIL: Language availability check timed out\n", stderr)
-            return false
+            return fail("Language availability check timed out")
         }
         // ponytail: 自检仅使用已安装语言包，下载由用户首次翻译时通过系统弹窗确认。
         if languageStatus == .installed {
@@ -322,22 +287,15 @@ public enum SmokeTestRunner {
             manager.presentSelectedText("Hello world", anchorScreenPoint: nil, config: config)
             // 极短原文可能触发系统语言选择弹窗；无人值守自检明确指定英语。
             manager.translationSourceLanguage = "en"
-            let translationDeadline = Date().addingTimeInterval(30)
-            while manager.isTranslating && Date() < translationDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
+            _ = waitForSmokeWork(timeout: 30) { !manager.isTranslating }
             guard !manager.isTranslating, manager.translationError == nil,
                   !manager.translatedText.isEmpty, manager.translatedText != manager.text else {
-                fputs("FAIL: Apple Translation: \(manager.translationError ?? "no result")\n", stderr)
-                return false
+                return fail("Apple Translation: \(manager.translationError ?? "no result")")
             }
             print("[translation] PASS: 系统英译中：\(manager.translatedText)")
             config.translation.targetLanguage = "en"
             manager.presentSelectedText(mixedText, anchorScreenPoint: nil, config: config)
-            let mixedDeadline = Date().addingTimeInterval(60)
-            while manager.isTranslating && Date() < mixedDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
+            _ = waitForSmokeWork(timeout: 60) { !manager.isTranslating }
             guard !manager.isTranslating, manager.translationError == nil,
                   manager.translationRequest?.sourceLanguage == "zh-Hans",
                   manager.text == mixedText, !manager.translatedText.isEmpty,
@@ -346,66 +304,105 @@ public enum SmokeTestRunner {
                   manager.translatedText.localizedCaseInsensitiveContains("installed"),
                   manager.translatedText.contains("https://github.com/zzusec/isnip/commit/3c9244fc73b5dbf409ad56a315c4ee53c1c57640"),
                   pasteboard.changeCount == clipboardCount else {
-                fputs("FAIL: Mixed Chinese translation: \(manager.translationError ?? manager.translatedText)\n", stderr)
-                return false
+                return fail("Mixed Chinese translation: \(manager.translationError ?? manager.translatedText)")
             }
             print("[translation] PASS: 含网址和文件路径的中文实际译为英文，原文和剪贴板保持不变")
         } else {
             config.translation.targetLanguage = "en"
             manager.presentSelectedText("Hello world", anchorScreenPoint: nil, config: config)
-            let sameLanguageDeadline = Date().addingTimeInterval(10)
-            while manager.isTranslating && Date() < sameLanguageDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
+            _ = waitForSmokeWork(timeout: 10) { !manager.isTranslating }
             print("[translation] SKIP: 英译中语言包未安装，首次翻译需按系统提示下载")
         }
-        if let preview = ProcessInfo.processInfo.environment["ISNIP_TRANSLATION_PREVIEW_PNG"] {
-            guard let view = panel.contentView else { return false }
-            func capture(_ name: String, size: NSSize, appearance: NSAppearance.Name) -> Bool {
-                panel.appearance = NSAppearance(named: appearance)
-                panel.setContentSize(size)
-                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-                view.layoutSubtreeIfNeeded()
-                guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
-                view.cacheDisplay(in: view.bounds, to: rep)
-                guard let png = rep.representation(using: .png, properties: [:]) else { return false }
-                let url = URL(fileURLWithPath: preview).deletingPathExtension()
-                do { try png.write(to: URL(fileURLWithPath: url.path + name + ".png")) }
-                catch { fputs("FAIL: Translation preview: \(error)\n", stderr); return false }
-                return true
-            }
-            guard capture("", size: NSSize(width: 440, height: 370), appearance: .aqua),
-                  capture("-compact-dark", size: NSSize(width: 400, height: 350), appearance: .darkAqua) else { return false }
-            config.translation.targetLanguage = "en"
-            let longText = Array(repeating: "Select text in any supported app, then press Option-D to translate it. You can edit the source and press Command-Return to translate again.", count: 12).joined(separator: "\n\n")
-            manager.presentSelectedText(longText, anchorScreenPoint: nil, config: config)
-            let longDeadline = Date().addingTimeInterval(10)
-            while manager.isTranslating && Date() < longDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
-            guard manager.translatedText == longText,
-                  capture("-long", size: NSSize(width: 440, height: 560), appearance: .aqua),
-                  capture("-long-compact-dark", size: NSSize(width: 400, height: 350), appearance: .darkAqua) else { return false }
-            manager.text = "Edited source text. Press Command-Return to update the translation."
-            guard capture("-edited", size: NSSize(width: 440, height: 370), appearance: .aqua) else { return false }
-            manager.text = ""
-            guard capture("-empty", size: NSSize(width: 400, height: 350), appearance: .darkAqua) else { return false }
-            manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config, translateOnCompletion: true)
-            let previewDeadline = Date().addingTimeInterval(30)
-            while (manager.isRecognizing || manager.isTranslating) && Date() < previewDeadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
-            guard capture("-ocr", size: NSSize(width: 440, height: 420), appearance: .aqua) else { return false }
-            // 固定的识别等待状态仅用于检查布局，不伪造翻译输出。
-            manager.text = ""
-            manager.isRecognizing = true
-            guard capture("-recognizing", size: NSSize(width: 400, height: 350), appearance: .darkAqua) else { return false }
-            manager.isRecognizing = false
-            manager.errorMessage = "未识别到文字"
-            guard capture("-ocr-error", size: NSSize(width: 440, height: 420), appearance: .aqua) else { return false }
+        if let preview = ProcessInfo.processInfo.environment["ISNIP_TRANSLATION_PREVIEW_PNG"],
+           !exportTranslationPreviews(to: preview, manager: manager, image: image, config: config, panel: resultPanel) {
+            return false
         }
         print("[translation] PASS")
         return true
+    }
+
+    private struct TranslationPreview {
+        let suffix: String
+        let size: NSSize
+        let appearance: NSAppearance.Name
+
+        init(_ suffix: String, height: CGFloat = 370) {
+            self.suffix = suffix
+            size = NSSize(width: 440, height: height)
+            appearance = .aqua
+        }
+
+        init(compactDark suffix: String) {
+            self.suffix = suffix
+            size = NSSize(width: 400, height: 350)
+            appearance = .darkAqua
+        }
+    }
+
+    @MainActor
+    private static func exportTranslationPreviews(
+        to path: String, manager: OCRBubbleManager, image: CGImage, config: AirSnipConfig, panel: () -> NSWindow?
+    ) -> Bool {
+        var english = config
+        english.translation.targetLanguage = "en"
+        let longText = Array(repeating: "Select text in any supported app, then press Option-D to translate it. You can edit the source and press Command-Return to translate again.", count: 12).joined(separator: "\n\n")
+        let states: [(prepare: () -> Bool, previews: [TranslationPreview])] = [
+            ({ true }, [.init(""), .init(compactDark: "-compact-dark")]),
+            ({
+                manager.presentSelectedText(longText, anchorScreenPoint: nil, config: english)
+                _ = waitForSmokeWork(timeout: 10) { !manager.isTranslating }
+                return manager.translatedText == longText
+            }, [.init("-long", height: 560), .init(compactDark: "-long-compact-dark")]),
+            ({
+                manager.text = "Edited source text. Press Command-Return to update the translation."
+                return true
+            }, [.init("-edited")]),
+            ({ manager.text = ""; return true }, [.init(compactDark: "-empty")]),
+            ({
+                manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: english, translateOnCompletion: true)
+                return waitForSmokeWork(timeout: 30) { !manager.isRecognizing && !manager.isTranslating }
+            }, [.init("-ocr", height: 420)]),
+            ({
+                // Fixed pending state for the layout preview only.
+                manager.text = ""
+                manager.isRecognizing = true
+                return true
+            }, [.init(compactDark: "-recognizing")]),
+            ({
+                manager.isRecognizing = false
+                manager.errorMessage = "未识别到文字"
+                return true
+            }, [.init("-ocr-error", height: 420)]),
+        ]
+        let base = URL(fileURLWithPath: path).deletingPathExtension().path
+        for state in states {
+            guard state.prepare() else { return fail("Translation preview state did not finish") }
+            // A new request can retire the previous panel. Capture the live result, not
+            // the panel retained for the earlier keyboard/teardown checks.
+            guard let window = panel(), let view = window.contentView else {
+                return fail("Translation result panel missing for preview")
+            }
+            for preview in state.previews {
+                window.appearance = NSAppearance(named: preview.appearance)
+                window.setContentSize(preview.size)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+                guard let png = previewPNG(of: view) else { return false }
+                do {
+                    try png.write(to: URL(fileURLWithPath: base + preview.suffix + ".png"))
+                } catch {
+                    return fail("Translation preview: \(error)")
+                }
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    private static func previewPNG(of view: NSView) -> Data? {
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return rep.representation(using: .png, properties: [:])
     }
 
     @MainActor
@@ -2197,6 +2194,15 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
+    private static func mouseEvent(
+        _ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow,
+        modifiers: NSEvent.ModifierFlags = [], timestamp: TimeInterval = 0
+    ) -> NSEvent? {
+        NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: timestamp,
+                           windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+    }
+
+    @MainActor
     private static func verifyMagnifierLabels(on screen: NSScreen, scale: Int) -> Bool {
         let frame = NSRect(origin: screen.frame.origin, size: NSSize(width: 520, height: 420))
         let pixelWidth = Int(frame.width) * scale
@@ -2232,8 +2238,7 @@ public enum SmokeTestRunner {
             let windowPoint = canvas.convert(point, to: nil)
             // Synthetic events do not move the global pointer sampled by the capture session.
             pointer = overlay.panel.convertPoint(toScreen: windowPoint)
-            return NSEvent.mouseEvent(with: type, location: windowPoint, modifierFlags: [], timestamp: 0,
-                                      windowNumber: overlay.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            return Self.mouseEvent(type, at: windowPoint, in: overlay.panel)!
         }
 
         func verifyLabels(at cursor: NSPoint, during action: String) -> Bool {
@@ -2819,43 +2824,9 @@ public enum SmokeTestRunner {
             return false
         }
 
-        // Exercise the same asynchronous recognition and result panel used by F2 / clipboard OCR,
-        // not just the synchronous Vision engine. This test uses only the synthetic fixture above.
-        let existingWindows = Set(NSApp.windows.map(\.windowNumber))
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
-        let clipboardCount = pasteboard.changeCount
-        let ocrManager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
-            OutputService.copyStringToClipboard($0, to: pasteboard)
-        })
-        ocrManager.text = "previous result must be replaced"
-        ocrManager.recognizeAndPresent(rawSelectionImage: ocrImg, anchorScreenPoint: nil, config: defaultCfg)
-        _ = waitForSmokeWork(timeout: 60) { !ocrManager.isRecognizing }
-        let panelTextOK = ocrManager.text.contains("极速截图") && ocrManager.text.contains("iSnip")
-            && !ocrManager.text.contains("previous result")
-        let ocrPanelOK = !ocrManager.isRecognizing && ocrManager.errorMessage == nil
-            && panelTextOK
-            && ocrManager.barcodes.contains(ocrFixturePayload)
-            && pasteboard.changeCount == clipboardCount
-        defer { ocrManager.dismiss() }
-        if let previewPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_OCR_PREVIEW_PNG"] {
-            guard let view = NSApp.windows.first(where: { !existingWindows.contains($0.windowNumber) })?.contentView else {
-                return fail("OCR result panel missing for preview")
-            }
-            view.layoutSubtreeIfNeeded()
-            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
-            view.cacheDisplay(in: view.bounds, to: rep)
-            guard let png = rep.representation(using: .png, properties: [:]) else { return false }
-            do {
-                try png.write(to: URL(fileURLWithPath: previewPath))
-            } catch {
-                return fail("Could not save OCR panel preview: \(error)")
-            }
-        }
-        ocrManager.dismiss()
-        guard ocrPanelOK else {
-            return fail("OCR result panel did not finish recognition successfully")
-        }
+        guard verifyOCRPanel(image: ocrImg, config: defaultCfg, pasteboard: pasteboard) else { return false }
 
         let coordinator = CaptureSessionCoordinator(config: defaultCfg, mode: .normalCapture)
         coordinator.onSessionEnded = { ended = true }
@@ -2977,164 +2948,155 @@ public enum SmokeTestRunner {
             }
         }
 
-        // Optional Settings window snapshot dump when AIRSNIP_SMOKE_PREVIEW_DIR is active
         if let dirPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_PREVIEW_DIR"] {
-            let dirURL = URL(fileURLWithPath: dirPath)
-            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            let directory = URL(fileURLWithPath: dirPath)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let dummyApp = AirSnipAppController(configURL: tempDir.appendingPathComponent("preview-config.json"),
                                                pinPasteboard: pasteboard)
-            @MainActor func renderSettingsWindowSnapshot(
-                tab: SettingsTab = .general,
-                searchQuery: String = "",
-                appearance: NSAppearance.Name,
-                to outURL: URL
-            ) {
-                let rootView = SettingsRootView(
-                    app: dummyApp, initialTab: tab, initialSearchQuery: searchQuery,
-                    recorder: ShortcutRecorder(install: { _ in nil }, remove: { _ in }),
-                    login: LoginItemSettings(read: { .notRegistered }, register: {}, unregister: {}),
-                    readPermissions: { (false, false) }
-                )
-                let win = NSWindow(
-                    contentRect: NSRect(x: -5000, y: -5000, width: 880, height: 640),
-                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                    backing: .buffered,
-                    defer: false
-                )
-                win.titleVisibility = .hidden
-                win.titlebarAppearsTransparent = true
-                let tb = NSToolbar(identifier: "preview.tb.\(UUID().uuidString)")
-                tb.showsBaselineSeparator = false
-                win.toolbar = tb
-                win.toolbarStyle = .unified
-                win.appearance = NSAppearance(named: appearance)
-                let host = NSHostingView(rootView: rootView)
-                host.frame = NSRect(x: 0, y: 0, width: 880, height: 640)
-                host.appearance = NSAppearance(named: appearance)
-                win.contentView = host
-                win.layoutIfNeeded()
-                host.layoutSubtreeIfNeeded()
-                let targetView = win.contentView?.superview ?? host
-                targetView.layoutSubtreeIfNeeded()
-                if let rep = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) {
-                    targetView.cacheDisplay(in: targetView.bounds, to: rep)
-                    if let png = rep.representation(using: .png, properties: [:]) {
-                        try? png.write(to: outURL)
-                    }
-                }
-                win.orderOut(nil)
-            }
-
-            dummyApp.updateConfig { $0.language = .zhHans }
-            let tabsToDump: [(SettingsTab, String)] = [
-                (.general, "01_general.png"),
-                (.captureAndPin, "02_capture.png"),
-                (.toolbar, "03_toolbar.png"),
-                (.hotkeys, "04_hotkeys.png"),
-                (.editor, "05_editor.png"),
-                (.ocr, "06_ocr.png"),
-                (.about, "07_about.png"),
-            ]
-            for (tab, fileName) in tabsToDump {
-                renderSettingsWindowSnapshot(
-                    tab: tab,
-                    appearance: .aqua,
-                    to: dirURL.appendingPathComponent(fileName)
-                )
-            }
-
-            // Dark appearance checks + Search filter + White (#FFFFFF) swatch preview contrast check
-            renderSettingsWindowSnapshot(
-                appearance: .darkAqua,
-                to: dirURL.appendingPathComponent("01_general_dark.png")
-            )
-            renderSettingsWindowSnapshot(
-                tab: .about,
-                appearance: .darkAqua,
-                to: dirURL.appendingPathComponent("07_about_dark.png")
-            )
-            renderSettingsWindowSnapshot(
-                searchQuery: "压缩",
-                appearance: .aqua,
-                to: dirURL.appendingPathComponent("09_search.png")
-            )
-
-            dummyApp.updateConfig { $0.activeColorIndex = 0 } // #FFFFFF pure white swatch
-            renderSettingsWindowSnapshot(
-                tab: .editor,
-                appearance: .aqua,
-                to: dirURL.appendingPathComponent("05_editor_white_swatch.png")
-            )
-
-            // English UI verification snapshots
-            dummyApp.updateConfig {
-                $0.activeColorIndex = 1
-                $0.language = .en
-            }
-            renderSettingsWindowSnapshot(
-                appearance: .aqua,
-                to: dirURL.appendingPathComponent("01_general_en.png")
-            )
-            renderSettingsWindowSnapshot(
-                tab: .hotkeys,
-                appearance: .aqua,
-                to: dirURL.appendingPathComponent("04_hotkeys_en.png")
-            )
-            renderSettingsWindowSnapshot(
-                tab: .about,
-                appearance: .darkAqua,
-                to: dirURL.appendingPathComponent("07_about_en_dark.png")
-            )
-            renderSettingsWindowSnapshot(
-                searchQuery: "Project Info",
-                appearance: .aqua,
-                to: dirURL.appendingPathComponent("13_project_info_search_en.png")
-            )
-            dummyApp.updateConfig { $0.language = .zhHans }
-            renderSettingsWindowSnapshot(
-                searchQuery: "项目说明",
-                appearance: .aqua,
-                to: dirURL.appendingPathComponent("13_project_info_search.png")
-            )
-
-            let lsCtrl = LongshotSessionController(
-                screen: screen,
-                viewportTopDown: ASRect(x: 100, y: 100, width: 480, height: 320),
-                initialCrop: rawBuf,
-                config: defaultCfg,
-                autoStartScroll: false
-            )
-            let lsPreviewRoot = ZStack {
-                Color(white: 0.94)
-                LongshotControlBarView(controller: lsCtrl)
-                    .padding(8)
-            }
-            let lsHost = NSHostingView(rootView: lsPreviewRoot)
-            let size = NSSize(width: max(548, ceil(lsHost.fittingSize.width)), height: 58)
-            lsHost.frame = NSRect(origin: .zero, size: size)
-            lsHost.appearance = NSAppearance(named: .aqua)
-            let offWin = NSWindow(
-                contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-            offWin.appearance = NSAppearance(named: .aqua)
-            offWin.contentView = lsHost
-            lsHost.layoutSubtreeIfNeeded()
-            if let rep = lsHost.bitmapImageRepForCachingDisplay(in: lsHost.bounds) {
-                lsHost.cacheDisplay(in: lsHost.bounds, to: rep)
-                if let png = rep.representation(using: .png, properties: [:]) {
-                    try? png.write(to: dirURL.appendingPathComponent("08_longshot_bar.png"))
-                }
-            }
-            offWin.orderOut(nil)
+            exportSettingsPreviews(app: dummyApp, to: directory)
+            exportLongshotPreview(screen: screen, initialCrop: rawBuf, config: defaultCfg, to: directory)
         }
 
         guard visibleAndPersistent, !coordinator.hasVisibleWindows, ended else {
             return fail("Capture overlay visibility or session lifecycle changed")
         }
         return isolatedWindowOK && firstMouseOK && smartSaveImmediateOK && longshotSaveAndEditOK
+    }
+
+    private struct SettingsPreview {
+        let filename: String
+        let tab: SettingsTab
+        let appearance: NSAppearance.Name
+        let query: String
+
+        init(_ filename: String, tab: SettingsTab = .general, appearance: NSAppearance.Name = .aqua, query: String = "") {
+            self.filename = filename
+            self.tab = tab
+            self.appearance = appearance
+            self.query = query
+        }
+    }
+
+    @MainActor
+    private static func exportSettingsPreviews(app: AirSnipAppController, to directory: URL) {
+        let groups: [(configure: (inout AirSnipConfig) -> Void, previews: [SettingsPreview])] = [
+            ({ $0.language = .zhHans }, [
+                .init("01_general.png"), .init("02_capture.png", tab: .captureAndPin),
+                .init("03_toolbar.png", tab: .toolbar), .init("04_hotkeys.png", tab: .hotkeys),
+                .init("05_editor.png", tab: .editor), .init("06_ocr.png", tab: .ocr), .init("07_about.png", tab: .about),
+                .init("01_general_dark.png", appearance: .darkAqua),
+                .init("07_about_dark.png", tab: .about, appearance: .darkAqua),
+                .init("09_search.png", query: "压缩"),
+            ]),
+            ({ $0.activeColorIndex = 0 }, [.init("05_editor_white_swatch.png", tab: .editor)]),
+            ({
+                $0.activeColorIndex = 1
+                $0.language = .en
+            }, [
+                .init("01_general_en.png"), .init("04_hotkeys_en.png", tab: .hotkeys),
+                .init("07_about_en_dark.png", tab: .about, appearance: .darkAqua),
+                .init("13_project_info_search_en.png", query: "Project Info"),
+            ]),
+            ({ $0.language = .zhHans }, [.init("13_project_info_search.png", query: "项目说明")]),
+        ]
+        for group in groups {
+            app.updateConfig(group.configure)
+            for preview in group.previews {
+                renderSettingsPreview(preview, app: app, in: directory)
+            }
+        }
+    }
+
+    @MainActor
+    private static func renderSettingsPreview(_ preview: SettingsPreview, app: AirSnipAppController, in directory: URL) {
+        let root = SettingsRootView(
+            app: app, initialTab: preview.tab, initialSearchQuery: preview.query,
+            recorder: ShortcutRecorder(install: { _ in nil }, remove: { _ in }),
+            login: LoginItemSettings(read: { .notRegistered }, register: {}, unregister: {}),
+            readPermissions: { (false, false) }
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: -5000, y: -5000, width: 880, height: 640),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        let toolbar = NSToolbar(identifier: "preview.tb.\(UUID().uuidString)")
+        toolbar.showsBaselineSeparator = false
+        window.toolbar = toolbar
+        window.toolbarStyle = .unified
+        let appearance = NSAppearance(named: preview.appearance)
+        window.appearance = appearance
+        let host = NSHostingView(rootView: root)
+        host.frame = NSRect(x: 0, y: 0, width: 880, height: 640)
+        host.appearance = appearance
+        window.contentView = host
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        let target = window.contentView?.superview ?? host
+        try? previewPNG(of: target)?.write(to: directory.appendingPathComponent(preview.filename))
+        window.orderOut(nil)
+    }
+
+    @MainActor
+    private static func exportLongshotPreview(screen: NSScreen, initialCrop: PixelBufferRGBA, config: AirSnipConfig, to directory: URL) {
+        let controller = LongshotSessionController(
+            screen: screen, viewportTopDown: ASRect(x: 100, y: 100, width: 480, height: 320),
+            initialCrop: initialCrop, config: config, autoStartScroll: false
+        )
+        let root = ZStack {
+            Color(white: 0.94)
+            LongshotControlBarView(controller: controller).padding(8)
+        }
+        let host = NSHostingView(rootView: root)
+        let size = NSSize(width: max(548, ceil(host.fittingSize.width)), height: 58)
+        host.frame = NSRect(origin: .zero, size: size)
+        host.appearance = NSAppearance(named: .aqua)
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        try? previewPNG(of: host)?.write(to: directory.appendingPathComponent("08_longshot_bar.png"))
+        window.orderOut(nil)
+    }
+
+    @MainActor
+    private static func verifyOCRPanel(image ocrImg: CGImage, config: AirSnipConfig, pasteboard: NSPasteboard) -> Bool {
+        // Exercise the same asynchronous recognition and result panel used by F2 / clipboard OCR,
+        // not just the synchronous Vision engine. This test uses only the synthetic fixture above.
+        let existingWindows = Set(NSApp.windows.map(\.windowNumber))
+        let clipboardCount = pasteboard.changeCount
+        let ocrManager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
+            OutputService.copyStringToClipboard($0, to: pasteboard)
+        })
+        ocrManager.text = "previous result must be replaced"
+        ocrManager.recognizeAndPresent(rawSelectionImage: ocrImg, anchorScreenPoint: nil, config: config)
+        _ = waitForSmokeWork(timeout: 60) { !ocrManager.isRecognizing }
+        let panelTextOK = ocrManager.text.contains("极速截图") && ocrManager.text.contains("iSnip")
+            && !ocrManager.text.contains("previous result")
+        let ocrPanelOK = !ocrManager.isRecognizing && ocrManager.errorMessage == nil
+            && panelTextOK
+            && ocrManager.barcodes.contains(ocrFixturePayload)
+            && pasteboard.changeCount == clipboardCount
+        defer { ocrManager.dismiss() }
+        if let previewPath = ProcessInfo.processInfo.environment["AIRSNIP_SMOKE_OCR_PREVIEW_PNG"] {
+            guard let view = NSApp.windows.first(where: { !existingWindows.contains($0.windowNumber) })?.contentView else {
+                return fail("OCR result panel missing for preview")
+            }
+            guard let png = previewPNG(of: view) else { return false }
+            do {
+                try png.write(to: URL(fileURLWithPath: previewPath))
+            } catch {
+                return fail("Could not save OCR panel preview: \(error)")
+            }
+        }
+        guard ocrPanelOK else {
+            return fail("OCR result panel did not finish recognition successfully")
+        }
+        return true
     }
 
     @MainActor
@@ -3437,11 +3399,7 @@ public enum SmokeTestRunner {
               let view = window.captureCanvas else { return }
         let point = view.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
         func event(_ type: NSEvent.EventType) -> NSEvent? {
-            NSEvent.mouseEvent(
-                with: type, location: point, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-            )
+            mouseEvent(type, at: point, in: window, timestamp: ProcessInfo.processInfo.systemUptime)
         }
         if let down = event(.leftMouseDown), let up = event(.leftMouseUp) {
             view.mouseDown(with: down)
