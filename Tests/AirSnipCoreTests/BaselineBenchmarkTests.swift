@@ -128,15 +128,46 @@ final class BaselineBenchmarkTests: XCTestCase {
             return try XCTUnwrap(output.makeCGImage())
         }
         let postExport = try withExtendedLifetime((canvas, image)) { try footprint() }
+        let exportPeakDelta = postExport.peak - preExport.peak
         XCTAssertEqual(image.width, width)
         XCTAssertEqual(image.height, outputHeight)
+        XCTAssertLessThan(exportPeakDelta, 1_048_576)
+        XCTAssertLessThan(exportTime, 1_000_000)
+        let stepTime = samples.reduce(0, +)
         try report("A3", ["width": width, "viewport_height": frameHeight, "output_height": outputHeight,
                           "step_rows": step, "before_bytes": before.current, "sampled_stitch_peak_bytes": sampledPeak,
                           "pre_export_bytes": preExport.current, "pre_export_process_peak_bytes": preExport.peak,
                           "post_export_bytes": postExport.current, "post_export_process_peak_bytes": postExport.peak,
-                          "seed_ms": milliseconds(seedTime), "stitch_ms": milliseconds(seedTime + samples.reduce(0, +)),
-                          "wall_ms": milliseconds(wallTime), "step": timings(samples),
-                          "export_ms": milliseconds(exportTime)])
+                          "export_peak_delta_bytes": exportPeakDelta, "export_ms": milliseconds(exportTime),
+                          "seed_ms": milliseconds(seedTime), "stitch_ms": milliseconds(seedTime + stepTime),
+                          "steps_ms": milliseconds(stepTime), "wall_ms": milliseconds(wallTime), "step": timings(samples)])
+
+        let png = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-a3-\(UUID()).png")
+        defer { try? FileManager.default.removeItem(at: png) }
+        XCTAssertTrue(FileManager.default.createFile(atPath: png.path, contents: nil))
+        let nativePNG = ProcessInfo.processInfo.environment["ISNIP_A3_NATIVE_PNG"] == "1"
+        let beforePNG = try footprint()
+        let (_, pngTime) = try timed {
+            try autoreleasepool {
+                if nativePNG { try ImageEncoder.writeOriginalPNG(image, scale: 2, to: png) }
+                else { try LongshotOutput.writePNG(image, scale: 2, to: png) }
+            }
+        }
+        let afterPNG = try footprint()
+        let pngPeakAboveStart = afterPNG.peak - Int64(beforePNG.current)
+        if !nativePNG {
+            // Even the process high-water mark must stay below a second full output raster.
+            XCTAssertLessThan(pngPeakAboveStart, Int64(width * outputHeight * 4))
+        }
+        let geometry = try XCTUnwrap(PNGGeometry(png))
+        XCTAssertEqual(geometry.width, width)
+        XCTAssertEqual(geometry.height, outputHeight)
+        try report(nativePNG ? "A3-PNG-ImageIO" : "A3-PNG",
+                   ["before_bytes": beforePNG.current, "before_process_peak_bytes": beforePNG.peak,
+                    "after_bytes": afterPNG.current, "after_process_peak_bytes": afterPNG.peak,
+                    "peak_above_start_bytes": pngPeakAboveStart, "write_ms": milliseconds(pngTime),
+                    "file_bytes": try XCTUnwrap(png.resourceValues(forKeys: [.fileSizeKey]).fileSize)])
+
     }
 
     func testA4ImageEncoding() throws {

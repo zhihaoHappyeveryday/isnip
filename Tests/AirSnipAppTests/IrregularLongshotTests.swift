@@ -72,8 +72,11 @@ final class IrregularLongshotTests: XCTestCase {
                 XCTAssertEqual(first.image.height, height, description)
                 guard first.image.rgba == reference(0) else { XCTFail("Wrong crop: " + description); continue }
                 var canvas = LongshotCanvas(width: width, frameHeight: height)
-                canvas.seed(first.image, context: first.context)
-                let synchronous = canvas.matchSnapshot()
+                canvas.seed(context: first.context)
+                XCTAssertTrue(canvas.isAtStart(context: first.context, positionMatches: true), description)
+                XCTAssertEqual(canvas.reconnect(context: first.context, positionIsUnchanged: true), .still, description)
+                let synchronous = LongshotCanvas(width: width, frameHeight: height)
+                synchronous.seed(first.image, context: first.context)
                 func signatures(_ frame: LongshotCaptureSource.Frame) -> RowSignatures {
                     RowSignatures(rgba: frame.image.rgba, width: width, height: height)
                 }
@@ -93,7 +96,7 @@ final class IrregularLongshotTests: XCTestCase {
                     previousSignature = nextSignature
                     let worker = canvas.matchSnapshot()
                     let motion = LongshotScrollMeasurement(offset: step, viewportRows: (firstBody-captureY)..<(lastBody-captureY))
-                    let result = try await lane.run { worker.push(frame.image, context: frame.context, measurement: motion) }
+                    let result = try await lane.run { worker.push(context: frame.context, measurement: motion) }
                     XCTAssertEqual(result, synchronous.push(frame.image, context: frame.context, measurement: motion), description)
                     XCTAssertEqual(worker.exportBuffer()?.rgba == synchronous.exportBuffer()?.rgba, true, description)
                     guard case .appended = result else { XCTFail("Missing step \(step): " + description); break }
@@ -130,6 +133,24 @@ final class IrregularLongshotTests: XCTestCase {
                 XCTAssertEqual(canvas.push(bad, context: first.context), .failed)
                 XCTAssertEqual(canvas.exportBuffer(), previous, description)
             }
+        }
+    }
+
+    @MainActor
+    func testCaptureRasterKeepsOpaqueAndTransparentPixelsEqualToTheCodec() throws {
+        let rgb: [UInt8] = [12, 80, 33, 97, 24, 30, 96, 52, 41, 61, 29, 114]
+        let first = (0..<4).flatMap { [UInt8(73)] + rgb[($0 * 3)..<($0 * 3 + 3)] }
+        let last = (0..<4).flatMap { rgb[($0 * 3)..<($0 * 3 + 3)] + [UInt8(73)] }
+        let alpha: [UInt8] = [17, 81, 31, 128, 0, 0, 0, 0, 95, 52, 41, 255, 17, 28, 31, 63]
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        for (info, bytes, stride): (CGImageAlphaInfo, [UInt8], Int) in [
+            (.none, rgb, 6), (.noneSkipFirst, first, 8), (.noneSkipLast, last, 8), (.premultipliedLast, alpha, 8)
+        ] {
+            let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
+            let image = try XCTUnwrap(CGImage(width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: stride * 4,
+                                              bytesPerRow: stride, space: space, bitmapInfo: CGBitmapInfo(rawValue: info.rawValue),
+                                              provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent))
+            XCTAssertEqual(LongshotCaptureSource.raster(image), try XCTUnwrap(PixelBufferRGBA(cgImage: image)), "\(info)")
         }
     }
 

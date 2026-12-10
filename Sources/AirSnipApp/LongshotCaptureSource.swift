@@ -23,10 +23,11 @@ protocol LongshotFrameSource {
 @MainActor
 final class LongshotCaptureSource: LongshotFrameSource {
     struct Frame {
-        let image: PixelBufferRGBA
         let context: LongshotContext
         let position: Double?
         let measurement: LongshotScrollMeasurement?
+
+        var image: PixelBufferRGBA { context.image.cropped(to: context.selection)! }
     }
 
     enum Failure: Error {
@@ -39,7 +40,6 @@ final class LongshotCaptureSource: LongshotFrameSource {
     private let target: SCWindow?
     private let excludedWindows: Set<Int>
     private let crop: LongshotCrop
-    private var selection: PixelRect { crop.selection }
     private var region: PixelRect { crop.region }
     private let captureTopOnScreen: CGFloat
     private let scrollArea: ScrollArea?
@@ -132,10 +132,10 @@ final class LongshotCaptureSource: LongshotFrameSource {
         self.configuration = configuration
     }
 
-    var scrollPoint: CGPoint { scrollPoints[scrollPointIndex] }
+    private var scrollPoint: CGPoint { scrollPoints[scrollPointIndex] }
 
     var selectedBodyHeight: Int {
-        return max(1, min(selection.maxY, region.maxY) - max(selection.y, region.y))
+        max(1, min(crop.selection.maxY, region.maxY) - max(crop.selection.y, region.y))
     }
 
     func positionCursor() {
@@ -202,7 +202,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
         try Task.checkCancellation()
         guard targetIsInPlace else { throw Failure.targetChanged }
         guard before.position == after.position, screenshot.width == configuration.width, screenshot.height == configuration.height,
-              let pixels = PixelBufferRGBA(cgImage: screenshot) else {
+              let pixels = Self.raster(screenshot) else {
             throw Failure.frameUnavailable
         }
         let movement = before.movement == after.movement ? after.movement : nil
@@ -212,6 +212,28 @@ final class LongshotCaptureSource: LongshotFrameSource {
         let measurement = movement.flatMap(pixelMeasurement)
         guard let frame = crop.frame(pixels, position: after.position, measurement: measurement) else { throw Failure.frameUnavailable }
         return frame
+    }
+
+    static func raster(_ image: CGImage) -> PixelBufferRGBA? {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            break
+        default:
+            return PixelBufferRGBA(cgImage: image)
+        }
+        // An opaque source fills every alpha byte with 255. There is nothing to unpremultiply.
+        let width = image.width, height = image.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = bytes.withUnsafeMutableBytes { pixels in
+            guard let context = CGContext(
+                data: pixels.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return drawn ? PixelBufferRGBA(width: width, height: height, rgba: bytes) : nil
     }
 
     private var captureScale: CGFloat {
@@ -304,7 +326,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
         }
 
         func anchor(at point: CGPoint, includeViewport: Bool) -> ScrollAnchor? {
-            guard let hit = element(at: point),
+            guard let hit = Self.hit(at: point, in: Self.application(processID)),
                   let frame = Self.bounds(of: hit), frame.contains(point),
                   frame.height < bounds.height / 2 else { return nil }
             var ancestors: [(AXUIElement, CGRect)] = []
@@ -325,7 +347,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
 
         func verticalMovement(from anchor: ScrollAnchor) -> AnchorMovement? {
             // Refresh the hit test so the target app reports current element geometry.
-            guard let hit = element(at: anchor.point),
+            guard let hit = Self.hit(at: anchor.point, in: Self.application(processID)),
                   let current = Self.bounds(of: anchor.element),
                   current.size == anchor.frame.size, current.minX == anchor.frame.minX else { return nil }
             let movement = anchor.frame.minY - current.minY
@@ -335,17 +357,20 @@ final class LongshotCaptureSource: LongshotFrameSource {
             return AnchorMovement(points: movement, viewport: viewport)
         }
 
-        private func element(at point: CGPoint) -> AXUIElement? {
+        private static func application(_ processID: pid_t) -> AXUIElement {
             let app = AXUIElementCreateApplication(processID)
             AXUIElementSetMessagingTimeout(app, 0.15)
+            return app
+        }
+
+        private static func hit(at point: CGPoint, in app: AXUIElement) -> AXUIElement? {
             var hit: AXUIElement?
             guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success else { return nil }
             return hit
         }
 
         func restore(_ position: Double) -> Bool {
-            let app = AXUIElementCreateApplication(processID)
-            AXUIElementSetMessagingTimeout(app, 0.15)
+            let app = Self.application(processID)
             guard let current = Self.at(point, in: app, processID: processID),
                   CFEqual(current.element, element), let bar, let currentBar = current.bar,
                   CFEqual(bar, currentBar), !Task.isCancelled else { return false }
@@ -353,8 +378,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
         }
 
         static func find(in selection: CGRect, points: [CGPoint], processID: pid_t) -> ScrollArea? {
-            let app = AXUIElementCreateApplication(processID)
-            AXUIElementSetMessagingTimeout(app, 0.15)
+            let app = application(processID)
             var candidates: [(area: ScrollArea, hits: Int, overlap: CGFloat)] = []
             for point in points {
                 guard let area = at(point, in: app, processID: processID) else { continue }
@@ -372,17 +396,16 @@ final class LongshotCaptureSource: LongshotFrameSource {
         }
 
         private static func at(_ point: CGPoint, in app: AXUIElement, processID: pid_t) -> ScrollArea? {
-            var hit: AXUIElement?
-            guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success else { return nil }
+            var current = hit(at: point, in: app)
             for _ in 0..<12 {
-                guard let item = hit else { return nil }
+                guard let item = current else { return nil }
                 if attribute(kAXRoleAttribute, of: item) as? String == kAXScrollAreaRole,
                    let bounds = bounds(of: item), bounds.contains(point) {
                     return ScrollArea(element: item, bounds: bounds,
                                       bar: elementAttribute(kAXVerticalScrollBarAttribute, of: item),
                                       point: point, processID: processID)
                 }
-                hit = elementAttribute(kAXParentAttribute, of: item)
+                current = elementAttribute(kAXParentAttribute, of: item)
             }
             return nil
         }

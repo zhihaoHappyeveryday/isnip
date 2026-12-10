@@ -9,7 +9,7 @@ final class LongshotSavePNG: @unchecked Sendable {
         var writeClipboard: (NSPasteboard, NSPasteboardWriting) -> Bool = { $0.writeObjects([$1]) }
         var delivery = PNGFileDelivery.shared
         var workspace = { try ResourceWorkspace(root: FileManager.default.temporaryDirectory, prefix: "isnip-longshot-png-", ownership: .processLifetime) }
-        var encode = ImageEncoder.writeOriginalPNG
+        var encode = LongshotOutput.writePNG
         var read = { (url: URL) in try Data(contentsOf: url) }
     }
 
