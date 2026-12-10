@@ -9,6 +9,7 @@ Cross-session historical record for the first-principles code-slimming and perfo
 ## Baselines
 
 - [stage0-baseline-2026-12-10.md](stage0-baseline-2026-12-10.md) — Empirical SLOC, test suite, bundle size, idle footprint, and A1–A4 hotspot measurements anchored at `isnip-integrated@ba740d6`.
+- [wave1-integrated-results-2026-12-10.md](wave1-integrated-results-2026-12-10.md) — Integrated Wave 1 (1A + 1B + 1D) verification gate, Tier A 24×–4,400× perf/memory wins, and empirical SLOC reality check at `isnip-integrated@e225c4f`.
 
 ## Execution Plan
 

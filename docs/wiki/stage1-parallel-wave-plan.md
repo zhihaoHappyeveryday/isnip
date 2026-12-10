@@ -21,7 +21,7 @@ On **2026-12-10**, detailed specs and 16 tracer-bullet tickets were reviewed and
 - 1B restricts `AppMain.swift` edits to the ~15-line menu capture gate (isolated from Wave 2 1C) and preserves all `PinWindowController` & `SmokeTestRunner` seams.
 - 1D touches only the 6 `Longshot*.swift` files and preserves `LongshotCrop.accepts`/`pixels` (called by 1B) and `LongshotSavePNG` / `LongshotSessionController` entry points.
 
-**Wave 1 Integration Gate**: Merge 1A, 1B, 1D sequentially into `refactor/first-principles-slim-perf`, resolve any minor interface seams, and pass full XCTest + `scripts/test-app-smoke.sh` + `scripts/measure-baseline.py` before drafting Wave 2 specs/tickets.
+**Wave 1 Integration Gate (Completed on 2026-12-10 at `isnip-integrated@e225c4f`)**: Merged 1A (`0da3317`), 1D (`fbe85cd`), and 1B (`5b81e61`) sequentially with zero conflicts. Integrated `swift test -j 4` passed **465/465** (6 opt-in skipped, 0 failures), `scripts/test-app-smoke.sh` passed **7/7**, and `codesign --verify --deep --strict` passed. See [wave1-integrated-results-2026-12-10.md](wave1-integrated-results-2026-12-10.md) for exact SLOC (`27,442`, `-948`) and Tier A benchmark results.
 
 ## Wave 2 — Two Parallel Tracks (After Wave 1 Integration)
 
