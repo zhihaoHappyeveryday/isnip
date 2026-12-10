@@ -8,13 +8,20 @@ Splitting Stage 1 into two disjoint file-ownership waves lets 3 independent sess
 
 ## Wave 1 — Three Disjoint Parallel Tracks
 
-| Track | Scope | Primary File Ownership (`Sources/`) | Target Goals |
-| --- | --- | --- | --- |
-| **Batch 1A** | Declarative Settings, Design System & Config | `SettingsWindowView.swift`, `MagpieDesignSystem.swift`, `PaletteAndConfig.swift` (4,489 SLOC at `ba740d6`) | Single declarative schema driving 7 settings categories, cross-page search, menu/hotkey bindings; zero visual/behavior drift. |
-| **Batch 1B** | Layered Dirty-Rect Canvas + Declarative Overlay UI | `CaptureOverlayController.swift`, `AnnotationRenderer.swift` (5,607 SLOC at `ba740d6`) | Split static frozen `CALayer` + mask + committed annotations + active dirty-rect layer (targeting A1 50x–130x redraw cut); unify toolbar/style/magnifier layout, draw & hit-testing; remove avoidable fixed waits/polls. |
-| **Batch 1D** | Longshot Zero-Copy Crop, Streaming Export & Path Unification | `LongshotEngine.swift`, `LongshotOverlayController.swift`, `LongshotCaptureSource.swift`, `LongshotCrop.swift`, `LongshotMatchLane.swift`, `LongshotSavePNG.swift` (4,198 SLOC at `ba740d6`) | Eliminate redundant full-frame CPU RGBA copies, unify matching paths without breaking tests/smoke, remove +68.75 MiB duplicate export buffer peak via streaming export. |
+On **2026-12-10**, detailed specs and 16 tracer-bullet tickets were reviewed and approved by the user, published locally under `.scratch/wave1-1a-settings/` (4 tickets), `.scratch/wave1-1b-canvas/` (6 tickets), and `.scratch/wave1-1d-longshot/` (6 tickets), with zero overlapping `Sources/` files across the three Wave 1 tracks.
 
-**Wave 1 Integration Gate**: Merge 1A, 1B, 1D sequentially into `refactor/first-principles-slim-perf`, resolve any minor interface seams, and pass full XCTest + `scripts/test-app-smoke.sh` + `scripts/measure-baseline.py` before starting Wave 2.
+| Track | Scope | Primary File Ownership (`Sources/`) | Specs & Tickets | Target Goals (Estimated on 2026-12-10 vs `ba740d6`) |
+| --- | --- | --- | --- | --- |
+| **Batch 1A** | Declarative Settings, Design System & Config | `SettingsWindowView.swift`, `MagpieDesignSystem.swift`, `PaletteAndConfig.swift` (4,489 SLOC at `ba740d6`) | `.scratch/wave1-1a-settings/` (4 tickets) | Single declarative `SettingsCatalog` + strong-typed `SettingsRenderer` (zero `AnyView`), `HotkeyDescriptor` single-source table, static `MagpiePalette`; est. **-1,399 to -1,749 SLOC**; preserve `SettingsWindow` class name for 1D. |
+| **Batch 1B** | Layered Dirty-Rect Canvas + Declarative Overlay UI | `CaptureOverlayController.swift`, `AnnotationRenderer.swift`, plus ~15-line menu gate in `AppMain.swift` (5,607 SLOC at `ba740d6`) | `.scratch/wave1-1b-canvas/` (6 tickets) | 5-layer `CALayer` + `CanvasDamage` (eliminating 82 full-view `needsDisplay = true`, targeting A1 45x–140x redraw speedup), `OverlayChromeEngine` pure layout/hit/diff, remove 150 ms menu sleep; est. **-1,827 to -2,447 SLOC**. |
+| **Batch 1D** | Longshot Zero-Copy Crop, Streaming Export & Path Unification | `LongshotEngine.swift`, `LongshotOverlayController.swift`, `LongshotCaptureSource.swift`, `LongshotCrop.swift`, `LongshotMatchLane.swift`, `LongshotSavePNG.swift` (4,198 SLOC at `ba740d6`) | `.scratch/wave1-1d-longshot/` (6 tickets) | Internal `PixelView` zero-copy crop, `CanvasState` snapshot, dual `push` merge, streaming `LongshotOutput` (`CGDataProvider` direct callbacks eliminating +68.75 MiB export peak & 33.5 ms copy), opaque fast raster; est. **-992 to -1,380 SLOC**; preserve `LongshotCrop.accepts`/`pixels` for 1B. |
+
+**Cross-Track Contract Checks Verified on 2026-12-10 (at `isnip-integrated@afea1ec`)**:
+- 1A does not touch `AppMain.swift` or `CaptureOverlayController.swift`, and preserves `SettingsWindow` (`window is SettingsWindow` used by 1D) plus all `AirSnipConfig`/`ToolbarConfig`/`Magpie*` symbols.
+- 1B restricts `AppMain.swift` edits to the ~15-line menu capture gate (isolated from Wave 2 1C) and preserves all `PinWindowController` & `SmokeTestRunner` seams.
+- 1D touches only the 6 `Longshot*.swift` files and preserves `LongshotCrop.accepts`/`pixels` (called by 1B) and `LongshotSavePNG` / `LongshotSessionController` entry points.
+
+**Wave 1 Integration Gate**: Merge 1A, 1B, 1D sequentially into `refactor/first-principles-slim-perf`, resolve any minor interface seams, and pass full XCTest + `scripts/test-app-smoke.sh` + `scripts/measure-baseline.py` before drafting Wave 2 specs/tickets.
 
 ## Wave 2 — Two Parallel Tracks (After Wave 1 Integration)
 
