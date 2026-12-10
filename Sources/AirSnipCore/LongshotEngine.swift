@@ -30,6 +30,59 @@ public struct LongshotMatch: Equatable, Sendable {
     }
 }
 
+/// A read-only crop of straight RGBA pixels; the array backing is shared.
+fileprivate struct PixelView: Sendable {
+    let bytes: [UInt8]
+    let stride: Int
+    let width: Int
+    let height: Int
+    private let origin: Int
+
+    init(_ image: PixelBufferRGBA) {
+        self.init(bytes: image.rgba, stride: image.width * 4, width: image.width, height: image.height)
+    }
+
+    init(bytes: [UInt8], stride: Int, width: Int, height: Int, origin: Int = 0) {
+        self.bytes = bytes
+        self.stride = stride
+        self.width = width
+        self.height = height
+        self.origin = origin
+    }
+
+    func cropped(to rect: PixelRect) -> PixelView? {
+        let crop = rect.clamped(toWidth: width, height: height)
+        guard !crop.isEmpty else { return nil }
+        return PixelView(bytes: bytes, stride: stride, width: crop.width, height: crop.height,
+                         origin: index(x: crop.x, y: crop.y))
+    }
+
+    func index(x: Int = 0, y: Int) -> Int { origin + y * stride + x * 4 }
+
+    func row(_ y: Int) -> ArraySlice<UInt8> {
+        let start = index(y: y)
+        return bytes[start..<(start + width * 4)]
+    }
+
+    func hasSamePixels(as other: PixelView) -> Bool {
+        guard width == other.width, height == other.height else { return false }
+        let rowBytes = width * 4
+        return bytes.withUnsafeBytes { a in
+            other.bytes.withUnsafeBytes { b in
+                let left = a.baseAddress!.advanced(by: origin)
+                let right = b.baseAddress!.advanced(by: other.origin)
+                if left == right && stride == other.stride { return true }
+                if stride == rowBytes && other.stride == rowBytes {
+                    return memcmp(left, right, rowBytes * height) == 0
+                }
+                return (0..<height).allSatisfy { y in
+                    memcmp(left + y * stride, right + y * other.stride, rowBytes) == 0
+                }
+            }
+        }
+    }
+}
+
 /// Multi-bin perceptual horizontal row signatures (RGB block averages in 1/8-unit fixed point + horizontal edge contrast).
 /// Resilient to macOS Retina ColorSync/compositor subpixel noise, right-edge scrollbars, fixed sidebars, and animated avatars,
 /// while remaining strict against false matches on sparse white webpages.
@@ -43,6 +96,10 @@ struct RowSignatures: Sendable {
     let data: [UInt16]
     /// Per-row dominant background deviation count (how many bins deviate from the row's median/edge tint, used to detect structured rows)
     let structuredBinCount: [UInt8]
+
+    fileprivate init(_ image: PixelView) {
+        self.init(width: image.width, height: image.height, row: image.row)
+    }
 
     init(rgba: [UInt8], width: Int, height: Int, startX: Int? = nil, endX: Int? = nil) {
         let stride = width * 4
@@ -407,31 +464,17 @@ public enum LongshotStitcher {
         return result
     }
 
-    static func hasVisualStructure(
-        rgba: [UInt8],
-        width: Int,
-        startRow: Int,
-        rowCount: Int,
-        startX: Int,
-        endX: Int
+    fileprivate static func hasVisualStructure(
+        _ image: PixelView, rows: Range<Int>, startX: Int, endX: Int
     ) -> Bool {
-        guard rowCount > 0, endX > startX else { return false }
-        let stride = width * 4
-        let firstIdx = startRow * stride + startX * 4
-        guard firstIdx + 2 < rgba.count else { return false }
-        let r0 = Int(rgba[firstIdx])
-        let g0 = Int(rgba[firstIdx + 1])
-        let b0 = Int(rgba[firstIdx + 2])
-
+        guard !rows.isEmpty, endX > startX else { return false }
+        let first = image.index(x: startX, y: rows.lowerBound)
         let xStep = max(1, (endX - startX) / 28)
-        let yStep = max(1, rowCount / 16)
-        for y in Swift.stride(from: startRow, to: startRow + rowCount, by: yStep) {
-            let rowBase = y * stride
+        let yStep = max(1, rows.count / 16)
+        for y in Swift.stride(from: rows.lowerBound, to: rows.upperBound, by: yStep) {
             for x in Swift.stride(from: startX, to: endX, by: xStep) {
-                let o = rowBase + x * 4
-                if abs(Int(rgba[o]) - r0) > 6
-                    || abs(Int(rgba[o + 1]) - g0) > 6
-                    || abs(Int(rgba[o + 2]) - b0) > 6 {
+                let offset = image.index(x: x, y: y)
+                if (0..<3).contains(where: { abs(Int(image.bytes[offset + $0]) - Int(image.bytes[first + $0])) > 6 }) {
                     return true
                 }
             }
@@ -448,26 +491,27 @@ public enum LongshotStitcher {
     ) -> (top: Int, bottom: Int) {
         let prevSig = RowSignatures(rgba: prev, width: width, height: height)
         let nextSig = RowSignatures(rgba: next, width: width, height: height)
+        let first = PixelView(bytes: prev, stride: width * 4, width: width, height: height)
+        let second = PixelView(bytes: next, stride: width * 4, width: width, height: height)
         if let discovered = discoverInitialStep(
             firstSig: prevSig,
             nextSig: nextSig,
-            firstRGBA: prev,
-            nextRGBA: next,
+            first: first,
+            next: second,
             params: params
         ) {
             return (discovered.headerHeight, discovered.footerHeight)
         }
-        return preliminaryStaticRegions(prevSig: prevSig, nextSig: nextSig, firstRGBA: prev, params: params)
+        return preliminaryStaticRegions(prevSig: prevSig, nextSig: nextSig, first: first, params: params)
     }
 
-    static func preliminaryStaticRegions(
+    fileprivate static func preliminaryStaticRegions(
         prevSig: RowSignatures,
         nextSig: RowSignatures,
-        firstRGBA: [UInt8],
+        first: PixelView,
         params: LongshotParams
     ) -> (top: Int, bottom: Int) {
         let height = prevSig.height
-        let width = prevSig.width
         let allBins = Array(0..<prevSig.binCount)
         guard height > 0, !allBins.isEmpty else { return (0, 0) }
 
@@ -477,7 +521,7 @@ public enum LongshotStitcher {
             top += 1
         }
         if top < params.minFixedRows
-            || !hasVisualStructure(rgba: firstRGBA, width: width, startRow: 0, rowCount: top, startX: prevSig.startX, endX: prevSig.endX) {
+            || !hasVisualStructure(first, rows: 0..<top, startX: prevSig.startX, endX: prevSig.endX) {
             top = 0
         }
 
@@ -491,7 +535,7 @@ public enum LongshotStitcher {
             bottom = max(0, height - top)
         }
         if bottom < params.minFixedRows
-            || !hasVisualStructure(rgba: firstRGBA, width: width, startRow: height - bottom, rowCount: bottom, startX: prevSig.startX, endX: prevSig.endX) {
+            || !hasVisualStructure(first, rows: (height - bottom)..<height, startX: prevSig.startX, endX: prevSig.endX) {
             bottom = 0
         }
         return (top, bottom)
@@ -499,17 +543,14 @@ public enum LongshotStitcher {
 
     /// Detects stationary rounded window corners at the bottom-left / bottom-right of a full-window capture so corner notches
     /// are held in the rolling bottom cap instead of repeating at every stitch seam.
-    static func detectBottomCornerCapRows(
-        firstRGBA: [UInt8],
-        nextRGBA: [UInt8],
-        width: Int,
-        height: Int,
+    fileprivate static func detectBottomCornerCapRows(
+        first: PixelView, next: PixelView,
         headerHeight: Int,
         currentFooter: Int
     ) -> Int {
+        let width = first.width
+        let height = first.height
         guard width >= 400, height >= 400, currentFooter < 64 else { return currentFooter }
-        let stride = width * 4
-        guard firstRGBA.count >= height * stride, nextRGBA.count >= height * stride else { return currentFooter }
 
         let midY = max(headerHeight + 24, min(height - 64, height / 2))
         let maxScan = min(64, max(0, height - headerHeight - 96))
@@ -522,14 +563,15 @@ public enum LongshotStitcher {
             let y = height - 1 - b
             var hasStationaryCornerExterior = false
             for x in edgeProbeCols where x >= 0 && x < width {
-                let o = y * stride + x * 4
-                let m = midY * stride + x * 4
-                let diffFromStraightEdge = abs(Int(firstRGBA[o]) - Int(firstRGBA[m]))
-                    + abs(Int(firstRGBA[o + 1]) - Int(firstRGBA[m + 1]))
-                    + abs(Int(firstRGBA[o + 2]) - Int(firstRGBA[m + 2]))
-                let statDiff = abs(Int(firstRGBA[o]) - Int(nextRGBA[o]))
-                    + abs(Int(firstRGBA[o + 1]) - Int(nextRGBA[o + 1]))
-                    + abs(Int(firstRGBA[o + 2]) - Int(nextRGBA[o + 2]))
+                let o = first.index(x: x, y: y)
+                let m = first.index(x: x, y: midY)
+                let n = next.index(x: x, y: y)
+                let diffFromStraightEdge = abs(Int(first.bytes[o]) - Int(first.bytes[m]))
+                    + abs(Int(first.bytes[o + 1]) - Int(first.bytes[m + 1]))
+                    + abs(Int(first.bytes[o + 2]) - Int(first.bytes[m + 2]))
+                let statDiff = abs(Int(first.bytes[o]) - Int(next.bytes[n]))
+                    + abs(Int(first.bytes[o + 1]) - Int(next.bytes[n + 1]))
+                    + abs(Int(first.bytes[o + 2]) - Int(next.bytes[n + 2]))
                 if diffFromStraightEdge > 84 && statDiff <= 18 {
                     hasStationaryCornerExterior = true
                     break
@@ -548,18 +590,15 @@ public enum LongshotStitcher {
 
     /// Detects a stationary structured left sidebar (`0 ..< endX`) and extracts a clean, vertically-invariant background+divider
     /// cross-section row so subsequent appended segments extend a clean sidebar column instead of repeating chopped sidebar menus.
-    static func detectLeftSidebarExtrusionRow(
-        firstRGBA: [UInt8],
-        nextRGBA: [UInt8],
-        width: Int,
-        height: Int,
+    fileprivate static func detectLeftSidebarExtrusionRow(
+        first: PixelView, next: PixelView,
         bodyTop: Int,
         bodyBottom: Int
     ) -> (endX: Int, rowBytes: [UInt8])? {
+        let width = first.width
+        let height = first.height
         let bodyH = bodyBottom - bodyTop
         guard width >= 480, height >= 320, bodyH >= 160 else { return nil }
-        let stride = width * 4
-        guard firstRGBA.count >= height * stride, nextRGBA.count >= height * stride else { return nil }
 
         let maxSidebarW = (width * 35) / 100
         let stripW = 8
@@ -570,12 +609,12 @@ public enum LongshotStitcher {
             var diffSum = 0
             var samples = 0
             for y in Swift.stride(from: bodyTop + 8, to: bodyBottom - 8, by: 4) {
-                let rowBase = y * stride
                 for x in Swift.stride(from: sx, to: sx + stripW, by: 2) {
-                    let o = rowBase + x * 4
-                    diffSum += abs(Int(firstRGBA[o]) - Int(nextRGBA[o]))
-                        + abs(Int(firstRGBA[o + 1]) - Int(nextRGBA[o + 1]))
-                        + abs(Int(firstRGBA[o + 2]) - Int(nextRGBA[o + 2]))
+                    let o = first.index(x: x, y: y)
+                    let n = next.index(x: x, y: y)
+                    diffSum += abs(Int(first.bytes[o]) - Int(next.bytes[n]))
+                        + abs(Int(first.bytes[o + 1]) - Int(next.bytes[n + 1]))
+                        + abs(Int(first.bytes[o + 2]) - Int(next.bytes[n + 2]))
                     samples += 3
                 }
             }
@@ -593,14 +632,13 @@ public enum LongshotStitcher {
         // Check that this stationary left region actually contains sidebar text/icons (not just a blank margin)
         var textLikeRows = 0
         for y in Swift.stride(from: bodyTop + 8, to: bodyBottom - 8, by: 2) {
-            let rowBase = y * stride
             var transitions = 0
             for x in 6..<(stationaryEndX - 6) {
-                let o = rowBase + x * 4
+                let o = first.index(x: x, y: y)
                 let p = o - 4
-                let stepDiff = abs(Int(firstRGBA[o]) - Int(firstRGBA[p]))
-                    + abs(Int(firstRGBA[o + 1]) - Int(firstRGBA[p + 1]))
-                    + abs(Int(firstRGBA[o + 2]) - Int(firstRGBA[p + 2]))
+                let stepDiff = abs(Int(first.bytes[o]) - Int(first.bytes[p]))
+                    + abs(Int(first.bytes[o + 1]) - Int(first.bytes[p + 1]))
+                    + abs(Int(first.bytes[o + 2]) - Int(first.bytes[p + 2]))
                 if stepDiff > 24 {
                     transitions += 1
                 }
@@ -614,9 +652,9 @@ public enum LongshotStitcher {
         // Find the cleanest vertically-invariant gap row (preserves exact window left edge + sidebar background + vertical divider)
         var bestRow: (y: Int, score: Int)?
         for y in (bodyTop + 10)..<(bodyBottom - 10) {
-            let rPrev = (y - 2) * stride
-            let rCur = y * stride
-            let rNext = (y + 2) * stride
+            let rPrev = first.index(y: y - 2)
+            let rCur = first.index(y: y)
+            let rNext = first.index(y: y + 2)
 
             var maxVertDiff = 0
             var horizTransitions = 0
@@ -624,12 +662,12 @@ public enum LongshotStitcher {
                 let c = rCur + x * 4
                 let vp = rPrev + x * 4
                 let vn = rNext + x * 4
-                let vd1 = abs(Int(firstRGBA[c]) - Int(firstRGBA[vp]))
-                    + abs(Int(firstRGBA[c + 1]) - Int(firstRGBA[vp + 1]))
-                    + abs(Int(firstRGBA[c + 2]) - Int(firstRGBA[vp + 2]))
-                let vd2 = abs(Int(firstRGBA[c]) - Int(firstRGBA[vn]))
-                    + abs(Int(firstRGBA[c + 1]) - Int(firstRGBA[vn + 1]))
-                    + abs(Int(firstRGBA[c + 2]) - Int(firstRGBA[vn + 2]))
+                let vd1 = abs(Int(first.bytes[c]) - Int(first.bytes[vp]))
+                    + abs(Int(first.bytes[c + 1]) - Int(first.bytes[vp + 1]))
+                    + abs(Int(first.bytes[c + 2]) - Int(first.bytes[vp + 2]))
+                let vd2 = abs(Int(first.bytes[c]) - Int(first.bytes[vn]))
+                    + abs(Int(first.bytes[c + 1]) - Int(first.bytes[vn + 1]))
+                    + abs(Int(first.bytes[c + 2]) - Int(first.bytes[vn + 2]))
                 let vd = max(vd1, vd2)
                 if vd > maxVertDiff {
                     maxVertDiff = vd
@@ -637,9 +675,9 @@ public enum LongshotStitcher {
                 }
                 if x > 0 {
                     let prevPx = c - 4
-                    let hd = abs(Int(firstRGBA[c]) - Int(firstRGBA[prevPx]))
-                        + abs(Int(firstRGBA[c + 1]) - Int(firstRGBA[prevPx + 1]))
-                        + abs(Int(firstRGBA[c + 2]) - Int(firstRGBA[prevPx + 2]))
+                    let hd = abs(Int(first.bytes[c]) - Int(first.bytes[prevPx]))
+                        + abs(Int(first.bytes[c + 1]) - Int(first.bytes[prevPx + 1]))
+                        + abs(Int(first.bytes[c + 2]) - Int(first.bytes[prevPx + 2]))
                     if hd > 18 {
                         horizTransitions += 1
                     }
@@ -658,24 +696,22 @@ public enum LongshotStitcher {
         }
 
         guard let chosen = bestRow else { return nil }
-        let startByte = chosen.y * stride
-        let rowBytes = Array(firstRGBA[startByte..<(startByte + stationaryEndX * 4)])
+        let rowBytes = Array(first.row(chosen.y).prefix(stationaryEndX * 4))
         return (stationaryEndX, rowBytes)
     }
 
     /// Atomically discovers fixed/sticky `headerHeight`, `footerHeight`, and initial scroll `LongshotMatch` between `first` and `next`.
     /// Handles opaque browser toolbars (even when active tab spinners/titles update at `y = 0..30`), translucent `backdrop-filter: blur`
     /// sticky site headers, fixed left/right sidebars, and bottom window borders / status bars.
-    static func discoverInitialStep(
+    fileprivate static func discoverInitialStep(
         firstSig: RowSignatures,
         nextSig: RowSignatures,
-        firstRGBA: [UInt8],
-        nextRGBA: [UInt8],
+        first: PixelView,
+        next: PixelView,
         params: LongshotParams,
         includesWindowCorners: Bool = true
     ) -> (headerHeight: Int, footerHeight: Int, activeBins: [Int], match: LongshotMatch)? {
         let height = firstSig.height
-        let width = firstSig.width
         guard height >= 16, firstSig.binCount > 0 else { return nil }
 
         let activeBins = RowSignatures.detectScrollingBins(
@@ -688,7 +724,7 @@ public enum LongshotStitcher {
         let (staticTop, staticBottom) = preliminaryStaticRegions(
             prevSig: firstSig,
             nextSig: nextSig,
-            firstRGBA: firstRGBA,
+            first: first,
             params: params
         )
 
@@ -757,10 +793,7 @@ public enum LongshotStitcher {
             let candidateTop = max(staticTop, lastStickyRow + 1)
             if candidateTop >= params.minFixedRows
                 && hasVisualStructure(
-                    rgba: firstRGBA,
-                    width: width,
-                    startRow: 0,
-                    rowCount: candidateTop,
+                    first, rows: 0..<candidateTop,
                     startX: firstSig.startX,
                     endX: firstSig.endX
                 ) {
@@ -802,10 +835,7 @@ public enum LongshotStitcher {
             let candidateBottom = max(staticBottom, lastStickyBottom + 1)
             if candidateBottom >= params.minFixedRows
                 && hasVisualStructure(
-                    rgba: firstRGBA,
-                    width: width,
-                    startRow: height - candidateBottom,
-                    rowCount: candidateBottom,
+                    first, rows: (height - candidateBottom)..<height,
                     startX: firstSig.startX,
                     endX: firstSig.endX
                 ) {
@@ -823,10 +853,8 @@ public enum LongshotStitcher {
 
         if includesWindowCorners {
             refinedBottom = detectBottomCornerCapRows(
-                firstRGBA: firstRGBA,
-                nextRGBA: nextRGBA,
-                width: width,
-                height: height,
+                first: first,
+                next: next,
                 headerHeight: refinedTop,
                 currentFooter: refinedBottom
             )
@@ -1261,6 +1289,19 @@ public struct LongshotScrollMeasurement: Equatable, Sendable {
     }
 }
 
+extension LongshotContext {
+    fileprivate var region: PixelRect {
+        scrollRegion ?? PixelRect(x: 0, y: 0, width: image.width, height: image.height)
+    }
+
+    fileprivate var selectedPixels: PixelView? {
+        guard selection == selection.clamped(toWidth: image.width, height: image.height) else { return nil }
+        return PixelView(image).cropped(to: selection)
+    }
+}
+
+fileprivate typealias SidebarFill = (columns: Range<Int>, rowBytes: [UInt8])
+
 /// Signed logical rows allow either end to grow without relocating existing pixels.
 struct StitchedRows {
     private final class Page {
@@ -1288,27 +1329,54 @@ struct StitchedRows {
     }
 
     mutating func write(_ bytes: [UInt8], startingAt start: Int) {
-        bytesWritten += bytes.count
         let count = bytes.count / stride
-        var row = 0
-        while row < count {
-            let (id, offset) = address(start + row)
-            let length = min(count - row, pageRows - offset / stride)
-            // Dictionary's modifying subscript first detaches the table. Only now can
-            // reference uniqueness distinguish an active page from a frozen reader's.
-            func overwrite(_ page: inout Page) {
-                if !isKnownUniquelyReferenced(&page) {
-                    page = Page(copying: page)
-                    pagesCopied += 1
+        let view = PixelView(bytes: bytes, stride: stride, width: stride / 4, height: count)
+        write(view, rows: 0..<count, startingAt: start)
+    }
+
+    fileprivate mutating func write(
+        _ source: PixelView, rows: Range<Int>, startingAt start: Int,
+        fills: [SidebarFill] = [], fillFrom: Int? = nil
+    ) {
+        bytesWritten += rows.count * stride
+        source.bytes.withUnsafeBytes { input in
+            var row = rows.lowerBound
+            while row < rows.upperBound {
+                let (id, offset) = address(start + row - rows.lowerBound)
+                let length = min(rows.upperBound - row, pageRows - offset / stride)
+                // Detach the dictionary before testing page identity, so its frozen readers keep their pixels.
+                func overwrite(_ page: inout Page) {
+                    if !isKnownUniquelyReferenced(&page) {
+                        page = Page(copying: page)
+                        pagesCopied += 1
+                    }
+                    page.bytes.withUnsafeMutableBytes { output in
+                        let dest = output.baseAddress! + offset
+                        let src = input.baseAddress! + source.index(y: row)
+                        if source.stride == stride {
+                            memcpy(dest, src, length * stride)
+                        } else {
+                            for y in 0..<length {
+                                memcpy(dest + y * stride, src + y * source.stride, stride)
+                            }
+                        }
+                        let fillStart = max(0, (fillFrom ?? row) - row)
+                        for fill in fills where fillStart < length {
+                            fill.rowBytes.withUnsafeBytes { template in
+                                let start = dest + fill.columns.lowerBound * 4
+                                for y in fillStart..<length {
+                                    memcpy(start + y * stride, template.baseAddress!, template.count)
+                                }
+                            }
+                        }
+                    }
                 }
-                let n = length * stride
-                page.bytes.replaceSubrange(offset..<(offset + n), with: bytes[(row * stride)..<(row * stride + n)])
+                overwrite(&pages[id, default: Page(byteCount: pageRows * stride)])
+                row += length
             }
-            overwrite(&pages[id, default: Page(byteCount: pageRows * stride)])
-            row += length
         }
         first = min(first, start)
-        end = max(end, start + count)
+        end = max(end, start + rows.count)
     }
 
     mutating func trim(first newFirst: Int, end newEnd: Int) {
@@ -1369,37 +1437,50 @@ public final class LongshotCanvas {
     public let params: LongshotParams
     public let maxHeight: Int
 
-    private var firstFrame: [UInt8]?
-    private var firstSignatures: RowSignatures?
-    private var prevFrame: [UInt8] = []
-    private var prevSignatures: RowSignatures?
-    private var previousContext: LongshotContext?
-    private var contextBody: Range<Int>?
-    private var checkpoints: [Checkpoint] = []
-    private var currentOffset = 0
-    private var earliestOffset = 0
-    private var furthestOffset = 0
-    private var lockedActiveBins: [Int]?
-    private var leftSidebarFill: (endX: Int, rowBytes: [UInt8])?
-    private var contextSidebarFills: [(columns: Range<Int>, rowBytes: [UInt8])] = []
+    private struct SignatureSample {
+        let rect: PixelRect
+        let rows: RowSignatures
+    }
 
-    private var headerBytes: [UInt8] = []
-    public private(set) var headerHeight: Int = 0
-    private var footerRows: [[UInt8]] = []
-    public private(set) var footerHeight: Int = 0
+    private struct CanvasState {
+        var firstFrame: PixelView?
+        var firstSignatures: RowSignatures?
+        var prevFrame: PixelView?
+        var prevSignatures: RowSignatures?
+        var previousContext: LongshotContext?
+        var contextSample: SignatureSample?
+        var contextBody: Range<Int>?
+        var checkpoints: [Checkpoint] = []
+        var currentOffset = 0
+        var earliestOffset = 0
+        var furthestOffset = 0
+        var lockedActiveBins: [Int]?
+        var leftSidebarFill: (endX: Int, rowBytes: [UInt8])?
+        var contextSidebarFills: [SidebarFill] = []
+        var headerBytes: [UInt8] = []
+        var headerHeight = 0
+        var footerRows: [[UInt8]] = []
+        var footerHeight = 0
+        var bodyRows: StitchedRows
+        var topRowCount = 0
+        var bottomRowCount = 0
+        var visibleTailRows = 0
+        var segments: [(prepended: Bool, rows: Int, prevFooter: [[UInt8]]?)] = []
+        var unstitchedOffset: Int?
 
-    /// Body rows keep their signed address across appends, prepends and overlap refreshes.
-    private var bodyRows: StitchedRows
-    private var topRowCount: Int = 0
-    private var bottomRowCount: Int = 0
-    private var visibleTailRows: Int = 0
+        init(width: Int) { bodyRows = StitchedRows(width: width) }
+    }
 
-    private var segments: [(prepended: Bool, rows: Int, prevFooter: [[UInt8]]?)] = []
+    private var state: CanvasState
+
+    public var headerHeight: Int { state.headerHeight }
+    public var footerHeight: Int { state.footerHeight }
+    public var unstitchedOffset: Int? { state.unstitchedOffset }
 
     public init(width: Int, frameHeight: Int, params: LongshotParams = LongshotParams(), maxHeight: Int = 30000) {
         self.width = width
         self.frameHeight = frameHeight
-        bodyRows = StitchedRows(width: width)
+        state = CanvasState(width: width)
         self.params = params
         self.maxHeight = maxHeight
     }
@@ -1408,37 +1489,15 @@ public final class LongshotCanvas {
     /// taking the snapshot does not copy a single pixel. The worker owns all its writes.
     package func matchSnapshot() -> LongshotCanvas {
         let copy = LongshotCanvas(width: width, frameHeight: frameHeight, params: params, maxHeight: maxHeight)
-        copy.firstFrame = firstFrame
-        copy.firstSignatures = firstSignatures
-        copy.prevFrame = prevFrame
-        copy.prevSignatures = prevSignatures
-        copy.previousContext = previousContext
-        copy.contextBody = contextBody
-        copy.checkpoints = checkpoints
-        copy.currentOffset = currentOffset
-        copy.earliestOffset = earliestOffset
-        copy.furthestOffset = furthestOffset
-        copy.lockedActiveBins = lockedActiveBins
-        copy.leftSidebarFill = leftSidebarFill
-        copy.contextSidebarFills = contextSidebarFills
-        copy.headerBytes = headerBytes
-        copy.headerHeight = headerHeight
-        copy.footerRows = footerRows
-        copy.footerHeight = footerHeight
-        copy.bodyRows = bodyRows
-        copy.topRowCount = topRowCount
-        copy.bottomRowCount = bottomRowCount
-        copy.visibleTailRows = visibleTailRows
-        copy.segments = segments
-        copy.unstitchedOffset = unstitchedOffset
+        copy.state = state
         return copy
     }
 
-    var rowStorageWrites: Int { bodyRows.bytesWritten }
+    var rowStorageWrites: Int { state.bodyRows.bytesWritten }
     /// Diagnostics inspect storage identities, not byte equality (equal-but-copied rows count separately).
     var footerStorageBytes: Int {
         var addresses = Set<UInt>()
-        for version in [footerRows] + segments.compactMap({ $0.prevFooter }) {
+        for version in [state.footerRows] + state.segments.compactMap({ $0.prevFooter }) {
             for row in version {
                 row.withUnsafeBytes { _ = addresses.insert(UInt(bitPattern: $0.baseAddress)) }
             }
@@ -1446,66 +1505,56 @@ public final class LongshotCanvas {
         return addresses.count * width * 4
     }
 
-    public var contentHeight: Int { topRowCount + bottomRowCount }
+    public var contentHeight: Int { state.topRowCount + state.bottomRowCount }
 
     public var totalHeight: Int {
-        if firstFrame != nil {
-            return min(frameHeight, maxHeight) + visibleTailRows
+        if state.firstFrame != nil {
+            return min(frameHeight, maxHeight) + state.visibleTailRows
         }
         return headerHeight + contentHeight + footerHeight
     }
 
-    public var canUndo: Bool { visibleTailRows > 0 || !segments.isEmpty }
-    public var segmentCount: Int { segments.count }
-    public var viewportOffset: Int { currentOffset }
-    public var isAtCapturedEnd: Bool { currentOffset == furthestOffset }
-    public private(set) var unstitchedOffset: Int?
+    public var canUndo: Bool { state.visibleTailRows > 0 || !state.segments.isEmpty }
+    public var segmentCount: Int { state.segments.count }
+    public var viewportOffset: Int { state.currentOffset }
+    public var isAtCapturedEnd: Bool { state.currentOffset == state.furthestOffset }
 
     public func seed(_ frame: PixelBufferRGBA) {
-        precondition(frame.width == width && frame.height == frameHeight)
-        previousContext = nil
-        contextBody = nil
-        checkpoints = []
-        currentOffset = 0
-        earliestOffset = 0
-        furthestOffset = 0
-        lockedActiveBins = nil
-        leftSidebarFill = nil
-        contextSidebarFills = []
-        headerBytes = []
-        footerRows = []
-        headerHeight = 0
-        footerHeight = 0
-        bodyRows.trim(first: 0, end: 0)
-        topRowCount = 0
-        bottomRowCount = 0
-        visibleTailRows = 0
-        segments = []
-        unstitchedOffset = nil
-
-        let sig = RowSignatures(rgba: frame.rgba, width: width, height: frameHeight)
-        firstFrame = frame.rgba
-        firstSignatures = sig
-        prevFrame = frame.rgba
-        prevSignatures = sig
+        seed(PixelView(frame), context: nil)
     }
 
     public func seed(_ frame: PixelBufferRGBA, context: LongshotContext) {
-        seed(frame)
-        previousContext = context
-        if let signatures = checkpointSignatures(for: context) {
-            checkpoints = [Checkpoint(offset: 0, signatures: signatures)]
+        seed(PixelView(frame), context: context)
+    }
+
+    package func seed(context: LongshotContext) {
+        seed(context.selectedPixels!, context: context)
+    }
+
+    private func seed(_ frame: PixelView, context: LongshotContext?, sample: SignatureSample? = nil) {
+        precondition(frame.width == width && frame.height == frameHeight)
+        let checkpoint = context.flatMap { checkpointSample(for: $0, reuse: sample) }
+        let signatures = selectionSignatures(frame, context: context, sample: sample ?? checkpoint)
+        state = CanvasState(width: width)
+        state.firstFrame = frame
+        state.firstSignatures = signatures
+        state.prevFrame = frame
+        state.prevSignatures = signatures
+        state.previousContext = context
+        if let checkpoint {
+            state.contextSample = sample ?? checkpoint
+            state.checkpoints = [Checkpoint(offset: 0, signatures: checkpoint.rows)]
         }
     }
 
     public func push(_ frame: PixelBufferRGBA) -> LongshotStepResult {
         guard frame.width == width && frame.height == frameHeight else { return .failed }
         if totalHeight >= maxHeight { return .limitReached }
-        let rgba = frame.rgba
-        let nextSig = RowSignatures(rgba: rgba, width: width, height: frameHeight)
+        let pixels = PixelView(frame)
+        let nextSig = RowSignatures(pixels)
 
-        if let first = firstFrame {
-            let fSig = firstSignatures ?? RowSignatures(rgba: first, width: width, height: frameHeight)
+        if let first = state.firstFrame {
+            let fSig = state.firstSignatures!
             let allBins = Array(0..<fSig.binCount)
             let initCheck = LongshotStitcher.locateWithSignaturesScored(
                 prev: fSig,
@@ -1516,31 +1565,31 @@ public final class LongshotCanvas {
                 params: params
             ).match
             if initCheck.confident && initCheck.offset == 0 {
-                // Keep `firstFrame` alive until actual page movement occurs; refresh stationary pixels (e.g. settled lazy images)
-                firstFrame = rgba
-                firstSignatures = nextSig
-                prevFrame = rgba
-                prevSignatures = nextSig
+                // Keep `state.firstFrame` alive until actual page movement occurs; refresh stationary pixels (e.g. settled lazy images)
+                state.firstFrame = pixels
+                state.firstSignatures = nextSig
+                state.prevFrame = pixels
+                state.prevSignatures = nextSig
                 return .still
             }
 
-            // Atomically lock fixed/sticky header + footer and first scroll shift; if unconfident (mid-paint), keep `firstFrame` intact!
+            // Atomically lock fixed/sticky header + footer and first scroll shift; if unconfident (mid-paint), keep `state.firstFrame` intact!
             guard let discovered = LongshotStitcher.discoverInitialStep(
                 firstSig: fSig,
                 nextSig: nextSig,
-                firstRGBA: first,
-                nextRGBA: rgba,
+                first: first,
+                next: pixels,
                 params: params
             ) else {
                 return .failed
             }
 
-            startContent(first, next: rgba, header: discovered.headerHeight,
+            startContent(first, next: pixels, header: discovered.headerHeight,
                          footer: discovered.footerHeight, activeBins: discovered.activeBins)
-            return applyMatch(discovered.match, rgba: rgba, nextSig: nextSig, prepend: discovered.match.offset < 0)
+            return applyMatch(discovered.match, pixels: pixels, nextSig: nextSig, prepend: discovered.match.offset < 0)
         }
 
-        return pushInner(rgba, nextSig: nextSig)
+        return pushInner(pixels, nextSig: nextSig)
     }
 
     public func push(
@@ -1548,13 +1597,35 @@ public final class LongshotCanvas {
         refreshStationaryFrame: Bool = true, measurement: LongshotScrollMeasurement? = nil,
         preserveVerifiedEnd: Bool = false
     ) -> LongshotStepResult {
-        push(frame, context: context, allowBacktracking: !downwardOnly, allowPrepending: !downwardOnly,
+        push(PixelView(frame), context: context, allowBacktracking: !downwardOnly, allowPrepending: !downwardOnly,
              refreshStationaryFrame: refreshStationaryFrame, measurement: measurement,
              preserveVerifiedEnd: preserveVerifiedEnd)
     }
 
+    package func push(
+        context: LongshotContext, downwardOnly: Bool = false, refreshStationaryFrame: Bool = true,
+        measurement: LongshotScrollMeasurement? = nil, preserveVerifiedEnd: Bool = false
+    ) -> LongshotStepResult {
+        guard let frame = context.selectedPixels else {
+            state.unstitchedOffset = nil
+            return .failed
+        }
+        return push(frame, context: context, allowBacktracking: !downwardOnly, allowPrepending: !downwardOnly,
+                    refreshStationaryFrame: refreshStationaryFrame, measurement: measurement,
+                    preserveVerifiedEnd: preserveVerifiedEnd)
+    }
+
     /// Checks the original viewport without changing the captured result.
     public func isAtStart(_ frame: PixelBufferRGBA, context: LongshotContext, positionMatches: Bool) -> Bool {
+        isAtStart(PixelView(frame), context: context, positionMatches: positionMatches)
+    }
+
+    package func isAtStart(context: LongshotContext, positionMatches: Bool) -> Bool {
+        guard let frame = context.selectedPixels else { return false }
+        return isAtStart(frame, context: context, positionMatches: positionMatches)
+    }
+
+    private func isAtStart(_ frame: PixelView, context: LongshotContext, positionMatches: Bool) -> Bool {
         guard frame.width == width, frame.height == frameHeight,
               offsetFromStart(in: context) == 0 else { return false }
         return positionMatches || capturedOffset(of: frame) == 0
@@ -1562,8 +1633,8 @@ public final class LongshotCanvas {
 
     /// Measures a nearby displacement from the original viewport, for correcting a scroll back to it.
     public func offsetFromStart(in context: LongshotContext) -> Int? {
-        guard let previousContext, sameViewport(previousContext, context),
-              let origin = checkpoints.first?.signatures, let current = checkpointSignatures(for: context),
+        guard let previousContext = state.previousContext, sameViewport(previousContext, context),
+              let origin = state.checkpoints.first?.signatures, let current = checkpointSample(for: context)?.rows,
               let body = checkpointBody(in: context, height: current.height) else { return nil }
         if origin.samples(in: body) == current.samples(in: body) { return 0 }
         return origin.stableColumnsOffset(to: current, rows: body, minRatio: params.minRatio)
@@ -1573,56 +1644,71 @@ public final class LongshotCanvas {
     public func reconnect(
         _ frame: PixelBufferRGBA, context: LongshotContext, positionIsUnchanged: Bool = false
     ) -> LongshotStepResult {
+        reconnect(PixelView(frame), context: context, positionIsUnchanged: positionIsUnchanged)
+    }
+
+    package func reconnect(context: LongshotContext, positionIsUnchanged: Bool = false) -> LongshotStepResult {
+        guard let frame = context.selectedPixels else { return .failed }
+        return reconnect(frame, context: context, positionIsUnchanged: positionIsUnchanged)
+    }
+
+    private func reconnect(
+        _ frame: PixelView, context: LongshotContext, positionIsUnchanged: Bool
+    ) -> LongshotStepResult {
         guard frame.width == width, frame.height == frameHeight,
-              let previousContext, sameViewport(previousContext, context) else { return .failed }
+              let previousContext = state.previousContext, sameViewport(previousContext, context) else { return .failed }
         if context.image == previousContext.image {
-            return push(frame, context: context, downwardOnly: true, refreshStationaryFrame: false,
+            return push(frame, context: context, allowBacktracking: false, allowPrepending: false, refreshStationaryFrame: false,
                         measurement: positionIsUnchanged ? LongshotScrollMeasurement(offset: 0) : nil)
         }
-        if firstFrame != nil {
+        if state.firstFrame != nil {
             return push(frame, context: context, allowBacktracking: false, allowPrepending: false,
                         refreshStationaryFrame: false)
         }
         if let offset = capturedOffset(of: frame) {
             return revisit(frame, context: context, at: offset)
         }
-        guard let live = checkpointSignatures(for: context),
-              let body = checkpointBody(in: context, height: live.height) else { return .failed }
+        guard let checkpointSample = checkpointSample(for: context),
+              let body = checkpointBody(in: context, height: checkpointSample.rows.height) else { return .failed }
+        let live = checkpointSample.rows
         let bins = Array(0..<live.binCount)
         let samples = live.samples(in: body)
         guard body.filter({ live.isVerticalFeature(row: $0, bins: bins) }).count >= 4 else { return .failed }
-        let matching = checkpoints.filter { checkpoint in
-            (earliestOffset...furthestOffset).contains(checkpoint.offset)
+        let matching = state.checkpoints.filter { checkpoint in
+            (state.earliestOffset...state.furthestOffset).contains(checkpoint.offset)
                 && checkpoint.signatures.samples(in: body) == samples
         }
         guard matching.count == 1, let checkpoint = matching.first,
               capturedBytesMatch(frame, at: checkpoint.offset) else { return .failed }
-        return revisit(frame, context: context, at: checkpoint.offset)
+        return revisit(frame, context: context, at: checkpoint.offset, sample: checkpointSample)
     }
 
-    private func revisit(_ frame: PixelBufferRGBA, context: LongshotContext, at offset: Int) -> LongshotStepResult {
-        let movement = offset - currentOffset
-        currentOffset = offset
-        previousContext = context
-        prevFrame = frame.rgba
-        prevSignatures = RowSignatures(rgba: frame.rgba, width: width, height: frameHeight)
-        unstitchedOffset = nil
+    private func revisit(
+        _ frame: PixelView, context: LongshotContext, at offset: Int, sample: SignatureSample? = nil
+    ) -> LongshotStepResult {
+        let movement = offset - state.currentOffset
+        state.currentOffset = offset
+        state.previousContext = context
+        state.contextSample = sample
+        state.prevFrame = frame
+        state.prevSignatures = selectionSignatures(frame, context: context, sample: sample)
+        state.unstitchedOffset = nil
         return .revisited(offset: movement)
     }
 
-    private func capturedOffset(of frame: PixelBufferRGBA) -> Int? {
+    private func capturedOffset(of frame: PixelView) -> Int? {
         let body = headerHeight..<(frameHeight - footerHeight)
-        let capturedHeight = contentHeight - visibleTailRows
-        let lastStart = min(capturedHeight - body.count, furthestOffset - earliestOffset)
+        let capturedHeight = contentHeight - state.visibleTailRows
+        let lastStart = min(capturedHeight - body.count, state.furthestOffset - state.earliestOffset)
         guard body.count >= 8, lastStart >= 0 else { return nil }
 
-        let live = RowSignatures(rgba: frame.rgba, width: width, height: frameHeight)
-        let bins = lockedActiveBins ?? Array(0..<live.binCount)
+        let live = RowSignatures(frame)
+        let bins = state.lockedActiveBins ?? Array(0..<live.binCount)
         let features = body.filter { live.isVerticalFeature(row: $0, bins: bins) }
         guard features.count >= 4 else { return nil }
         let probes = [features[0], features[features.count / 3],
                       features[features.count * 2 / 3], features[features.count - 1]]
-        let captured = RowSignatures(width: width, height: capturedHeight) { bodyRows.row(bodyRows.first + $0) }
+        let captured = RowSignatures(width: width, height: capturedHeight) { state.bodyRows.row(state.bodyRows.first + $0) }
         var exact: Int?
         for start in 0...lastStart {
             let shift = start - body.lowerBound
@@ -1630,7 +1716,7 @@ public final class LongshotCanvas {
             guard probeHits.count >= 3 else { continue }
             let matches = body.filter { captured.rowsMatch(rowA: $0 + shift, other: live, rowB: $0, bins: bins) }
             guard matches.count * 100 >= body.count * 98 else { continue }
-            let offset = earliestOffset + start
+            let offset = state.earliestOffset + start
             if capturedBytesMatch(frame, at: offset) {
                 guard exact == nil else { return nil }
                 exact = offset
@@ -1641,19 +1727,19 @@ public final class LongshotCanvas {
 
     // A checkpoint can narrow the search using the wider scroll context, but only
     // bytes already stored for the selected viewport can confirm that candidate.
-    private func capturedBytesMatch(_ frame: PixelBufferRGBA, at offset: Int) -> Bool {
+    private func capturedBytesMatch(_ frame: PixelView, at offset: Int) -> Bool {
         let body = headerHeight..<(frameHeight - footerHeight)
-        let start = bodyRows.first + offset - earliestOffset
-        guard !body.isEmpty, start >= bodyRows.first, start + body.count <= bodyRows.end else { return false }
-        let left = contextSidebarFills.first { $0.columns.lowerBound == 0 }?.columns.upperBound ?? 0
-        let right = contextSidebarFills.first { $0.columns.upperBound == width }?.columns.lowerBound ?? width
+        let start = state.bodyRows.first + offset - state.earliestOffset
+        guard !body.isEmpty, start >= state.bodyRows.first, start + body.count <= state.bodyRows.end else { return false }
+        let left = state.contextSidebarFills.first { $0.columns.lowerBound == 0 }?.columns.upperBound ?? 0
+        let right = state.contextSidebarFills.first { $0.columns.upperBound == width }?.columns.lowerBound ?? width
         guard left < right else { return false }
         for (index, y) in body.enumerated() {
-            let stored = bodyRows.row(start + index)
+            let stored = state.bodyRows.row(start + index)
             let old = stored.startIndex + left * 4
-            let live = (y * width + left) * 4
+            let live = frame.index(x: left, y: y)
             let count = (right - left) * 4
-            if !stored[old..<(old + count)].elementsEqual(frame.rgba[live..<(live + count)]) { return false }
+            if !stored[old..<(old + count)].elementsEqual(frame.bytes[live..<(live + count)]) { return false }
         }
         return true
     }
@@ -1663,42 +1749,46 @@ public final class LongshotCanvas {
             && before.image.width == after.image.width && before.image.height == after.image.height
     }
 
-    private func checkpointSignatures(for context: LongshotContext) -> RowSignatures? {
-        let sample: PixelBufferRGBA
-        if let bounds = context.scrollRegion {
-            guard let cropped = context.image.cropped(to: bounds) else { return nil }
-            sample = cropped
-        } else {
-            sample = context.image
+    private func checkpointSample(for context: LongshotContext, reuse: SignatureSample? = nil) -> SignatureSample? {
+        let rect = context.region
+        if let reuse, reuse.rect == rect { return reuse }
+        guard let view = PixelView(context.image).cropped(to: rect) else { return nil }
+        return SignatureSample(rect: rect, rows: RowSignatures(view))
+    }
+
+    private func selectionSignatures(
+        _ frame: PixelView, context: LongshotContext?, sample: SignatureSample?
+    ) -> RowSignatures {
+        if let context, let sample, sample.rect == context.selection, let selection = context.selectedPixels,
+           frame.hasSamePixels(as: selection) {
+            return sample.rows
         }
-        return RowSignatures(rgba: sample.rgba, width: sample.width, height: sample.height)
+        return RowSignatures(frame)
     }
 
     private func checkpointBody(in context: LongshotContext, height: Int) -> Range<Int>? {
         let regionTop = context.scrollRegion?.y ?? 0
-        let rows = contextBody.map { ($0.lowerBound - regionTop)..<($0.upperBound - regionTop) } ?? 0..<height
+        let rows = state.contextBody.map { ($0.lowerBound - regionTop)..<($0.upperBound - regionTop) } ?? 0..<height
         guard rows.count >= 8, rows.lowerBound >= 0, rows.upperBound <= height else { return nil }
         return rows
     }
 
     private func push(
-        _ frame: PixelBufferRGBA, context: LongshotContext, allowBacktracking: Bool, allowPrepending: Bool,
+        _ frame: PixelView, context: LongshotContext, allowBacktracking: Bool, allowPrepending: Bool,
         refreshStationaryFrame: Bool, measurement: LongshotScrollMeasurement? = nil, preserveVerifiedEnd: Bool = false
     ) -> LongshotStepResult {
-        unstitchedOffset = nil
+        state.unstitchedOffset = nil
         guard frame.width == width, frame.height == frameHeight,
-              let previousContext, sameViewport(previousContext, context) else { return .failed }
+              let previousContext = state.previousContext, sameViewport(previousContext, context) else { return .failed }
         if totalHeight >= maxHeight { return .limitReached }
 
-        let region = context.scrollRegion ?? PixelRect(
-            x: 0, y: 0, width: context.image.width, height: context.image.height
-        )
+        let region = context.region
         let viewport = region.y..<region.maxY
         let measuredViewport = measurement?.viewportRows?.clamped(to: viewport)
-        let searchBody = contextBody ?? measuredViewport ?? viewport
+        let searchBody = state.contextBody ?? measuredViewport ?? viewport
         var estimate = estimateMotion(from: previousContext.image, to: context.image, columns: region, rows: searchBody,
                                       measuredOffset: measurement?.offset, includesWindowCorners: measuredViewport == nil)
-        if contextBody == nil, estimate?.ambiguous != true,
+        if state.contextBody == nil, estimate?.ambiguous != true,
            estimate?.match.confident != true || estimate?.match.offset == 0 {
             // A parent scroll area may surround a much smaller nested scroller. Try the original rows too.
             let start = max(region.y, context.selection.y)
@@ -1713,6 +1803,7 @@ public final class LongshotCanvas {
         }
         guard let estimate, !estimate.ambiguous else { return .failed }
         let motion = estimate.match
+        func signatures() -> RowSignatures { selectionSignatures(frame, context: context, sample: estimate.sample) }
         guard motion.confident, allowBacktracking || motion.offset >= 0 else { return .failed }
 
         let firstBodyRow = estimate.body.lowerBound
@@ -1723,40 +1814,40 @@ public final class LongshotCanvas {
                                - motion.overlapRefreshRows - context.selection.y)
         if motion.offset == 0 {
             guard refreshStationaryFrame, top < bottom else { return .still }
-            if frame.rgba == prevFrame {
-                self.previousContext = context
+            if let previous = state.prevFrame, frame.hasSamePixels(as: previous) {
+                state.previousContext = context
+                state.contextSample = estimate.sample
                 return .still
             }
             let start: Int
             if preserveVerifiedEnd {
-                guard let filled = newlyFilledTail(in: frame, rows: top..<bottom) else { return .still }
+                guard let filled = newlyFilledTail(signatures(), rows: top..<bottom) else { return .still }
                 start = filled
             } else {
                 start = motion.overlapRefreshRows > 0 ? min(bottom, refreshStart) : top
             }
-            if firstFrame != nil {
-                seed(frame, context: context)
-            } else if currentOffset == furthestOffset, visibleTailRows == 0 {
+            if state.firstFrame != nil {
+                seed(frame, context: context, sample: estimate.sample)
+            } else if state.currentOffset == state.furthestOffset, state.visibleTailRows == 0 {
                 let refresh = LongshotMatch(offset: 0, startRow: bottom, endRow: bottom, confident: true,
                                             overlapRefreshRows: bottom - start)
-                self.previousContext = context
-                return applyMatch(refresh, rgba: frame.rgba,
-                                  nextSig: RowSignatures(rgba: frame.rgba, width: width, height: frameHeight),
-                                  prepend: false)
+                state.previousContext = context
+                state.contextSample = estimate.sample
+                return applyMatch(refresh, pixels: frame, nextSig: signatures(), prepend: false)
             }
             return .still
         }
-        unstitchedOffset = motion.offset
+        state.unstitchedOffset = motion.offset
 
-        let nextOffset = currentOffset + motion.offset
-        guard allowPrepending || nextOffset >= earliestOffset else { return .failed }
-        let added = nextOffset > furthestOffset ? nextOffset - furthestOffset : min(0, nextOffset - earliestOffset)
+        let nextOffset = state.currentOffset + motion.offset
+        guard allowPrepending || nextOffset >= state.earliestOffset else { return .failed }
+        let added = nextOffset > state.furthestOffset ? nextOffset - state.furthestOffset : min(0, nextOffset - state.earliestOffset)
         let overlap = bottom - top - max(abs(motion.offset), abs(added))
         guard overlap >= max(4, min(40, (bottom - top) / 4)) else { return .failed }
 
         // A larger sample can identify motion. Only rows present in the original selection can establish its seam.
-        let beforeSelection = prevSignatures ?? RowSignatures(rgba: prevFrame, width: width, height: frameHeight)
-        let afterSelection = RowSignatures(rgba: frame.rgba, width: width, height: frameHeight)
+        guard let beforeSelection = state.prevSignatures else { return .failed }
+        let afterSelection = signatures()
         let selectedBins = RowSignatures.detectScrollingBins(
             prev: beforeSelection, next: afterSelection, bandTop: top, bandBottom: bottom
         )
@@ -1779,28 +1870,29 @@ public final class LongshotCanvas {
             }
         }
 
-        if let first = firstFrame {
+        if let first = state.firstFrame {
             discardVisibleTail()
-            contextBody = firstBodyRow..<bodyEnd
-            startContent(first, next: frame.rgba, header: top, footer: frameHeight - bottom,
+            state.contextBody = firstBodyRow..<bodyEnd
+            startContent(first, next: frame, header: top, footer: frameHeight - bottom,
                          activeBins: seamBins, preserveFirstFrame: true)
             let left = min(width, max(0, region.x - context.selection.x))
             let right = max(left, min(width, region.maxX - context.selection.x))
             let body = top..<bottom
             let fixedLeft = left > 0 ? 0..<left :
-                fixedColumns(in: first, next: frame.rgba, body: body, offset: motion.offset, fromRight: false)
+                fixedColumns(in: first, next: frame, body: body, offset: motion.offset, fromRight: false)
             let fixedRight = right < width ? right..<width :
-                fixedColumns(in: first, next: frame.rgba, body: body, offset: motion.offset, fromRight: true)
-            contextSidebarFills = [fixedLeft, fixedRight].compactMap { $0 }.map {
+                fixedColumns(in: first, next: frame, body: body, offset: motion.offset, fromRight: true)
+            state.contextSidebarFills = [fixedLeft, fixedRight].compactMap { $0 }.map {
                 sidebarFill(columns: $0, body: body, in: first)
             }
         }
-        currentOffset = nextOffset
-        self.previousContext = context
-        unstitchedOffset = nil
+        state.currentOffset = nextOffset
+        state.previousContext = context
+        state.contextSample = estimate.sample
+        state.unstitchedOffset = nil
         if added == 0 {
-            prevFrame = frame.rgba
-            prevSignatures = afterSelection
+            state.prevFrame = frame
+            state.prevSignatures = afterSelection
             return .revisited(offset: motion.offset)
         }
         discardVisibleTail()
@@ -1810,21 +1902,20 @@ public final class LongshotCanvas {
                                   overlapRefreshRows: matchesAcrossSelection && added > 0 && motion.overlapRefreshRows > 0
                                       ? max(0, startRow - refreshStart) : 0)
         let previousHeight = totalHeight
-        let result = applyMatch(match, rgba: frame.rgba, nextSig: afterSelection, prepend: added < 0)
+        let result = applyMatch(match, pixels: frame, nextSig: afterSelection, prepend: added < 0)
         let growth = totalHeight - previousHeight
-        if added > 0 { furthestOffset += growth } else { earliestOffset -= growth }
+        if added > 0 { state.furthestOffset += growth } else { state.earliestOffset -= growth }
         if case .appended = result,
-           abs(currentOffset - (checkpoints.last?.offset ?? 0)) >= max(8, region.height / 2),
-           let signatures = checkpointSignatures(for: context) {
-            checkpoints.append(Checkpoint(offset: currentOffset, signatures: signatures))
-            if checkpoints.count > 8 { checkpoints.remove(at: 1) }
+           abs(state.currentOffset - (state.checkpoints.last?.offset ?? 0)) >= max(8, region.height / 2),
+           let checkpoint = checkpointSample(for: context, reuse: estimate.sample) {
+            state.checkpoints.append(Checkpoint(offset: state.currentOffset, signatures: checkpoint.rows))
+            if state.checkpoints.count > 8 { state.checkpoints.remove(at: 1) }
         }
         return result
     }
 
-    private func newlyFilledTail(in frame: PixelBufferRGBA, rows: Range<Int>) -> Int? {
-        guard let previous = prevSignatures else { return nil }
-        let current = RowSignatures(rgba: frame.rgba, width: width, height: frameHeight)
+    private func newlyFilledTail(_ current: RowSignatures, rows: Range<Int>) -> Int? {
+        guard let previous = state.prevSignatures else { return nil }
         let bins = Array(0..<previous.binCount)
         guard let start = rows.first(where: { !previous.rowsMatch(rowA: $0, other: current, rowB: $0, bins: bins) }),
               start > rows.lowerBound else { return nil }
@@ -1835,31 +1926,42 @@ public final class LongshotCanvas {
         return detailRows(in: current) >= max(4, detailRows(in: previous) + 3) ? start : nil
     }
 
+    private struct MotionEstimate {
+        let match: LongshotMatch
+        let body: Range<Int>
+        let ambiguous: Bool
+        let usedStableColumns: Bool
+        let sample: SignatureSample?
+    }
+
     private func estimateMotion(
         from before: PixelBufferRGBA, to after: PixelBufferRGBA, columns: PixelRect, rows: Range<Int>,
         measuredOffset: Int?, includesWindowCorners: Bool
-    ) -> (match: LongshotMatch, body: Range<Int>, ambiguous: Bool, usedStableColumns: Bool)? {
-        let sample = PixelRect(x: columns.x, y: rows.lowerBound, width: columns.width, height: rows.count)
-        guard let old = before.cropped(to: sample), let new = after.cropped(to: sample) else { return nil }
-        let identical = old == new
+    ) -> MotionEstimate? {
+        let rect = PixelRect(x: columns.x, y: rows.lowerBound, width: columns.width, height: rows.count)
+        guard let old = PixelView(before).cropped(to: rect), let new = PixelView(after).cropped(to: rect) else { return nil }
+        let cached = state.contextSample.flatMap { $0.rect == rect ? $0 : nil }
+        let identical = old.hasSamePixels(as: new)
         let still = LongshotMatch(offset: 0, startRow: 0, endRow: 0, confident: true)
         if identical && measuredOffset == 0 {
-            return (still, rows, false, false)
+            return MotionEstimate(match: still, body: rows, ambiguous: false, usedStableColumns: false, sample: cached)
         }
-        let oldRows = RowSignatures(rgba: old.rgba, width: old.width, height: old.height)
-        let newRows = identical ? oldRows : RowSignatures(rgba: new.rgba, width: new.width, height: new.height)
-        func validate(_ match: LongshotMatch, body: Range<Int>, bins: [Int]) -> (LongshotMatch, Range<Int>, Bool, Bool) {
+        let oldRows = cached?.rows ?? RowSignatures(old)
+        let newRows = identical ? oldRows : RowSignatures(new)
+        let sample = SignatureSample(rect: rect, rows: newRows)
+        func validate(_ match: LongshotMatch, body: Range<Int>, bins: [Int]) -> MotionEstimate {
             let bounds = (rows.lowerBound + body.lowerBound)..<(rows.lowerBound + body.upperBound)
-            guard match.offset != 0 || measuredOffset != 0 else { return (match, bounds, false, false) }
-            let verified = verifyOverlap(before: oldRows, after: newRows, body: body, match: match,
-                                         bins: bins, measuredOffset: measuredOffset)
-            return (verified ?? match, bounds, verified == nil, false)
+            let verified = match.offset == 0 && measuredOffset == 0 ? match :
+                verifyOverlap(before: oldRows, after: newRows, body: body, match: match, bins: bins,
+                              measuredOffset: measuredOffset)
+            return MotionEstimate(match: verified ?? match, body: bounds, ambiguous: verified == nil,
+                                  usedStableColumns: false, sample: sample)
         }
         if identical {
             return validate(still, body: 0..<old.height, bins: Array(0..<oldRows.binCount))
         }
-        if contextBody == nil, let initial = LongshotStitcher.discoverInitialStep(
-            firstSig: oldRows, nextSig: newRows, firstRGBA: old.rgba, nextRGBA: new.rgba, params: params,
+        if state.contextBody == nil, let initial = LongshotStitcher.discoverInitialStep(
+            firstSig: oldRows, nextSig: newRows, first: old, next: new, params: params,
             includesWindowCorners: includesWindowCorners
         ) {
             return validate(initial.match, body: initial.headerHeight..<(old.height - initial.footerHeight),
@@ -1874,7 +1976,8 @@ public final class LongshotCanvas {
         let expectedOffset = measuredOffset == 0 ? nil : measuredOffset
         if !motion.confident, let offset = oldRows.stableColumnsOffset(to: newRows, rows: 0..<old.height,
                                                                       expectedOffset: expectedOffset, minRatio: params.minRatio) {
-            return (LongshotMatch(offset: offset, startRow: 0, endRow: 0, confident: true), rows, false, true)
+            let match = LongshotMatch(offset: offset, startRow: 0, endRow: 0, confident: true)
+            return MotionEstimate(match: match, body: rows, ambiguous: false, usedStableColumns: true, sample: sample)
         }
         return validate(motion, body: 0..<old.height, bins: bins)
     }
@@ -1919,214 +2022,150 @@ public final class LongshotCanvas {
     }
 
     private func startContent(
-        _ first: [UInt8], next rgba: [UInt8], header t: Int, footer b: Int, activeBins: [Int],
+        _ first: PixelView, next: PixelView, header t: Int, footer b: Int, activeBins: [Int],
         preserveFirstFrame: Bool = false
     ) {
-        let stride = width * 4
-        firstFrame = nil
-        firstSignatures = nil
-        lockedActiveBins = activeBins
+        state.firstFrame = nil
+        state.firstSignatures = nil
+        state.lockedActiveBins = activeBins
 
         if t > 0 {
-            headerBytes = Array(first[0..<(t * stride)])
-            headerHeight = t
+            state.headerBytes.reserveCapacity(t * width * 4)
+            for y in 0..<t { state.headerBytes.append(contentsOf: first.row(y)) }
+            state.headerHeight = t
         }
         if b > 0 {
-            footerRows = (frameHeight - b..<frameHeight).map { Array(first[$0 * stride..<($0 + 1) * stride]) }
-            footerHeight = b
+            state.footerRows = (frameHeight - b..<frameHeight).map { Array(first.row($0)) }
+            state.footerHeight = b
         }
         if !preserveFirstFrame {
-            leftSidebarFill = LongshotStitcher.detectLeftSidebarExtrusionRow(
-                firstRGBA: first, nextRGBA: rgba, width: width, height: frameHeight,
-                bodyTop: headerHeight, bodyBottom: frameHeight - footerHeight
+            state.leftSidebarFill = LongshotStitcher.detectLeftSidebarExtrusionRow(
+                first: first, next: next, bodyTop: headerHeight, bodyBottom: frameHeight - footerHeight
             )
         }
-        let bodyStart = headerHeight * stride
-        let bodyEnd = (frameHeight - footerHeight) * stride
-        if bodyEnd > bodyStart {
-            var seedBody = Array(first[bodyStart..<bodyEnd])
-            let seedRows = frameHeight - headerHeight - footerHeight
-            if let sb = leftSidebarFill, sb.endX > 0, seedRows > 80 {
-                // Prevent horizontally slicing through a bottom-pinned sidebar icon/text row right at `bodyEnd`
-                let copyLen = sb.endX * 4
-                func rowMatchesTemplate(_ r: Int) -> Bool {
-                    let base = r * stride
-                    var diffPixels = 0
-                    for x in 0..<sb.endX {
-                        let o = base + x * 4
-                        let t = x * 4
-                        let d = abs(Int(seedBody[o]) - Int(sb.rowBytes[t]))
-                            + abs(Int(seedBody[o + 1]) - Int(sb.rowBytes[t + 1]))
-                            + abs(Int(seedBody[o + 2]) - Int(sb.rowBytes[t + 2]))
-                        if d > 24 {
-                            diffPixels += 1
-                            if diffPixels > 6 { return false }
-                        }
-                    }
-                    return true
-                }
-                if !rowMatchesTemplate(seedRows - 1) {
-                    let searchLimit = min(64, seedRows / 6)
-                    var cleanBreakRow: Int?
-                    for back in 1...searchLimit {
-                        let r = seedRows - 1 - back
-                        if rowMatchesTemplate(r) {
-                            cleanBreakRow = r + 1
-                            break
-                        }
-                    }
-                    if let cut = cleanBreakRow, cut < seedRows {
-                        seedBody.withUnsafeMutableBytes { dstRaw in
-                            sb.rowBytes.withUnsafeBytes { srcRaw in
-                                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
-                                for r in cut..<seedRows {
-                                    memcpy(dstBase.advanced(by: r * stride), srcBase, copyLen)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            bodyRows.write(seedBody, startingAt: 0)
-            bottomRowCount += seedRows
+
+        let body = headerHeight..<(frameHeight - footerHeight)
+        guard !body.isEmpty else { return }
+        if let sidebar = state.leftSidebarFill,
+           let cut = sidebarBreak(in: first, rows: body, endX: sidebar.endX, template: sidebar.rowBytes) {
+            state.bodyRows.write(first, rows: body, startingAt: 0,
+                                 fills: [(0..<sidebar.endX, sidebar.rowBytes)], fillFrom: cut)
+        } else {
+            state.bodyRows.write(first, rows: body, startingAt: 0)
         }
+        state.bottomRowCount += body.count
     }
 
-    private func pushInner(_ rgba: [UInt8], nextSig: RowSignatures) -> LongshotStepResult {
-        let pSig = prevSignatures ?? RowSignatures(rgba: prevFrame, width: width, height: frameHeight)
-        let activeBins = lockedActiveBins ?? RowSignatures.detectScrollingBins(
-            prev: pSig,
-            next: nextSig,
+    /// Avoid slicing a bottom-pinned sidebar item in half at the first seam.
+    private func sidebarBreak(in first: PixelView, rows: Range<Int>, endX: Int, template: [UInt8]) -> Int? {
+        guard endX > 0, rows.count > 80, let last = rows.last else { return nil }
+        func matchesTemplate(_ y: Int) -> Bool {
+            var different = 0
+            for x in 0..<endX {
+                let offset = first.index(x: x, y: y)
+                let sample = x * 4
+                let difference = abs(Int(first.bytes[offset]) - Int(template[sample]))
+                    + abs(Int(first.bytes[offset + 1]) - Int(template[sample + 1]))
+                    + abs(Int(first.bytes[offset + 2]) - Int(template[sample + 2]))
+                if difference > 24 {
+                    different += 1
+                    if different > 6 { return false }
+                }
+            }
+            return true
+        }
+        guard !matchesTemplate(last) else { return nil }
+        let search = 1...min(64, rows.count / 6)
+        return search.first { matchesTemplate(last - $0) }.map { last - $0 + 1 }
+    }
+
+    private func pushInner(_ pixels: PixelView, nextSig: RowSignatures) -> LongshotStepResult {
+        guard let previous = state.prevSignatures else { return .failed }
+        let activeBins = state.lockedActiveBins ?? RowSignatures.detectScrollingBins(
+            prev: previous, next: nextSig,
             bandTop: max(headerHeight, (frameHeight * 24) / 100),
             bandBottom: min(frameHeight - footerHeight, (frameHeight * 82) / 100)
         )
         let match = LongshotStitcher.locateWithSignaturesScored(
-            prev: pSig,
-            next: nextSig,
-            fixedTop: headerHeight,
-            fixedBottom: footerHeight,
-            activeBins: activeBins,
-            params: params
+            prev: previous, next: nextSig, fixedTop: headerHeight, fixedBottom: footerHeight,
+            activeBins: activeBins, params: params
         ).match
 
-        // Never append unaligned full frames on failure! Preserve `prevFrame` so the settled next frame aligns cleanly.
-        guard match.confident else {
-            return .failed
-        }
-        return applyMatch(match, rgba: rgba, nextSig: nextSig, prepend: match.offset < 0)
+        // On a failed match keep the previous frame for the next settled capture.
+        guard match.confident else { return .failed }
+        return applyMatch(match, pixels: pixels, nextSig: nextSig, prepend: match.offset < 0)
     }
 
     private func applyMatch(
-        _ match: LongshotMatch, rgba: [UInt8], nextSig: RowSignatures, prepend: Bool
+        _ match: LongshotMatch, pixels: PixelView, nextSig: RowSignatures, prepend: Bool
     ) -> LongshotStepResult {
-        let stride = width * 4
-
         if match.overlapRefreshRows > 0 && match.offset >= 0 {
-            let refreshRows = min(match.overlapRefreshRows, bottomRowCount)
-            let refreshSrcEnd = match.startRow
-            let refreshSrcStart = refreshSrcEnd - refreshRows
-            if refreshRows > 0 && refreshSrcStart >= headerHeight && refreshSrcEnd <= frameHeight - footerHeight {
-                let byteLen = refreshRows * stride
-                if bottomRowCount * stride >= byteLen {
-                    var refreshed = Array(rgba[(refreshSrcStart * stride)..<(refreshSrcEnd * stride)])
-                    applySidebarExtrusionIfNeeded(to: &refreshed, rowCount: refreshRows)
-                    bodyRows.write(refreshed, startingAt: bodyRows.end - refreshRows)
-                }
+            let count = min(match.overlapRefreshRows, state.bottomRowCount)
+            let end = match.startRow
+            let start = end - count
+            if count > 0 && start >= headerHeight && end <= frameHeight - footerHeight {
+                state.bodyRows.write(pixels, rows: start..<end, startingAt: state.bodyRows.end - count,
+                                     fills: sidebarFills())
             }
         }
 
-        if match.offset == 0 {
-            prevFrame = rgba
-            prevSignatures = nextSig
-            return .still
-        }
-        let requestedRows = match.endRow - match.startRow
-        let rows = min(requestedRows, max(0, maxHeight - totalHeight))
-        guard rows > 0 || requestedRows == 0 else { return .limitReached }
-        if rows <= 0 {
-            prevFrame = rgba
-            prevSignatures = nextSig
-            return .still
-        }
+        let requested = match.endRow - match.startRow
+        let rows = min(requested, max(0, maxHeight - totalHeight))
+        if match.offset != 0 && rows <= 0 && requested != 0 { return .limitReached }
+        state.prevFrame = pixels
+        state.prevSignatures = nextSig
+        guard match.offset != 0, rows > 0 else { return .still }
+
         let start = prepend ? match.endRow - rows : match.startRow
-        var sliceBytes = Array(rgba[(start * stride)..<((start + rows) * stride)])
-        var savedPrevFooter: [[UInt8]]?
+        let dest = prepend ? state.bodyRows.first - rows : state.bodyRows.end
+        state.bodyRows.write(pixels, rows: start..<(start + rows), startingAt: dest, fills: sidebarFills(prepend: prepend))
+        let savedFooter = !prepend && footerHeight > 0 ? state.footerRows : nil
         if prepend {
-            if !contextSidebarFills.isEmpty {
-                applySidebarExtrusionIfNeeded(to: &sliceBytes, rowCount: rows)
-            }
-            bodyRows.write(sliceBytes, startingAt: bodyRows.first - rows)
-            topRowCount += rows
+            state.topRowCount += rows
         } else {
-            applySidebarExtrusionIfNeeded(to: &sliceBytes, rowCount: rows)
-            bodyRows.write(sliceBytes, startingAt: bodyRows.end)
-            bottomRowCount += rows
-            if footerHeight > 0 {
-                savedPrevFooter = footerRows
-                for y in 0..<footerHeight {
-                    let start = (frameHeight - footerHeight + y) * stride
-                    let original = rgba[start..<(start + stride)]
-                    if let sb = leftSidebarFill, sb.endX > 32, footerHeight > 6, y < footerHeight - 4 {
-                        let clean = (32 * 4)..<(sb.endX * 4)
-                        let prior = footerRows[y]
-                        if prior[..<clean.lowerBound].elementsEqual(rgba[start..<(start + clean.lowerBound)]),
-                           prior[clean].elementsEqual(sb.rowBytes[clean]),
-                           prior[clean.upperBound...].elementsEqual(rgba[(start + clean.upperBound)..<(start + stride)]) { continue }
-                        var row = Array(original)
-                        row.replaceSubrange(clean, with: sb.rowBytes[clean])
-                        footerRows[y] = row
-                    } else if !footerRows[y].elementsEqual(original) {
-                        footerRows[y] = Array(original)
-                    }
-                }
-            }
+            state.bottomRowCount += rows
+            updateFooter(from: pixels)
         }
-        segments.append((prepended: prepend, rows: rows, prevFooter: savedPrevFooter))
-        prevFrame = rgba
-        prevSignatures = nextSig
+        state.segments.append((prepended: prepend, rows: rows, prevFooter: savedFooter))
         return totalHeight >= maxHeight ? .limitReached : .appended(offset: match.offset, rows: rows)
     }
 
-    private func applySidebarExtrusionIfNeeded(to buffer: inout [UInt8], rowCount: Int) {
-        let stride = width * 4
-        for fill in contextSidebarFills {
-            buffer.withUnsafeMutableBytes { output in
-                fill.rowBytes.withUnsafeBytes { row in
-                    guard let outputStart = output.baseAddress, let rowStart = row.baseAddress else { return }
-                    for y in 0..<rowCount {
-                        memcpy(outputStart.advanced(by: y * stride + fill.columns.lowerBound * 4),
-                               rowStart, row.count)
-                    }
-                }
-            }
-        }
-        guard let sb = leftSidebarFill, sb.endX > 0, rowCount > 0 else { return }
-        let copyLen = sb.endX * 4
-        guard sb.rowBytes.count == copyLen, buffer.count >= rowCount * stride else { return }
-        buffer.withUnsafeMutableBytes { dstRaw in
-            sb.rowBytes.withUnsafeBytes { srcRaw in
-                guard let dstBase = dstRaw.baseAddress, let srcBase = srcRaw.baseAddress else { return }
-                for r in 0..<rowCount {
-                    memcpy(dstBase.advanced(by: r * stride), srcBase, copyLen)
-                }
+    private func updateFooter(from pixels: PixelView) {
+        for y in 0..<footerHeight {
+            let original = pixels.row(frameHeight - footerHeight + y)
+            let prior = state.footerRows[y]
+            if let sb = state.leftSidebarFill, sb.endX > 32, footerHeight > 6, y < footerHeight - 4 {
+                let clean = (32 * 4)..<(sb.endX * 4)
+                if prior[..<clean.lowerBound].elementsEqual(original.prefix(clean.lowerBound)),
+                   prior[clean].elementsEqual(sb.rowBytes[clean]),
+                   prior[clean.upperBound...].elementsEqual(original.dropFirst(clean.upperBound)) { continue }
+                var row = Array(original)
+                row.replaceSubrange(clean, with: sb.rowBytes[clean])
+                state.footerRows[y] = row
+            } else if !prior.elementsEqual(original) {
+                state.footerRows[y] = Array(original)
             }
         }
     }
 
+    private func sidebarFills(prepend: Bool = false) -> [SidebarFill] {
+        guard !prepend, let sidebar = state.leftSidebarFill else { return state.contextSidebarFills }
+        return state.contextSidebarFills + [(0..<sidebar.endX, sidebar.rowBytes)]
+    }
+
     private func sidebarFill(
-        columns: Range<Int>, body: Range<Int>, in rgba: [UInt8]
-    ) -> (columns: Range<Int>, rowBytes: [UInt8]) {
-        let stride = width * 4
+        columns: Range<Int>, body: Range<Int>, in pixels: PixelView
+    ) -> SidebarFill {
         let start = columns.lowerBound * 4
         let end = columns.upperBound * 4
         // Extend a quiet background row under the first screen, without repeating fixed buttons or text.
         func changes(in row: Int) -> Int {
-            let offset = row * stride
+            let offset = pixels.index(y: row)
             return Swift.stride(from: start + 4, to: end, by: 4).reduce(into: 0) { count, x in
                 let a = offset + x - 4
                 let b = offset + x
-                let difference = abs(Int(rgba[a]) - Int(rgba[b]))
-                    + abs(Int(rgba[a + 1]) - Int(rgba[b + 1])) + abs(Int(rgba[a + 2]) - Int(rgba[b + 2]))
+                let difference = abs(Int(pixels.bytes[a]) - Int(pixels.bytes[b]))
+                    + abs(Int(pixels.bytes[a + 1]) - Int(pixels.bytes[b + 1])) + abs(Int(pixels.bytes[a + 2]) - Int(pixels.bytes[b + 2]))
                 if difference > 18 { count += 1 }
             }
         }
@@ -2136,12 +2175,12 @@ public final class LongshotCanvas {
             let count = changes(in: row)
             if count < fewest { quietRow = row; fewest = count }
         }
-        let offset = quietRow * stride
-        return (columns, Array(rgba[(offset + start)..<(offset + end)]))
+        let offset = pixels.index(y: quietRow)
+        return (columns, Array(pixels.bytes[(offset + start)..<(offset + end)]))
     }
 
     private func fixedColumns(
-        in first: [UInt8], next: [UInt8], body: Range<Int>, offset: Int, fromRight: Bool
+        in first: PixelView, next: PixelView, body: Range<Int>, offset: Int, fromRight: Bool
     ) -> Range<Int>? {
         let firstRow = body.lowerBound + max(0, -offset)
         let endRow = body.upperBound - max(0, offset)
@@ -2154,11 +2193,12 @@ public final class LongshotCanvas {
             var samePositionChange = 0
             var shiftedChange = 0
             for y in rows {
-                let index = (y * width + x) * 4
-                let shifted = index + offset * width * 4
+                let index = first.index(x: x, y: y)
+                let shifted = first.index(x: x, y: y + offset)
+                let live = next.index(x: x, y: y)
                 for channel in 0..<3 {
-                    samePositionChange += abs(Int(first[index + channel]) - Int(next[index + channel]))
-                    shiftedChange += abs(Int(first[shifted + channel]) - Int(next[index + channel]))
+                    samePositionChange += abs(Int(first.bytes[index + channel]) - Int(next.bytes[live + channel]))
+                    shiftedChange += abs(Int(first.bytes[shifted + channel]) - Int(next.bytes[live + channel]))
                 }
             }
             if samePositionChange > sampleCount * 6 { break }
@@ -2171,46 +2211,44 @@ public final class LongshotCanvas {
 
     /// Include the final visible body below the original crop after forward scrolling has ended.
     public func includeVisibleTail(positionAtRegionEnd: Bool = false) {
-        guard visibleTailRows == 0, isAtCapturedEnd,
-              let context = previousContext else { return }
+        guard state.visibleTailRows == 0, isAtCapturedEnd,
+              let context = state.previousContext else { return }
         let confirmedBottom = positionAtRegionEnd && footerHeight == 0 ? context.scrollRegion?.maxY : nil
-        guard let bodyEnd = confirmedBottom ?? contextBody?.upperBound else { return }
+        guard let bodyEnd = confirmedBottom ?? state.contextBody?.upperBound else { return }
         let start = context.selection.maxY
         let rows = min(bodyEnd - start, maxHeight - totalHeight)
         guard rows > 0 else { return }
         let rect = PixelRect(x: context.selection.x, y: start, width: width, height: rows)
-        guard let tail = context.image.cropped(to: rect), tail.width == width else { return }
-        var bytes = tail.rgba
-        applySidebarExtrusionIfNeeded(to: &bytes, rowCount: tail.height)
-        bodyRows.write(bytes, startingAt: bodyRows.end)
-        bottomRowCount += tail.height
-        visibleTailRows = tail.height
+        guard let tail = PixelView(context.image).cropped(to: rect), tail.width == width else { return }
+        state.bodyRows.write(tail, rows: 0..<tail.height, startingAt: state.bodyRows.end, fills: sidebarFills())
+        state.bottomRowCount += tail.height
+        state.visibleTailRows = tail.height
     }
 
     private func discardVisibleTail() {
-        guard visibleTailRows > 0 else { return }
-        bodyRows.trim(first: bodyRows.first, end: bodyRows.end - visibleTailRows)
-        bottomRowCount -= visibleTailRows
-        visibleTailRows = 0
+        guard state.visibleTailRows > 0 else { return }
+        state.bodyRows.trim(first: state.bodyRows.first, end: state.bodyRows.end - state.visibleTailRows)
+        state.bottomRowCount -= state.visibleTailRows
+        state.visibleTailRows = 0
     }
 
     @discardableResult
     public func undoLast() -> Bool {
-        if visibleTailRows > 0 {
+        if state.visibleTailRows > 0 {
             discardVisibleTail()
             return true
         }
-        guard let last = segments.popLast() else { return false }
+        guard let last = state.segments.popLast() else { return false }
         if last.prepended {
-            bodyRows.trim(first: bodyRows.first + last.rows, end: bodyRows.end)
-            topRowCount -= last.rows
-            if previousContext != nil { earliestOffset += last.rows }
+            state.bodyRows.trim(first: state.bodyRows.first + last.rows, end: state.bodyRows.end)
+            state.topRowCount -= last.rows
+            if state.previousContext != nil { state.earliestOffset += last.rows }
         } else {
-            bodyRows.trim(first: bodyRows.first, end: bodyRows.end - last.rows)
-            bottomRowCount -= last.rows
-            if previousContext != nil { furthestOffset -= last.rows }
+            state.bodyRows.trim(first: state.bodyRows.first, end: state.bodyRows.end - last.rows)
+            state.bottomRowCount -= last.rows
+            if state.previousContext != nil { state.furthestOffset -= last.rows }
             if let oldFooter = last.prevFooter {
-                footerRows = oldFooter
+                state.footerRows = oldFooter
             }
         }
         return true
@@ -2218,15 +2256,15 @@ public final class LongshotCanvas {
 
     private func outputRow(_ y: Int) -> ArraySlice<UInt8> {
         let stride = width * 4
-        if let firstFrame {
+        if let firstFrame = state.firstFrame {
             let seedHeight = min(frameHeight, maxHeight)
-            if y < seedHeight { return firstFrame[y * stride..<(y + 1) * stride] }
-            return bodyRows.row(y - seedHeight)
+            if y < seedHeight { return firstFrame.row(y) }
+            return state.bodyRows.row(y - seedHeight)
         }
-        if y < headerHeight { return headerBytes[y * stride..<(y + 1) * stride] }
+        if y < headerHeight { return state.headerBytes[y * stride..<(y + 1) * stride] }
         let index = y - headerHeight
-        if index < contentHeight { return bodyRows.row(bodyRows.first + index) }
-        return footerRows[index - contentHeight][...]
+        if index < contentHeight { return state.bodyRows.row(state.bodyRows.first + index) }
+        return state.footerRows[index - contentHeight][...]
     }
 
     package func makeOutput() -> LongshotOutput? {

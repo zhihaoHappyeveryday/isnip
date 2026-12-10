@@ -72,8 +72,11 @@ final class IrregularLongshotTests: XCTestCase {
                 XCTAssertEqual(first.image.height, height, description)
                 guard first.image.rgba == reference(0) else { XCTFail("Wrong crop: " + description); continue }
                 var canvas = LongshotCanvas(width: width, frameHeight: height)
-                canvas.seed(first.image, context: first.context)
-                let synchronous = canvas.matchSnapshot()
+                canvas.seed(context: first.context)
+                XCTAssertTrue(canvas.isAtStart(context: first.context, positionMatches: true), description)
+                XCTAssertEqual(canvas.reconnect(context: first.context, positionIsUnchanged: true), .still, description)
+                let synchronous = LongshotCanvas(width: width, frameHeight: height)
+                synchronous.seed(first.image, context: first.context)
                 func signatures(_ frame: LongshotCaptureSource.Frame) -> RowSignatures {
                     RowSignatures(rgba: frame.image.rgba, width: width, height: height)
                 }
@@ -93,7 +96,7 @@ final class IrregularLongshotTests: XCTestCase {
                     previousSignature = nextSignature
                     let worker = canvas.matchSnapshot()
                     let motion = LongshotScrollMeasurement(offset: step, viewportRows: (firstBody-captureY)..<(lastBody-captureY))
-                    let result = try await lane.run { worker.push(frame.image, context: frame.context, measurement: motion) }
+                    let result = try await lane.run { worker.push(context: frame.context, measurement: motion) }
                     XCTAssertEqual(result, synchronous.push(frame.image, context: frame.context, measurement: motion), description)
                     XCTAssertEqual(worker.exportBuffer()?.rgba == synchronous.exportBuffer()?.rgba, true, description)
                     guard case .appended = result else { XCTFail("Missing step \(step): " + description); break }
