@@ -20,145 +20,84 @@ public extension EnvironmentValues {
 
 public struct MagpiePalette {
     public let isDark: Bool
+    public let canvasBg: Color
+    public let cardBg: Color
+    public let subtleSurface: Color
+    public let cardBorder: Color
+    public let focusBorder: Color
+    public let rowDivider: Color
+    public let inkPrimary: Color
+    public let inkSecondary: Color
+    public let inkTertiary: Color
+    public let inkMono: Color
+    public let navActivePill: Color
+    public let navHoverPill: Color
+    public let segmentedTrack: Color
+    public let segmentedThumb: Color
+    public let segmentedThumbBorder: Color
+    public let solidBtnBg: Color
+    public let solidBtnFg: Color
+    public let statusOk: Color
+    public let statusWarn: Color
 
-    public init(colorScheme: ColorScheme) {
-        self.isDark = (colorScheme == .dark)
+    private static let light = Self(
+        isDark: false,
+        canvasBg: rgb(0.969, 0.969, 0.973),
+        cardBg: rgb(1.0, 1.0, 1.0),
+        subtleSurface: rgb(0.965, 0.965, 0.972),
+        cardBorder: rgb(0.902, 0.902, 0.918),
+        focusBorder: rgb(0.62, 0.62, 0.66),
+        rowDivider: rgb(0.937, 0.937, 0.949),
+        inkPrimary: rgb(0.094, 0.094, 0.106),
+        inkSecondary: rgb(0.443, 0.443, 0.478),
+        inkTertiary: rgb(0.631, 0.631, 0.667),
+        inkMono: rgb(0.247, 0.247, 0.275),
+        navActivePill: rgb(0.918, 0.918, 0.937),
+        navHoverPill: rgb(0.938, 0.938, 0.952),
+        segmentedTrack: rgb(0.945, 0.945, 0.957),
+        segmentedThumb: rgb(1.0, 1.0, 1.0),
+        segmentedThumbBorder: rgb(0.886, 0.886, 0.906),
+        solidBtnBg: rgb(0.102, 0.102, 0.118),
+        solidBtnFg: rgb(1.0, 1.0, 1.0),
+        statusOk: rgb(0.10, 0.56, 0.34),
+        statusWarn: rgb(0.78, 0.44, 0.08)
+    )
+
+    private static let dark = Self(
+        isDark: true,
+        canvasBg: rgb(0.075, 0.075, 0.086),
+        cardBg: rgb(0.110, 0.110, 0.125),
+        subtleSurface: rgb(0.145, 0.145, 0.165),
+        cardBorder: rgb(0.169, 0.169, 0.192),
+        focusBorder: rgb(0.34, 0.34, 0.38),
+        rowDivider: rgb(0.149, 0.149, 0.173),
+        inkPrimary: rgb(0.957, 0.957, 0.965),
+        inkSecondary: rgb(0.620, 0.620, 0.659),
+        inkTertiary: rgb(0.431, 0.431, 0.467),
+        inkMono: rgb(0.831, 0.831, 0.847),
+        navActivePill: rgb(0.165, 0.165, 0.192),
+        navHoverPill: rgb(0.135, 0.135, 0.157),
+        segmentedTrack: rgb(0.145, 0.145, 0.169),
+        segmentedThumb: rgb(0.212, 0.212, 0.243),
+        segmentedThumbBorder: rgb(0.285, 0.285, 0.325),
+        solidBtnBg: rgb(0.953, 0.953, 0.965),
+        solidBtnFg: rgb(0.082, 0.082, 0.094),
+        statusOk: rgb(0.28, 0.78, 0.52),
+        statusWarn: rgb(0.94, 0.64, 0.24)
+    )
+
+    private static func rgb(_ red: Double, _ green: Double, _ blue: Double) -> Color {
+        Color(.sRGB, red: red, green: green, blue: blue, opacity: 1)
+    }
+}
+
+public extension MagpiePalette {
+    init(colorScheme: ColorScheme) {
+        self.init(isDark: colorScheme == .dark)
     }
 
-    public init(isDark: Bool) {
-        self.isDark = isDark
-    }
-
-    /// Outer window & panel canvas (#F7F7F8 light / #131316 dark)
-    public var canvasBg: Color {
-        isDark
-            ? Color(.sRGB, red: 0.075, green: 0.075, blue: 0.086, opacity: 1.0)
-            : Color(.sRGB, red: 0.969, green: 0.969, blue: 0.973, opacity: 1.0)
-    }
-
-    /// Primary elevated setting card (#FFFFFF light / #1C1C20 dark)
-    public var cardBg: Color {
-        isDark
-            ? Color(.sRGB, red: 0.110, green: 0.110, blue: 0.125, opacity: 1.0)
-            : Color(.sRGB, red: 1.0, green: 1.0, blue: 1.0, opacity: 1.0)
-    }
-
-    /// Subtle secondary surface inside cards (e.g. preview strip, code chip)
-    public var subtleSurface: Color {
-        isDark
-            ? Color(.sRGB, red: 0.145, green: 0.145, blue: 0.165, opacity: 1.0)
-            : Color(.sRGB, red: 0.965, green: 0.965, blue: 0.972, opacity: 1.0)
-    }
-
-    /// Outer 1px card hairline border (#E6E6EA light / #2B2B31 dark)
-    public var cardBorder: Color {
-        isDark
-            ? Color(.sRGB, red: 0.169, green: 0.169, blue: 0.192, opacity: 1.0)
-            : Color(.sRGB, red: 0.902, green: 0.902, blue: 0.918, opacity: 1.0)
-    }
-
-    /// Focused input border
-    public var focusBorder: Color {
-        isDark
-            ? Color(.sRGB, red: 0.34, green: 0.34, blue: 0.38, opacity: 1.0)
-            : Color(.sRGB, red: 0.62, green: 0.62, blue: 0.66, opacity: 1.0)
-    }
-
-    /// Full-bleed 1px row divider (#EFEFF2 light / #26262C dark)
-    public var rowDivider: Color {
-        isDark
-            ? Color(.sRGB, red: 0.149, green: 0.149, blue: 0.173, opacity: 1.0)
-            : Color(.sRGB, red: 0.937, green: 0.937, blue: 0.949, opacity: 1.0)
-    }
-
-    /// Primary ink (#18181B light / #F4F4F6 dark)
-    public var inkPrimary: Color {
-        isDark
-            ? Color(.sRGB, red: 0.957, green: 0.957, blue: 0.965, opacity: 1.0)
-            : Color(.sRGB, red: 0.094, green: 0.094, blue: 0.106, opacity: 1.0)
-    }
-
-    /// Secondary ink (#71717A light / #9E9EA8 dark)
-    public var inkSecondary: Color {
-        isDark
-            ? Color(.sRGB, red: 0.620, green: 0.620, blue: 0.659, opacity: 1.0)
-            : Color(.sRGB, red: 0.443, green: 0.443, blue: 0.478, opacity: 1.0)
-    }
-
-    /// Tertiary / placeholder ink (#A1A1AA light / #6E6E77 dark)
-    public var inkTertiary: Color {
-        isDark
-            ? Color(.sRGB, red: 0.431, green: 0.431, blue: 0.467, opacity: 1.0)
-            : Color(.sRGB, red: 0.631, green: 0.631, blue: 0.667, opacity: 1.0)
-    }
-
-    /// Technical monospaced value ink (#3F3F46 light / #D4D4D8 dark)
-    public var inkMono: Color {
-        isDark
-            ? Color(.sRGB, red: 0.831, green: 0.831, blue: 0.847, opacity: 1.0)
-            : Color(.sRGB, red: 0.247, green: 0.247, blue: 0.275, opacity: 1.0)
-    }
-
-    /// Active navigation / sub-tab pill (#EAEAEF light / #2A2A31 dark)
-    public var navActivePill: Color {
-        isDark
-            ? Color(.sRGB, red: 0.165, green: 0.165, blue: 0.192, opacity: 1.0)
-            : Color(.sRGB, red: 0.918, green: 0.918, blue: 0.937, opacity: 1.0)
-    }
-
-    /// Hover navigation pill
-    public var navHoverPill: Color {
-        isDark
-            ? Color(.sRGB, red: 0.135, green: 0.135, blue: 0.157, opacity: 1.0)
-            : Color(.sRGB, red: 0.938, green: 0.938, blue: 0.952, opacity: 1.0)
-    }
-
-    /// Segmented control outer track (#F1F1F4 light / #25252B dark)
-    public var segmentedTrack: Color {
-        isDark
-            ? Color(.sRGB, red: 0.145, green: 0.145, blue: 0.169, opacity: 1.0)
-            : Color(.sRGB, red: 0.945, green: 0.945, blue: 0.957, opacity: 1.0)
-    }
-
-    /// Segmented control selected thumb (#FFFFFF light / #36363E dark)
-    public var segmentedThumb: Color {
-        isDark
-            ? Color(.sRGB, red: 0.212, green: 0.212, blue: 0.243, opacity: 1.0)
-            : Color(.sRGB, red: 1.0, green: 1.0, blue: 1.0, opacity: 1.0)
-    }
-
-    /// Segmented control thumb border
-    public var segmentedThumbBorder: Color {
-        isDark
-            ? Color(.sRGB, red: 0.285, green: 0.285, blue: 0.325, opacity: 1.0)
-            : Color(.sRGB, red: 0.886, green: 0.886, blue: 0.906, opacity: 1.0)
-    }
-
-    /// Primary solid CTA button fill (monochrome high-contrast)
-    public var solidBtnBg: Color {
-        isDark
-            ? Color(.sRGB, red: 0.953, green: 0.953, blue: 0.965, opacity: 1.0)
-            : Color(.sRGB, red: 0.102, green: 0.102, blue: 0.118, opacity: 1.0)
-    }
-
-    /// Primary solid CTA button foreground
-    public var solidBtnFg: Color {
-        isDark
-            ? Color(.sRGB, red: 0.082, green: 0.082, blue: 0.094, opacity: 1.0)
-            : Color(.sRGB, red: 1.0, green: 1.0, blue: 1.0, opacity: 1.0)
-    }
-
-    /// Semantic status colors (restrained saturation)
-    public var statusOk: Color {
-        isDark
-            ? Color(.sRGB, red: 0.28, green: 0.78, blue: 0.52, opacity: 1.0)
-            : Color(.sRGB, red: 0.10, green: 0.56, blue: 0.34, opacity: 1.0)
-    }
-
-    public var statusWarn: Color {
-        isDark
-            ? Color(.sRGB, red: 0.94, green: 0.64, blue: 0.24, opacity: 1.0)
-            : Color(.sRGB, red: 0.78, green: 0.44, blue: 0.08, opacity: 1.0)
+    init(isDark: Bool) {
+        self = isDark ? Self.dark : Self.light
     }
 }
 
@@ -187,22 +126,17 @@ public struct MagpieBrandMark: View {
             let strokeStyle = StrokeStyle(lineWidth: 1.65 * s, lineCap: .round, lineJoin: .round)
 
             var corners = Path()
-            // Top-left
-            corners.move(to: CGPoint(x: minX, y: minY + arm))
-            corners.addArc(tangent1End: CGPoint(x: minX, y: minY), tangent2End: CGPoint(x: minX + arm, y: minY), radius: r)
-            corners.addLine(to: CGPoint(x: minX + arm, y: minY))
-            // Top-right
-            corners.move(to: CGPoint(x: maxX - arm, y: minY))
-            corners.addArc(tangent1End: CGPoint(x: maxX, y: minY), tangent2End: CGPoint(x: maxX, y: minY + arm), radius: r)
-            corners.addLine(to: CGPoint(x: maxX, y: minY + arm))
-            // Bottom-left
-            corners.move(to: CGPoint(x: minX, y: maxY - arm))
-            corners.addArc(tangent1End: CGPoint(x: minX, y: maxY), tangent2End: CGPoint(x: minX + arm, y: maxY), radius: r)
-            corners.addLine(to: CGPoint(x: minX + arm, y: maxY))
-            // Bottom-right
-            corners.move(to: CGPoint(x: maxX - arm, y: maxY))
-            corners.addArc(tangent1End: CGPoint(x: maxX, y: maxY), tangent2End: CGPoint(x: maxX, y: maxY - arm), radius: r)
-            corners.addLine(to: CGPoint(x: maxX, y: maxY - arm))
+            for (x, y, dx, dy) in [
+                (minX, minY, arm, arm), (maxX, minY, -arm, arm),
+                (minX, maxY, arm, -arm), (maxX, maxY, -arm, -arm),
+            ] {
+                let vertical = CGPoint(x: x, y: y + dy)
+                let horizontal = CGPoint(x: x + dx, y: y)
+                let (start, end) = dx > 0 ? (vertical, horizontal) : (horizontal, vertical)
+                corners.move(to: start)
+                corners.addArc(tangent1End: CGPoint(x: x, y: y), tangent2End: end, radius: r)
+                corners.addLine(to: end)
+            }
 
             ctx.stroke(corners, with: .color(p.inkPrimary), style: strokeStyle)
 
@@ -263,6 +197,19 @@ public struct MagpieRowDivider: View {
     }
 }
 
+struct MagpieDividedRows<Item: Identifiable, Row: View>: View {
+    let items: [Item]
+    @ViewBuilder let row: (Item) -> Row
+
+    var body: some View {
+        let firstID = items.first?.id
+        ForEach(items) { item in
+            if item.id != firstID { MagpieRowDivider() }
+            row(item)
+        }
+    }
+}
+
 public struct MagpieSectionGroupRow: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
@@ -299,7 +246,7 @@ enum MagpieSettingRowStyle {
 
 public struct MagpieSettingRow<Control: View>: View {
     @Environment(\.colorScheme) private var colorScheme
-    private let style: MagpieSettingRowStyle
+    private var style: MagpieSettingRowStyle = .standard
     let title: String
     var subtitle: String? = nil
     var infoTip: String? = nil
@@ -311,7 +258,6 @@ public struct MagpieSettingRow<Control: View>: View {
         infoTip: String? = nil,
         @ViewBuilder control: @escaping () -> Control
     ) {
-        self.style = .standard
         self.title = title
         self.subtitle = subtitle
         self.infoTip = infoTip
@@ -359,7 +305,6 @@ public struct MagpieSettingRow<Control: View>: View {
 // MARK: - Segmented Pill Controls (Boolean [关闭 | 开启] / [Off | On] & Multi-Option)
 
 public struct MagpieBooleanSwitch: View {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var appLanguage
     @Environment(\.isEnabled) private var isEnabled
     @Binding var isOn: Bool
@@ -404,7 +349,8 @@ public struct MagpieSegmentedPicker<Value: Hashable>: View {
     public var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         HStack(spacing: 2) {
-            ForEach(Array(options.enumerated()), id: \.offset) { _, opt in
+            ForEach(options.indices, id: \.self) { index in
+                let opt = options[index]
                 let selected = (selection == opt.value)
                 let hovered = (hoveredValue == opt.value && isEnabled)
                 Button {
@@ -422,18 +368,10 @@ public struct MagpieSegmentedPicker<Value: Hashable>: View {
                         .frame(height: compact ? 21 : 24)
                         .background {
                             if selected {
-                                RoundedRectangle(cornerRadius: compact ? 5.0 : 5.5, style: .continuous)
-                                    .fill(p.segmentedThumb)
-                                    .shadow(
-                                        color: .black.opacity(p.isDark ? 0.26 : 0.055),
-                                        radius: 1.5,
-                                        x: 0,
-                                        y: 0.5
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: compact ? 5.0 : 5.5, style: .continuous)
-                                            .strokeBorder(p.segmentedThumbBorder, lineWidth: 0.75)
-                                    )
+                                let thumb = RoundedRectangle(cornerRadius: compact ? 5 : 5.5, style: .continuous)
+                                thumb.fill(p.segmentedThumb)
+                                    .shadow(color: .black.opacity(p.isDark ? 0.26 : 0.055), radius: 1.5, x: 0, y: 0.5)
+                                    .overlay(thumb.strokeBorder(p.segmentedThumbBorder, lineWidth: 0.75))
                             }
                         }
                         .contentShape(Rectangle())
@@ -612,6 +550,13 @@ private struct NSMenuTriggerOverlay: NSViewRepresentable {
 
 // MARK: - Action Links, Copy Button & Pill Buttons
 
+extension View {
+    func magpieButtonSurface(_ color: Color, radius: CGFloat) -> some View {
+        background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(color))
+            .contentShape(Rectangle())
+    }
+}
+
 public struct MagpieTextAction: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
@@ -631,16 +576,12 @@ public struct MagpieTextAction: View {
         Button(action: action) {
             Text(label)
                 .font(.system(size: 12.5, weight: prominent ? .semibold : .regular))
-                .foregroundStyle(isHovered ? p.inkPrimary : (prominent ? p.inkPrimary : p.inkSecondary))
+                .foregroundStyle(isHovered || prominent ? p.inkPrimary : p.inkSecondary)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                        .fill(isHovered ? p.segmentedTrack : Color.clear)
-                )
-                .contentShape(Rectangle())
+                .magpieButtonSurface(isHovered ? p.segmentedTrack : .clear, radius: 5.5)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -685,11 +626,7 @@ public struct MagpieCopyButton: View {
                 .font(.system(size: 11, weight: copied ? .semibold : .regular))
                 .foregroundStyle(copied ? p.statusOk : (isHovered ? p.inkPrimary : p.inkSecondary))
                 .frame(width: 22, height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(isHovered ? p.segmentedTrack : Color.clear)
-                )
-                .contentShape(Rectangle())
+                .magpieButtonSurface(isHovered ? p.segmentedTrack : .clear, radius: 5)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -700,7 +637,6 @@ public struct MagpieCopyButton: View {
 }
 
 public struct MagpiePillButtonStyle: ButtonStyle {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
     public enum Role {
         case primary
@@ -731,45 +667,31 @@ public struct MagpiePillButtonStyle: ButtonStyle {
 
         var body: some View {
             let p = MagpiePalette(colorScheme: colorScheme)
-            let bg: Color = {
-                switch role {
-                case .primary:
-                    return p.solidBtnBg.opacity(configuration.isPressed ? 0.82 : (isHovered ? 0.90 : 1.0))
-                case .secondary:
-                    return p.segmentedTrack.opacity(configuration.isPressed ? 0.78 : (isHovered ? 0.92 : 1.0))
-                case .bordered:
-                    return isHovered ? p.segmentedTrack : p.cardBg
-                case .warning:
-                    return p.statusWarn.opacity(configuration.isPressed ? 0.24 : 0.14)
-                }
-            }()
-            let fg: Color = {
-                switch role {
-                case .primary:
-                    return p.solidBtnFg
-                case .secondary, .bordered:
-                    return p.inkPrimary
-                case .warning:
-                    return p.statusWarn
-                }
-            }()
+            let pressed = configuration.isPressed
+            let shape = RoundedRectangle(cornerRadius: compact ? 6 : 7, style: .continuous)
+            let (background, foreground): (Color, Color) = switch role {
+            case .primary:
+                (p.solidBtnBg.opacity(pressed ? 0.82 : (isHovered ? 0.90 : 1)), p.solidBtnFg)
+            case .secondary:
+                (p.segmentedTrack.opacity(pressed ? 0.78 : (isHovered ? 0.92 : 1)), p.inkPrimary)
+            case .bordered:
+                (isHovered ? p.segmentedTrack : p.cardBg, p.inkPrimary)
+            case .warning:
+                (p.statusWarn.opacity(pressed ? 0.24 : 0.14), p.statusWarn)
+            }
 
             configuration.label
                 .font(.system(size: compact ? 11.5 : 12.5, weight: role == .primary ? .semibold : .medium))
-                .foregroundStyle(fg)
+                .foregroundStyle(foreground)
                 .padding(.horizontal, compact ? 9 : 12)
                 .frame(height: compact ? 25 : 28)
-                .background(
-                    RoundedRectangle(cornerRadius: compact ? 6.0 : 7.0, style: .continuous)
-                        .fill(bg)
-                )
+                .background(shape.fill(background))
                 .overlay {
                     if role == .bordered {
-                        RoundedRectangle(cornerRadius: compact ? 6.0 : 7.0, style: .continuous)
-                            .strokeBorder(isHovered ? p.focusBorder.opacity(0.6) : p.cardBorder, lineWidth: 1)
+                        shape.strokeBorder(isHovered ? p.focusBorder.opacity(0.6) : p.cardBorder, lineWidth: 1)
                     }
                 }
-                .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+                .scaleEffect(pressed ? 0.98 : 1)
                 .opacity(isEnabled ? 1.0 : 0.42)
                 .onHover { isHovered = $0 }
         }
@@ -799,39 +721,11 @@ public struct MagpieStepperPill: View {
                 .fixedSize(horizontal: true, vertical: false)
 
             HStack(spacing: 1) {
-                Button(action: onDecrement) {
-                    Image(systemName: "minus")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(canDecrement ? p.inkPrimary : p.inkTertiary)
-                        .frame(width: 26, height: 24)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(hoverMinus && canDecrement ? p.segmentedThumb : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canDecrement)
-                .onHover { hoverMinus = $0 }
-
+                stepButton("minus", enabled: canDecrement, hover: $hoverMinus, palette: p, action: onDecrement)
                 Rectangle()
                     .fill(p.cardBorder)
                     .frame(width: 1, height: 13)
-
-                Button(action: onIncrement) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(canIncrement ? p.inkPrimary : p.inkTertiary)
-                        .frame(width: 26, height: 24)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(hoverPlus && canIncrement ? p.segmentedThumb : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canIncrement)
-                .onHover { hoverPlus = $0 }
+                stepButton("plus", enabled: canIncrement, hover: $hoverPlus, palette: p, action: onIncrement)
             }
             .padding(2.5)
             .background(
@@ -839,6 +733,22 @@ public struct MagpieStepperPill: View {
                     .fill(p.segmentedTrack)
             )
         }
+    }
+
+    private func stepButton(
+        _ symbol: String, enabled: Bool, hover: Binding<Bool>, palette: MagpiePalette,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(enabled ? palette.inkPrimary : palette.inkTertiary)
+                .frame(width: 26, height: 24)
+                .magpieButtonSurface(hover.wrappedValue && enabled ? palette.segmentedThumb : .clear, radius: 5)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .onHover { hover.wrappedValue = $0 }
     }
 }
 
