@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreText
 import ImageIO
 import zlib
@@ -635,6 +636,7 @@ extension ClipboardPublicationTests {
         let key = "ISNIP_3C_QUIT_BOARD"
         let image = try screenshotFixture()
         if let name = env[key] {
+            let application = NSApplication.shared
             let board = NSPasteboard(name: .init(name))
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: root) }
@@ -648,9 +650,11 @@ extension ClipboardPublicationTests {
                 quit.fulfill()
             }
             let before = board.changeCount
-            XCTAssertNotNil(app.deferredClipboard.publish(.init(image, scale: 1.625), to: board, config: .init(), mode: .promised))
+            app.clipboardDeliveryMode = .promised
+            let session = app.makeSessionCoordinator(mode: .normalCapture)
+            try XCTUnwrap(session.copyOutput)(PinAnnotationOutput(image: image, state: nil), 1.625)
+            XCTAssertNotNil(app.deferredClipboard.borrow(from: board))
             let started = DispatchTime.now().uptimeNanoseconds
-            let application = NSApplication.shared
             XCTAssertEqual(delegate.applicationShouldTerminate(application), .terminateLater)
             XCTAssertEqual(delegate.applicationShouldTerminate(application), .terminateLater)
             await fulfillment(of: [quit], timeout: 12)
@@ -768,12 +772,33 @@ extension ClipboardPublicationTests {
             return
         }
 
+        let quartzInput = env["ISNIP_3C_QUARTZ_INPUT"] == "1"
+        try XCTSkipUnless(!quartzInput || CGPreflightPostEventAccess(), "Process-targeted Quartz keys are not authorized")
         let phase = Int(env["ISNIP_3C_BENCH_ORDER"] ?? "") ?? 0
-        let image = try screenshotFixture()
+        _ = NSApplication.shared
+        if quartzInput { NSApp.setActivationPolicy(.accessory) }
+        let screen = try XCTUnwrap(NSScreen.main)
+        let scale = screen.backingScaleFactor
+        let frame = screen.frame
+        let backdrop = try bitmap(width: Int(frame.width * scale), height: Int(frame.height * scale))
+        backdrop.draw(try screenshotFixture(), in: CGRect(x: 0, y: 0, width: backdrop.width, height: backdrop.height))
+        let snapshot = CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: frame,
+            frameTopDown: .init(x: 0, y: 0, width: frame.width, height: frame.height), cgImage: try XCTUnwrap(backdrop.makeImage()),
+            backingScale: scale, windowsLocalTopDown: [])
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        let clipboard = DeferredClipboard()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("config.json")
         var config = AirSnipConfig()
+        config.language = .en
+        config.windowSnap = false
+        config.showCompletionToast = false
+        config.pinHistoryLimit = 0
+        try config.save(to: configURL)
+        let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+        defer { app.settingsController = nil }
 
         let child = Process()
         let send = Pipe(), receive = Pipe()
@@ -787,7 +812,7 @@ extension ClipboardPublicationTests {
         child.terminationHandler = { _ in exited.fulfill() }
         try child.run()
         let timeout = Task {
-            try await Task.sleep(for: .seconds(50))
+            try await Task.sleep(for: .seconds(180))
             if child.isRunning { kill(child.processIdentifier, SIGKILL) }
         }
         defer {
@@ -804,49 +829,136 @@ extension ClipboardPublicationTests {
         }
         _ = try await nextReply("READY-3C")
 
-        for high in [false, true] {
-            config.compressClipboardPng = high
-            for promised in ((phase.isMultiple(of: 2)) ? [false, true] : [true, false]) {
-                var publishes: [Double] = [], reads: [Double] = []
-                var pngBytes = 0
-                var heartbeat = DispatchTime.now().uptimeNanoseconds
-                var maxGap = 0.0
-                let timer = Timer(timeInterval: 0.002, repeats: true) { _ in
-                    MainActor.assumeIsolated {
-                        let now = DispatchTime.now().uptimeNanoseconds
-                        maxGap = max(maxGap, Double(now - heartbeat) / 1e6)
-                        heartbeat = now
+        let modes: [DeferredClipboard.Mode?] = [nil, .promised, .prepared]
+        print("[3C-03] pid=\(getpid()) \(ProcessInfo.processInfo.operatingSystemVersionString) screen=\(backdrop.width)x\(backdrop.height) scale=\(scale) language=en input=\(quartzInput ? "Quartz-PID" : "AppKit-queue")")
+        for blur in [false, true] {
+            for high in [false, true] {
+                app.updateConfig { $0.compressClipboardPng = high }
+                for offset in modes.indices {
+                    let mode = modes[(offset + phase) % modes.count]
+                    let scenario = "\(blur ? "blur" : "plain")-\(high ? "high" : "fast")-\(mode?.rawValue ?? "legacy")"
+                    if let only = env["ISNIP_3C_COPY_CASE"], only != scenario { continue }
+                    app.clipboardDeliveryMode = mode
+                    var samples: [String: [Double]] = [:]
+                    var accepted = 0, missedKeys = 0
+                    var pngBytes = 0, maxGap = 0.0
+                    var heartbeat = DispatchTime.now().uptimeNanoseconds
+                    let timer = Timer(timeInterval: 0.002, repeats: true) { _ in
+                        MainActor.assumeIsolated {
+                            let now = DispatchTime.now().uptimeNanoseconds
+                            maxGap = max(maxGap, Double(now - heartbeat) / 1e6)
+                            heartbeat = now
+                        }
                     }
+                    RunLoop.main.add(timer, forMode: .common)
+                    defer { timer.invalidate() }
+                    while accepted < 40 && missedKeys < 5 {
+                        let before = board.changeCount
+                        guard let copy = try autoreleasepool(invoking: {
+                            try copyWithKey(app, snapshot: snapshot, blur: blur, quartzInput: quartzInput) {
+                                heartbeat = DispatchTime.now().uptimeNanoseconds
+                            }
+                        }) else {
+                            missedKeys += 1
+                            continue
+                        }
+                        try send.fileHandleForWriting.write(contentsOf: Data([1]))
+                        let reply = try await nextReply("READ-3C ").split(separator: " ")
+                        samples["keyToRead", default: []].append(Double(DispatchTime.now().uptimeNanoseconds - copy.start) / 1e6)
+                        pngBytes = try XCTUnwrap(Int(reply[1]))
+                        XCTAssertEqual(board.changeCount, before + 1)
+                        samples["firstRead", default: []].append(try XCTUnwrap(Double(reply[2])))
+                        for (stage, ms) in copy.steps { samples[stage, default: []].append(ms) }
+                        accepted += 1
+                        try await Task.sleep(for: .milliseconds(3))
+                    }
+                    let tag = "mode=\(mode?.rawValue ?? "legacy") high=\(high) blur=\(blur)"
+                    let stats = samples.keys.sorted().map { stage in "\(stage)=\(timingPercentiles(samples[stage]!))" }
+                    print("[3C-03] \(tag) n=\(accepted) missedKeys=\(missedKeys) P50/P95/max ms \(stats.joined(separator: " ")) maxMainGap=\(maxGap) PNG=\(pngBytes)")
+                    XCTAssertEqual(accepted, 40, tag)
                 }
-                RunLoop.main.add(timer, forMode: .common)
-                defer { timer.invalidate() }
-                for _ in 0..<40 {
-                    let start = DispatchTime.now().uptimeNanoseconds
-                    let before = board.changeCount
-                    let result = promised
-                        ? clipboard.publish(.init(image, scale: 2), to: board, config: config, mode: .promised)
-                        : OutputService.copyImageToClipboard(image, config: config, to: board)
-                    let declared = DispatchTime.now().uptimeNanoseconds
-                    XCTAssertNotNil(result)
-                    try send.fileHandleForWriting.write(contentsOf: Data([1]))
-                    let reply = try await nextReply("READ-3C ").split(separator: " ")
-                    pngBytes = try XCTUnwrap(Int(reply[1]))
-                    XCTAssertEqual(board.changeCount, before + 1)
-                    publishes.append(Double(declared - start) / 1e6)
-                    reads.append(try XCTUnwrap(Double(reply[2])))
-                    try await Task.sleep(for: .milliseconds(3))
-                }
-                let tag = "promised=\(promised) high=\(high)"
-                for (operation, times) in [("publish", publishes), ("firstRead", reads)] {
-                    let sorted = times.sorted()
-                    print("[3C-01] \(tag) \(operation) n=\(sorted.count) P50=\(sorted[20]) P95=\(sorted[37]) max=\(sorted.last!) ms")
-                }
-                print("[3C-01] \(tag) max main heartbeat gap=\(maxGap) ms PNG=\(pngBytes) bytes")
             }
         }
         try send.fileHandleForWriting.close()
         await fulfillment(of: [exited], timeout: 10)
         XCTAssertEqual(child.terminationStatus, 0)
+    }
+
+    @MainActor
+    private func copyWithKey(_ app: AirSnipAppController, snapshot: CapturedScreenSnapshot, blur: Bool, quartzInput: Bool,
+                             beforeDispatch: () -> Void) throws -> (start: UInt64, steps: [String: Double])? {
+        let session = app.makeSessionCoordinator(mode: .normalCapture)
+        session.startWithSnapshots([snapshot])
+        defer { if session.hasVisibleWindows { session.cancelSession() } }
+        let window = try XCTUnwrap(NSApp.windows.first { session.activeWindowNumbers.contains($0.windowNumber) })
+        let canvas = try XCTUnwrap(window.captureCanvas)
+        let selection = ASRect(x: 48, y: 48, width: 850, height: 320)
+        let toolbar = try XCTUnwrap(session.renderToolbarVerificationSample(selection: selection))
+        if blur {
+            func mouse(_ type: NSEvent.EventType, _ point: CGPoint) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: canvas.convert(point, to: nil), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 0, clickCount: 1, pressure: 1))
+            }
+            let button = try XCTUnwrap(toolbar.buttons.first { $0.id == "tool.blur" }?.rect)
+            let center = CGPoint(x: button.midX, y: button.midY)
+            canvas.mouseDown(with: try mouse(.leftMouseDown, center))
+            canvas.mouseUp(with: try mouse(.leftMouseUp, center))
+            for inset: CGFloat in [20, 55] {
+                let start = CGPoint(x: selection.minX + inset, y: selection.minY + inset)
+                let end = CGPoint(x: selection.maxX - inset, y: selection.maxY - inset)
+                canvas.mouseDown(with: try mouse(.leftMouseDown, start))
+                canvas.mouseDragged(with: try mouse(.leftMouseDragged, end))
+                canvas.mouseUp(with: try mouse(.leftMouseUp, end))
+            }
+        }
+        canvas.displayPendingCanvasLayers()
+        var steps: [CaptureSessionCoordinator.CopyStep: UInt64] = [:]
+        session.observeCopyStep = { steps[$0] = DispatchTime.now().uptimeNanoseconds }
+        let code = CGKeyCode(kVK_ANSI_C)
+        let quartz = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+        quartz.flags = .maskCommand
+        let tag = Int64(bitPattern: DispatchTime.now().uptimeNanoseconds)
+        quartz.setIntegerValueField(.eventSourceUserData, value: tag)
+        let start = DispatchTime.now().uptimeNanoseconds
+        beforeDispatch()
+        if quartzInput {
+            let release = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false))
+            release.flags = .maskCommand
+            quartz.postToPid(getpid())
+            release.postToPid(getpid())
+        } else {
+            NSApp.postEvent(try XCTUnwrap(NSEvent(cgEvent: quartz)), atStart: true)
+        }
+        let deadline = Date(timeIntervalSinceNow: 1)
+        while let event = NSApp.nextEvent(matching: [.keyDown, .keyUp], until: deadline, inMode: .default, dequeue: true) {
+            guard event.type == .keyDown, event.cgEvent?.getIntegerValueField(.eventSourceUserData) == tag else { continue }
+            let dispatch = DispatchTime.now().uptimeNanoseconds
+            window.sendEvent(event)
+            let returned = DispatchTime.now().uptimeNanoseconds
+            let prepared = try XCTUnwrap(steps[.prepared])
+            let closed = try XCTUnwrap(steps[.overlayClosed])
+            let published = try XCTUnwrap(steps[.publicationReturned])
+            let cropped = try XCTUnwrap(steps[.cropped])
+            let baked = blur ? try XCTUnwrap(steps[.baked], "Strict blur must run before publishing") : cropped
+            XCTAssertEqual(session.phase, .terminated)
+            return (start, [
+                "key": Double(returned - start) / 1e6,
+                "handler": Double(returned - dispatch) / 1e6,
+                "strictBake": Double(baked - cropped) / 1e6,
+                "prepare": Double(prepared - dispatch) / 1e6,
+                "close": Double(closed - prepared) / 1e6,
+                "publish": Double(published - closed) / 1e6,
+            ])
+        }
+        return nil
+    }
+
+    private func timingPercentiles(_ values: [Double]) -> String {
+        let sorted = values.sorted()
+        let p50 = (sorted.count + 1) / 2 - 1
+        let p95 = (sorted.count * 95 + 99) / 100 - 1
+        return String(format: "%.3f/%.3f/%.3f", sorted[p50], sorted[p95], sorted[sorted.count - 1])
     }
 }
 

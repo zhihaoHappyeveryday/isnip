@@ -28,6 +28,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     private var lastPinnedClipboardCopy: OutputService.ClipboardCopyID?
     private var pendingClipboardReaders = 0
     let deferredClipboard = DeferredClipboard()
+    // Explicit experiment only; normal launches continue to use ADR 0004.
+    var clipboardDeliveryMode = ProcessInfo.processInfo.environment["ISNIP_CLIPBOARD_DELIVERY"].flatMap(DeferredClipboard.Mode.init(rawValue:))
     var readClipboardOffer = OutputService.clipboardOffer(from:version:excluding:)
     var writeClipboardImage = OutputService.copyImageToClipboard(_:backingScale:config:to:onPublished:)
     private var preparedClipboardPin: OutputService.ClipboardOffer?
@@ -1061,10 +1063,19 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     private func publishClipboardOutput(_ output: PinAnnotationOutput, scale: Double, source: CGDirectDisplayID?) {
         let board = pinManager.pasteboard
-        let publication = writeClipboardImage(output.image, scale, config, board) {
-            guard self.config.showCompletionToast else { return }
+        func announceCopy() {
+            guard config.showCompletionToast else { return }
             ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success, sourceDisplayID: source)
         }
+        if let mode = clipboardDeliveryMode {
+            let pixels = DeferredClipboard.Source(output.image, scale: scale)
+            let annotation = output.state?.matching(output.image).map(DeferredClipboard.Annotation.hot)
+            if deferredClipboard.publish(pixels, annotation: annotation, to: board, config: config, mode: mode) != nil {
+                announceCopy()
+            }
+            return
+        }
+        let publication = writeClipboardImage(output.image, scale, config, board, announceCopy)
         guard let publication, publication.token == publicationToken, !pinManager.isQuitting,
               publication.version == OutputService.ClipboardVersion(board), publication.allowsAnnotationHandoff,
               let state = output.state?.matching(output.image) else { return }
@@ -1112,7 +1123,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         ls.onFinishSave = { [weak self, weak ls] cgImg, scale, forceDialog in
             guard let self, self.takeLongshotSession(ls) else { return }
             let original = LongshotSavePNG(cgImg, scale: scale, files: self.longshotSaveIO)
-            original.publish(config: self.config, to: self.pinManager.pasteboard)
+            original.publish(config: self.config, to: self.pinManager.pasteboard,
+                             using: self.deferredClipboard, mode: self.clipboardDeliveryMode)
             // Unwind the control-panel / hotkey action before entering a nested modal run loop.
             // Publication is already complete; only this operation's image and file cross the turn.
             let saveConfig = self.config

@@ -1,10 +1,12 @@
 import AppKit
 import Carbon
 import Combine
+import CoreImage
+import CoreText
 import SwiftUI
 import ScreenCaptureKit
 import XCTest
-import AirSnipCore
+@testable import AirSnipCore
 @testable import AirSnipApp
 
 @MainActor
@@ -1285,5 +1287,100 @@ extension LongshotLifecycleTests {
             XCTAssertFalse(stream.isObserving)
         }
         print("[3C-05] live cropped stream starts ms=\(starts.sorted()) wake+read ms=\(changes.sorted())")
+    }
+}
+
+extension LongshotLifecycleTests {
+    func testOptInFileAndLongshotOCRDeliverSameBubbleAndSuppressCancelledResult() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_RUN_3C_BENCH"] == "1", "Opt-in Vision/UI comparison")
+        let screen = try screen()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let before = board.changeCount
+        var config = AirSnipConfig()
+        config.language = .en
+        config.ocr.language = "zh-Hans"
+        config.ocr.autoCopy = false
+        config.ocr.detectBarcodes = true
+        config.ocr.mergeLineBreaks = false
+        config.pinHistoryLimit = 0
+        let configURL = root.appendingPathComponent("config.json")
+        try config.save(to: configURL)
+        let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
+        let bubble = app.ocrBubbleManager
+        defer { bubble.dismiss(); app.settingsController = nil }
+        bubble.prewarm(languagePreference: config.ocr.language)
+
+        let image = try makeOCRPage()
+        let file = root.appendingPathComponent("long.png")
+        try ImageEncoder.writeOriginalPNG(image, scale: 2, to: file)
+        let initial = try XCTUnwrap(PixelBufferRGBA(cgImage: image))
+        func waitForResult(from start: UInt64) async throws -> Double {
+            let deadline = ContinuousClock.now + .seconds(120)
+            while (bubble.sourceImage == nil || bubble.isRecognizing), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            XCTAssertFalse(bubble.isRecognizing)
+            XCTAssertNil(bubble.errorMessage)
+            XCTAssertEqual(bubble.sourceImage?.height, 5_400)
+            return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        }
+        let fileStart = DispatchTime.now().uptimeNanoseconds
+        bubble.recognizeFile(file, config: config)
+        let fileMs = try await waitForResult(from: fileStart)
+        let reference = try LocalVisionOCR.recognizeDetailed(cgImage: image, languagePreference: config.ocr.language,
+                                                              detectBarcodes: true, execution: .reference)
+        XCTAssertTrue(reference.rawText.contains("Hello 123"))
+        XCTAssertTrue(reference.rawText.contains("Final 456"))
+        XCTAssertEqual(reference.barcodes, ["first", "second"])
+        XCTAssertEqual(bubble.text, reference.rawText)
+        XCTAssertEqual(bubble.barcodes, reference.barcodes)
+        bubble.mergeLineBreaks = true
+        XCTAssertEqual(bubble.text, reference.paragraphText)
+        bubble.mergeLineBreaks = false
+        bubble.dismiss()
+
+        let session = app.makeLongshotSession(screen: screen, viewportTopDown: viewport, initialCrop: initial,
+                                             targetWindow: nil, forceAutoScroll: false)
+        app.registerLongshotSession(session)
+        let longshotStart = DispatchTime.now().uptimeNanoseconds
+        session.finishAndOCR()
+        let longshotMs = try await waitForResult(from: longshotStart)
+        XCTAssertEqual(bubble.text, reference.rawText)
+        XCTAssertEqual(bubble.barcodes, reference.barcodes)
+        bubble.mergeLineBreaks = true
+        XCTAssertEqual(bubble.text, reference.paragraphText)
+        bubble.rerunRecognitionIfPossible()
+        XCTAssertTrue(bubble.isRecognizing)
+        bubble.dismiss()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(bubble.text.isEmpty && bubble.barcodes.isEmpty)
+        XCTAssertNil(bubble.sourceImage)
+        XCTAssertEqual(board.changeCount, before)
+        print("[3C-08] OCR bubble pid=\(getpid()) \(image.width)x\(image.height) zh-Hans file=\(fileMs) longshot=\(longshotMs) ms; text/paragraph/codes equal, cancelled generation stayed empty")
+    }
+
+    private func makeOCRPage() throws -> CGImage {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 650, height: 5_400, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        let ci = CIContext()
+        context.interpolationQuality = .none
+        for (y, text, payload) in [(4_950, "截图识字 Hello 123", "first"), (230, "最后一页 Final 456", "second")] {
+            let font = CTFontCreateWithName("Helvetica" as CFString, 37, nil)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+            context.textPosition = CGPoint(x: 24, y: y + 50)
+            CTLineDraw(line, context)
+            let qr = try XCTUnwrap(CIFilter(name: "CIQRCodeGenerator"))
+            qr.setValue(Data(payload.utf8), forKey: "inputMessage")
+            let code = try XCTUnwrap(qr.outputImage)
+            context.draw(try XCTUnwrap(ci.createCGImage(code, from: code.extent)),
+                         in: CGRect(x: 454, y: y, width: 150, height: 150))
+        }
+        return try XCTUnwrap(context.makeImage())
     }
 }
