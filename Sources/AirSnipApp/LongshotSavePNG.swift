@@ -21,6 +21,7 @@ final class LongshotSavePNG: @unchecked Sendable {
     private let image: CGImage
     private let scale: Double
     private let files: IO
+    private let lock = NSLock()
     private var original = Original.unattempted
 
     init(_ image: CGImage, scale: Double, files: IO) {
@@ -29,7 +30,11 @@ final class LongshotSavePNG: @unchecked Sendable {
         self.files = files
     }
 
-    private func preparedFile() throws -> (URL, FileFingerprint) {
+    private func preparedFile() throws -> (ResourceWorkspace, URL, FileFingerprint) {
+        try lock.withLock { try prepareOriginal() }
+    }
+
+    private func prepareOriginal() throws -> (ResourceWorkspace, URL, FileFingerprint) {
         if case .unattempted = original {
             let workspace = try files.workspace()
             let url = workspace.url.appendingPathComponent("original.png")
@@ -42,15 +47,24 @@ final class LongshotSavePNG: @unchecked Sendable {
                   stamp.size > 0, access(url.path, R_OK) == 0 else { throw CocoaError(.fileReadCorruptFile) }
             original = .ready(workspace, url, stamp)
         }
-        guard case let .ready(_, url, stamp) = original, FileFingerprint(at: url) == stamp,
+        guard case let .ready(workspace, url, stamp) = original, FileFingerprint(at: url) == stamp,
               access(url.path, R_OK) == 0 else { throw CocoaError(.fileReadCorruptFile) }
-        return (url, stamp)
+        return (workspace, url, stamp)
+    }
+
+    /// 3C-03 can prepare this off-main, then publish without borrowing the save panel.
+    func clipboardSource() throws -> DeferredClipboard.Source {
+        let (owner, url, _) = try preparedFile()
+        guard let source = DeferredClipboard.Source(validatingPNG: url, ownedBy: owner, scale: scale) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return source
     }
 
     @MainActor func publish(config: AirSnipConfig, to board: NSPasteboard) {
         autoreleasepool {
             _ = OutputService.copyImageToClipboard(image, backingScale: scale, config: config, to: board, encodePNG: { _, _ in
-                let (url, stamp) = try self.preparedFile()
+                let (_, url, stamp) = try self.preparedFile()
                 let data = try self.files.read(url)
                 guard data.count == stamp.size else { throw CocoaError(.fileReadCorruptFile) }
                 return data
@@ -70,12 +84,10 @@ final class LongshotSavePNG: @unchecked Sendable {
         let permit = request.permit
         if request.format == .png {
             let optimizePNG = request.smartPngCompression
-            // publish has already returned on the main thread. Only one authorized
-            // write may inspect or prepare this private source at a time.
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     guard permit.isCurrent() else { throw CancellationError() }
-                    let (url, stamp) = try self.preparedFile()
+                    let (_, url, stamp) = try self.preparedFile()
                     let source = PNGSource.encoded(url, width: self.image.width, height: self.image.height, stride: self.image.bytesPerRow,
                                                    scale: scale, original: stamp)
                     OutputService.deliverImage(

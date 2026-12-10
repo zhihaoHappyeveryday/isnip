@@ -162,3 +162,267 @@ final class IrregularLongshotTests: XCTestCase {
         }
     }
 }
+
+struct LongshotTestRandom {
+    static let seed: UInt64 = {
+        let value = ProcessInfo.processInfo.environment["ISNIP_LONGSHOT_SEED"]
+        if value == "random" { return UInt64.random(in: UInt64.min...UInt64.max) }
+        return value.flatMap { UInt64($0, radix: 16) } ?? 0x3C04_05DE_CAFE_1234
+    }()
+    static var label: String { String(seed, radix: 16) }
+    private var state: UInt64
+
+    init(salt: UInt64 = 0) { state = Self.seed ^ salt }
+
+    mutating func int(_ range: ClosedRange<Int>) -> Int {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var bits = state
+        bits = (bits ^ (bits >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        bits = (bits ^ (bits >> 27)) &* 0x94D0_49BB_1331_11EB
+        return range.lowerBound + Int((bits ^ (bits >> 31)) % UInt64(range.count))
+    }
+}
+
+extension IrregularLongshotTests {
+    // Fractional, display-local quarters are sampled first. The reference then rounds
+    // edges as integers, independent of LongshotCrop, and uses the document's world pixels.
+    private struct Replay {
+        let index: Int
+        let scale: Int
+        let points: CGRect
+        let selected: PixelRect
+        let crop: LongshotCrop
+        let canvasOrigin: (x: Int, y: Int)
+        let body: Range<Int>
+        let steps: [Int]
+        let bytesPerRow: Int
+        let ink: UInt32
+
+        init(_ index: Int, random: inout LongshotTestRandom) {
+            self.index = index
+            let scale = (index / 4 + index % 4).isMultiple(of: 2) ? 1 : 2
+            self.scale = scale
+            let display = CGRect(x: 0, y: 0, width: 3359, height: 941)
+            let width: Int, height: Int
+            switch index % 4 {
+            case 0: (width, height) = (random.int(96...195), random.int(96...188))
+            case 1: (width, height) = (random.int(96...238), random.int(500...2500))
+            case 2: (width, height) = (random.int(2100...13100), random.int(96...305))
+            default: (width, height) = (random.int(257...7019), random.int(243...1025))
+            }
+            let rightLimit = Int(display.width) * 4 - width
+            let bottomLimit = Int(display.height) * 4 - height
+            let edge = index / 4 % 5
+            let x = edge == 0 ? random.int(0...3) : edge == 1 ? rightLimit - random.int(0...3) : random.int(0...rightLimit)
+            let y = edge == 2 ? random.int(0...3) : edge == 3 ? bottomLimit - random.int(0...3) : random.int(0...bottomLimit)
+            let selection = CGRect(x: Double(x) / 4, y: Double(y) / 4, width: Double(width) / 4, height: Double(height) / 4)
+            points = selection
+            func pixel(_ quarters: Int) -> Int { (quarters * scale + 2) / 4 }
+            selected = PixelRect(x: pixel(x), y: pixel(y), width: pixel(x + width) - pixel(x), height: pixel(y + height) - pixel(y))
+            let origin = CGPoint(x: random.int(-4000...(-100)), y: random.int(-2400...1100))
+            let paddingX = CGFloat(random.int(5...61)) / 4
+            let paddingY = CGFloat(random.int(4...49)) / 4
+            let context = selection.insetBy(dx: -paddingX, dy: -paddingY).intersection(display)
+            crop = LongshotCrop(viewportOnScreen: selection.offsetBy(dx: origin.x, dy: origin.y), origin: origin,
+                                scale: CGFloat(scale), contextOnDisplay: context, hasScrollArea: true)
+            canvasOrigin = (Int(crop.sourceRect.minX) * scale, Int(crop.sourceRect.minY) * scale)
+            let movingRows = (selected.y + random.int(0...5))..<(selected.maxY - random.int(0...6))
+            body = movingRows
+            steps = (0..<3).map { i in random.int(1...max(1, movingRows.count / (i == 0 ? 5 : 3))) }
+            let alignment = [4, 16, 32, 64][index / 8 % 4]
+            bytesPerRow = (crop.width * 4 + alignment - 1) / alignment * alignment + alignment * random.int(0...3)
+            ink = UInt32(random.int(0...Int(UInt32.max)))
+        }
+
+        var label: String { "seed=\(LongshotTestRandom.label) case=\(index), \(scale)× \(points), stride=\(bytesPerRow), steps=\(steps)" }
+
+        private func rowInk(_ y: Int) -> UInt32 {
+            var value = UInt32(truncatingIfNeeded: y) ^ ink
+            value = (value ^ (value >> 16)) &* 0x7FEB_352D
+            value = (value ^ (value >> 15)) &* 0x846C_A68B
+            return value ^ (value >> 16)
+        }
+
+        private func drawRow(_ row: UInt32, x: Int, width: Int, into bytes: inout [UInt8], start: Int) {
+            for column in 0..<width {
+                let col = UInt32(x + column)
+                let index = start + column * 4
+                let texture = row ^ (col / 7 &* 0x1473_1091) ^ (col &* 0x1351)
+                bytes[index] = UInt8(truncatingIfNeeded: texture)
+                bytes[index + 1] = UInt8(truncatingIfNeeded: texture >> 11)
+                bytes[index + 2] = UInt8(truncatingIfNeeded: texture >> 19)
+            }
+        }
+
+        @MainActor func frame(at offset: Int) throws -> LongshotCaptureSource.Frame {
+            var bytes = [UInt8](repeating: 255, count: bytesPerRow * crop.height)
+            for row in 0..<crop.height {
+                let y = canvasOrigin.y + row
+                drawRow(rowInk(y + (body.contains(y) ? offset : 0)),
+                        x: canvasOrigin.x, width: crop.width, into: &bytes, start: row * bytesPerRow)
+            }
+            let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData), label)
+            let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+            let image = try XCTUnwrap(CGImage(width: crop.width, height: crop.height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                              bytesPerRow: bytesPerRow, space: colorSpace,
+                                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                              provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent), label)
+            let raster = try XCTUnwrap(LongshotCaptureSource.raster(image), label)
+            return try XCTUnwrap(crop.frame(raster, position: nil, measurement: nil), label)
+        }
+
+        func reference(at offset: Int) -> PixelBufferRGBA {
+            let height = selected.height + offset
+            var bytes = [UInt8](repeating: 255, count: selected.width * height * 4)
+            for row in 0..<height {
+                let y = selected.y + row
+                let documentY = y >= body.upperBound + offset ? y - offset : y
+                drawRow(rowInk(documentY), x: selected.x, width: selected.width, into: &bytes, start: row * selected.width * 4)
+            }
+            return PixelBufferRGBA(width: selected.width, height: height, rgba: bytes)
+        }
+
+        func motion(_ step: Int) -> LongshotScrollMeasurement {
+            LongshotScrollMeasurement(offset: step, viewportRows: (body.lowerBound - canvasOrigin.y)..<(body.upperBound - canvasOrigin.y))
+        }
+    }
+
+    @MainActor
+    func testRandomSelectionsMatchScalarReplayAndDocumentPixels() throws {
+        var random = LongshotTestRandom()
+        let replays = (0..<64).map { Replay($0, random: &random) }
+        func span(_ values: [Int]) -> String { "\(values.min()!)…\(values.max()!)" }
+        print("[3C-random] seed=\(LongshotTestRandom.label) selections=\(replays.count) scales=1,2"
+              + " xPt=\(replays.map { $0.points.minX }.min()!)…\(replays.map { $0.points.minX }.max()!)"
+              + " yPt=\(replays.map { $0.points.minY }.min()!)…\(replays.map { $0.points.minY }.max()!)"
+              + " widthPx=\(span(replays.map(\.selected.width))) heightPx=\(span(replays.map(\.selected.height)))"
+              + " bytesPerRow=\(span(replays.map(\.bytesPerRow))) wheelPx=\(span(replays.flatMap(\.steps)))")
+        for sample in replays {
+            let label = sample.label
+            let seed = try sample.frame(at: 0)
+            let expected = sample.reference(at: 0)
+            XCTAssertTrue(seed.image == expected, "Original crop: \(label)")
+            let scalar = LongshotCanvas(width: expected.width, frameHeight: expected.height)
+            let vector = LongshotCanvas(width: expected.width, frameHeight: expected.height)
+            RowSignatures.$useScalar.withValue(true) { scalar.seed(context: seed.context) }
+            RowSignatures.$useScalar.withValue(false) { vector.seed(context: seed.context) }
+
+            func checkPixels(at offset: Int) {
+                let exact = sample.reference(at: offset)
+                let scalarPixels = scalar.exportBuffer(), vectorPixels = vector.exportBuffer()
+                XCTAssertTrue(vectorPixels == scalarPixels, "SIMD != scalar at \(offset): \(label)")
+                XCTAssertTrue(vectorPixels == exact, "Missing or shifted pixels at \(offset): \(label)")
+                XCTAssertEqual(vector.viewportOffset, scalar.viewportOffset, label)
+            }
+            func advance(_ frame: LongshotCaptureSource.Frame, by step: Int, at offset: Int) {
+                let expected = RowSignatures.$useScalar.withValue(true) {
+                    scalar.push(context: frame.context, measurement: sample.motion(step))
+                }
+                let actual = RowSignatures.$useScalar.withValue(false) {
+                    vector.push(context: frame.context, measurement: sample.motion(step))
+                }
+                XCTAssertEqual(actual, expected, label)
+                XCTAssertEqual(actual, .appended(offset: step, rows: step), label)
+                XCTAssertEqual(vector.viewportOffset, offset, label)
+                checkPixels(at: offset)
+            }
+            var offset = 0
+            for step in sample.steps {
+                offset += step
+                advance(try sample.frame(at: offset), by: step, at: offset)
+            }
+            let lastStep = try XCTUnwrap(sample.steps.last)
+            let beforeUndo = offset - lastStep
+            XCTAssertTrue(scalar.undoLast(), label)
+            XCTAssertTrue(vector.undoLast(), label)
+            checkPixels(at: beforeUndo)
+            let restored = try sample.frame(at: beforeUndo)
+            let prior = RowSignatures.$useScalar.withValue(true) { scalar.reconnect(context: restored.context) }
+            let resumed = RowSignatures.$useScalar.withValue(false) { vector.reconnect(context: restored.context) }
+            XCTAssertEqual(resumed, prior, label)
+            XCTAssertEqual(resumed, .revisited(offset: -lastStep), label)
+            advance(try sample.frame(at: offset), by: lastStep, at: offset)
+        }
+    }
+
+    func testRandomSubvectorAndPrimeWidthsWithPaddedUnalignedRows() {
+        var random = LongshotTestRandom(salt: 0x04)
+        let widths = [1, 2, 3, 5, 7, 11, 15, 16, 17, 19, 23, 31, 32, 33, 47, 61, 63, 64, 65, 97, 127, 251,
+                      997, 1021, 1031, 2029, 2047, 2048, 2049, 4093, 8191]
+        for width in widths {
+            let height = random.int(1...53)
+            let offset = random.int(1...15)
+            let stride = width * 4 + random.int(1...79)
+            let bytes = (0..<(offset + stride * (height - 1) + width * 4)).map { _ in UInt8(random.int(0...255)) }
+            let startX = random.int(0...(width / 3))
+            let endX = random.int(max(startX + 1, width * 2 / 3)...width)
+            func signature(_ scalar: Bool) -> [UInt16] {
+                RowSignatures.$useScalar.withValue(scalar) {
+                    RowSignatures(width: width, height: height, startX: startX, endX: endX) { y in
+                        let start = offset + y * stride
+                        return bytes[start..<(start + width * 4)]
+                    }.data
+                }
+            }
+            XCTAssertTrue(signature(false) == signature(true),
+                          "seed=\(LongshotTestRandom.label) dimensions=\(width)×\(height), start=\(offset), stride=\(stride)")
+        }
+        print("[3C-random] seed=\(LongshotTestRandom.label) tail/padding cases=\(widths.count) widthPx=1…8191 including primes")
+    }
+
+    @MainActor
+    func testBenchmarkRandomSelectedSignaturesAndPush() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_RUN_3C_BENCH"] == "1", "Opt-in paired random-grid benchmark")
+        print("[3C-random] seed=\(LongshotTestRandom.label) paired benchmark")
+        var random = LongshotTestRandom()
+        for index in 0..<64 {
+            let sample = Replay(index, random: &random)
+            let first = try sample.frame(at: 0).context
+            let step = sample.steps[0]
+            let next = try sample.frame(at: step)
+            let selection = first.selection
+            let rowStride = first.image.width * 4
+            let rowOrigin = selection.y * rowStride + selection.x * 4
+            func signatures() -> RowSignatures {
+                RowSignatures(width: selection.width, height: selection.height) { y in
+                    let start = rowOrigin + y * rowStride
+                    return first.image.rgba[start..<(start + selection.width * 4)]
+                }
+            }
+            let seeds = Dictionary(uniqueKeysWithValues: [false, true].map { scalar in
+                RowSignatures.$useScalar.withValue(scalar) {
+                    let canvas = LongshotCanvas(width: selection.width, frameHeight: selection.height)
+                    canvas.seed(context: first)
+                    return (scalar, canvas)
+                }
+            })
+            var samples: [Bool: (signature: [UInt64], push: [UInt64])] = [:]
+            let expected = RowSignatures.$useScalar.withValue(true) { signatures().data }
+            for pair in 0..<15 {
+                for scalar in (pair + index).isMultiple(of: 2) ? [true, false] : [false, true] {
+                    RowSignatures.$useScalar.withValue(scalar) {
+                        let iterations = 8
+                        var sum = 0
+                        let before = DispatchTime.now().uptimeNanoseconds
+                        for i in 0..<iterations { sum += Int(signatures().data[i]) }
+                        samples[scalar, default: ([], [])].signature.append((DispatchTime.now().uptimeNanoseconds - before) / UInt64(iterations))
+                        XCTAssertEqual(sum, expected.prefix(iterations).reduce(0) { $0 + Int($1) }, sample.label)
+
+                        let canvas = seeds[scalar]!.matchSnapshot()
+                        let start = DispatchTime.now().uptimeNanoseconds
+                        let result = canvas.push(context: next.context, measurement: sample.motion(step))
+                        samples[scalar, default: ([], [])].push.append(DispatchTime.now().uptimeNanoseconds - start)
+                        XCTAssertEqual(result, .appended(offset: step, rows: step), sample.label)
+                    }
+                }
+            }
+            func median(_ values: [UInt64]) -> Double { Double(values.sorted()[values.count / 2]) }
+            let scalar = samples[true]!, vector = samples[false]!
+            let scalarSig = median(scalar.signature), vectorSig = median(vector.signature)
+            let scalarPush = median(scalar.push), vectorPush = median(vector.push)
+            print("[3C-perf] seed=\(LongshotTestRandom.label) case=\(index) width=\(selection.width) height=\(selection.height)"
+                  + " signature=\(scalarSig / vectorSig) push=\(scalarPush / vectorPush)"
+                  + " signature_ns=\(scalarSig),\(vectorSig) push_ns=\(scalarPush),\(vectorPush)")
+        }
+    }
+}

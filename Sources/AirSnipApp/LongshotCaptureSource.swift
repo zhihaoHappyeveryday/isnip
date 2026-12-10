@@ -1,5 +1,7 @@
 import AppKit
 import ApplicationServices
+import CoreMedia
+import CoreVideo
 import ScreenCaptureKit
 import AirSnipCore
 
@@ -17,6 +19,22 @@ protocol LongshotFrameSource {
     func tryAnotherScrollPoint() -> Bool
     func confirmViewport(from frame: LongshotCaptureSource.Frame, previousPosition: Double?)
     func resetScrollAnchor()
+    func observeScrollChanges() -> LongshotScrollChanges?
+    func probeScroll() async throws -> LongshotCaptureSource.Frame
+}
+
+extension LongshotFrameSource {
+    func observeScrollChanges() -> LongshotScrollChanges? { nil }
+    func probeScroll() async throws -> LongshotCaptureSource.Frame { try await capture(measuringOffset: true) }
+}
+
+/// A hint wakes one settling step. It never supplies pixels or asserts movement.
+@MainActor
+protocol LongshotScrollChanges: AnyObject {
+    var isObserving: Bool { get }
+    func arm()
+    func wait(until deadline: ContinuousClock.Instant) async -> Bool
+    func stop()
 }
 
 /// Keeps the target and pixel coordinates fixed while a longshot is in progress.
@@ -26,6 +44,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
         let context: LongshotContext
         let position: Double?
         let measurement: LongshotScrollMeasurement?
+        var hasNestedViewport = false
 
         var image: PixelBufferRGBA { context.image.cropped(to: context.selection)! }
     }
@@ -37,6 +56,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
 
     private let filter: SCContentFilter
     private let configuration: SCStreamConfiguration
+    private let scrollROI: LongshotROI?
     private let target: SCWindow?
     private let excludedWindows: Set<Int>
     private let crop: LongshotCrop
@@ -85,26 +105,12 @@ final class LongshotCaptureSource: LongshotFrameSource {
             area = nil
         }
 
-        let scale = screen.backingScaleFactor
-        let localScreen = CGRect(origin: .zero, size: screen.frame.size)
-        let targetOnScreen = target?.frame.offsetBy(dx: -origin.x, dy: -origin.y)
-        let scrollOnScreen = area?.bounds.offsetBy(dx: -origin.x, dy: -origin.y)
-        let available = localScreen.intersection(targetOnScreen ?? localScreen)
-        // Keep the visible bottom of the same window available when a short selection reaches the end.
-        let horizontalMargin = viewport.width < 160 ? max(32, viewport.width / 2) : 0
-        let contextBounds = available.intersection(scrollOnScreen ?? available)
-        var sampleOnScreen = viewport.cgRect.insetBy(
-            dx: -horizontalMargin, dy: -min(240, max(100, viewport.height))
-        )
-        if target != nil, !contextBounds.isEmpty, contextBounds.maxY > sampleOnScreen.maxY {
-            sampleOnScreen.size.height = contextBounds.maxY - sampleOnScreen.minY
-        }
-        let contextOnScreen = sampleOnScreen.intersection(contextBounds)
-
-        let crop = LongshotCrop(viewportOnScreen: selectionOnScreen, origin: origin, scale: scale,
-                                contextOnDisplay: contextOnScreen, hasScrollArea: area != nil)
+        let geometry = LongshotCaptureGeometry(viewport: viewport.cgRect, displaySize: screen.frame.size, origin: origin,
+                                               scale: screen.backingScaleFactor, window: target?.frame, scrollArea: area?.bounds)
+        let crop = geometry.crop
         guard crop.selection.width == Int(size.width), crop.selection.height == Int(size.height) else { throw Failure.targetChanged }
         self.crop = crop
+        self.scrollROI = geometry.roi
         self.captureTopOnScreen = origin.y + crop.sourceRect.minY
         self.target = target
         self.excludedWindows = excludingWindowNumbers
@@ -167,6 +173,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
     }
 
     func confirmViewport(from frame: Frame, previousPosition: Double?) {
+        if frame.hasNestedViewport { usesNestedViewport = true }
         if let rows = frame.measurement?.viewportRows {
             confirmedViewport = rows
         }
@@ -191,6 +198,14 @@ final class LongshotCaptureSource: LongshotFrameSource {
     }
 
     func capture(measuringOffset: Bool = false) async throws -> Frame {
+        try await readFrame(measuringOffset: measuringOffset, probing: false)
+    }
+
+    func probeScroll() async throws -> Frame {
+        try await readFrame(measuringOffset: true, probing: true)
+    }
+
+    private func readFrame(measuringOffset: Bool, probing: Bool) async throws -> Frame {
         try Task.checkCancellation()
         guard targetIsInPlace else { throw Failure.targetChanged }
         let anchor = measuringOffset ? scrollAnchor : nil
@@ -206,11 +221,12 @@ final class LongshotCaptureSource: LongshotFrameSource {
             throw Failure.frameUnavailable
         }
         let movement = before.movement == after.movement ? after.movement : nil
-        if let viewport = movement?.viewport, let scrollArea, viewport.height + 1 < scrollArea.bounds.height {
-            usesNestedViewport = true
-        }
         let measurement = movement.flatMap(pixelMeasurement)
-        guard let frame = crop.frame(pixels, position: after.position, measurement: measurement) else { throw Failure.frameUnavailable }
+        guard var frame = crop.frame(pixels, position: after.position, measurement: measurement) else { throw Failure.frameUnavailable }
+        if let viewport = movement?.viewport, let scrollArea, viewport.height + 1 < scrollArea.bounds.height {
+            frame.hasNestedViewport = true
+            if !probing { usesNestedViewport = true }
+        }
         return frame
     }
 
@@ -250,6 +266,11 @@ final class LongshotCaptureSource: LongshotFrameSource {
             return bottom > top ? top..<bottom : nil
         }
         return LongshotScrollMeasurement(offset: Int(offset.rounded()), viewportRows: viewport)
+    }
+
+    func observeScrollChanges() -> LongshotScrollChanges? {
+        guard let scrollROI, canScroll else { return nil }
+        return LongshotROIStream.start(filter: filter, roi: scrollROI)
     }
 
     func postScroll(_ points: Int) -> Bool {
@@ -431,6 +452,223 @@ final class LongshotCaptureSource: LongshotFrameSource {
             var value: CFTypeRef?
             guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
             return value
+        }
+    }
+}
+
+/// The output and the stream share the same display-local top-down point grid.
+/// The window and AX area arrive in desktop-global points.
+struct LongshotCaptureGeometry {
+    let crop: LongshotCrop
+    let roi: LongshotROI?
+
+    init(viewport: CGRect, displaySize: CGSize, origin: CGPoint, scale: CGFloat, window: CGRect?, scrollArea: CGRect?) {
+        let display = CGRect(origin: .zero, size: displaySize)
+        let target = window?.offsetBy(dx: -origin.x, dy: -origin.y)
+        let scroller = scrollArea?.offsetBy(dx: -origin.x, dy: -origin.y)
+        let available = display.intersection(target ?? display)
+        let contextBounds = available.intersection(scroller ?? available)
+        let horizontalMargin = viewport.width < 160 ? max(32, viewport.width / 2) : 0
+        var sample = viewport.insetBy(dx: -horizontalMargin, dy: -min(240, max(100, viewport.height)))
+        // Keep the visible bottom of the same window available at the end of a short selection.
+        if target != nil, !contextBounds.isEmpty, contextBounds.maxY > sample.maxY {
+            sample.size.height = contextBounds.maxY - sample.minY
+        }
+        crop = LongshotCrop(viewportOnScreen: viewport.offsetBy(dx: origin.x, dy: origin.y), origin: origin,
+                            scale: scale, contextOnDisplay: sample.intersection(contextBounds), hasScrollArea: scroller != nil)
+
+        // A display filter is display-relative even when it includes a window.
+        // A window straddling another display has no unambiguous scale here.
+        roi = target.flatMap { display.contains($0) ? LongshotROI(in: viewport.intersection(contextBounds), scale: scale) : nil }
+    }
+}
+
+struct LongshotROI: Sendable {
+    private let rect: CGRect
+    private let scale: CGFloat
+    private let width, height: Int
+
+    init?(in bounds: CGRect, scale: CGFloat) {
+        guard !bounds.isEmpty else { return nil }
+        let left = ceil(bounds.minX), top = ceil(bounds.minY)
+        let width = floor(bounds.maxX) - left, height = floor(bounds.maxY) - top
+        // Round inwards so the observation cannot include anything outside the selection or scroll area.
+        guard width >= 24, height >= 24 else { return nil }
+        rect = CGRect(x: left, y: top, width: width, height: height)
+        self.scale = scale
+        let pixels = LongshotCrop.pixels(rect, scale: scale)
+        self.width = pixels.width
+        self.height = pixels.height
+    }
+
+    func configuration(nativeScale: CGFloat) -> SCStreamConfiguration? {
+        guard nativeScale == scale else { return nil }
+        let config = SCStreamConfiguration()
+        config.sourceRect = rect
+        config.width = width
+        config.height = height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        config.queueDepth = 3
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.captureResolution = .best
+        config.ignoreShadowsDisplay = true
+        config.scalesToFit = false
+        config.capturesAudio = false
+        config.showsCursor = false
+        return config
+    }
+
+    /// Complete unscaled frames only. The content rect is in surface points, dirty rects in pixels.
+    func changeTime(in info: [SCStreamFrameInfo: Any], pixelWidth: Int, pixelHeight: Int) -> UInt64? {
+        guard pixelWidth == width, pixelHeight == height,
+              let status = info[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+              let time = info[.displayTime] as? UInt64,
+              let nativeScale = info[.scaleFactor] as? Double, nativeScale == scale,
+              let contentScale = info[.contentScale] as? Double, abs(contentScale - 1) < 0.001,
+              let content = (info[.contentRect] as? NSValue)?.rectValue, content.origin == .zero,
+              abs(content.width * scale - CGFloat(width)) < 1, abs(content.height * scale - CGFloat(height)) < 1,
+              let dirty = info[.dirtyRects] as? [NSValue] else { return nil }
+        let surface = CGRect(x: 0, y: 0, width: width, height: height)
+        return dirty.contains { !$0.rectValue.isEmpty && surface.contains($0.rectValue) } ? time : nil
+    }
+}
+
+/// The physical slot outlives a cancelled session only until ScreenCaptureKit
+/// retires start/stop. A new session can use one-shot reads in the meantime.
+@MainActor
+private final class LongshotROIStream: LongshotScrollChanges {
+    private static var physical: LongshotROIStream?
+    private static var canStart = true
+    private let stream: SCStream
+    private let output: Output
+    private var started = false
+    private var retired = false
+    private var stoppedBySystem = false
+    private var events: AsyncStream<Void>?
+    private var activationObserver: NSObjectProtocol?
+
+    private init(filter: SCContentFilter, configuration: SCStreamConfiguration, roi: LongshotROI) {
+        output = Output(roi: roi)
+        stream = SCStream(filter: filter, configuration: configuration, delegate: output)
+        output.onFailure = { [weak self] in
+            self?.stoppedBySystem = true
+            self?.stop()
+        }
+    }
+
+    static func start(filter: SCContentFilter, roi: LongshotROI) -> LongshotROIStream? {
+        guard canStart, physical == nil, let config = roi.configuration(nativeScale: CGFloat(filter.pointPixelScale)) else { return nil }
+        let observer = LongshotROIStream(filter: filter, configuration: config, roi: roi)
+        do {
+            try observer.stream.addStreamOutput(observer.output, type: .screen, sampleHandlerQueue: observer.output.queue)
+        } catch { return nil }
+        physical = observer
+        observer.activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak observer] _ in MainActor.assumeIsolated { observer?.stop() } }
+        Task {
+            guard !observer.retired else { physical = nil; return }
+            do {
+                try await observer.stream.startCapture()
+                observer.started = true
+                if observer.retired { await observer.stopCapture() }
+            } catch {
+                observer.stop()
+                physical = nil
+            }
+        }
+        return observer
+    }
+
+    var isObserving: Bool { started && !retired }
+
+    func arm() {
+        guard isObserving else { return }
+        events = output.arm()
+    }
+
+    func wait(until deadline: ContinuousClock.Instant) async -> Bool {
+        guard let events else { return false }
+        self.events = nil
+        defer { output.disarm() }
+        let changed = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await events.first { _ in true } != nil }
+            group.addTask {
+                try? await ContinuousClock().sleep(until: deadline)
+                return false
+            }
+            let changed = await group.next() ?? false
+            group.cancelAll()
+            return changed
+        }
+        if !changed { stop() }
+        return changed
+    }
+
+    func stop() {
+        guard !retired else { return }
+        retired = true
+        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
+        activationObserver = nil
+        events = nil
+        output.disarm()
+        try? stream.removeStreamOutput(output, type: .screen)
+        if started { Task { await stopCapture() } }
+    }
+
+    private func stopCapture() async {
+        if !stoppedBySystem {
+            do { try await stream.stopCapture() }
+            catch {
+                // An unconfirmed native stop must never allow an overlapping stream.
+                Self.canStart = stoppedBySystem
+            }
+        }
+        Self.physical = nil
+    }
+
+    private final class Output: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+        let queue = DispatchQueue(label: "io.zzusec.isnip.longshot-roi", qos: .userInitiated)
+        var onFailure: (@MainActor () -> Void)?
+        private let roi: LongshotROI
+        private let lock = NSLock()
+        private var armed: (after: UInt64, signal: AsyncStream<Void>.Continuation)?
+
+        init(roi: LongshotROI) { self.roi = roi }
+
+        func arm() -> AsyncStream<Void> {
+            disarm()
+            let (events, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            lock.withLock { armed = (mach_absolute_time(), signal) }
+            return events
+        }
+
+        func disarm() {
+            let signal = lock.withLock {
+                defer { armed = nil }
+                return armed?.signal
+            }
+            signal?.finish()
+        }
+
+        func stream(_ stream: SCStream, didStopWithError error: Error) {
+            disarm()
+            Task { @MainActor [weak self] in self?.onFailure?() }
+        }
+
+        func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+            guard type == .screen, lock.withLock({ armed != nil }),
+                  let buffer = sample.imageBuffer,
+                  let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
+                  let time = roi.changeTime(in: info, pixelWidth: CVPixelBufferGetWidth(buffer),
+                                            pixelHeight: CVPixelBufferGetHeight(buffer)) else { return }
+            let signal = lock.withLock {
+                guard let armed, time > armed.after else { return nil as AsyncStream<Void>.Continuation? }
+                self.armed = nil
+                return armed.signal
+            }
+            signal?.yield(())
+            signal?.finish()
         }
     }
 }

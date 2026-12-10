@@ -1180,3 +1180,28 @@ extension ClipboardActionTests {
         }
     }
 }
+
+extension ClipboardActionTests {
+    func testConcurrentLongshotLeasesShareTheSameOriginalAfterSaveOwnerLeaves() async throws {
+        let image = try XCTUnwrap(pixels(123, 789).makeCGImage())
+        let scale = 1.625
+        var encodes = 0
+        var files = LongshotSavePNG.IO()
+        files.encode = { image, scale, url in
+            encodes += 1
+            try LongshotOutput.writePNG(image, scale: scale, to: url)
+        }
+        let leases: [DeferredClipboard.Source] = try await {
+            let original = LongshotSavePNG(image, scale: scale, files: files)
+            async let first = Task.detached { try original.clipboardSource() }.value
+            async let second = Task.detached { try original.clipboardSource() }.value
+            return try await [first, second]
+        }()
+        XCTAssertEqual(encodes, 1)
+        for lease in leases {
+            XCTAssertTrue(lease.isCold)
+            XCTAssertEqual(lease.scale, scale)
+            XCTAssertTrue(lease.loadImage().flatMap(PixelBufferRGBA.init(cgImage:)) == PixelBufferRGBA(cgImage: image))
+        }
+    }
+}
