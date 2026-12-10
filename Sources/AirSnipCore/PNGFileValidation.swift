@@ -25,14 +25,49 @@ struct PNGGeometry {
     let dpiX: Double, dpiY: Double
 
     init?(_ url: URL) {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        self.init(source: source)
+    }
+
+    init?(source: CGImageSource) {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let w = properties[kCGImagePropertyPixelWidth] as? Int,
               let h = properties[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 else { return nil }
-        width = w; height = h
+        width = w
+        height = h
         let png = properties[kCGImagePropertyPNGDictionary] as? [CFString: Any]
+        // Prefer pHYs: ImageIO rounds its top-level DPI, and no DPI means one point per pixel.
         dpiX = (png?[kCGImagePropertyPNGXPixelsPerMeter] as? Double).map { $0 * 0.0254 } ?? (properties[kCGImagePropertyDPIWidth] as? Double ?? 72)
         dpiY = (png?[kCGImagePropertyPNGYPixelsPerMeter] as? Double).map { $0 * 0.0254 } ?? (properties[kCGImagePropertyDPIHeight] as? Double ?? 72)
+    }
+
+    func matchesDensity(of other: Self) -> Bool {
+        abs(dpiX - other.dpiX) < 0.5 && abs(dpiY - other.dpiY) < 0.5
+    }
+}
+
+private struct PNGHeader {
+    let width: Int, height: Int
+    let depth: Int, color: Int
+    let bitsPerPixel: Int
+    let interlaced: Bool
+
+    private static let depths = [0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16]]
+    private static let channels = [0: 1, 2: 3, 3: 1, 4: 2, 6: 4]
+
+    init?(_ bytes: UnsafeRawBufferPointer) {
+        depth = Int(bytes[8])
+        color = Int(bytes[9])
+        guard bytes[10] == 0, bytes[11] == 0, bytes[12] <= 1,
+              Self.depths[color]?.contains(depth) == true, let channels = Self.channels[color] else { return nil }
+        width = Int(UInt32(bigEndian: bytes.loadUnaligned(as: UInt32.self)))
+        height = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
+        bitsPerPixel = channels * depth
+        interlaced = bytes[12] == 1
+    }
+
+    func scanlines() -> PNGScanlines? {
+        PNGScanlines(width: width, height: height, bits: bitsPerPixel, interlaced: interlaced)
     }
 }
 
@@ -59,6 +94,7 @@ private final class PNGScanlines {
     }
     deinit { inflateEnd(&stream) }
     var complete: Bool { ended && rows.isEmpty && rowOffset == 0 }
+    var coversClipboardRowLengths: Bool { rows.allSatisfy { $0.length <= UInt32.max } }
 
     // Indexed PNGs may have fewer palette entries than the bit depth permits. Unfilter
     // only those rows, including Adam7 pass boundaries, before trusting their indices.
@@ -153,7 +189,7 @@ enum PNGFileValidation {
             return data
         }
         func word(_ data: Data) -> UInt32 { data.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) } }
-        guard read(8) == Data([137,80,78,71,13,10,26,10]) else { return false }
+        guard read(8) == Data(PNGMemoryValidation.signature) else { return false }
         var remaining = identity.size - 8, paletteCount = 0, depth = 0, color = 0, sawIDAT = false, previous = ""
         var sawTransparency = false, sawDensity = false
         var raster: PNGScanlines?
@@ -190,20 +226,18 @@ enum PNGFileValidation {
                 crc = block.withUnsafeBytes { crc32(crc, $0.bindMemory(to: UInt8.self).baseAddress, UInt32(block.count)) }
                 n -= block.count
                 if type == "IHDR" {
-                    depth = Int(block[8])
-                    color = Int(block[9])
-                    let validDepths = [0:[1,2,4,8,16], 2:[8,16], 3:[1,2,4,8], 4:[8,16], 6:[8,16]]
-                    guard word(block) == geometry.width, word(block.dropFirst(4)) == geometry.height,
-                          let channels = [0:1,2:3,3:1,4:2,6:4][color], validDepths[color]?.contains(Int(block[8])) == true,
-                          block[10] == 0, block[11] == 0, block[12] <= 1 else { return false }
-                    raster = PNGScanlines(width: geometry.width, height: geometry.height, bits: channels * Int(block[8]), interlaced: block[12] == 1)
+                    guard let header = block.withUnsafeBytes(PNGHeader.init),
+                          header.width == geometry.width, header.height == geometry.height else { return false }
+                    depth = header.depth
+                    color = header.color
+                    raster = header.scanlines()
                 } else if type == "pHYs", block[8] > 1 { return false }
                 else if type == "IDAT", raster?.feed(block, paletteCount: color == 3 ? paletteCount : nil, valid: valid) != true { return false }
             }
             guard read(4).map(word) == UInt32(crc) else { return false }
             if type == "IEND" {
                 guard valid(), let actual = PNGGeometry(url) else { return false }
-                return abs(actual.dpiX - geometry.dpiX) < 0.5 && abs(actual.dpiY - geometry.dpiY) < 0.5
+                return actual.matchesDensity(of: geometry)
                     && FileFingerprint(at: url) == identity && valid()
             }
             previous = type
@@ -214,25 +248,45 @@ enum PNGFileValidation {
 
 // ImageIO alone can tolerate corrupt chunks. Scan without copying the raster.
 enum PNGMemoryValidation {
-    private static let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    static let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
 
     static func validateRaster(_ data: Data, width: Int, height: Int, depth: Int, valid: () -> Bool) -> Bool {
-        guard valid(), data.count >= 33 else { return false }
-        let raster = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> PNGScanlines? in
-            let encodedWidth = UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
-            let encodedHeight = UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 20, as: UInt32.self))
-            guard encodedWidth == width, encodedHeight == height, width > 0, height > 0, bytes[24] == depth,
-                  let channels = [0: 1, 2: 3, 3: 1, 4: 2, 6: 4][bytes[25]] else { return nil }
-            return PNGScanlines(width: width, height: height, bits: channels * depth, interlaced: bytes[28] == 1)
-        }
-        guard let raster else { return false }
-        let complete = validate(data) { bytes, paletteCount in
-            raster.feed(bytes, paletteCount: paletteCount, valid: valid)
-        }
-        return complete && raster.complete && valid()
+        scanRaster(data, width: width, height: height, backingDepth: depth, valid: valid)
     }
 
-    static func validate(_ data: Data, readImageData: (UnsafeRawBufferPointer, Int?) -> Bool = { _, _ in true }) -> Bool {
+    static func validateClipboardRaster(_ data: Data, width: Int, height: Int) -> Bool {
+        scanRaster(data, width: width, height: height, backingDepth: nil, valid: { true })
+    }
+
+    private static func scanRaster(_ data: Data, width: Int, height: Int, backingDepth: Int?, valid: () -> Bool) -> Bool {
+        guard valid(), width > 0, height > 0 else { return false }
+        var raster: PNGScanlines?
+        var compressedCount = 0
+        let complete = scan(data, readHeader: { header in
+            guard header.width == width, header.height == height,
+                  backingDepth == nil || header.depth == backingDepth,
+                  let scanlines = header.scanlines() else { return false }
+            raster = scanlines
+            return backingDepth != nil || scanlines.coversClipboardRowLengths
+        }, readImageData: { bytes, paletteCount in
+            // Only backing and file validation enforce palette indices. Clipboard still
+            // asks ImageIO to decode and report a complete image after this scan.
+            if backingDepth == nil {
+                compressedCount += bytes.count
+                guard compressedCount <= UInt32.max else { return false }
+            }
+            return raster?.feed(bytes, paletteCount: backingDepth == nil ? nil : paletteCount, valid: valid) == true
+        })
+        return complete && raster?.complete == true && valid()
+    }
+
+    static func validate(_ data: Data) -> Bool {
+        scan(data, readHeader: { _ in true }, readImageData: { _, _ in true })
+    }
+
+    private static func scan(
+        _ data: Data, readHeader: (PNGHeader) -> Bool, readImageData: (UnsafeRawBufferPointer, Int?) -> Bool
+    ) -> Bool {
         guard data.count >= 33, data.starts(with: signature) else { return false }
         return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
             var offset = signature.count
@@ -251,9 +305,9 @@ enum PNGMemoryValidation {
                 offset += length + 12
                 switch type {
                 case "IHDR":
-                    guard previous.isEmpty, length == 13, bytes[26] == 0, bytes[27] == 0, bytes[28] <= 1 else { return false }
-                    let depths: [Int: [UInt8]] = [0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16]]
-                    guard depths[Int(bytes[25])]?.contains(bytes[24]) == true else { return false }
+                    guard previous.isEmpty, length == 13,
+                          let header = PNGHeader(UnsafeRawBufferPointer(start: payload + 4, count: length)),
+                          readHeader(header) else { return false }
                 case "PLTE":
                     guard paletteCount == 0, !startedImageData, bytes[25] != 0, bytes[25] != 4, length > 0,
                           length <= 768, length.isMultiple(of: 3) else { return false }

@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import zlib
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
@@ -324,6 +323,11 @@ public struct PngCompressionResult: Sendable, Equatable {
         self.usedOxipng = usedOxipng
     }
 
+    fileprivate init(data: Data, originalBytes: Int? = nil, usedPngquant: Bool = false, usedOxipng: Bool = false) {
+        self.init(data: data, originalBytes: originalBytes ?? data.count, compressedBytes: data.count,
+                  usedPngquant: usedPngquant, usedOxipng: usedOxipng)
+    }
+
     public var savedRatioPercent: Int {
         guard originalBytes > 0, compressedBytes < originalBytes else { return 0 }
         let pct = (Double(originalBytes - compressedBytes) / Double(originalBytes)) * 100.0
@@ -355,8 +359,6 @@ public enum PngSmartCompressor {
         case fastQuantizeOnly
         case fullPipeline(oxipngMax: Bool)
     }
-
-    private static let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 
     public static func formatByteCount(_ bytes: Int) -> String {
         if bytes >= 1_000_000 {
@@ -411,22 +413,17 @@ public enum PngSmartCompressor {
     }
 
     private static func isValidPNG(_ data: Data) -> Bool {
-        guard data.count > pngMagic.count else { return false }
-        return Array(data.prefix(pngMagic.count)) == pngMagic
+        data.count > PNGMemoryValidation.signature.count && data.starts(with: PNGMemoryValidation.signature)
     }
 
-    @discardableResult
-    private static func runTool(_ executable: URL, arguments: [String]) -> Int32 {
-        let deadline = DispatchTime.now() + .seconds(15)
-        guard let ticket = HelperSupervisor.shared.admit(.file(PixelCost.budget + 1), deadline: deadline) else { return -1 }
-        return HelperSupervisor.shared.run(executable, arguments: arguments, ticket: ticket, until: deadline) ? 0 : -1
-    }
-
-    static func quantizeArguments(speed: Int, quality: PngCompressionQualityPreset,
-                                          input: URL, output: URL) -> [String] {
+    static func quantizeArguments(speed: Int, quality: PngCompressionQualityPreset, input: URL, output: URL) -> [String] {
         var args = ["--speed", String(speed)]
         if let range = quality.qualityArgument { args += ["--quality", range] }
         return args + ["--force", "--output", output.path, "--", input.path]
+    }
+
+    static func optimizeArguments(input: URL, output: URL, max: Bool = true) -> [String] {
+        ["-o", max ? "max" : "4", "--strip", "safe", "--out", output.path, input.path]
     }
 
     package static func makeClipboardWorkspace() throws -> ResourceWorkspace {
@@ -481,84 +478,36 @@ public enum PngSmartCompressor {
     }
 
     package static func isCompleteClipboardPNG(_ data: Data, matching raw: Data) -> Bool {
-        // ImageIO alone tolerates incomplete rasters and bad CRCs (including a second IEND).
-        guard let compressed = pngImageData(data) else { return false }
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+        guard isValidPNG(data), let source = CGImageSourceCreateWithData(data as CFData, nil),
               let original = CGImageSourceCreateWithData(raw as CFData, nil),
-              let before = CGImageSourceCopyPropertiesAtIndex(original, 0, nil) as? [CFString: Any],
-              let after = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return false }
-        for key in [kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight] {
-            guard before[key] as? NSNumber == after[key] as? NSNumber else { return false }
-        }
-        func dpi(_ properties: [CFString: Any], _ dpiKey: CFString, _ ppmKey: CFString) -> Double {
-            // ImageIO can round top-level DPI to integers; prefer the physical density from pHYs.
-            if let png = properties[kCGImagePropertyPNGDictionary] as? [CFString: Any],
-               let pixelsPerMeter = png[ppmKey] as? Double {
-                return pixelsPerMeter * 0.0254
-            }
-            // Without a physical resolution NSImage uses one point per pixel.
-            return properties[dpiKey] as? Double ?? 72
-        }
-        for (dpiKey, ppmKey) in [(kCGImagePropertyDPIWidth, kCGImagePropertyPNGXPixelsPerMeter),
-                                 (kCGImagePropertyDPIHeight, kCGImagePropertyPNGYPixelsPerMeter)] {
-            let beforeDPI = dpi(before, dpiKey, ppmKey)
-            let afterDPI = dpi(after, dpiKey, ppmKey)
-            guard beforeDPI.isFinite, afterDPI.isFinite, abs(beforeDPI - afterDPI) < 0.5 else { return false }
-        }
-        guard let width = before[kCGImagePropertyPixelWidth] as? Int,
-              let height = before[kCGImagePropertyPixelHeight] as? Int,
-              let channels = [0: 1, 2: 3, 3: 1, 4: 2, 6: 4][Int(data[25])],
-              hasCompleteRaster(compressed, width: width, height: height, bitsPerPixel: Int(data[24]) * channels,
-                                interlaced: data[28] == 1) else { return false }
+              let before = PNGGeometry(source: original), let after = PNGGeometry(source: source),
+              before.width == after.width, before.height == after.height, after.matchesDensity(of: before),
+              PNGMemoryValidation.validateClipboardRaster(data, width: before.width, height: before.height) else { return false }
         return CGImageSourceCreateImageAtIndex(source, 0, nil) != nil && CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
     }
 
-    private static func pngImageData(_ data: Data) -> Data? {
-        var imageData = Data()
-        guard PNGMemoryValidation.validate(data, readImageData: { bytes, _ in
-            imageData.append(contentsOf: bytes)
-            return true
-        }) else { return nil }
-        return imageData
+    private static func withPNGInput(
+        _ data: Data, prefix: String, name: String, _ compress: (URL) -> PngCompressionResult
+    ) -> PngCompressionResult? {
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        guard (try? fm.createDirectory(at: directory, withIntermediateDirectories: true)) != nil else { return nil }
+        defer { try? fm.removeItem(at: directory) }
+        let input = directory.appendingPathComponent(name)
+        guard (try? data.write(to: input, options: .atomic)) != nil else { return nil }
+        return compress(input)
     }
 
-    /// Inflate one filtered scanline at a time: checking a tall screenshot doesn't need a second full bitmap.
-    private static func hasCompleteRaster(_ compressed: Data, width: Int, height: Int, bitsPerPixel: Int, interlaced: Bool) -> Bool {
-        guard let count = UInt32(exactly: compressed.count), width > 0, height > 0 else { return false }
-        return compressed.withUnsafeBytes { input in
-            var stream = z_stream()
-            guard inflateInit_(&stream, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return false }
-            defer { inflateEnd(&stream) }
-            stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: UInt8.self).baseAddress)
-            stream.avail_in = count
-            // Adam7 pads each pass to a byte boundary independently.
-            let passes = interlaced ? [
-                (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
-                (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)
-            ] : [(0, 0, 1, 1)]
-            for (x, y, dx, dy) in passes where width > x && height > y {
-                let columns = (width - x + dx - 1) / dx
-                let rowSize = 1 + (columns * bitsPerPixel + 7) / 8
-                guard let capacity = UInt32(exactly: rowSize) else { return false }
-                var row = Data(count: rowSize)
-                let complete = row.withUnsafeMutableBytes { output in
-                    for _ in stride(from: y, to: height, by: dy) {
-                        stream.next_out = output.bindMemory(to: UInt8.self).baseAddress
-                        stream.avail_out = capacity
-                        let rc = inflate(&stream, Z_NO_FLUSH)
-                        guard (rc == Z_OK || rc == Z_STREAM_END), stream.avail_out == 0, output[0] <= 4 else { return false }
-                    }
-                    return true
-                }
-                guard complete else { return false }
-            }
-            var extra: UInt8 = 0
-            return withUnsafeMutablePointer(to: &extra) { byte in
-                stream.next_out = byte
-                stream.avail_out = 1
-                return inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.avail_out == 1 && stream.avail_in == 0
-            }
+    private static func candidate(_ tool: URL, arguments: [String], output: URL, atMost byteLimit: Int) -> Data? {
+        func runTool() -> Bool {
+            let deadline = DispatchTime.now() + .seconds(15)
+            let supervisor = HelperSupervisor.shared
+            guard let ticket = supervisor.admit(.file(PixelCost.budget + 1), deadline: deadline) else { return false }
+            return supervisor.run(tool, arguments: arguments, ticket: ticket, until: deadline)
         }
+        guard runTool() else { return nil }
+        guard let data = try? Data(contentsOf: output), data.count <= byteLimit, isValidPNG(data) else { return nil }
+        return data
     }
 
     public static func compress(
@@ -566,153 +515,46 @@ public enum PngSmartCompressor {
         quality: PngCompressionQualityPreset = .visuallyLossless,
         mode: Mode = .fullPipeline(oxipngMax: true)
     ) -> PngCompressionResult {
-        guard isValidPNG(rawPngData) else {
-            return PngCompressionResult(
-                data: rawPngData,
-                originalBytes: rawPngData.count,
-                compressedBytes: rawPngData.count,
-                usedPngquant: false,
-                usedOxipng: false
-            )
-        }
+        let original = PngCompressionResult(data: rawPngData)
+        guard isValidPNG(rawPngData) else { return original }
 
-        let fm = FileManager.default
-        let workDir = fm.temporaryDirectory.appendingPathComponent("isnip-png-\(UUID().uuidString)", isDirectory: true)
-        do {
-            try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
-        } catch {
-            return PngCompressionResult(
-                data: rawPngData,
-                originalBytes: rawPngData.count,
-                compressedBytes: rawPngData.count,
-                usedPngquant: false,
-                usedOxipng: false
-            )
-        }
-        defer {
-            try? fm.removeItem(at: workDir)
-        }
-
-        let inputURL = workDir.appendingPathComponent("input.png")
-        let quantURL = workDir.appendingPathComponent("quant.png")
-        let oxiURL = workDir.appendingPathComponent("oxi.png")
-
-        do {
-            try rawPngData.write(to: inputURL, options: .atomic)
-        } catch {
-            return PngCompressionResult(
-                data: rawPngData,
-                originalBytes: rawPngData.count,
-                compressedBytes: rawPngData.count,
-                usedPngquant: false,
-                usedOxipng: false
-            )
-        }
-
-        var bestData = rawPngData
-        var bestFileURL = inputURL
-        var didPngquant = false
-        var didOxipng = false
-
-        if let pngquantURL = resolveHelperBinary(named: "pngquant") {
-            let args = quantizeArguments(speed: 1, quality: quality, input: inputURL, output: quantURL)
-            let rc = runTool(pngquantURL, arguments: args)
-            if rc == 0,
-               let qData = try? Data(contentsOf: quantURL),
-               isValidPNG(qData),
-               qData.count < bestData.count {
-                bestData = qData
-                bestFileURL = quantURL
-                didPngquant = true
+        return withPNGInput(rawPngData, prefix: "isnip-png", name: "input.png") { input in
+            let directory = input.deletingLastPathComponent()
+            let quant = directory.appendingPathComponent("quant.png")
+            var quantized: Data?
+            if let tool = resolveHelperBinary(named: "pngquant") {
+                quantized = candidate(tool, arguments: quantizeArguments(speed: 1, quality: quality, input: input, output: quant),
+                                      output: quant, atMost: rawPngData.count - 1)
             }
-        }
-
-        if case .fullPipeline(let oxipngMax) = mode,
-           let oxipngURL = resolveHelperBinary(named: "oxipng") {
-            let optLevel = oxipngMax ? "max" : "4"
-            let args = ["-o", optLevel, "--strip", "safe", "--out", oxiURL.path, bestFileURL.path]
-            let rc = runTool(oxipngURL, arguments: args)
-            if rc == 0,
-               let oData = try? Data(contentsOf: oxiURL),
-               isValidPNG(oData),
-               oData.count <= bestData.count {
-                bestData = oData
-                didOxipng = true
+            let current = quantized ?? rawPngData
+            var optimized: Data?
+            if case .fullPipeline(let maximum) = mode, let tool = resolveHelperBinary(named: "oxipng") {
+                let oxi = directory.appendingPathComponent("oxi.png")
+                optimized = candidate(tool, arguments: optimizeArguments(input: quantized == nil ? input : quant, output: oxi, max: maximum),
+                                      output: oxi, atMost: current.count)
             }
-        }
-
-        return PngCompressionResult(
-            data: bestData,
-            originalBytes: rawPngData.count,
-            compressedBytes: bestData.count,
-            usedPngquant: didPngquant,
-            usedOxipng: didOxipng
-        )
+            return PngCompressionResult(data: optimized ?? current, originalBytes: rawPngData.count,
+                                        usedPngquant: quantized != nil, usedOxipng: optimized != nil)
+        } ?? original
     }
 
-    /// Runs lossless `oxipng -o max --strip safe` on an already-quantized (or raw) PNG buffer.
+    /// Runs lossless oxipng on an already-quantized (or raw) PNG buffer.
     public static func optimizeWithOxipng(
         _ currentPngData: Data,
         originalBytes: Int,
         usedPngquant: Bool,
         oxipngMax: Bool = true
     ) -> PngCompressionResult {
-        guard isValidPNG(currentPngData),
-              let oxipngURL = resolveHelperBinary(named: "oxipng") else {
-            return PngCompressionResult(
-                data: currentPngData,
-                originalBytes: originalBytes,
-                compressedBytes: currentPngData.count,
-                usedPngquant: usedPngquant,
-                usedOxipng: false
-            )
-        }
-        let fm = FileManager.default
-        let workDir = fm.temporaryDirectory.appendingPathComponent("isnip-oxi-\(UUID().uuidString)", isDirectory: true)
-        guard (try? fm.createDirectory(at: workDir, withIntermediateDirectories: true)) != nil else {
-            return PngCompressionResult(
-                data: currentPngData,
-                originalBytes: originalBytes,
-                compressedBytes: currentPngData.count,
-                usedPngquant: usedPngquant,
-                usedOxipng: false
-            )
-        }
-        defer { try? fm.removeItem(at: workDir) }
-
-        let inURL = workDir.appendingPathComponent("in.png")
-        let outURL = workDir.appendingPathComponent("out.png")
-        guard (try? currentPngData.write(to: inURL, options: .atomic)) != nil else {
-            return PngCompressionResult(
-                data: currentPngData,
-                originalBytes: originalBytes,
-                compressedBytes: currentPngData.count,
-                usedPngquant: usedPngquant,
-                usedOxipng: false
-            )
-        }
-        let optLevel = oxipngMax ? "max" : "4"
-        let rc = runTool(oxipngURL, arguments: ["-o", optLevel, "--strip", "safe", "--out", outURL.path, inURL.path])
-        if rc == 0,
-           let outData = try? Data(contentsOf: outURL),
-           isValidPNG(outData),
-           outData.count <= currentPngData.count {
-            return PngCompressionResult(
-                data: outData,
-                originalBytes: originalBytes,
-                compressedBytes: outData.count,
-                usedPngquant: usedPngquant,
-                usedOxipng: true
-            )
-        }
-        return PngCompressionResult(
-            data: currentPngData,
-            originalBytes: originalBytes,
-            compressedBytes: currentPngData.count,
-            usedPngquant: usedPngquant,
-            usedOxipng: false
-        )
+        let original = PngCompressionResult(data: currentPngData, originalBytes: originalBytes, usedPngquant: usedPngquant)
+        guard isValidPNG(currentPngData), let tool = resolveHelperBinary(named: "oxipng") else { return original }
+        return withPNGInput(currentPngData, prefix: "isnip-oxi", name: "in.png") { input in
+            let output = input.deletingLastPathComponent().appendingPathComponent("out.png")
+            guard let optimized = candidate(tool, arguments: optimizeArguments(input: input, output: output, max: oxipngMax),
+                                            output: output, atMost: currentPngData.count) else { return original }
+            return PngCompressionResult(data: optimized, originalBytes: originalBytes, usedPngquant: usedPngquant, usedOxipng: true)
+        } ?? original
     }
+
 }
 
 public enum ImageEncoder {
@@ -779,8 +621,7 @@ public enum ImageEncoder {
     ) throws -> Data {
         switch format {
         case .png:
-            let props = dpiProperties(for: .png, scale: scale)
-            let raw = try encodeWithImageIO(image, utType: UTType.png.identifier, properties: props)
+            let raw = try encodeOriginalPNG(image, scale: scale)
             if smartPngCompression {
                 return PngSmartCompressor.compress(raw, quality: pngQuality, mode: .fullPipeline(oxipngMax: oxipngMax)).data
             }
@@ -804,18 +645,12 @@ public enum ImageEncoder {
         quality: PngCompressionQualityPreset = .visuallyLossless,
         mode: PngSmartCompressor.Mode = .fullPipeline(oxipngMax: true)
     ) throws -> PngCompressionResult {
-        let props = dpiProperties(for: .png, scale: scale)
-        let raw = try encodeWithImageIO(image, utType: UTType.png.identifier, properties: props)
-        guard smartCompression else {
-            return PngCompressionResult(
-                data: raw,
-                originalBytes: raw.count,
-                compressedBytes: raw.count,
-                usedPngquant: false,
-                usedOxipng: false
-            )
-        }
-        return PngSmartCompressor.compress(raw, quality: quality, mode: mode)
+        let raw = try encodeOriginalPNG(image, scale: scale)
+        return smartCompression ? PngSmartCompressor.compress(raw, quality: quality, mode: mode) : PngCompressionResult(data: raw)
+    }
+
+    private static func encodeOriginalPNG(_ image: CGImage, scale: Double) throws -> Data {
+        try encodeWithImageIO(image, utType: UTType.png.identifier, properties: dpiProperties(for: .png, scale: scale))
     }
 
     private static func encodeWithImageIO(_ image: CGImage, utType: String, properties: [CFString: Any]?) throws -> Data {
