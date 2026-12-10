@@ -537,13 +537,20 @@ final class PinHistoryPerformanceTests: XCTestCase {
 
     @MainActor
     func testA2RealWindowResidency() async throws {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_RUN_PIN_BENCH"] == "1", "Opt-in 20×4K WindowServer benchmark")
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["ISNIP_RUN_PIN_BENCH"] == "1", "Opt-in 20×4K WindowServer benchmark")
         let fixture = try PinAnnotationFixture {
             $0.pinMaxCount = 20
             $0.pinHistoryLimit = 2
         }
         defer { fixture.cleanUp() }
         let manager = fixture.app.pinManager
+        manager.coldRevealParallelism = Int(environment["ISNIP_PIN_REVEAL_PARALLELISM"] ?? "") ?? 1
+        let relief = environment["ISNIP_PIN_HEAP_RELIEF"].flatMap(PinHeapTrial.Target.init).map(PinHeapTrial.init)
+        let probeInteraction = environment["ISNIP_PIN_RELIEF_OVERLAP"] == "1"
+        let rounds = environment["ISNIP_PIN_FIRST_ROUND_ONLY"] == "1" ? 1 : 3
+        if probeInteraction { await LocalVisionOCR.prewarm(languagePreference: "en").value }
+        markPinBench("idle")
         try await Task.sleep(for: .milliseconds(250))
         let idle = try pinFootprint()
         var inputs: [WeakRaster] = []
@@ -560,6 +567,7 @@ final class PinHistoryPerformanceTests: XCTestCase {
 
         let writer = DispatchSemaphore(value: 0)
         manager.annotationCompressionQueue.async { writer.wait() }
+        markPinBench("spill-1")
         manager.changeVisibility(.hideAll)
         XCTAssertEqual(manager.hiddenCount, 20)
         XCTAssertTrue(manager.windows.allSatisfy { !$0.window.isVisible })
@@ -571,31 +579,97 @@ final class PinHistoryPerformanceTests: XCTestCase {
         let urls = fixture.coldPinFiles()
         XCTAssertEqual(urls.count, 20)
         try await waitForPinBench("Drop all original 4K providers") { inputs.allSatisfy { $0.image == nil } }
-        try await Task.sleep(for: .milliseconds(200))
-        let cold = try pinFootprint()
         let disk = try urls.reduce(0) { $0 + (try $1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) }
         let diskAllocated = try urls.reduce(0) { $0 + (try $1.resourceValues(forKeys: [.fileAllocatedSizeKey]).fileAllocatedSize ?? 0) }
 
-        var firstTimes: [Double] = [], batchTimes: [Double] = [], decodeIntervals: [Double] = []
+        var firstTimes: [Double] = [], batchTimes: [Double] = [], installedMS: [[Double]] = []
+        var presentMS: [[Double]] = [], frameGaps: [[Double]] = []
+        var coldRounds: [[[String: UInt64]]] = []
+        var shownRounds: [[String: UInt64]] = []
+        var maxReads: [Int] = []
+        var actionProbe: [String: Double] = [:]
         var first: [String: UInt64] = [:]
-        for cycle in 0..<3 {
-            var times: [Double] = []
+        for cycle in 0..<rounds {
+            let collideWithInput = probeInteraction && cycle == rounds - 1
+            try await waitForPinBench("No outstanding reveal deliveries") { manager.pendingRevealReads == 0 }
+            markPinBench("cold-\(cycle + 1)")
+            let cooledAt = ContinuousClock.now
+            let quiet = collideWithInput ? nil : relief?.submit(after: .milliseconds(40))
+            var samples: [[String: UInt64]] = []
+            for offset in [200, 1_000, 5_000] {
+                try await Task.sleep(until: cooledAt + .milliseconds(offset), clock: .continuous)
+                samples.append(try pinFootprint())
+            }
+            coldRounds.append(samples)
+
+            var times: [Double] = [], drawn: [Double] = [], gaps: [Double] = []
+            var seen = Set<Int>()
+            var peakReads = 0
+            markPinBench("reveal-\(cycle + 1)")
             let start = DispatchTime.now()
             manager.onHiddenPinCountChanged = {
                 guard manager.hiddenCount < 20, times.count < 20 - manager.hiddenCount else { return }
                 times.append(self.elapsedMS(since: start))
+                peakReads = max(peakReads, manager.pendingRevealReads)
                 if cycle == 0, times.count == 1 { first = (try? self.pinFootprint()) ?? [:] }
             }
             defer { manager.onHiddenPinCountChanged = nil }
-            manager.changeVisibility(.showAll)
-            try await waitForPinBench("Reveal all twenty windows") { manager.hiddenCount == 0 }
-            XCTAssertEqual(times.count, 20)
-            firstTimes.append(try XCTUnwrap(times.first))
-            batchTimes.append(try XCTUnwrap(times.last))
-            for (current, previous) in zip(times, [0] + times.dropLast()) {
-                decodeIntervals.append(current - previous)
+            quiet?.cancel() // New input replaces a pressure attempt that hasn't started.
+            let started = DispatchSemaphore(value: 0)
+            let competing = collideWithInput ? relief?.submit(after: .nanoseconds(0), started: started) : nil
+            if competing != nil {
+                // Only the overlap trial waits for entry, not for pressure relief to finish.
+                _ = autoreleasepool { started.wait(timeout: .now() + .milliseconds(20)) }
             }
-            if cycle < 2 {
+            let inputAt = DispatchTime.now()
+            let ocr = collideWithInput ? Task {
+                let image = try fixture.whiteImage(width: 480, height: 96)
+                let start = DispatchTime.now()
+                _ = try await LocalVisionOCR.recognizeInBackground(cgImage: image, languagePreference: "en", detectBarcodes: false)
+                return self.elapsedMS(since: start)
+            } : nil
+            manager.changeVisibility(.showAll)
+            peakReads = max(peakReads, manager.pendingRevealReads)
+            var tick = DispatchTime.now()
+            try await waitForPinBench("Paint and order all twenty original windows", interval: .milliseconds(4)) {
+                let now = DispatchTime.now()
+                gaps.append(elapsedMS(since: tick))
+                tick = now
+                guard drawn.count < times.count else { return drawn.count == 20 }
+                NSApp.updateWindows()
+                CATransaction.flush()
+                let ordered = Set((NSWindow.windowNumbers(options: [.allSpaces]) ?? []).map(\.intValue))
+                for pin in manager.windows where pin.window.isVisible && pin.window.contentView?.needsDisplay == false {
+                    let number = pin.window.windowNumber
+                    if ordered.contains(number), seen.insert(number).inserted { drawn.append(elapsedMS(since: start)) }
+                }
+                return drawn.count == 20
+            }
+            maxReads.append(peakReads)
+            if let ocr {
+                if let pin = manager.windows.first(where: { $0.window.isVisible }) {
+                    let zoomStart = DispatchTime.now()
+                    try scrollPin(pin, by: 1, modifiers: [])
+                    NSApp.updateWindows()
+                    CATransaction.flush()
+                    actionProbe["zoom_paint_ms"] = elapsedMS(since: zoomStart)
+                }
+                actionProbe["ocr_ms"] = try await ocr.value
+                actionProbe["input_uptime_ms"] = Double(inputAt.uptimeNanoseconds) / 1_000_000
+            }
+            markPinBench("shown-\(cycle + 1)")
+            shownRounds.append(try pinFootprint())
+            XCTAssertEqual(times.count, 20)
+            firstTimes.append(try XCTUnwrap(drawn.first))
+            batchTimes.append(try XCTUnwrap(drawn.last))
+            installedMS.append(times)
+            presentMS.append(drawn)
+            frameGaps.append(gaps)
+            if environment["ISNIP_PIN_BENCH_VMMAP"] == "1" {
+                try await Task.sleep(for: .milliseconds(800))
+            }
+            if cycle + 1 < rounds {
+                markPinBench("spill-\(cycle + 2)")
                 manager.changeVisibility(.hideAll)
                 await fixture.drainPinWriter()
                 XCTAssertEqual(fixture.coldPinFiles().count, 20)
@@ -604,6 +678,20 @@ final class PinHistoryPerformanceTests: XCTestCase {
 
         try await waitForPinBench("Release all workspace files after reveal") {
             (try? FileManager.default.contentsOfDirectory(atPath: fixture.coldRoot.path).isEmpty) == true
+        }
+        var metrics: [String: Any] = [
+            "idle": idle, "hot": hot, "pending": pending, "cold_rounds": coldRounds, "shown_rounds": shownRounds, "first": first,
+            "disk_bytes": disk, "allocated_bytes": diskAllocated,
+            "spill_ms": spillMS, "first_ms": firstTimes, "batch_ms": batchTimes, "installed_ms": installedMS,
+            "present_ms": presentMS, "event_loop_gaps_ms": frameGaps,
+            "ready_or_reading": maxReads, "reveal_limit": manager.coldRevealParallelism, "heap_relief": relief?.samples ?? [],
+            "heap_target": relief?.target.rawValue ?? "none", "interaction_probe": actionProbe,
+            "display_scale": fixture.screen.backingScaleFactor, "display_width": fixture.screen.frame.width,
+            "display_height": fixture.screen.frame.height
+        ]
+        if environment["ISNIP_PIN_BENCH_SKIP_TAIL"] == "1" {
+            try reportPinBench("A2-REAL", metrics)
+            return
         }
         try FileManager.default.removeItem(at: fixture.coldRoot)
         let obstruction = Data("not a directory".utf8)
@@ -615,6 +703,8 @@ final class PinHistoryPerformanceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fixture.coldRoot), obstruction)
         let hotReveal = DispatchTime.now()
         manager.changeVisibility(.showAll)
+        NSApp.updateWindows()
+        CATransaction.flush()
         let hotRevealMS = elapsedMS(since: hotReveal)
         XCTAssertEqual(manager.hiddenCount, 0)
         XCTAssertTrue(zip(manager.windows, warm).allSatisfy { $0.cgImage === $1.image })
@@ -638,11 +728,95 @@ final class PinHistoryPerformanceTests: XCTestCase {
         try await waitForPinBench("Release all leases after quit") { fixture.coldPinFiles().isEmpty }
         XCTAssertEqual(try fixture.historyFiles().filter { $0.pathExtension == "png" }.count, 2)
 
-        try reportPinBench("A2-REAL", [
-            "idle": idle, "hot": hot, "pending": pending, "cold": cold, "first": first, "failure_hot": failed,
-            "after_quit": pinFootprint(), "disk_bytes": disk, "allocated_bytes": diskAllocated,
-            "spill_ms": spillMS, "first_ms": firstTimes, "batch_ms": batchTimes, "window_ms": decodeIntervals,
-            "failure_reveal_ms": hotRevealMS, "quit_ms": quitMS
+        metrics["failure_hot"] = failed
+        metrics["failure_reveal_ms"] = hotRevealMS
+        metrics["after_quit"] = try pinFootprint()
+        metrics["quit_ms"] = quitMS
+        try reportPinBench("A2-REAL", metrics)
+    }
+
+    @MainActor
+    func testS25RealShrunkenWindowResidency() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["ISNIP_RUN_ACTIVE_PIN_BENCH"] == "1", "Opt-in shrunken 20×4K windows")
+        let fixture = try PinAnnotationFixture { $0.pinMaxCount = 20 }
+        defer { fixture.cleanUp() }
+        let manager = fixture.app.pinManager
+        let spill = environment["ISNIP_PIN_ACTIVE_SPILL"] == "1"
+        let divisor = CGFloat(Int(environment["ISNIP_PIN_SHRINK_DIVISOR"] ?? "") ?? 5)
+        let scale = fixture.screen.backingScaleFactor
+        if spill {
+            manager.scheduleVisibleSpill = { delay, work in
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+        }
+        markPinBench("active-idle")
+        let idle = try pinFootprint()
+        var inputs: [WeakRaster] = []
+        for index in 0..<20 {
+            try autoreleasepool {
+                let image = try resident4K(seed: index)
+                inputs.append(WeakRaster(image))
+                XCTAssertTrue(manager.createPin(cgImage: image, backingScale: divisor == 5 ? scale : scale * divisor,
+                                                preferredScreenOriginAppKit: nil, config: fixture.config))
+                // 20% is reachable through the ordinary zoom floor, without a
+                // synthetic frame change or a different source backing scale.
+                if divisor == 5, let pin = manager.windows.last {
+                    for _ in 0..<32 where pin.zoomScale > 0.2 { try scrollPin(pin, by: -1, modifiers: []) }
+                    XCTAssertEqual(pin.zoomScale, 0.2)
+                }
+            }
+        }
+        let frames = manager.windows.map(\.window.frame)
+        let numbers = manager.windows.map(\.window.windowNumber)
+        let key = NSApp.keyWindow
+        NSApp.updateWindows()
+        CATransaction.flush()
+        markPinBench("active-hot")
+        let hot = try pinFootprint()
+        let start = DispatchTime.now()
+        if spill {
+            try await waitForPinBench("Drop the original providers after the real idle deadline", timeout: .seconds(120)) {
+                inputs.allSatisfy { $0.image == nil } && manager.windows.allSatisfy { $0.originalLease != nil }
+            }
+        } else {
+            let hold = Int(environment["ISNIP_PIN_HOT_HOLD_MS"] ?? "") ?? 2_700
+            try await Task.sleep(for: .milliseconds(hold))
+            XCTAssertTrue(inputs.allSatisfy { $0.image != nil })
+        }
+        let settledMS = elapsedMS(since: start)
+        try await Task.sleep(for: .milliseconds(200))
+        markPinBench("active-settled")
+        let settled = try pinFootprint()
+        XCTAssertEqual(manager.windows.map(\.window.frame), frames)
+        XCTAssertEqual(manager.windows.map(\.window.windowNumber), numbers)
+        XCTAssertEqual(manager.visibleCount, 20)
+        XCTAssertTrue(manager.windows.allSatisfy(\.window.isVisible))
+        XCTAssertTrue(NSApp.keyWindow === key)
+        let disk = try fixture.coldPinFiles().reduce(0) {
+            $0 + (try $1.resourceValues(forKeys: [.fileAllocatedSizeKey]).fileAllocatedSize ?? 0)
+        }
+        if environment["ISNIP_PIN_BENCH_VMMAP"] == "1" {
+            try await Task.sleep(for: .milliseconds(800))
+        }
+        var inputMS: [Double] = [], drawMS: [Double] = [], sharpMS: [Double] = []
+        markPinBench("active-zoom")
+        for pin in manager.windows {
+            let start = DispatchTime.now()
+            try scrollPin(pin, by: 1, modifiers: [])
+            inputMS.append(elapsedMS(since: start))
+            NSApp.updateWindows()
+            CATransaction.flush()
+            drawMS.append(elapsedMS(since: start))
+            try await waitForPinBench("The original replaces the bridge", interval: .milliseconds(2)) { pin.originalLease == nil }
+            NSApp.updateWindows()
+            CATransaction.flush()
+            sharpMS.append(elapsedMS(since: start))
+        }
+        try reportPinBench("S25-SHRUNKEN", [
+            "spill": spill, "divisor": divisor, "idle": idle, "hot": hot, "settled": settled, "settle_ms": settledMS,
+            "disk_allocated_bytes": disk, "display_scale": scale, "frame_width": frames.first?.width ?? 0,
+            "frame_height": frames.first?.height ?? 0, "input_return_ms": inputMS, "first_paint_ms": drawMS, "sharp_paint_ms": sharpMS
         ])
     }
 
@@ -726,10 +900,22 @@ final class PinHistoryPerformanceTests: XCTestCase {
     }
 
     @MainActor
-    private func waitForPinBench(_ label: String, until condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(12)
-        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        _ = try XCTUnwrap(condition() ? true : nil, label)
+    private func waitForPinBench(_ label: String, interval: Duration = .milliseconds(20), timeout: Duration = .seconds(12),
+                                 until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            _ = try XCTUnwrap(ContinuousClock.now < deadline ? true : nil, label)
+            try await Task.sleep(for: interval)
+        }
+    }
+
+    private func markPinBench(_ phase: String) {
+        let stamp = "\(getpid()) \(phase) \(DispatchTime.now().uptimeNanoseconds)"
+        if let path = ProcessInfo.processInfo.environment["ISNIP_PIN_BENCH_PHASE_FILE"] {
+            try? Data(stamp.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+        print("[PIN-PHASE] \(stamp)")
+        fflush(stdout)
     }
 
     private func pinFootprint() throws -> [String: UInt64] {
@@ -746,8 +932,19 @@ final class PinHistoryPerformanceTests: XCTestCase {
             }
         }
         guard memoryStatus == KERN_SUCCESS else { throw POSIXError(.EIO) }
-        return ["phys": usage.ri_phys_footprint, "rss": usage.ri_resident_size,
-                "peak": usage.ri_lifetime_max_phys_footprint, "compressed": memory.compressed]
+        var sample = ["phys": usage.ri_phys_footprint, "rss": usage.ri_resident_size,
+                      "peak": usage.ri_lifetime_max_phys_footprint, "compressed": memory.compressed,
+                      "internal": memory.internal, "external": memory.external, "reusable": memory.reusable,
+                      "cpu_ticks": usage.ri_user_time + usage.ri_system_time, "wakeups": usage.ri_pkg_idle_wkups,
+                      "energy_billed": usage.ri_billed_energy, "disk_read_bytes": usage.ri_diskio_bytesread]
+        if let pid = ProcessInfo.processInfo.environment["ISNIP_PIN_WS_PID"].flatMap(Int32.init) {
+            var server = rusage_info_v4()
+            let status = withUnsafeMutablePointer(to: &server) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+            }
+            if status == 0 { sample["windowserver_phys"] = server.ri_phys_footprint }
+        }
+        return sample
     }
 
     private func elapsedMS(since start: DispatchTime) -> Double {
@@ -806,5 +1003,36 @@ final class PinHistoryPerformanceTests: XCTestCase {
     private func hidePins(in app: AirSnipAppController) {
         for pin in app.pinManager.windows { pin.window.orderOut(nil) }
         app.settingsController = nil
+    }
+}
+
+private final class PinHeapTrial {
+    enum Target: String {
+        case defaultZone = "default"
+        case allZones = "all"
+    }
+
+    let target: Target
+    private let queue = DispatchQueue(label: "io.zzusec.isnip.test-idle-relief", qos: .background)
+    private let lock = NSLock()
+    private var results: [[String: UInt64]] = []
+
+    init(_ target: Target) { self.target = target }
+
+    var samples: [[String: UInt64]] { lock.withLock { results } }
+
+    func submit(after delay: DispatchTimeInterval, started: DispatchSemaphore? = nil) -> DispatchWorkItem {
+        let work = DispatchWorkItem {
+            let before = DispatchTime.now().uptimeNanoseconds
+            started?.signal()
+            let zone = self.target == .defaultZone ? malloc_default_zone() : nil
+            let bytes = malloc_zone_pressure_relief(zone, 24 * 1024 * 1024)
+            let after = DispatchTime.now().uptimeNanoseconds
+            self.lock.withLock {
+                self.results.append(["start_ns": before, "duration_ns": after - before, "reported_bytes": UInt64(bytes)])
+            }
+        }
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+        return work
     }
 }

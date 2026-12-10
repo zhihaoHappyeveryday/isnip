@@ -107,22 +107,55 @@ final class PinColdStore: @unchecked Sendable {
         }
     }
 
+    fileprivate struct VerifiedPNG {
+        let digest: SHA256.Digest
+        let width: Int
+        let height: Int
+        let depth: Int
+        let bitsPerPixel: Int
+        let bytesPerRow: Int
+        let colorSpace: CGColorSpace?
+        let bitmapInfo: CGBitmapInfo
+        let decodedBytes: Int
+
+        init(digest: SHA256.Digest, decoded image: CGImage, originalStride: Int = 0) {
+            self.digest = digest
+            width = image.width
+            height = image.height
+            depth = image.bitsPerComponent
+            bitsPerPixel = image.bitsPerPixel
+            bytesPerRow = image.bytesPerRow
+            colorSpace = image.colorSpace
+            bitmapInfo = image.bitmapInfo
+            // Allow for the decoder's expansion to four channels and aligned rows.
+            let stride = max(originalStride, image.bytesPerRow, (width * 4 * ((depth + 7) / 8) + 63) & ~63)
+            decodedBytes = PixelCost.bytes(width: width, height: height, stride: stride) ?? Int.max
+        }
+    }
+
     final class File {
         let url: URL
         let oversized: Bool
+        var pixelWidth: Int { png.width }
+        var pixelHeight: Int { png.height }
+        let decodeCost: Int
         private let workspace: ResourceWorkspace
         private let identity: FileFingerprint
-        private let digest: SHA256.Digest
+        private let png: VerifiedPNG
         fileprivate let format: RasterFormat
 
-        fileprivate init(url: URL, workspace: ResourceWorkspace, identity: FileFingerprint, digest: SHA256.Digest,
+        fileprivate init(url: URL, workspace: ResourceWorkspace, identity: FileFingerprint, png: VerifiedPNG,
                          oversized: Bool, format: RasterFormat) {
             self.url = url
             self.workspace = workspace
             self.identity = identity
-            self.digest = digest
+            self.png = png
             self.oversized = oversized
             self.format = format
+            // Count the ImageIO data/provider and a transient decode copy as well
+            // as the raster that will wait for installation on the main thread.
+            let (bytes, overflow) = png.decodedBytes.addingReportingOverflow(identity.size)
+            decodeCost = oversized || overflow || bytes > Int.max / 2 ? Int.max : bytes * 2
         }
 
         deinit {
@@ -141,12 +174,57 @@ final class PinColdStore: @unchecked Sendable {
             return image
         }
 
-        fileprivate func readPNG() -> Data? {
+        func readPNG() -> Data? {
             // ImageIO may keep the encoded bytes. Read an owned snapshot, not a
             // mapping of a spill file which will be removed after reveal.
             guard isIntact, let data = try? Data(contentsOf: url), isIntact,
-                  SHA256.hash(data: data) == digest else { return nil }
+                  SHA256.hash(data: data) == png.digest else { return nil }
             return data
+        }
+
+        private final class DeferredPixels {
+            let file: File
+            private let lock = NSLock()
+            private var data: CFData?
+
+            init(file: File) { self.file = file }
+
+            var hasDecoded: Bool { lock.withLock { data != nil } }
+
+            func bytes() -> UnsafeRawPointer? {
+                lock.withLock {
+                    if data == nil {
+                        data = autoreleasepool { file.decode()?.dataProvider?.data }
+                    }
+                    guard let data, CFDataGetLength(data) >= file.png.bytesPerRow * file.png.height else { return nil }
+                    return CFDataGetBytePtr(data).map(UnsafeRawPointer.init)
+                }
+            }
+        }
+
+        fileprivate func deferredImage() -> CGImage? {
+            guard isIntact, png.decodedBytes != Int.max, let space = png.colorSpace else { return nil }
+            // Attach the lease to the *raster's* provider. An ImageIO source may
+            // detach its encoded provider when it constructs the CGImage.
+            let pixels = DeferredPixels(file: self)
+            var callbacks = CGDataProviderDirectCallbacks(
+                version: 0, getBytePointer: { info in
+                    Unmanaged<DeferredPixels>.fromOpaque(info!).takeUnretainedValue().bytes()
+                },
+                releaseBytePointer: nil, getBytesAtPosition: nil,
+                releaseInfo: { info in Unmanaged<DeferredPixels>.fromOpaque(info!).release() }
+            )
+            let info = Unmanaged.passRetained(pixels)
+            guard let provider = CGDataProvider(directInfo: info.toOpaque(), size: off_t(png.bytesPerRow) * off_t(png.height),
+                                                callbacks: &callbacks) else {
+                info.release()
+                return nil
+            }
+            let image = CGImage(width: pixelWidth, height: pixelHeight, bitsPerComponent: png.depth,
+                                bitsPerPixel: png.bitsPerPixel, bytesPerRow: png.bytesPerRow, space: space,
+                                bitmapInfo: png.bitmapInfo, provider: provider, decode: nil, shouldInterpolate: true,
+                                intent: .defaultIntent)
+            return pixels.hasDecoded ? nil : image
         }
 
         func copy(to destination: URL) throws -> Bool {
@@ -170,15 +248,63 @@ final class PinColdStore: @unchecked Sendable {
         }
     }
 
-    struct Assets {
-        var raster: File?
-        var draft: Draft?
+    struct Original {
+        let raster: File
+        let draft: Draft?
+
+        var revealCost: Int {
+            let (bytes, overflow) = raster.decodeCost.addingReportingOverflow(draft?.file.decodeCost ?? 0)
+            return overflow ? Int.max : bytes
+        }
 
         func loadPin() -> PinAnnotationOutput? {
             let state = draft?.load()
-            guard draft == nil || state != nil, let image = raster?.decode() else { return nil }
+            guard draft == nil || state != nil, let image = raster.decode() else { return nil }
             return PinAnnotationOutput(image: image, state: state)
         }
+    }
+
+    struct PreviewProjection: Equatable {
+        let pixels: CGRect
+        let colorSpace: CGColorSpace
+
+        init?(pixels: CGRect, colorSpace: CGColorSpace, image: CGImage) {
+            // The area uses outward device pixels, not the window's minimum
+            // size in points. Only pixel-aligned projections are prefiltered.
+            let integral = pixels.integral
+            guard let width = Int(exactly: integral.width), let height = Int(exactly: integral.height),
+                  width > 0, height > 0 else { return nil }
+            let (area, overflow) = width.multipliedReportingOverflow(by: height)
+            let (original, originalOverflow) = image.width.multipliedReportingOverflow(by: image.height)
+            guard !overflow, !originalOverflow, area <= original / 4, integral == pixels,
+                  image.bitsPerComponent == 8, !image.bitmapInfo.contains(.floatComponents),
+                  colorSpace.model == .rgb else { return nil }
+            self.pixels = pixels
+            self.colorSpace = colorSpace
+        }
+
+        fileprivate func render(_ image: CGImage) -> CGImage? {
+            guard let context = CGContext(data: nil, width: Int(pixels.width), height: Int(pixels.height),
+                                          bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                            | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(origin: .zero, size: pixels.size))
+            return context.makeImage()
+        }
+    }
+
+    struct Preview {
+        let image: CGImage
+        let originalImage: CGImage
+    }
+
+    struct Assets {
+        var raster: File?
+        var draft: Draft?
+        var preview: Preview?
+
+        var original: Original? { raster.map { Original(raster: $0, draft: draft) } }
     }
 
     final class Write: @unchecked Sendable {
@@ -190,9 +316,11 @@ final class PinColdStore: @unchecked Sendable {
         private let lock = NSLock()
         private var input: Input?
         private var cancelled = false
+        let projection: PreviewProjection?
 
-        init(raster: CGImage? = nil, annotation: PinAnnotationState? = nil) {
+        init(raster: CGImage? = nil, annotation: PinAnnotationState? = nil, projection: PreviewProjection? = nil) {
             input = Input(raster: raster, annotation: annotation)
+            self.projection = projection
         }
 
         func cancel() {
@@ -215,6 +343,7 @@ final class PinColdStore: @unchecked Sendable {
     private let root: URL
     private let writeQueue: DispatchQueue
     let readQueue = DispatchQueue(label: "io.zzusec.isnip.cold-pin-read", qos: .userInitiated)
+    private let revealQueue = DispatchQueue(label: "io.zzusec.isnip.cold-pin-reveal", qos: .userInitiated, attributes: .concurrent)
     private weak var workspace: ResourceWorkspace? // Accessed only on the writer.
 
     init(root: URL, writeQueue: DispatchQueue) {
@@ -231,7 +360,17 @@ final class PinColdStore: @unchecked Sendable {
     }
 
     func read<Value>(_ load: @escaping () -> Value?, completion: @escaping @MainActor (Value?) -> Void) {
-        readQueue.async {
+        Self.read(on: readQueue, load, completion: completion)
+    }
+
+    func readForReveal(parallel: Bool, _ load: @escaping () -> PinAnnotationOutput?,
+                       completion: @escaping @MainActor (PinAnnotationOutput?) -> Void) {
+        Self.read(on: parallel ? revealQueue : readQueue, load, completion: completion)
+    }
+
+    private static func read<Value>(on queue: DispatchQueue, _ load: @escaping () -> Value?,
+                                    completion: @escaping @MainActor (Value?) -> Void) {
+        queue.async {
             let value = autoreleasepool { load() }
             DispatchQueue.main.async { completion(value) }
         }
@@ -258,7 +397,7 @@ final class PinColdStore: @unchecked Sendable {
                     try stage(in: workspace, job: job, format: format, oversized: cost > PixelCost.budget) { url in
                         guard Self.supportsPNG(image) else { return nil }
                         try ImageEncoder.writeOriginalPNG(image, scale: 1, to: url)
-                        return Self.verifiedDigest(url, against: image, job: job, format: format)
+                        return Self.verifyPNG(url, against: image, job: job, format: format)
                     }
                 }
                 guard assets.raster != nil else { return nil }
@@ -274,16 +413,21 @@ final class PinColdStore: @unchecked Sendable {
                     case .raw(let image):
                         guard Self.supportsPNG(image), let data = encodeBase(image), !job.isCancelled else { return nil }
                         try data.write(to: url)
-                        return Self.verifiedDigest(url, against: image, job: job, format: format)
+                        return Self.verifyPNG(url, against: image, job: job, format: format)
                     case .compressedPNG(let data):
                         try data.write(to: url)
                         let stored = try Data(contentsOf: url, options: .alwaysMapped)
                         guard !job.isCancelled, stored == data, let image = format.decode(stored),
                               annotation.recipe.matches(image) else { return nil }
-                        return SHA256.hash(data: stored)
+                        return VerifiedPNG(digest: SHA256.hash(data: stored), decoded: image)
                     }
                 }) else { return nil }
                 assets.draft = Draft(recipe: recipe, file: file)
+            }
+            if let projection = job.projection {
+                guard !job.isCancelled, let image = input.raster, let preview = projection.render(image),
+                      let original = assets.raster?.deferredImage() else { return nil }
+                assets.preview = Preview(image: preview, originalImage: original)
             }
             return assets
         } catch {
@@ -292,14 +436,14 @@ final class PinColdStore: @unchecked Sendable {
     }
 
     private func stage(in workspace: ResourceWorkspace, job: Write, format: RasterFormat, oversized: Bool = false,
-                       prepare: (URL) throws -> SHA256.Digest?) throws -> File? {
+                       prepare: (URL) throws -> VerifiedPNG?) throws -> File? {
         let url = workspace.url.appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
         let stage = url.appendingPathExtension("partial")
         defer { _ = unlink(stage.path) }
-        guard !job.isCancelled, let digest = try prepare(stage), !job.isCancelled, chmod(stage.path, 0o600) == 0,
+        guard !job.isCancelled, let png = try prepare(stage), !job.isCancelled, chmod(stage.path, 0o600) == 0,
               let identity = FileFingerprint(at: stage),
               renamex_np(stage.path, url.path, UInt32(RENAME_EXCL)) == 0 else { return nil }
-        return File(url: url, workspace: workspace, identity: identity, digest: digest, oversized: oversized, format: format)
+        return File(url: url, workspace: workspace, identity: identity, png: png, oversized: oversized, format: format)
     }
 
     private static func supportsPNG(_ image: CGImage) -> Bool {
@@ -312,12 +456,12 @@ final class PinColdStore: @unchecked Sendable {
         return space
     }
 
-    private static func verifiedDigest(_ url: URL, against image: CGImage, job: Write, format: RasterFormat) -> SHA256.Digest? {
+    private static func verifyPNG(_ url: URL, against image: CGImage, job: Write, format: RasterFormat) -> VerifiedPNG? {
         guard let bytes = try? Data(contentsOf: url, options: .alwaysMapped),
               PinBaseImagePNG.matches(bytes, image: image, valid: { !job.isCancelled }), !job.isCancelled,
               let restored = format.decode(bytes),
               sameRaster(image, restored, valid: { !job.isCancelled }) else { return nil }
-        return SHA256.hash(data: bytes)
+        return VerifiedPNG(digest: SHA256.hash(data: bytes), decoded: restored, originalStride: image.bytesPerRow)
     }
 
     private static func sameRaster(_ original: CGImage, _ restored: CGImage, valid: () -> Bool) -> Bool {

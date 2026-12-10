@@ -7,6 +7,134 @@ import XCTest
 
 @MainActor
 final class PinVisibilityTests: XCTestCase {
+    func testBudgetedRevealDrainsOutOfOrderWithoutQueueingBehindStalledMain() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.activeProcessorCount >= 8, "Requires the four-read lane")
+        let fixture = try makeFixture(configure: { $0.pinHistoryLimit = 0 })
+        let pins = fixture.app.pinManager
+        let origin = CGPoint(x: fixture.screen.visibleFrame.midX - 80, y: fixture.screen.visibleFrame.midY - 60)
+        let batch = try (100..<106).map { width in
+            let image = try XCTUnwrap(PixelBufferRGBA(width: width, height: 64, rgba: Array(repeating: 255, count: width * 256)).makeCGImage())
+            return try fixture.openPin(image: image, at: origin)
+        }
+        let windowNumbers = batch.map(\.window.windowNumber)
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        XCTAssertEqual(fixture.coldFiles().count, 6)
+
+        let bad = try XCTUnwrap(batch[4].originalLease?.raster.url)
+        let held = fixture.root.appendingPathComponent("held.png")
+        try FileManager.default.moveItem(at: bad, to: held)
+        batch[0].updateImage(fixture.image)
+        let existing = try fixture.openPin(at: origin)
+        let gate = RevealGate(widths: 101..<106)
+        defer { gate.releaseAll() }
+        pins.coldRevealParallelism = 4
+        pins.readColdPinForReveal = gate.read
+        pins.changeVisibility(.showAll)
+        XCTAssertTrue(batch[0].window.isVisible, "Hot members do not wait behind the slow first read")
+        for _ in 0..<4 { XCTAssertTrue(gate.waitForStart()) }
+        XCTAssertEqual(gate.widths, Set(102..<106))
+
+        // Deliberately occupy the main thread as three of the four reads finish.
+        for width in 102...104 {
+            gate.release(width)
+            XCTAssertTrue(gate.waitForFinish())
+        }
+        XCTAssertEqual(pins.pendingRevealReads, 4)
+        XCTAssertEqual(gate.widths, Set(102..<106), "Decoded outputs still occupy their reservations")
+        let top = try fixture.openPin(at: origin)
+        let key = NSApp.keyWindow
+        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        try await assertWindowServerOrder([top, existing, batch[3], batch[2], batch[0]], comparedWith: pins.windows)
+        XCTAssertTrue(pins.hiddenWindowNumbers.contains(windowNumbers[5]))
+        XCTAssertTrue(pins.hiddenWindowNumbers.contains(windowNumbers[4]))
+        batch[1].closeSelf() // An in-flight result must not resurrect it.
+        gate.releaseAll()
+        _ = try await fixture.waitFor("All reservations returned") { pins.pendingRevealReads == 0 ? true : nil }
+        try await assertWindowServerOrder([top, existing, batch[5], batch[3], batch[2], batch[0]], comparedWith: pins.windows)
+        XCTAssertEqual(pins.hiddenWindowNumbers, [windowNumbers[4]])
+        XCTAssertEqual(batch[5].window.windowNumber, windowNumbers[5])
+        XCTAssertFalse(batch[1].window.isVisible)
+        XCTAssertTrue(NSApp.keyWindow === key)
+        XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, foreground)
+
+        try FileManager.default.moveItem(at: held, to: bad)
+        pins.readColdPinForReveal = { $0.loadPin() }
+        pins.changeVisibility(.showAll)
+        try await assertWindowServerOrder([top, existing, batch[5], batch[3], batch[2], batch[0], batch[4]], comparedWith: pins.windows)
+        XCTAssertTrue(pins.hiddenWindowNumbers.isEmpty)
+    }
+
+    func testCapturingCancelsBudgetedRevealWithoutResurrectingTheWindow() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.activeProcessorCount >= 4, "Requires parallel readers")
+        let fixture = try makeFixture(configure: { $0.pinHistoryLimit = 0 })
+        let app = fixture.app
+        let pins = app.pinManager
+        let pin = try fixture.openPin()
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        let gate = RevealGate(widths: 160..<161)
+        defer { gate.releaseAll() }
+        pins.coldRevealParallelism = 4
+        pins.readColdPinForReveal = gate.read
+        pins.changeVisibility(.showAll)
+        XCTAssertTrue(gate.waitForStart())
+        app.hasRecordingPermission = { false }
+        app.showRecordingGuidance = {}
+        app.triggerCapture()
+        app.cancelSnapshotAttempt()
+        gate.releaseAll()
+        _ = try await fixture.waitFor("Cancelled read discarded") { pins.pendingRevealReads == 0 ? true : nil }
+        XCTAssertFalse(pin.window.isVisible)
+        XCTAssertEqual(pins.hiddenWindowNumbers, [pin.window.windowNumber])
+        pins.readColdPinForReveal = { $0.loadPin() }
+        pins.changeVisibility(.showAll)
+        _ = try await fixture.waitFor("Retry used the same window") { pin.window.isVisible ? true : nil }
+        XCTAssertEqual(pins.hiddenCount, 0)
+    }
+
+    func testOversizedColdPinTakesTheBudgetAloneAndDoesNotStarveBehindSmallerImages() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.activeProcessorCount >= 4, "Requires parallel readers")
+        let fixture = try makeFixture(configure: { $0.pinHistoryLimit = 0 })
+        let pins = fixture.app.pinManager
+        let first = try fixture.openPin()
+        let wide = try fixture.openPin(image: makeOversizedImage())
+        let last = try fixture.openPin()
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinQueue(pins.annotationCompressionQueue)
+        XCTAssertEqual(fixture.coldFiles().count, 3)
+        let oversized = try XCTUnwrap(wide.originalLease)
+        XCTAssertGreaterThan(oversized.revealCost, PixelCost.budget)
+
+        let gate = RevealGate(widths: 160..<161)
+        defer { gate.releaseAll(); gate.release(160) }
+        let largeStarted = DispatchSemaphore(value: 0)
+        let releaseLarge = DispatchSemaphore(value: 0)
+        defer { releaseLarge.signal() }
+        pins.coldRevealParallelism = 4
+        pins.readColdPinForReveal = { original in
+            if original.raster === oversized.raster {
+                largeStarted.signal()
+                _ = releaseLarge.wait(timeout: .now() + 8)
+                return original.loadPin()
+            }
+            return gate.read(original)
+        }
+        pins.changeVisibility(.showAll)
+        XCTAssertTrue(gate.waitForStart())
+        XCTAssertEqual(pins.pendingRevealReads, 1, "The oversized head blocks later admissions")
+        gate.release(160)
+        _ = try await fixture.waitFor("Exclusive read starts after the front pin") {
+            largeStarted.wait(timeout: .now()) == .success ? true : nil
+        }
+        XCTAssertEqual(pins.pendingRevealReads, 1)
+        XCTAssertTrue(last.window.isVisible)
+        XCTAssertFalse(first.window.isVisible)
+        releaseLarge.signal()
+        gate.release(160)
+        try await assertWindowServerOrder([last, wide, first], comparedWith: pins.windows)
+    }
+
     func testColdAndHotWindowsReturnInOrderAndReuseTheirFrames() async throws {
         let fixture = try makeFixture()
         let pins = fixture.app.pinManager
@@ -993,6 +1121,34 @@ final class PinVisibilityTests: XCTestCase {
         addTeardownBlock { await fixture.cleanup() }
         return fixture
     }
+}
+
+private final class RevealGate {
+    private let lock = NSLock()
+    private var received = Set<Int>()
+    private let gates: [Int: DispatchSemaphore]
+    private let started = DispatchSemaphore(value: 0)
+    private let finished = DispatchSemaphore(value: 0)
+
+    init(widths: Range<Int>) {
+        gates = Dictionary(uniqueKeysWithValues: widths.map { ($0, DispatchSemaphore(value: 0)) })
+    }
+
+    var widths: Set<Int> { lock.withLock { received } }
+
+    func read(_ original: PinColdStore.Original) -> PinAnnotationOutput? {
+        let width = original.raster.pixelWidth
+        _ = lock.withLock { received.insert(width) }
+        started.signal()
+        _ = gates[width]?.wait(timeout: .now() + 8)
+        defer { finished.signal() }
+        return original.loadPin()
+    }
+
+    func release(_ width: Int) { gates[width]?.signal() }
+    func releaseAll() { for gate in gates.values { gate.signal() } }
+    func waitForStart() -> Bool { started.wait(timeout: .now() + 2) == .success }
+    func waitForFinish() -> Bool { finished.wait(timeout: .now() + 2) == .success }
 }
 
 @MainActor
