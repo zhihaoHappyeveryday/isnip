@@ -1192,15 +1192,15 @@ extension LongshotOutput {
         }
 
         var stream = z_stream()
-        guard deflateInit_(&stream, Z_DEFAULT_COMPRESSION, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK
+        guard deflateInit_(&stream, Z_BEST_SPEED, zlibVersion(), Int32(MemoryLayout<z_stream>.size)) == Z_OK
         else { throw ImageEncodingError.finalizeFailed }
         defer { deflateEnd(&stream) }
 
         var compressed = [UInt8](repeating: 0, count: 64 * 1024)
-        func deflateBand(_ band: inout [UInt8], flush: Int32) throws {
+        func deflateBand(_ band: inout [UInt8], count: Int, flush: Int32) throws {
             try band.withUnsafeMutableBufferPointer { input in
                 stream.next_in = input.baseAddress
-                stream.avail_in = uInt(input.count)
+                stream.avail_in = uInt(count)
                 var status = Z_OK
                 repeat {
                     let written = compressed.withUnsafeMutableBufferPointer { output in
@@ -1224,22 +1224,30 @@ extension LongshotOutput {
 
         let source = ImagePixelSource(image)
         let stride = width * 4
-        for top in Swift.stride(from: 0, to: height, by: 32) {
+        let bandRows = 32
+        let scanline = stride + 1
+        var band = [UInt8](repeating: 0, count: min(bandRows, height) * scanline)
+        for top in Swift.stride(from: 0, to: height, by: bandRows) {
             try autoreleasepool {
-                let rows = min(32, height - top)
+                let rows = min(bandRows, height - top)
                 guard let pixels = source.pixels(in: PixelRect(x: 0, y: top, width: width, height: rows))
                 else { throw ImageEncodingError.finalizeFailed }
-                var band = [UInt8](repeating: 0, count: rows * (stride + 1))
-                for row in 0..<rows {
-                    let input = row * stride
-                    let output = row * (stride + 1)
-                    band[output] = 1 // PNG Sub filter; the left pixel predicts each subsequent pixel.
-                    for i in 0..<stride {
-                        let left = i < 4 ? 0 : pixels.rgba[input + i - 4]
-                        band[output + i + 1] = pixels.rgba[input + i] &- left
+                band.withUnsafeMutableBufferPointer { output in
+                    pixels.rgba.withUnsafeBufferPointer { input in
+                        for y in 0..<rows {
+                            let row = input.baseAddress! + y * stride
+                            let line = output.baseAddress! + y * scanline
+                            line[0] = 1 // PNG Sub: copy the first pixel, then subtract the pixel to its left.
+                            let dest = line + 1
+                            memcpy(dest, row, 4)
+                            // A branch-free loop over bytes lets the compiler vectorize Sub.
+                            for i in 4..<stride {
+                                dest[i] = row[i] &- row[i - 4]
+                            }
+                        }
                     }
                 }
-                try deflateBand(&band, flush: top + rows == height ? Z_FINISH : Z_NO_FLUSH)
+                try deflateBand(&band, count: rows * scanline, flush: top + rows == height ? Z_FINISH : Z_NO_FLUSH)
             }
         }
         try writeChunk("IEND")

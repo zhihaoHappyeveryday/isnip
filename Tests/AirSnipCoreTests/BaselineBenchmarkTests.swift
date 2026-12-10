@@ -156,18 +156,30 @@ final class BaselineBenchmarkTests: XCTestCase {
         let afterPNG = try footprint()
         let pngPeakAboveStart = afterPNG.peak - Int64(beforePNG.current)
         if !nativePNG {
-            // Even the process high-water mark must stay below a second full output raster.
-            XCTAssertLessThan(pngPeakAboveStart, Int64(width * outputHeight * 4))
+            XCTAssertLessThanOrEqual(pngPeakAboveStart, 3 * 1_048_576)
         }
-        let geometry = try XCTUnwrap(PNGGeometry(png))
+        // Verify the whole image after sampling the writer's peak, not during it.
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(png as CFURL, nil))
+        let geometry = try XCTUnwrap(PNGGeometry(source: source))
         XCTAssertEqual(geometry.width, width)
         XCTAssertEqual(geometry.height, outputHeight)
+        let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        let header = try XCTUnwrap(properties[kCGImagePropertyPNGDictionary] as? [CFString: Any])
+        XCTAssertEqual(header[kCGImagePropertyPNGXPixelsPerMeter] as? Int, 5669)
+        XCTAssertEqual(header[kCGImagePropertyPNGYPixelsPerMeter] as? Int, 5669)
+        let decoded = ImagePixelSource(try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil)))
+        for top in stride(from: 0, to: outputHeight, by: frameHeight) {
+            try autoreleasepool {
+                let band = try XCTUnwrap(decoded.pixels(in: .init(x: 0, y: top, width: width, height: frameHeight)))
+                XCTAssertTrue(band == scrollFrame(width: width, height: frameHeight, top: top), "PNG rows at \(top)")
+            }
+        }
         try report(nativePNG ? "A3-PNG-ImageIO" : "A3-PNG",
                    ["before_bytes": beforePNG.current, "before_process_peak_bytes": beforePNG.peak,
                     "after_bytes": afterPNG.current, "after_process_peak_bytes": afterPNG.peak,
                     "peak_above_start_bytes": pngPeakAboveStart, "write_ms": milliseconds(pngTime),
-                    "file_bytes": try XCTUnwrap(png.resourceValues(forKeys: [.fileSizeKey]).fileSize)])
-
+                    "file_bytes": try XCTUnwrap(png.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                    "validated_pixels": width * outputHeight, "pixels_per_meter": 5669])
     }
 
     func testA4ImageEncoding() throws {
