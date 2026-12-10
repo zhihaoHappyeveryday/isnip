@@ -1,4 +1,6 @@
 import AppKit
+import Carbon
+import Darwin
 import XCTest
 @testable import AirSnipCore
 @testable import AirSnipApp
@@ -531,6 +533,230 @@ final class PinHistoryPerformanceTests: XCTestCase {
         XCTAssertTrue(try SmokeTestRunner.runPinHistoryLimitRecoveryCheck(image: image, configURL: config("limit")))
         XCTAssertTrue(try SmokeTestRunner.runUnavailablePinHistoryCheck(image: image, configURL: config("offline")))
         XCTAssertTrue(SmokeTestRunner.runPinHistoryQuitCheck(image: image, configURL: config("quit")))
+    }
+
+    @MainActor
+    func testA2RealWindowResidency() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_RUN_PIN_BENCH"] == "1", "Opt-in 20×4K WindowServer benchmark")
+        let fixture = try PinAnnotationFixture {
+            $0.pinMaxCount = 20
+            $0.pinHistoryLimit = 2
+        }
+        defer { fixture.cleanUp() }
+        let manager = fixture.app.pinManager
+        try await Task.sleep(for: .milliseconds(250))
+        let idle = try pinFootprint()
+        var inputs: [WeakRaster] = []
+        for index in 0..<20 {
+            try autoreleasepool {
+                let image = try resident4K(seed: index)
+                inputs.append(WeakRaster(image))
+                XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 2, preferredScreenOriginAppKit: nil, config: fixture.config))
+            }
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(manager.windows.filter { $0.window.isVisible }.count, 20)
+        let hot = try pinFootprint()
+
+        let writer = DispatchSemaphore(value: 0)
+        manager.annotationCompressionQueue.async { writer.wait() }
+        manager.changeVisibility(.hideAll)
+        XCTAssertEqual(manager.hiddenCount, 20)
+        XCTAssertTrue(manager.windows.allSatisfy { !$0.window.isVisible })
+        let pending = try pinFootprint()
+        let spillStart = DispatchTime.now()
+        writer.signal()
+        await fixture.drainPinWriter()
+        let spillMS = elapsedMS(since: spillStart)
+        let urls = fixture.coldPinFiles()
+        XCTAssertEqual(urls.count, 20)
+        try await waitForPinBench("Drop all original 4K providers") { inputs.allSatisfy { $0.image == nil } }
+        try await Task.sleep(for: .milliseconds(200))
+        let cold = try pinFootprint()
+        let disk = try urls.reduce(0) { $0 + (try $1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) }
+        let diskAllocated = try urls.reduce(0) { $0 + (try $1.resourceValues(forKeys: [.fileAllocatedSizeKey]).fileAllocatedSize ?? 0) }
+
+        var firstTimes: [Double] = [], batchTimes: [Double] = [], decodeIntervals: [Double] = []
+        var first: [String: UInt64] = [:]
+        for cycle in 0..<3 {
+            var times: [Double] = []
+            let start = DispatchTime.now()
+            manager.onHiddenPinCountChanged = {
+                guard manager.hiddenCount < 20, times.count < 20 - manager.hiddenCount else { return }
+                times.append(self.elapsedMS(since: start))
+                if cycle == 0, times.count == 1 { first = (try? self.pinFootprint()) ?? [:] }
+            }
+            defer { manager.onHiddenPinCountChanged = nil }
+            manager.changeVisibility(.showAll)
+            try await waitForPinBench("Reveal all twenty windows") { manager.hiddenCount == 0 }
+            XCTAssertEqual(times.count, 20)
+            firstTimes.append(try XCTUnwrap(times.first))
+            batchTimes.append(try XCTUnwrap(times.last))
+            for (current, previous) in zip(times, [0] + times.dropLast()) {
+                decodeIntervals.append(current - previous)
+            }
+            if cycle < 2 {
+                manager.changeVisibility(.hideAll)
+                await fixture.drainPinWriter()
+                XCTAssertEqual(fixture.coldPinFiles().count, 20)
+            }
+        }
+
+        try await waitForPinBench("Release all workspace files after reveal") {
+            (try? FileManager.default.contentsOfDirectory(atPath: fixture.coldRoot.path).isEmpty) == true
+        }
+        try FileManager.default.removeItem(at: fixture.coldRoot)
+        let obstruction = Data("not a directory".utf8)
+        try obstruction.write(to: fixture.coldRoot)
+        let warm = manager.windows.map { WeakRaster($0.cgImage) }
+        manager.changeVisibility(.hideAll)
+        await fixture.drainPinWriter()
+        let failed = try pinFootprint()
+        XCTAssertEqual(try Data(contentsOf: fixture.coldRoot), obstruction)
+        let hotReveal = DispatchTime.now()
+        manager.changeVisibility(.showAll)
+        let hotRevealMS = elapsedMS(since: hotReveal)
+        XCTAssertEqual(manager.hiddenCount, 0)
+        XCTAssertTrue(zip(manager.windows, warm).allSatisfy { $0.cgImage === $1.image })
+
+        try FileManager.default.removeItem(at: fixture.coldRoot)
+        manager.changeVisibility(.hideAll)
+        await fixture.drainPinWriter()
+        XCTAssertEqual(fixture.coldPinFiles().count, 20)
+        manager.history.willEncode = { XCTFail("Quit must store already-validated PNGs without re-encoding") }
+        let delegate = AirSnipAppDelegate(controller: fixture.app, supervisor: HelperSupervisor())
+        let quit = expectation(description: "Quit after preserving a suffix of cold windows")
+        delegate.quitReply = { _, saved in
+            XCTAssertTrue(saved)
+            quit.fulfill()
+        }
+        let quitStart = DispatchTime.now()
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        await fulfillment(of: [quit], timeout: 12)
+        let quitMS = elapsedMS(since: quitStart)
+        XCTAssertEqual(manager.count, 0)
+        try await waitForPinBench("Release all leases after quit") { fixture.coldPinFiles().isEmpty }
+        XCTAssertEqual(try fixture.historyFiles().filter { $0.pathExtension == "png" }.count, 2)
+
+        try reportPinBench("A2-REAL", [
+            "idle": idle, "hot": hot, "pending": pending, "cold": cold, "first": first, "failure_hot": failed,
+            "after_quit": pinFootprint(), "disk_bytes": disk, "allocated_bytes": diskAllocated,
+            "spill_ms": spillMS, "first_ms": firstTimes, "batch_ms": batchTimes, "window_ms": decodeIntervals,
+            "failure_reveal_ms": hotRevealMS, "quit_ms": quitMS
+        ])
+    }
+
+    @MainActor
+    func testA2RealClipboardDraftResidency() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_RUN_PIN_BENCH"] == "1", "Opt-in 4K F3 benchmark")
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let idle = try pinFootprint()
+        let asset = try autoreleasepool {
+            let base = try resident4K(seed: 1)
+            let image = try resident4K(seed: 2)
+            let document = AnnotationDocument()
+            document.add(AnnotationObject(style: AnnotationStyle(color: RGBAColor(r: 255, g: 0, b: 0), lineWidth: 3),
+                                          kind: .line(from: ASPoint(12, 16), to: ASPoint(150, 16))))
+            let state = PinAnnotationState(baseImage: base, pixelsPerPoint: CGSize(width: 2, height: 2), document: document.snapshot)
+            let session = fixture.app.makeSessionCoordinator(mode: .normalCapture)
+            session.copyOutput?(PinAnnotationOutput(image: image, state: state), 2)
+            return WeakRaster(base)
+        }
+        let pending = try pinFootprint()
+        await fixture.drainPinWriter()
+        try await waitForPinBench("Release copied base pixels") { asset.image == nil }
+        let cold = try pinFootprint()
+        let file = try XCTUnwrap(fixture.coldPinFiles().first)
+        let disk = try XCTUnwrap(file.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        let revision = fixture.board.changeCount
+        let start = DispatchTime.now()
+        await fixture.pressF3()
+        let f3MS = elapsedMS(since: start)
+        let pin = try XCTUnwrap(fixture.app.pinManager.windows.first)
+        let visible = try pinFootprint()
+        XCTAssertTrue(pin.window.isVisible)
+        XCTAssertEqual(pin.cgImage.width, 3840)
+        XCTAssertNotNil(pin.pinAnnotationState)
+        let editStart = DispatchTime.now()
+        let editor = try await fixture.reopenAfterDecoding(pin)
+        let editMS = elapsedMS(since: editStart)
+        try editor.key(kVK_ANSI_Z, "z", modifiers: .command)
+        try editor.key(kVK_ANSI_Z, "z", modifiers: [.command, .shift])
+        try editor.key(kVK_Escape, "\u{1b}")
+        XCTAssertEqual(fixture.board.changeCount, revision)
+        try await waitForPinBench("F3 consumed the lease") { fixture.coldPinFiles().isEmpty }
+        try reportPinBench("A2-F3", ["idle": idle, "pending": pending, "cold": cold, "visible": visible,
+                                     "after_editor": pinFootprint(), "disk_bytes": disk, "f3_ms": f3MS, "editor_ms": editMS])
+    }
+
+    private final class WeakRaster {
+        weak var image: CGImage?
+        init(_ image: CGImage) { self.image = image }
+    }
+
+    private func resident4K(seed: Int) throws -> CGImage {
+        let width = 3840, height = 2160
+        let bytes = width * height * 4
+        guard let memory = mmap(nil, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+              memory != MAP_FAILED else { throw POSIXError(.ENOMEM) }
+        guard let provider = CGDataProvider(dataInfo: nil, data: memory, size: bytes, releaseData: { _, data, size in
+            munmap(UnsafeMutableRawPointer(mutating: data), size)
+        }) else {
+            munmap(memory, bytes)
+            throw CocoaError(.fileReadUnknown)
+        }
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try XCTUnwrap(CGContext(data: memory, width: width, height: height, bitsPerComponent: 8,
+                                              bytesPerRow: width * 4, space: space, bitmapInfo: info.rawValue))
+        context.setFillColor(red: 0.88, green: 0.91, blue: 0.95, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        for y in stride(from: 20, to: height, by: 44) {
+            let shade = CGFloat((y / 44 + seed) % 19) / 24
+            for (index, x) in stride(from: 18, to: width, by: 154).enumerated() {
+                context.setFillColor(red: shade, green: CGFloat(index % 7) / 8, blue: 0.46, alpha: 1)
+                context.fill(CGRect(x: x, y: y, width: 40 + (index * 9 + y + seed) % 105, height: 12))
+            }
+        }
+        context.flush()
+        return try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                    bytesPerRow: width * 4, space: space, bitmapInfo: info, provider: provider,
+                                    decode: nil, shouldInterpolate: true, intent: .defaultIntent))
+    }
+
+    @MainActor
+    private func waitForPinBench(_ label: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(12)
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        _ = try XCTUnwrap(condition() ? true : nil, label)
+    }
+
+    private func pinFootprint() throws -> [String: UInt64] {
+        var usage = rusage_info_v4()
+        let status = withUnsafeMutablePointer(to: &usage) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) }
+        }
+        guard status == 0 else { throw POSIXError(.EIO) }
+        var memory = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let memoryStatus = withUnsafeMutablePointer(to: &memory) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard memoryStatus == KERN_SUCCESS else { throw POSIXError(.EIO) }
+        return ["phys": usage.ri_phys_footprint, "rss": usage.ri_resident_size,
+                "peak": usage.ri_lifetime_max_phys_footprint, "compressed": memory.compressed]
+    }
+
+    private func elapsedMS(since start: DispatchTime) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+    }
+
+    private func reportPinBench(_ name: String, _ metrics: [String: Any]) throws {
+        let data = try JSONSerialization.data(withJSONObject: metrics, options: [.sortedKeys])
+        print("[\(name)] \(String(decoding: data, as: UTF8.self))")
     }
 
     @MainActor

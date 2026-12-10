@@ -7,6 +7,132 @@ import XCTest
 
 @MainActor
 final class ClipboardHandoffTests: XCTestCase {
+    func testColdF3WaitsForAdmissionAndRetriesAnUnreadableDraftWithoutTakingHistory() async throws {
+        let fixture = try PinAnnotationFixture { $0.pinHistoryLimit = 4; $0.pinMaxCount = 1 }
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let pins = app.pinManager
+        let source = try fixture.makeMarkedPin()
+        await fixture.drainPinWriter()
+        source.closeSelf()
+        await fixture.finishHistoryWrites()
+        let manifestURL = ClosedPinHistory.manifestURL(for: app.configURL)
+        let manifest = try Data(contentsOf: manifestURL)
+        // Use the real copy path from another annotated pin, with an already-compressed base.
+        let visible = try fixture.makeMarkedPin()
+        await fixture.drainPinWriter()
+        let state = try XCTUnwrap(visible.pinAnnotationState)
+        let expected = state.assetID
+        guard case .compressedPNG(let originalPNG) = state.baseImage else { return XCTFail("Expected a hot PNG backing") }
+        pins.encodeAnnotationBase = { _ in XCTFail("Do not re-encode a copied PNG"); return nil }
+        let revision = fixture.board.changeCount
+        visible.copyToClipboard()
+        XCTAssertEqual(fixture.board.changeCount, revision + 1)
+        await fixture.drainPinWriter()
+        let coldFile = try XCTUnwrap(fixture.coldPinFiles().first)
+        XCTAssertEqual(try Data(contentsOf: coldFile), originalPNG)
+
+        let readGate = DispatchSemaphore(value: 0)
+        pins.coldStore.readQueue.async { readGate.wait() }
+        let rejected = expectation(description: "Capacity rejection does not queue a cold read")
+        app.triggerPinOrRestore { rejected.fulfill() }
+        await fulfillment(of: [rejected], timeout: 3)
+        readGate.signal()
+        XCTAssertEqual(pins.windows.count, 1)
+        XCTAssertTrue(pins.windows.first === visible)
+
+        app.updateConfig { $0.pinMaxCount = 2 }
+        let held = fixture.directory.appendingPathComponent("withheld.png")
+        try FileManager.default.moveItem(at: coldFile, to: held)
+        await fixture.pressF3()
+        XCTAssertEqual(pins.windows.count, 1, "A missing base never silently opens a flat copy")
+        XCTAssertEqual(try Data(contentsOf: manifestURL), manifest)
+        try FileManager.default.moveItem(at: held, to: coldFile)
+        await fixture.pressF3()
+        let clone = try XCTUnwrap(pins.windows.last)
+        XCTAssertFalse(clone === visible)
+        XCTAssertEqual(clone.pinAnnotationState?.assetID, expected)
+        XCTAssertEqual(PixelBufferRGBA(cgImage: clone.cgImage), PixelBufferRGBA(cgImage: visible.cgImage))
+        XCTAssertEqual(clone.backingScale, visible.backingScale)
+        XCTAssertEqual(try Data(contentsOf: manifestURL), manifest)
+        let editor = try await fixture.reopenAfterDecoding(clone)
+        try editor.key(kVK_ANSI_Z, "z", modifiers: .command)
+        try editor.key(kVK_ANSI_Z, "z", modifiers: [.command, .shift])
+        try editor.key(kVK_Return, "\r")
+        XCTAssertEqual(clone.pinAnnotationState?.document, visible.pinAnnotationState?.document)
+        XCTAssertEqual(fixture.board.changeCount, revision + 1)
+    }
+
+    func testColdF3RejectsAReplacedPublicationOrAnEarlierQuit() async throws {
+        for quit in [false, true] {
+            let fixture = try PinAnnotationFixture()
+            defer { fixture.cleanUp() }
+            let app = fixture.app
+            let manager = app.pinManager
+            let a = try publishDraft(fixture)
+            await fixture.drainPinWriter()
+            XCTAssertNil(a.base)
+            let heldFile = try XCTUnwrap(fixture.coldPinFiles().first)
+            let gate = DispatchSemaphore(value: 0)
+            manager.coldStore.readQueue.async { gate.wait() }
+            defer { gate.signal() }
+            let prepared = expectation(description: "F3 reached the real cold offer at the head of the queue")
+            let readOffer = app.readClipboardOffer
+            app.readClipboardOffer = { board, version, previous in
+                guard let offer = readOffer(board, version, previous) else { return nil }
+                return OutputService.ClipboardOffer(copyID: offer.copyID, version: version, estimatedBytes: offer.estimatedBytes) {
+                    prepared.fulfill()
+                    return offer.prepare()
+                }
+            }
+            let done = expectation(description: "Stale F3 completed once")
+            app.triggerPinOrRestore { done.fulfill() }
+            await fulfillment(of: [prepared], timeout: 3)
+            XCTAssertEqual(manager.count, 0)
+            app.readClipboardOffer = readOffer
+            let newAsset: UUID?
+            if quit {
+                app.beginQuit()
+                manager.finishQuit(false)
+                newAsset = nil
+            } else {
+                newAsset = try publishDraft(fixture).assetID
+                await fixture.drainPinWriter()
+            }
+            gate.signal()
+            await fulfillment(of: [done], timeout: 3)
+            XCTAssertEqual(manager.count, 0, "Neither a stale cold read nor a vetoed quit can publish a pin")
+            let deadline = ContinuousClock.now + .seconds(3)
+            while FileManager.default.fileExists(atPath: heldFile.path), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: heldFile.path))
+            await fixture.pressF3()
+            XCTAssertEqual(manager.count, 1)
+            XCTAssertEqual(manager.windows.first?.pinAnnotationState?.assetID, newAsset)
+        }
+    }
+
+    func testUnwritableColdDirectoryStillLetsF3PickUpTheOriginalDraft() async throws {
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let obstruction = Data("not a directory".utf8)
+        try obstruction.write(to: fixture.coldRoot)
+        let revision = fixture.board.changeCount
+        let probe = try publishDraft(fixture)
+        await fixture.drainPinWriter()
+        XCTAssertNotNil(probe.base)
+        XCTAssertEqual(try Data(contentsOf: fixture.coldRoot), obstruction)
+        await fixture.pressF3()
+        let pin = try XCTUnwrap(fixture.app.pinManager.windows.first)
+        XCTAssertEqual(pin.pinAnnotationState?.assetID, probe.assetID)
+        let editor = try await fixture.reopenAfterDecoding(pin)
+        try editor.key(kVK_ANSI_Z, "z", modifiers: .command)
+        try editor.key(kVK_ANSI_Z, "z", modifiers: [.command, .shift])
+        try editor.key(kVK_Escape, "\u{1b}")
+        XCTAssertEqual(fixture.board.changeCount, revision + 1)
+    }
+
     func testCopyAndF3ReopenTwoIndependentStrokes() async throws {
         enum Action: CaseIterable { case done, enter, keypad, commandC, controlC, doubleClick }
         for action in Action.allCases {
@@ -85,7 +211,7 @@ final class ClipboardHandoffTests: XCTestCase {
         XCTAssertEqual(manager.count, 2)
     }
 
-    func testSlotCompressionReleasesTheRawCropAndF3ReusesTheBytes() async throws {
+    func testSlotSpillReleasesTheRawCropAndF3ReusesTheBytes() async throws {
         let fixture = try PinAnnotationFixture()
         defer { fixture.cleanUp() }
         var encodes = 0
@@ -96,6 +222,7 @@ final class ClipboardHandoffTests: XCTestCase {
         let probe = try publishDraft(fixture)
         await drainCompression(fixture)
         XCTAssertNil(probe.base)
+        XCTAssertEqual(fixture.coldPinFiles().count, 1)
         XCTAssertEqual(encodes, 1)
         await fixture.pressF3()
         let pin = try XCTUnwrap(fixture.app.pinManager.windows.last)

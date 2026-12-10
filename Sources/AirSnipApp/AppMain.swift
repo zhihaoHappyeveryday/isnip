@@ -31,11 +31,24 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     var writeClipboardImage = OutputService.copyImageToClipboard(_:backingScale:config:to:onPublished:)
     private var preparedClipboardPin: OutputService.ClipboardOffer?
     private struct ClipboardDraft {
+        enum Backing {
+            case hot(PinAnnotationState)
+            case cold(PinColdStore.Draft)
+
+            var recipe: PinAnnotationState.Recipe {
+                switch self {
+                case .hot(let state): state.recipe
+                case .cold(let draft): draft.recipe
+                }
+            }
+        }
+
         let token: UUID
         let board: NSPasteboard
         let version: OutputService.ClipboardVersion
-        var state: PinAnnotationState
-        var compression: PinBaseImageCompression?
+        let copyID: OutputService.ClipboardCopyID
+        var backing: Backing
+        var write: PinColdStore.Write?
     }
 
     private var publicationToken: UUID?
@@ -410,136 +423,71 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     private func populateStatusMenu(_ menu: NSMenu) {
         let l = config.language
+        @discardableResult
+        func add(_ title: String, _ action: Selector, _ symbol: String? = nil,
+                 key: String = "", shortcut: HotkeyBinding? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = self
+            item.image = symbol.flatMap(menuIcon)
+            if let shortcut { applyMenuShortcut(shortcut, to: item, baseTitle: title) }
+            menu.addItem(item)
+            return item
+        }
+
         if isCapturingSnapshots {
-            let cancel = menu.addItem(withTitle: L10n.tr("取消抓屏", "Cancel Capture", in: l),
-                                      action: #selector(cancelSnapshotAttempt), keyEquivalent: "")
-            cancel.target = self
+            add(L10n.tr("取消抓屏", "Cancel Capture", in: l), #selector(cancelSnapshotAttempt))
             menu.addItem(.separator())
         }
-        let capTitle = L10n.tr("截图", "Capture Area", in: l)
-        let capItem = NSMenuItem(title: capTitle, action: #selector(menuCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.screenshot, to: capItem, baseTitle: capTitle)
-        capItem.image = menuIcon("viewfinder")
-        capItem.target = self
-        menu.addItem(capItem)
 
-        let winTitle = L10n.tr("窗体截图", "Capture Window", in: l)
-        let winCapItem = NSMenuItem(title: winTitle, action: #selector(menuDirectWindowCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.windowCapture, to: winCapItem, baseTitle: winTitle)
-        winCapItem.image = menuIcon("macwindow")
-        winCapItem.target = self
-        menu.addItem(winCapItem)
+        let keys = config.hotkeys
+        let captureAndPin: [(String, String, Selector, String, HotkeyBinding)] = [
+            ("截图", "Capture Area", #selector(menuCapture), "viewfinder", keys.screenshot),
+            ("窗体截图", "Capture Window", #selector(menuDirectWindowCapture), "macwindow", keys.windowCapture),
+            ("页面长截图", "Scrolling Capture", #selector(menuDirectLongshotCapture), "arrow.up.and.down.text.horizontal", keys.longshotCapture),
+            ("截图识字", "Capture & OCR", #selector(menuDirectOCRCapture), "text.viewfinder", keys.ocrCapture),
+            ("划词翻译", "Translate Selection", #selector(menuTranslateSelection), "character.bubble", keys.translateSelection),
+            ("截图翻译", "Capture & Translate", #selector(menuTranslateCapture), "character.viewfinder", keys.translateCapture),
+            ("贴图或恢复", "Pin or Restore", #selector(menuPinOrRestore), "pin", keys.pin)
+        ]
+        for (zh, en, action, symbol, shortcut) in captureAndPin {
+            add(L10n.tr(zh, en, in: l), action, symbol, shortcut: shortcut)
+        }
 
-        let lsTitle = L10n.tr("页面长截图", "Scrolling Capture", in: l)
-        let lsCapItem = NSMenuItem(title: lsTitle, action: #selector(menuDirectLongshotCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.longshotCapture, to: lsCapItem, baseTitle: lsTitle)
-        lsCapItem.image = menuIcon("arrow.up.and.down.text.horizontal")
-        lsCapItem.target = self
-        menu.addItem(lsCapItem)
-
-        let ocrTitle = L10n.tr("截图识字", "Capture & OCR", in: l)
-        let ocrCapItem = NSMenuItem(title: ocrTitle, action: #selector(menuDirectOCRCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.ocrCapture, to: ocrCapItem, baseTitle: ocrTitle)
-        ocrCapItem.image = menuIcon("text.viewfinder")
-        ocrCapItem.target = self
-        menu.addItem(ocrCapItem)
-
-        let selTitle = L10n.tr("划词翻译", "Translate Selection", in: l)
-        let selectionItem = NSMenuItem(title: selTitle, action: #selector(menuTranslateSelection), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.translateSelection, to: selectionItem, baseTitle: selTitle)
-        selectionItem.image = menuIcon("character.bubble")
-        selectionItem.target = self
-        menu.addItem(selectionItem)
-
-        let trCapTitle = L10n.tr("截图翻译", "Capture & Translate", in: l)
-        let translateCaptureItem = NSMenuItem(title: trCapTitle, action: #selector(menuTranslateCapture), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.translateCapture, to: translateCaptureItem, baseTitle: trCapTitle)
-        translateCaptureItem.image = menuIcon("character.viewfinder")
-        translateCaptureItem.target = self
-        menu.addItem(translateCaptureItem)
-
-        let pinTitle = L10n.tr("贴图或恢复", "Pin or Restore", in: l)
-        let pinItem = NSMenuItem(title: pinTitle, action: #selector(menuPinOrRestore), keyEquivalent: "")
-        applyMenuShortcut(config.hotkeys.pin, to: pinItem, baseTitle: pinTitle)
-        pinItem.image = menuIcon("pin")
-        pinItem.target = self
-        menu.addItem(pinItem)
-        addPinVisibilityItems(to: menu)
+        let hidden = pinManager.hiddenCount
+        let toggle = pinManager.toggleVisibilityAction
+        let canChangeVisibility = pinManager.allowsVisibilityChanges
+        if pinManager.visibleCount > 0 {
+            add(L10n.tr("隐藏全部贴图", "Hide All Pins", in: l), #selector(menuHideAllPins), "eye.slash",
+                shortcut: toggle == .hideAll ? keys.togglePinsVisibility : nil).isEnabled = canChangeVisibility
+        }
+        if hidden > 0 {
+            add(L10n.tr("显示全部贴图（\(hidden) 张）", "Show All Pins (\(hidden))", in: l), #selector(menuShowAllPins), "eye",
+                shortcut: toggle == .showAll ? keys.togglePinsVisibility : nil).isEnabled = canChangeVisibility
+        }
 
         menu.addItem(.separator())
-
-        let ocrClipItem = NSMenuItem(title: L10n.tr("识别剪贴板文字", "OCR from Clipboard", in: l), action: #selector(menuOCRClipboard), keyEquivalent: "")
-        ocrClipItem.image = menuIcon("doc.text.viewfinder")
-        ocrClipItem.target = self
-        menu.addItem(ocrClipItem)
-
-        let ocrFileItem = NSMenuItem(title: L10n.tr("识别图片文字…", "OCR from Image File…", in: l), action: #selector(menuOCRFile), keyEquivalent: "")
-        ocrFileItem.image = menuIcon("photo.badge.magnifyingglass")
-        ocrFileItem.target = self
-        menu.addItem(ocrFileItem)
+        add(L10n.tr("识别剪贴板文字", "OCR from Clipboard", in: l), #selector(menuOCRClipboard), "doc.text.viewfinder")
+        add(L10n.tr("识别图片文字…", "OCR from Image File…", in: l), #selector(menuOCRFile), "photo.badge.magnifyingglass")
 
         if pinManager.count > 0 {
             menu.addItem(.separator())
             if pinManager.hasClickThroughPins {
-                let restoreItem = NSMenuItem(title: L10n.tr("取消贴图穿透", "Disable Click-Through", in: l), action: #selector(menuRestoreClickThrough), keyEquivalent: "")
-                restoreItem.image = menuIcon("cursorarrow.click.2")
-                restoreItem.target = self
-                menu.addItem(restoreItem)
+                add(L10n.tr("取消贴图穿透", "Disable Click-Through", in: l), #selector(menuRestoreClickThrough), "cursorarrow.click.2")
             }
-            let hidden = pinManager.hiddenCount
             let closeTitle = hidden > 0
                 ? L10n.tr("关闭全部贴图（含 \(hidden) 张已隐藏）", "Close All Pins (including \(hidden) Hidden)", in: l)
                 : L10n.tr("关闭全部贴图", "Close All Pins", in: l)
-            let closePins = NSMenuItem(title: closeTitle, action: #selector(menuCloseAllPins), keyEquivalent: "")
-            closePins.image = menuIcon("xmark.circle")
-            closePins.target = self
-            menu.addItem(closePins)
+            add(closeTitle, #selector(menuCloseAllPins), "xmark.circle")
         }
 
         menu.addItem(.separator())
-
-        let settingsItem = NSMenuItem(title: L10n.tr("设置…", "Settings…", in: l), action: #selector(menuSettings), keyEquivalent: ",")
-        settingsItem.image = menuIcon("gearshape")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
+        add(L10n.tr("设置…", "Settings…", in: l), #selector(menuSettings), "gearshape", key: ",")
 
         for id in saves.failedIDs(excluding: activeCaptureSession?.savePermit) {
-            for (title, selector) in [(L10n.tr("重新选择保存位置…", "Retry Save As…", in: l), #selector(retryFile(_:))),
-                                      (L10n.tr("放弃这次保存", "Discard Failed Save", in: l), #selector(discardFile(_:)))] {
-                let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
-                item.target = self
-                item.representedObject = id
-                menu.addItem(item)
-            }
+            add(L10n.tr("重新选择保存位置…", "Retry Save As…", in: l), #selector(retryFile(_:))).representedObject = id
+            add(L10n.tr("放弃这次保存", "Discard Failed Save", in: l), #selector(discardFile(_:))).representedObject = id
         }
-        let quitItem = NSMenuItem(title: L10n.tr("退出", "Quit iSnip", in: l), action: #selector(menuQuit), keyEquivalent: "q")
-        quitItem.image = menuIcon("power")
-        quitItem.target = self
-        menu.addItem(quitItem)
-    }
-
-    private func addPinVisibilityItems(to menu: NSMenu) {
-        let language = config.language
-        let hiddenCount = pinManager.hiddenCount
-        func add(_ action: PinManager.VisibilityAction, title: String, selector: Selector, symbol: String) {
-            let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
-            if action == pinManager.toggleVisibilityAction {
-                applyMenuShortcut(config.hotkeys.togglePinsVisibility, to: item, baseTitle: title)
-            }
-            item.image = menuIcon(symbol)
-            item.target = self
-            item.isEnabled = pinManager.allowsVisibilityChanges
-            menu.addItem(item)
-        }
-
-        if pinManager.visibleCount > 0 {
-            add(.hideAll, title: L10n.tr("隐藏全部贴图", "Hide All Pins", in: language),
-                selector: #selector(menuHideAllPins), symbol: "eye.slash")
-        }
-        if hiddenCount > 0 {
-            add(.showAll, title: L10n.tr("显示全部贴图（\(hiddenCount) 张）", "Show All Pins (\(hiddenCount))", in: language),
-                selector: #selector(menuShowAllPins), symbol: "eye")
-        }
+        add(L10n.tr("退出", "Quit iSnip", in: l), #selector(menuQuit), "power", key: "q")
     }
 
     public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -688,7 +636,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     private func clearClipboardDraft() {
-        clipboardDraft?.compression?.cancel()
+        clipboardDraft?.write?.cancel()
         clipboardDraft = nil
     }
 
@@ -791,6 +739,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let result: UUID?
         if case .directOCRCapture = mode { result = ocrBubbleManager.beginResult() } else { result = nil }
         let attempt = UUID()
+        pinManager.cancelShowingHiddenPins()
         snapshotAttempt = attempt
         let screens = firstCapture.displays()
         let pointer = firstCapture.pointer()
@@ -870,11 +819,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         ocrBubbleManager.recognizeFile(OutputService.selectOCRFile(), config: config)
     }
 
+    private var canPinOrRestore: Bool {
+        !saves.blocksNewEditor && !isCapturingSnapshots && activeCaptureSession == nil && !pinManager.isQuitting
+    }
+
     public func triggerPinOrRestore(from pasteboard: NSPasteboard? = nil, completion: @escaping () -> Void = {}) {
-        guard !saves.blocksNewEditor, !isCapturingSnapshots, activeCaptureSession == nil, !pinManager.isQuitting else {
-            completion()
-            return
-        }
+        guard canPinOrRestore else { completion(); return }
         discardChangedClipboardDraft()
         let historyRequest = pinManager.makeHistoryRestoreRequest()
         let board = pasteboard ?? pinManager.pasteboard
@@ -890,24 +840,23 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         discardChangedClipboardDraft()
         if wantsClipboard { pendingClipboardReaders += 1 }
         pinManager.restoreLastClosedPin(config: config, historyRequest: historyRequest, canAcceptRestore: { [weak self] in
-            guard let self else { return false }
-            return !self.saves.blocksNewEditor && !self.pinManager.isQuitting && !self.isCapturingSnapshots && self.activeCaptureSession == nil
-        }, handleClipboard: { [weak self] in
-            guard let self, wantsClipboard, requestedCopyID != self.lastPinnedClipboardCopy else { return false }
+            self?.canPinOrRestore == true
+        }, prepareClipboard: { [weak self] handled in
+            guard let self, wantsClipboard, requestedCopyID != self.lastPinnedClipboardCopy else { handled(false); return }
             // The copy ID deduplicates pins; the physical version freezes which bytes this request may read.
             if self.preparedClipboardPin?.version != version {
                 self.preparedClipboardPin = self.readClipboardOffer(board, version, self.lastPinnedClipboardCopy)
             }
             self.discardChangedClipboardDraft()
-            guard let offer = self.preparedClipboardPin, offer.version == version, offer.copyID == requestedCopyID else { return true }
+            guard let offer = self.preparedClipboardPin, offer.version == version, offer.copyID == requestedCopyID else { handled(true); return }
             let oversized = (offer.estimatedBytes ?? 0) > PixelCost.budget
-            guard self.pinManager.canPreparePin(config: self.config, oversized: oversized) else { return true }
+            guard self.pinManager.canPreparePin(config: self.config, oversized: oversized) else { handled(true); return }
             guard let clip = offer.prepare() else {
                 self.discardChangedClipboardDraft()
-                return false
+                handled(false)
+                return
             }
-            self.pinFromClipboard(clip, version: offer.version)
-            return true
+            self.openClipboardOffer(clip, from: board, version: version) { handled(true) }
         }, completion: { [weak self] in
             if wantsClipboard, let self {
                 self.pendingClipboardReaders -= 1
@@ -917,16 +866,47 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         })
     }
 
-    private func pinFromClipboard(_ clip: OutputService.ClipboardPin, version: OutputService.ClipboardVersion) {
+    private func openClipboardOffer(_ clip: OutputService.ClipboardPin, from board: NSPasteboard,
+                                    version: OutputService.ClipboardVersion, completion: @escaping () -> Void) {
         discardChangedClipboardDraft()
-        var borrowed: ClipboardDraft?
-        if clip.originalText == nil, let draft = clipboardDraft, draft.version == version {
-            if draft.state.matching(clip.cgImage) != nil {
-                borrowed = draft
-            } else {
-                discardClipboardDraft(token: draft.token)
+        guard canPinOrRestore else { completion(); return }
+        guard clip.originalText == nil, let draft = clipboardDraft, draft.version == version, draft.copyID == clip.copyID else {
+            pinFromClipboard(clip)
+            completion()
+            return
+        }
+        guard draft.backing.recipe.matches(clip.cgImage) else {
+            discardClipboardDraft(token: draft.token)
+            pinFromClipboard(clip)
+            completion()
+            return
+        }
+
+        switch draft.backing {
+        case .hot(let state):
+            pinFromClipboard(clip, annotation: state, token: draft.token)
+            completion()
+        case .cold(let cold):
+            guard pinManager.canPreparePin(config: config, oversized: PinManager.oversized(clip.cgImage)) else { completion(); return }
+            let token = draft.token
+            pinManager.coldStore.read(cold.load) { [weak self] state in
+                defer { completion() }
+                guard let self else { return }
+                self.discardChangedClipboardDraft()
+                guard self.canPinOrRestore, self.clipboardDraft?.token == token,
+                      OutputService.ClipboardVersion(board) == version, self.lastPinnedClipboardCopy != clip.copyID,
+                      OutputService.clipboardCopyID(for: board, currentRevision: version.changeCount) == clip.copyID else { return }
+                guard let state else {
+                    ToastHUD.show(L10n.tr("待接力的标注无法读取，可重试", "Could not read the copied annotation. Try again.",
+                                         in: self.config.language), kind: .warning)
+                    return
+                }
+                self.pinFromClipboard(clip, annotation: state, token: token)
             }
         }
+    }
+
+    private func pinFromClipboard(_ clip: OutputService.ClipboardPin, annotation: PinAnnotationState? = nil, token: UUID? = nil) {
         let scale = Double(clip.cgImage.width) / max(1.0, Double(clip.pointSize.width))
         var pinCfg = config
         pinCfg.pinPosition = .center
@@ -936,10 +916,10 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             preferredScreenOriginAppKit: nil,
             config: pinCfg,
             originalText: clip.originalText,
-            annotationState: borrowed?.state
+            annotationState: annotation
         ) else { return }
-        if let borrowed { discardClipboardDraft(token: borrowed.token) }
         pin.show()
+        if let token { discardClipboardDraft(token: token) }
         pin.scheduleBaseImageCompression()
         rememberPinnedClipboardCopy(clip.copyID)
         if clip.isTextPreviewClipped {
@@ -961,6 +941,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     func startPinAnnotation(pin: PinWindowController) {
         guard !saves.blocksNewEditor, !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        guard pin.canStartAnnotation else { return }
+        pinManager.cancelShowingHiddenPins()
         let coordinator = makeSessionCoordinator(mode: .pinAnnotation(pin))
         activeCaptureSession = coordinator
         coordinator.startPinAnnotation()
@@ -968,6 +950,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     func startStandaloneAnnotateSession(image: CGImage, scale: Double, screen: NSScreen) {
         guard !saves.blocksNewEditor, !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        pinManager.cancelShowingHiddenPins()
         let coordinator = makeSessionCoordinator(mode: .standaloneImageEdit(image, scale, screen))
         activeCaptureSession = coordinator
         coordinator.startStandaloneImageEdit(cgImage: image, backingScale: scale, screen: screen)
@@ -1056,24 +1039,17 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
               publication.version == OutputService.ClipboardVersion(board), publication.allowsAnnotationHandoff,
               let state = output.state?.matching(output.image) else { return }
         let token = publication.token
-        clipboardDraft = ClipboardDraft(token: token, board: board, version: publication.version, state: state)
-        guard case .raw(let image) = state.baseImage else { return }
-        let job = PinBaseImageCompression(assetID: state.assetID, image: image)
-        clipboardDraft?.compression = job
-        pinManager.compressAnnotationBase(job) { [weak self] data in
-            self?.finishClipboardCompression(job, token: token, data: data)
+        let copyID = OutputService.clipboardCopyID(for: board, currentRevision: publication.version.changeCount)
+        guard publication.version == OutputService.ClipboardVersion(board) else { return }
+        let job = PinColdStore.Write(annotation: state)
+        clipboardDraft = ClipboardDraft(token: token, board: board, version: publication.version, copyID: copyID,
+                                         backing: .hot(state), write: job)
+        pinManager.coldStore.write(job, encodeBase: pinManager.encodeAnnotationBase) { [weak self] assets in
+            guard let self, self.clipboardDraft?.token == token else { return }
+            self.discardChangedClipboardDraft()
+            self.clipboardDraft?.write = nil
+            if let draft = assets?.draft { self.clipboardDraft?.backing = .cold(draft) }
         }
-    }
-
-    private func finishClipboardCompression(_ job: PinBaseImageCompression, token: UUID, data: Data?) {
-        guard let draft = clipboardDraft, draft.token == token, draft.compression === job else { return }
-        guard draft.board.changeCount == draft.version.changeCount else {
-            discardClipboardDraft(token: token)
-            return
-        }
-        clipboardDraft?.compression = nil
-        guard draft.state.assetID == job.assetID, case .raw = draft.state.baseImage, let data else { return }
-        clipboardDraft?.state.baseImage = .compressedPNG(data)
     }
 
     var longshotSaveIO = LongshotSavePNG.IO()
@@ -1139,6 +1115,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     func registerLongshotSession(_ session: LongshotSessionController) {
         activeLongshotSession?.stopAndCleanup()
+        pinManager.cancelShowingHiddenPins()
         activeLongshotSession = session
     }
 }

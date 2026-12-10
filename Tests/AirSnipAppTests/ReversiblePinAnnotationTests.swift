@@ -150,6 +150,147 @@ final class ReversiblePinAnnotationTests: XCTestCase {
     }
 
     @MainActor
+    func testColdAnnotationReopensAtNativePrecisionWithTheSameUndoAndRedo() async throws {
+        let variants: [(depth: Int, space: CFString, scale: Double, height: Int, alreadyPNG: Bool)] = [
+            (8, CGColorSpace.sRGB, 2, 288, true),
+            (16, CGColorSpace.displayP3, 1.5, 288, false),
+            (8, CGColorSpace.displayP3, 1.5, 2400, true)
+        ]
+        for variant in variants {
+            let fixture = try PinAnnotationFixture()
+            defer { fixture.cleanUp() }
+            let manager = fixture.app.pinManager
+            let document = AnnotationDocument()
+            let style = AnnotationStyle(color: RGBAColor(r: 20, g: 80, b: 255), lineWidth: 4)
+            document.add(AnnotationObject(style: style, kind: .line(from: ASPoint(12, 16), to: ASPoint(96, 16))))
+            document.add(AnnotationObject(style: style, kind: .line(from: ASPoint(12, 40), to: ASPoint(96, 40))))
+            document.undo()
+            let snapshot = document.snapshot
+            weak var raw: CGImage?
+            weak var committedImage: CGImage?
+            weak var pngOwner: NSObject?
+            let space = try XCTUnwrap(CGColorSpace(name: variant.space))
+            let finalPixels = try autoreleasepool {
+                try nativePixels(colorFixture(space: space, depth: variant.depth, height: variant.height, red: 0.48))
+            }
+            let (pin, basePixels, assetID) = try autoreleasepool {
+                let base = try colorFixture(space: space, depth: variant.depth, height: variant.height, red: 0.3)
+                let final = try colorFixture(space: space, depth: variant.depth, height: variant.height, red: 0.48)
+                var state = PinAnnotationState(baseImage: base,
+                                               pixelsPerPoint: CGSize(width: variant.scale, height: variant.scale),
+                                               document: snapshot)
+                raw = base
+                committedImage = final
+                if variant.alreadyPNG {
+                    let bytes = try XCTUnwrap(PinBaseImagePNG.encode(base))
+                    let owner = NSObject()
+                    pngOwner = owner
+                    let memory = UnsafeMutableRawPointer.allocate(byteCount: bytes.count, alignment: 1)
+                    bytes.copyBytes(to: memory.assumingMemoryBound(to: UInt8.self), count: bytes.count)
+                    state.baseImage = .compressedPNG(Data(bytesNoCopy: memory, count: bytes.count, deallocator: .custom { address, _ in
+                        withExtendedLifetime(owner) { address.deallocate() }
+                    }))
+                    manager.encodeAnnotationBase = { _ in XCTFail("Do not re-encode an existing PNG"); return nil }
+                }
+                let pin = try XCTUnwrap(manager.reservePin(
+                    cgImage: final, backingScale: variant.scale, preferredScreenOriginAppKit: nil,
+                    config: fixture.config, annotationState: state
+                ))
+                pin.show()
+                return (pin, try nativePixels(base), state.assetID)
+            }
+
+            let window = pin.window
+            let frame = window.frame
+            let projected = pin.projectedImageFrame
+            manager.changeVisibility(.hideAll)
+            await fixture.drainPinWriter()
+            XCTAssertEqual(fixture.coldPinFiles().count, 2)
+            XCTAssertNil(raw)
+            // AppKit can keep the just-drawn frame until the current display transaction drains.
+            let deadline = ContinuousClock.now + .seconds(1)
+            while committedImage != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
+            XCTAssertNil(committedImage)
+            if variant.alreadyPNG { XCTAssertNil(pngOwner, "The old PNG Data was not retained") }
+            XCTAssertFalse(window.isVisible)
+            pin.requestAnnotation()
+            XCTAssertNil(fixture.app.activeCaptureSession)
+
+            try await fixture.showHiddenPin(pin)
+            XCTAssertTrue(pin.window === window)
+            XCTAssertEqual(window.frame, frame)
+            XCTAssertEqual(pin.projectedImageFrame, projected)
+            XCTAssertEqual(pin.cgImage.colorSpace?.name, variant.space)
+            XCTAssertEqual(pin.cgImage.bitsPerComponent, variant.depth)
+            XCTAssertEqual(try nativePixels(pin.cgImage), finalPixels)
+            let state = try XCTUnwrap(pin.pinAnnotationState)
+            XCTAssertEqual(state.assetID, assetID)
+            XCTAssertEqual(state.document, snapshot)
+            XCTAssertEqual(pin.backingScale, variant.scale)
+            XCTAssertEqual(state.pixelsPerPoint, CGSize(width: variant.scale, height: variant.scale))
+            guard case .compressedPNG(let png) = state.baseImage else { return XCTFail("Expected the verified cold PNG") }
+            let restoredBase = try XCTUnwrap(PinBaseImagePNG.decode(png, width: state.pixelWidth, height: state.pixelHeight))
+            XCTAssertEqual(restoredBase.bitsPerComponent, variant.depth)
+            XCTAssertEqual(restoredBase.colorSpace?.name, variant.space)
+            XCTAssertEqual(try nativePixels(restoredBase), basePixels)
+
+            let editor = try await fixture.reopenAfterDecoding(pin)
+            try editor.key(kVK_ANSI_Z, "z", modifiers: .command)
+            try editor.key(kVK_ANSI_Z, "z", modifiers: [.command, .shift])
+            try editor.key(kVK_Return, "\r")
+            XCTAssertEqual(pin.pinAnnotationState?.document, snapshot)
+            XCTAssertEqual(try nativePixels(pin.cgImage), finalPixels)
+        }
+    }
+
+    @MainActor
+    func testFloatingPointBasePreventsBothFilesFromReplacingTheHotPin() async throws {
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let manager = fixture.app.pinManager
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        let bitmap = CGBitmapInfo.floatComponents.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let base = try XCTUnwrap(CGContext(data: nil, width: 100, height: 80, bitsPerComponent: 32,
+                                          bytesPerRow: 0, space: space, bitmapInfo: bitmap)?.makeImage())
+        let final = try fixture.whiteImage(width: 100, height: 80)
+        let document = AnnotationDocument()
+        document.add(AnnotationObject(style: AnnotationStyle(color: RGBAColor(r: 0, g: 0, b: 0), lineWidth: 2),
+                                      kind: .line(from: ASPoint(5, 5), to: ASPoint(70, 40))))
+        let state = PinAnnotationState(baseImage: base, pixelsPerPoint: CGSize(width: 1, height: 1), document: document.snapshot)
+        let pin = try XCTUnwrap(manager.reservePin(cgImage: final, backingScale: 1, preferredScreenOriginAppKit: nil,
+                                                   config: fixture.config, annotationState: state))
+        pin.show()
+        manager.changeVisibility(.hideAll)
+        await fixture.drainPinWriter()
+        manager.changeVisibility(.showAll)
+        XCTAssertTrue(pin.window.isVisible)
+        XCTAssertTrue(pin.cgImage === final)
+        guard case .raw(let image)? = pin.pinAnnotationState?.baseImage else { return XCTFail("Floating point must stay raw") }
+        XCTAssertTrue(image === base)
+        XCTAssertEqual(pin.pinAnnotationState?.document, document.snapshot)
+    }
+
+    private func colorFixture(space: CGColorSpace, depth: Int, height: Int, red: CGFloat) throws -> CGImage {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 288, height: height, bitsPerComponent: depth,
+                                             bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setBlendMode(.copy)
+        context.setFillColor(red: red, green: 0.72, blue: 0.17, alpha: 0.625)
+        context.fill(CGRect(x: 0, y: 0, width: 288, height: height))
+        context.setFillColor(red: 0.18, green: 0.28, blue: 0.89, alpha: 1)
+        context.fill(CGRect(x: 32, y: 41, width: 168, height: height / 2))
+        return try XCTUnwrap(context.makeImage())
+    }
+
+    private func nativePixels(_ image: CGImage) throws -> Data {
+        let context = try XCTUnwrap(CGContext(data: nil, width: image.width, height: image.height,
+            bitsPerComponent: image.bitsPerComponent, bytesPerRow: 0, space: XCTUnwrap(image.colorSpace),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setBlendMode(.copy)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return Data(bytes: try XCTUnwrap(context.data), count: context.bytesPerRow * context.height)
+    }
+
+    @MainActor
     func testHidingTextPinPreservesItsHistoryAndPNGAndTXTStayFlatOnClose() async throws {
         let fixture = try PinAnnotationFixture { $0.pinHistoryLimit = 4 }
         defer { fixture.cleanUp() }
@@ -167,20 +308,22 @@ final class ReversiblePinAnnotationTests: XCTestCase {
                         to: CGPoint(x: area.minX + 65, y: area.minY + 21))
         try editor.key(kVK_Return, "\r")
 
-        let marked = pin.cgImage
-        let state = try XCTUnwrap(pin.pinAnnotationState)
+        let marked = PixelBufferRGBA(cgImage: pin.cgImage)
+        let document = pin.pinAnnotationState?.document
         manager.changeVisibility(.hideAll)
         XCTAssertEqual(manager.hiddenCount, 1)
         XCTAssertEqual(manager.count, 1)
         pin.requestAnnotation()
         XCTAssertNil(fixture.app.activeCaptureSession)
         XCTAssertFalse(pin.window.isVisible)
+        await fixture.drainPinWriter()
+        XCTAssertEqual(fixture.coldPinFiles().count, 2)
         await fixture.finishHistoryWrites()
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.historyRoot.path))
-        manager.changeVisibility(.showAll)
+        try await fixture.showHiddenPin(pin)
         XCTAssertTrue(manager.windows.first === pin)
-        XCTAssertTrue(pin.cgImage === marked)
-        XCTAssertEqual(pin.pinAnnotationState?.document, state.document)
+        XCTAssertEqual(PixelBufferRGBA(cgImage: pin.cgImage), marked)
+        XCTAssertEqual(pin.pinAnnotationState?.document, document)
 
         pin.requestAnnotation()
         let cleaningSession = try XCTUnwrap(fixture.app.activeCaptureSession)
@@ -203,9 +346,14 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         try remark.drag(from: CGPoint(x: area.minX + 22, y: area.minY + 21),
                         to: CGPoint(x: area.minX + 65, y: area.minY + 21))
         try remark.key(kVK_Return, "\r")
-        let final = pin.cgImage
+        let final = PixelBufferRGBA(cgImage: pin.cgImage)
+        manager.changeVisibility(.hideAll)
+        await fixture.drainPinWriter()
+        XCTAssertEqual(fixture.coldPinFiles().count, 2)
+        manager.history.willEncode = { XCTFail("History should reuse the flat cold PNG only") }
         pin.closeSelf()
         await fixture.finishHistoryWrites()
+        manager.history.willEncode = nil
         let files = try fixture.historyFiles()
         XCTAssertEqual(files.map(\.pathExtension).sorted(), ["png", "txt"])
         let originalText = try XCTUnwrap(files.first { $0.pathExtension == "txt" })
@@ -214,7 +362,7 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         let recovered = try XCTUnwrap(manager.windows.first)
         XCTAssertNil(recovered.pinAnnotationState)
         XCTAssertEqual(recovered.originalText, text)
-        XCTAssertEqual(PixelBufferRGBA(cgImage: recovered.cgImage), PixelBufferRGBA(cgImage: final))
+        XCTAssertEqual(PixelBufferRGBA(cgImage: recovered.cgImage), final)
         manager.closeAll()
         await fixture.finishHistoryWrites()
     }
@@ -274,6 +422,48 @@ final class ReversiblePinAnnotationTests: XCTestCase {
     }
 
     @MainActor
+    func testColdAnnotatedQuitVetoKeepsThePairButSuccessSavesOnlyTheFlatImage() async throws {
+        let fixture = try PinAnnotationFixture { $0.pinHistoryLimit = 4 }
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let pins = app.pinManager
+        let pin = try fixture.makeMarkedPin()
+        let expected = PixelBufferRGBA(cgImage: pin.cgImage)
+        let expectedDocument = pin.pinAnnotationState?.document
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinWriter()
+        let files = Set(fixture.coldPinFiles())
+        XCTAssertEqual(files.count, 2)
+
+        let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+        pins.history.canWrite = { _ in false }
+        let veto = expectation(description: "Quit vetoed without a writable history destination")
+        delegate.quitReply = { _, saved in XCTAssertFalse(saved); veto.fulfill() }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        await fulfillment(of: [veto], timeout: 5)
+        XCTAssertTrue(pins.windows.first === pin)
+        XCTAssertFalse(pin.window.isVisible)
+        XCTAssertEqual(Set(fixture.coldPinFiles()), files)
+        try await fixture.showHiddenPin(pin)
+        XCTAssertEqual(pin.pinAnnotationState?.document, expectedDocument)
+        XCTAssertEqual(PixelBufferRGBA(cgImage: pin.cgImage), expected)
+
+        pins.changeVisibility(.hideAll)
+        await fixture.drainPinWriter()
+        pins.history.canWrite = { _ in true }
+        pins.history.willEncode = { XCTFail("Quit should copy a verified PNG without decoding it") }
+        let accepted = expectation(description: "Quit persists the flat PNG and retires both leases")
+        delegate.quitReply = { _, saved in XCTAssertTrue(saved); accepted.fulfill() }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        await fulfillment(of: [accepted], timeout: 5)
+        XCTAssertEqual(pins.count, 0)
+        let persisted = try fixture.historyFiles()
+        XCTAssertEqual(persisted.map(\.pathExtension), ["png"])
+        let restored = try XCTUnwrap(ClosedPinHistory.readImageFile(XCTUnwrap(persisted.first)))
+        XCTAssertEqual(PixelBufferRGBA(cgImage: restored), expected)
+    }
+
+    @MainActor
     func testQuitFailureKeepsTheAnnotatedPinAndSuccessfulQuitRestoresOnlyItsFlatImage() throws {
         let fixture = try PinAnnotationFixture { $0.pinHistoryLimit = 4 }
         defer { fixture.cleanUp() }
@@ -325,6 +515,8 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         let hidden = try fixture.makeMarkedPin()
         let manager = fixture.app.pinManager
         manager.changeVisibility(.hideAll)
+        await fixture.drainPinWriter()
+        XCTAssertEqual(fixture.coldPinFiles().count, 2)
         let visible = try fixture.makeMarkedPin()
         XCTAssertTrue(visible.window.isVisible)
         XCTAssertEqual(manager.hiddenCount, 1)
@@ -1187,6 +1379,27 @@ final class PinAnnotationFixture {
         try editor.drag(from: CGPoint(x: 145, y: 150), to: CGPoint(x: 225, y: 195))
         try editor.button(.pin)
         return try XCTUnwrap(app.pinManager.windows.last)
+    }
+
+    var coldRoot: URL { app.configURL.deletingPathExtension().appendingPathExtension("pin-cold") }
+
+    func coldPinFiles() -> [URL] {
+        let files = FileManager.default.enumerator(at: coldRoot, includingPropertiesForKeys: nil)
+        return (files?.allObjects as? [URL] ?? []).filter { $0.pathExtension == "png" }
+    }
+
+    func drainPinWriter() async {
+        await withCheckedContinuation { done in
+            app.pinManager.annotationCompressionQueue.async { DispatchQueue.main.async { done.resume() } }
+        }
+    }
+
+    func showHiddenPin(_ pin: PinWindowController) async throws {
+        app.pinManager.changeVisibility(.showAll)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !pin.window.isVisible, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(pin.window.isVisible)
+        if !pin.window.isVisible { throw CocoaError(.fileReadUnknown) }
     }
 
     func waitForCompression(file: StaticString = #filePath, line: UInt = #line) {
