@@ -589,18 +589,19 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     }
 }
 
-package struct HotkeyDescriptor: Sendable {
+// The private table only uses non-capturing key paths to stored properties.
+package struct HotkeyDescriptor: @unchecked Sendable {
     package enum Scope: Sendable { case global, overlay }
 
     package let slotID: String
     package let scope: Scope
-    package let keyPath: WritableKeyPath<HotkeyConfig, HotkeyBinding> & Sendable
+    package let keyPath: WritableKeyPath<HotkeyConfig, HotkeyBinding>
     package let conflictTitle: (zh: String, en: String)
     package let settingsTitle: (zh: String, en: String)
     private let legacyKeyCode: Int?
 
     private init(
-        _ slotID: String, _ scope: Scope, _ keyPath: WritableKeyPath<HotkeyConfig, HotkeyBinding> & Sendable,
+        _ slotID: String, _ scope: Scope, _ keyPath: WritableKeyPath<HotkeyConfig, HotkeyBinding>,
         _ settingsTitle: (zh: String, en: String), conflictTitle: (zh: String, en: String)? = nil,
         legacyKeyCode: Int? = nil
     ) {

@@ -361,16 +361,7 @@ public struct SettingsRootView: View {
                     if !trimmedSearch.isEmpty {
                         settings(.search(trimmedSearch))
                     } else {
-                        switch selectedTab {
-                        case .toolbar:
-                            ToolbarSettingsPane(app: app, page: $toolbarPage)
-                        case .hotkeys:
-                            HotkeysSettingsPane(app: app)
-                        case .editor:
-                            EditorDefaultsPane(app: app)
-                        default:
-                            settings(.page(selectedTab)).id(selectedTab)
-                        }
+                        settings(.page(selectedTab)).id(selectedTab)
                     }
                 }
                 .padding(.horizontal, 20)
@@ -397,7 +388,8 @@ public struct SettingsRootView: View {
     }
 
     private func settings(_ mode: SettingsRenderer.Mode) -> some View {
-        SettingsRenderer(app: app, updateState: updateState, mode: mode, readPermissions: readPermissions) { destination in
+        SettingsRenderer(app: app, updateState: updateState, toolbarPage: $toolbarPage,
+                         mode: mode, readPermissions: readPermissions) { destination in
             searchQuery = ""
             switch destination {
             case .tab(let tab):
@@ -642,7 +634,7 @@ private struct ToolbarOrderPane: View {
                     subtitle: L10n.tr("列表从上到下对应工具栏从左到右", "List order (top to bottom) becomes toolbar order (left to right)", in: lang)
                 ) {
                     MagpieTextAction(L10n.tr("恢复默认顺序", "Restore Default Order", in: lang), prominent: hasCustomOrder) {
-                        app.updateConfig { $0.toolbar.resetMainOrder() }
+                        app.editSetting(\.toolbar) { $0.resetMainOrder() }
                     }
                     .disabled(!hasCustomOrder)
                 }
@@ -765,7 +757,7 @@ private struct ToolbarOrderPane: View {
     }
 
     private func move(_ slot: ToolbarSlot, by steps: Int) {
-        app.updateConfig { $0.toolbar.moveVisibleMainButton(slot, by: steps) }
+        app.editSetting(\.toolbar) { $0.moveVisibleMainButton(slot, by: steps) }
     }
 }
 
@@ -900,13 +892,14 @@ private struct ToolbarVisibilityPane: View {
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
+        let toolbar = app.config.toolbar
         let slots = ToolbarSlot.hideableSlots
         let totalSlots = slots.count
-        let visibleSlots = slots.filter { app.config.toolbar.isVisible($0) }.count
+        let visibleSlots = slots.filter(toolbar.isVisible).count
 
         MagpieCard {
             MagpieSettingRow(
-                title: L10n.tr("悬浮工具栏槽位", "Floating Toolbar Items", in: lang),
+                title: localized(SettingsCatalog.toolbarItems, in: lang),
                 subtitle: L10n.tr(
                     "当前显示 \(visibleSlots) / \(totalSlots) 项",
                     "Showing \(visibleSlots) of \(totalSlots) items",
@@ -914,13 +907,12 @@ private struct ToolbarVisibilityPane: View {
                 )
             ) {
                 MagpieTextAction(L10n.tr("全部显示", "Show All", in: lang), prominent: visibleSlots < totalSlots) {
-                    app.updateConfig { $0.toolbar.showAll() }
+                    app.editSetting(\.toolbar) { $0.showAll() }
                 }
                 .disabled(visibleSlots == totalSlots)
             }
 
             ForEach(ToolbarGroup.allCases, id: \.rawValue) { group in
-                let state = app.config.toolbar.groupState(group)
                 MagpieRowDivider()
 
                 VStack(alignment: .leading, spacing: 11) {
@@ -929,19 +921,14 @@ private struct ToolbarVisibilityPane: View {
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(p.inkPrimary)
 
-                        Text("\(app.config.toolbar.visibleCount(in: group))/\(group.slots.count)")
+                        Text("\(toolbar.visibleCount(in: group))/\(group.slots.count)")
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(p.inkTertiary)
 
                         Spacer()
 
                         MagpieBooleanSwitch(
-                            isOn: Binding(
-                                get: { state != .none },
-                                set: { turnOn in
-                                    app.updateConfig { $0.toolbar.setGroupVisible(group, turnOn) }
-                                }
-                            ),
+                            isOn: app.settingBinding(\.toolbar[visible: group]),
                             offLabel: L10n.tr("全隐", "Hide", in: lang),
                             onLabel: L10n.tr("显示", "Show", in: lang)
                         )
@@ -951,10 +938,9 @@ private struct ToolbarVisibilityPane: View {
                         ForEach(group.slots, id: \.key) { slot in
                             ToolbarSlotChip(
                                 label: slot.label(in: lang),
-                                isVisible: app.config.toolbar.isVisible(slot)
+                                isVisible: toolbar.isVisible(slot)
                             ) {
-                                let cur = app.config.toolbar.isVisible(slot)
-                                app.updateConfig { $0.toolbar.setVisible(slot, !cur) }
+                                app.editSetting(\.toolbar) { $0.setVisible(slot, !$0.isVisible(slot)) }
                             }
                         }
                     }
@@ -1014,159 +1000,14 @@ private struct ToolbarSlotChip: View {
 
 // MARK: - 4. Hotkeys (快捷键 / Shortcuts)
 
-private struct HotkeysSettingsPane: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.appLanguage) private var lang
-    @ObservedObject var app: AirSnipAppController
-    @EnvironmentObject private var recorder: ShortcutRecorder
-
-    var body: some View {
-        let p = MagpiePalette(colorScheme: colorScheme)
-        let conflicts = app.config.hotkeyConflicts(in: lang) + app.hotkeyRegistrationErrors
-
-        VStack(alignment: .leading, spacing: 12) {
-            if !conflicts.isEmpty {
-                MagpieCard(cornerRadius: 10) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(conflicts, id: \.self) { msg in
-                            HStack(spacing: 7) {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(p.statusWarn)
-                                Text(msg)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(p.statusWarn)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-                }
-            }
-
-            MagpieCard {
-                MagpieSettingRow(
-                    title: L10n.tr("快捷键绑定", "Keyboard Shortcuts", in: lang),
-                    subtitle: L10n.tr(
-                        "点击右侧键位录制新组合键或鼠标中键/侧键，按 Esc 取消录制",
-                        "Click a shortcut pill to record a new key combination or extra mouse button; press Esc to cancel",
-                        in: lang
-                    )
-                ) {
-                    MagpieTextAction(L10n.tr("恢复默认", "Reset Defaults", in: lang)) {
-                        recorder.stop()
-                        app.updateConfig {
-                            $0.hotkeys = HotkeyConfig()
-                            $0.toolKeys = ToolKeysConfig()
-                        }
-                    }
-                }
-
-                MagpieRowDivider()
-                MagpieSectionGroupRow(
-                    title: L10n.tr("全局热键", "Global Shortcuts", in: lang),
-                    trailingText: L10n.tr("系统级常驻响应", "Always active", in: lang)
-                )
-
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("开始截图", "Capture Area", in: lang), slotID: "global.screenshot", binding: app.config.hotkeys.screenshot) { b in
-                    app.updateConfig { $0.hotkeys.screenshot = b }
-                }
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("独立窗体截图", "Capture Window", in: lang), slotID: "global.windowCapture", binding: app.config.hotkeys.windowCapture) { b in
-                    app.updateConfig { $0.hotkeys.windowCapture = b }
-                }
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("页面长截图", "Scrolling Capture", in: lang), slotID: "global.longshotCapture", binding: app.config.hotkeys.longshotCapture) { b in
-                    app.updateConfig { $0.hotkeys.longshotCapture = b }
-                }
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("截图识字", "Capture & OCR", in: lang), slotID: "global.ocrCapture", binding: app.config.hotkeys.ocrCapture) { b in
-                    app.updateConfig { $0.hotkeys.ocrCapture = b }
-                }
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("划词翻译", "Translate Selection", in: lang), slotID: "global.translateSelection", binding: app.config.hotkeys.translateSelection) { b in
-                    app.updateConfig { $0.hotkeys.translateSelection = b }
-                }
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("截图翻译", "Capture & Translate", in: lang), slotID: "global.translateCapture", binding: app.config.hotkeys.translateCapture) { b in
-                    app.updateConfig { $0.hotkeys.translateCapture = b }
-                }
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("贴图或恢复", "Pin or Restore", in: lang), slotID: "global.pin", binding: app.config.hotkeys.pin) { b in
-                    app.updateConfig { $0.hotkeys.pin = b }
-                }
-                MagpieRowDivider()
-                PinVisibilityHotkeyRow(app: app)
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("切换贴图边框", "Toggle Pin Borders", in: lang), slotID: "global.pinBorder", binding: app.config.hotkeys.pinBorderToggle) { b in
-                    app.updateConfig { $0.hotkeys.pinBorderToggle = b }
-                }
-
-                MagpieRowDivider()
-                MagpieSectionGroupRow(
-                    title: L10n.tr("截图会话内", "In-Capture", in: lang),
-                    trailingText: L10n.tr("框选期间生效", "During selection", in: lang)
-                )
-
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("重新抓屏", "Recapture Screen", in: lang), slotID: "ov.recapture", binding: app.config.hotkeys.recapture) { b in
-                    app.updateConfig { $0.hotkeys.recapture = b }
-                }
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("进入长截图", "Enter Longshot", in: lang), slotID: "ov.longshot", binding: app.config.hotkeys.longshot) { b in
-                    app.updateConfig { $0.hotkeys.longshot = b }
-                }
-                MagpieRowDivider()
-                HotkeyRow(title: L10n.tr("选区 OCR 识字", "Selection OCR", in: lang), slotID: "ov.ocr", binding: app.config.hotkeys.ocr) { b in
-                    app.updateConfig { $0.hotkeys.ocr = b }
-                }
-
-                MagpieRowDivider()
-                MagpieSectionGroupRow(
-                    title: L10n.tr("标注工具切换", "Annotation Tools", in: lang),
-                    trailingText: L10n.tr("默认数字键 1–0", "Digits 1–0 by default", in: lang)
-                )
-
-                ForEach(AnnotationTool.allOrdered, id: \.rawValue) { tool in
-                    MagpieRowDivider()
-                    HotkeyRow(
-                        title: tool.shortLabel(in: lang),
-                        slotID: "tool.\(tool.rawValue)",
-                        binding: app.config.toolKeys.binding(for: tool)
-                    ) { b in
-                        app.updateConfig { $0.toolKeys.setBinding(b, for: tool) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct PinVisibilityHotkeyRow: View {
-    @Environment(\.appLanguage) private var lang
-    @ObservedObject var app: AirSnipAppController
-    var subtitle: String?
-
-    var body: some View {
-        HotkeyRow(
-            title: HotkeyConfig.pinVisibilityTitle(in: lang), subtitle: subtitle,
-            slotID: "global.togglePinsVisibility", binding: app.config.hotkeys.togglePinsVisibility
-        ) { binding in
-            app.updateConfig { $0.hotkeys.togglePinsVisibility = binding }
-        }
-    }
-}
-
 private struct HotkeyRow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     let title: String
     var subtitle: String? = nil
     let slotID: String
-    let binding: HotkeyBinding
+    @Binding var binding: HotkeyBinding
     @EnvironmentObject private var recorder: ShortcutRecorder
-    let onUpdate: (HotkeyBinding) -> Void
 
     @State private var isHovered = false
 
@@ -1181,7 +1022,7 @@ private struct HotkeyRow: View {
                     if isRecording {
                         recorder.stop()
                     } else {
-                        recorder.start(slotID, onUpdate: onUpdate)
+                        recorder.start(slotID) { binding = $0 }
                     }
                 } label: {
                     Text(isRecording ? L10n.tr("按下快捷键…", "Press shortcut…", in: lang) : binding.displayString(in: lang))
@@ -1208,7 +1049,7 @@ private struct HotkeyRow: View {
                 if !binding.isUnbound {
                     Button {
                         recorder.stop()
-                        onUpdate(.unbound)
+                        binding = .unbound
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
@@ -1230,242 +1071,132 @@ private struct HotkeyRow: View {
     }
 }
 
-// MARK: - 5. Editor Defaults (标注 / Annotation)
+// MARK: - Annotation color presets and live preview
 
-private struct EditorDefaultsPane: View {
+private struct AnnotationColorControls: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
-
-    private func swiftUIColor(_ c: RGBAColor) -> Color {
-        Color(.sRGB, red: Double(c.r) / 255.0, green: Double(c.g) / 255.0, blue: Double(c.b) / 255.0, opacity: 1.0)
-    }
-
-    private func rgbaFromNSColor(_ ns: NSColor) -> RGBAColor {
-        let conv = ns.usingColorSpace(.sRGB) ?? ns
-        return RGBAColor(
-            r: UInt8(max(0, min(255, Int((conv.redComponent * 255.0).rounded())))),
-            g: UInt8(max(0, min(255, Int((conv.greenComponent * 255.0).rounded())))),
-            b: UInt8(max(0, min(255, Int((conv.blueComponent * 255.0).rounded()))))
-        )
-    }
+    let mode: SettingColorControl
 
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
-        let clampedActiveIdx = max(0, min(app.config.swatchColors.count - 1, app.config.activeColorIndex))
-        let activeRGB = app.config.swatchColors[clampedActiveIdx]
-        let activeLum = (0.299 * Double(activeRGB.r) + 0.587 * Double(activeRGB.g) + 0.114 * Double(activeRGB.b)) / 255.0
-        let needsDarkPreview = activeLum > 0.80
+        let index = max(0, min(app.config.swatchColors.count - 1, app.config.activeColorIndex))
+        let active = app.config.swatchColors[index]
+        switch mode {
+        case .presets:
+            presets(active: active, index: index, palette: p)
+        case .preview:
+            preview(active: active, palette: p)
+        }
+    }
 
-        MagpieCard {
-            MagpieSettingRow(title: L10n.tr("线宽", "Stroke Width", in: lang)) {
-                HStack(spacing: 14) {
-                    MagpieSlider(L10n.tr("线宽", "Stroke Width", in: lang), unit: "px",
-                        value: Binding(
-                            get: { app.config.defaultLineWidth },
-                            set: { v in app.updateConfig { $0.defaultLineWidth = v.rounded() } }
-                        ),
-                        in: 1...20,
-                        step: 1, onEnd: { app.flushPreferences() }
-                    )
-                    .frame(width: 210)
+    private func color(_ rgb: RGBAColor) -> Color {
+        Color(.sRGB, red: Double(rgb.r) / 255, green: Double(rgb.g) / 255, blue: Double(rgb.b) / 255, opacity: 1)
+    }
 
-                    Text("\(Int(app.config.defaultLineWidth)) px")
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(p.inkMono)
-                        .frame(width: 52, alignment: .trailing)
-                }
-            }
+    private func luminance(_ rgb: RGBAColor) -> Double {
+        (0.299 * Double(rgb.r) + 0.587 * Double(rgb.g) + 0.114 * Double(rgb.b)) / 255
+    }
 
-            MagpieRowDivider()
+    private func rgba(_ color: Color) -> RGBAColor {
+        let ns = NSColor(color)
+        let srgb = ns.usingColorSpace(.sRGB) ?? ns
+        func channel(_ component: CGFloat) -> UInt8 {
+            UInt8(max(0, min(255, Int((component * 255).rounded()))))
+        }
+        return RGBAColor(r: channel(srgb.redComponent), g: channel(srgb.greenComponent), b: channel(srgb.blueComponent))
+    }
 
-            MagpieSettingRow(title: L10n.tr("模糊强度", "Blur Radius", in: lang)) {
-                HStack(spacing: 14) {
-                    MagpieSlider(L10n.tr("模糊强度", "Blur Radius", in: lang), unit: "px",
-                        value: Binding(
-                            get: { app.config.defaultBlurRadius },
-                            set: { v in app.updateConfig { $0.defaultBlurRadius = (v / 2.0).rounded() * 2.0 } }
-                        ),
-                        in: 4...48,
-                        step: 2, onEnd: { app.flushPreferences() }
-                    )
-                    .frame(width: 210)
-
-                    Text("\(Int(app.config.defaultBlurRadius)) px")
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(p.inkMono)
-                        .frame(width: 52, alignment: .trailing)
-                }
-            }
-
-            MagpieRowDivider()
-
-            MagpieSettingRow(title: L10n.tr("默认字号", "Default Font Size", in: lang)) {
-                HStack(spacing: 14) {
-                    MagpieSlider(L10n.tr("默认字号", "Default Font Size", in: lang), unit: "pt",
-                        value: Binding(
-                            get: { app.config.defaultFontSize },
-                            set: { v in app.updateConfig { $0.defaultFontSize = (v / 2.0).rounded() * 2.0 } }
-                        ),
-                        in: 12...72,
-                        step: 2, onEnd: { app.flushPreferences() }
-                    )
-                    .frame(width: 210)
-
-                    Text("\(Int(app.config.defaultFontSize)) pt")
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(p.inkMono)
-                        .frame(width: 52, alignment: .trailing)
-                }
-            }
-
-            MagpieRowDivider()
-
-            MagpieSettingRow(title: L10n.tr("实心填充", "Solid Fill", in: lang)) {
-                MagpieBooleanSwitch(
-                    isOn: Binding(
-                        get: { app.config.defaultFillEnabled },
-                        set: { v in app.updateConfig { $0.defaultFillEnabled = v } }
-                    )
-                )
-            }
-
-            MagpieRowDivider()
-
-            MagpieSettingRow(
-                title: L10n.tr("预设调色板", "Color Presets", in: lang),
-                subtitle: L10n.tr(
-                    "选中色槽后可通过右侧取色器自定义对应预设色",
-                    "Select a preset slot, then use the color well on the right to customize it",
-                    in: lang
-                )
-            ) {
-                HStack(spacing: 14) {
-                    HStack(spacing: 11) {
-                        ForEach(0..<ColorPalette.swatchCount, id: \.self) { idx in
-                            let c = idx < app.config.swatchColors.count ? app.config.swatchColors[idx] : ColorPalette.defaultSwatches[idx]
-                            let isActive = (clampedActiveIdx == idx)
-                            let lum = (0.299 * Double(c.r) + 0.587 * Double(c.g) + 0.114 * Double(c.b)) / 255.0
-
-                            Button {
-                                app.updateConfig { $0.activeColorIndex = idx }
-                            } label: {
-                                ZStack {
-                                    Circle()
-                                        .fill(swiftUIColor(c))
-                                        .frame(width: 24, height: 24)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(
-                                                    Color.primary.opacity(lum > 0.80 ? 0.24 : 0.15),
-                                                    lineWidth: 1
-                                                )
-                                        )
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(p.inkPrimary, lineWidth: isActive ? 1.8 : 0)
-                                                .padding(-3.2)
-                                        )
-
-                                    if isActive {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .foregroundStyle(lum > 0.68 ? Color.black.opacity(0.82) : Color.white)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    Rectangle()
-                        .fill(p.cardBorder)
-                        .frame(width: 1, height: 16)
-
-                    HStack(spacing: 6) {
-                        Text(activeRGB.hexString)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(p.inkMono)
-
-                        ColorPicker("", selection: Binding(
-                            get: { swiftUIColor(activeRGB) },
-                            set: { newCol in
-                                let ns = NSColor(newCol)
-                                let rgba = rgbaFromNSColor(ns)
-                                app.updateConfig {
-                                    if clampedActiveIdx < $0.swatchColors.count {
-                                        $0.swatchColors[clampedActiveIdx] = rgba
-                                    }
-                                }
-                            }
-                        ), supportsOpacity: false)
-                        .labelsHidden()
-                    }
-                }
-            }
-
-            MagpieRowDivider()
-
-            MagpieSettingRow(title: L10n.tr("标注样式预览", "Style Preview", in: lang)) {
-                HStack(spacing: 14) {
-                    HStack(spacing: 14) {
-                        Group {
-                            if app.config.defaultFillEnabled {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(swiftUIColor(activeRGB))
-                            } else {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .strokeBorder(
-                                        swiftUIColor(activeRGB),
-                                        lineWidth: max(1.5, min(7, app.config.defaultLineWidth * 0.6))
-                                    )
+    private func presets(active: RGBAColor, index: Int, palette p: MagpiePalette) -> some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 11) {
+                ForEach(0..<ColorPalette.swatchCount, id: \.self) { slot in
+                    let colors = app.config.swatchColors
+                    let rgb = slot < colors.count ? colors[slot] : ColorPalette.defaultSwatches[slot]
+                    let isActive = index == slot
+                    let light = luminance(rgb)
+                    Button {
+                        app.editSetting(\.activeColorIndex) { $0 = slot }
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(color(rgb))
+                                .frame(width: 24, height: 24)
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(light > 0.80 ? 0.24 : 0.15), lineWidth: 1))
+                                .overlay(Circle().strokeBorder(p.inkPrimary, lineWidth: isActive ? 1.8 : 0).padding(-3.2))
+                            if isActive {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(light > 0.68 ? Color.black.opacity(0.82) : Color.white)
                             }
                         }
-                        .frame(width: 44, height: 22)
-
-                        Capsule()
-                            .fill(swiftUIColor(activeRGB))
-                            .frame(width: 60, height: max(2, min(14, app.config.defaultLineWidth)))
-
-                        Text(L10n.tr("Aa 预览", "Aa Preview", in: lang))
-                            .font(.system(size: max(12, min(20, app.config.defaultFontSize * 0.64)), weight: .semibold))
-                            .foregroundStyle(swiftUIColor(activeRGB))
-                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 14)
-                    .frame(height: 34)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                            .fill(needsDarkPreview ? Color(white: 0.16) : p.subtleSurface)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                            .strokeBorder(p.cardBorder, lineWidth: 1)
-                    )
-
-                    MagpieTextAction(L10n.tr("恢复默认", "Reset Defaults", in: lang)) {
-                        app.updateConfig {
-                            $0.swatchColors = ColorPalette.defaultSwatches
-                            $0.activeColorIndex = 1
-                            $0.defaultLineWidth = 2.0
-                            $0.defaultBlurRadius = 16.0
-                            $0.defaultFontSize = 24.0
-                            $0.defaultFillEnabled = false
-                        }
-                    }
+                    .buttonStyle(.plain)
                 }
             }
 
-            MagpieRowDivider()
+            Rectangle().fill(p.cardBorder).frame(width: 1, height: 16)
 
-            MagpieSettingRow(title: L10n.tr("贴图标注时遮住桌面", "Cover Desktop When Annotating Pins", in: lang)) {
-                MagpieBooleanSwitch(isOn: Binding(
-                    get: { app.config.pinAnnotationCoversDesktop },
-                    set: { enabled in app.updateConfig { $0.pinAnnotationCoversDesktop = enabled } }
-                ))
+            HStack(spacing: 6) {
+                Text(active.hexString)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(p.inkMono)
+
+                ColorPicker("", selection: Binding(
+                    get: { color(active) },
+                    set: { newColor in
+                        let rgb = rgba(newColor)
+                        app.editSetting(\.swatchColors) {
+                            if index < $0.count { $0[index] = rgb }
+                        }
+                    }
+                ), supportsOpacity: false)
+                .labelsHidden()
+            }
+        }
+    }
+
+    private func preview(active: RGBAColor, palette p: MagpiePalette) -> some View {
+        let config = app.config
+        let ink = color(active)
+        let shape = RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+        let sample = RoundedRectangle(cornerRadius: 4, style: .continuous)
+        return HStack(spacing: 14) {
+            HStack(spacing: 14) {
+                Group {
+                    if config.defaultFillEnabled {
+                        sample.fill(ink)
+                    } else {
+                        sample.strokeBorder(ink, lineWidth: max(1.5, min(7, config.defaultLineWidth * 0.6)))
+                    }
+                }
+                .frame(width: 44, height: 22)
+
+                Capsule()
+                    .fill(ink)
+                    .frame(width: 60, height: max(2, min(14, config.defaultLineWidth)))
+
+                Text(L10n.tr("Aa 预览", "Aa Preview", in: lang))
+                    .font(.system(size: max(12, min(20, config.defaultFontSize * 0.64)), weight: .semibold))
+                    .foregroundStyle(ink)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 34)
+            .background(shape.fill(luminance(active) > 0.80 ? Color(white: 0.16) : p.subtleSurface))
+            .overlay(shape.strokeBorder(p.cardBorder, lineWidth: 1))
+
+            MagpieTextAction(L10n.tr("恢复默认", "Reset Defaults", in: lang)) {
+                let defaults = AirSnipConfig()
+                app.updateConfig {
+                    $0.swatchColors = defaults.swatchColors
+                    $0.activeColorIndex = defaults.activeColorIndex
+                    $0.defaultLineWidth = defaults.defaultLineWidth
+                    $0.defaultBlurRadius = defaults.defaultBlurRadius
+                    $0.defaultFontSize = defaults.defaultFontSize
+                    $0.defaultFillEnabled = defaults.defaultFillEnabled
+                }
             }
         }
     }
@@ -1547,16 +1278,24 @@ private enum SettingDirectory {
     case saveLocation, defaultSave, config, pinHistory(editable: Bool)
 }
 
+private enum SettingColorControl {
+    case presets, preview
+}
+
 private enum SettingControl {
     case toggle(WritableKeyPath<AirSnipConfig, Bool>)
     case segmented(SettingSegments)
     case menu(SettingMenu)
     case stepper(WritableKeyPath<AirSnipConfig, Int>, range: ClosedRange<Int>, step: Int, unit: BilingualText)
+    case slider(WritableKeyPath<AirSnipConfig, Double>, range: ClosedRange<Double>, step: Double, unit: String)
+    case colors(SettingColorControl)
     case directory(SettingDirectory)
     case permission(SettingPermission)
     case link(URL, action: BilingualText, value: String? = nil)
     case jump(SettingsSearchDestination, action: BilingualText, prominent: Bool = false)
-    case hotkey(HotkeyDescriptor, searchSlotID: String?)
+    case hotkey(WritableKeyPath<AirSnipConfig, HotkeyBinding>, slotID: String, searchSlotID: String? = nil)
+    case sectionLabel(BilingualText)
+    case restoreHotkeys
     case login, quickOCR, quickTranslation, version
 }
 
@@ -1599,20 +1338,35 @@ private enum SettingsCatalog {
         return searchable.filter { $0.entry.keywords?.contains(term) == true }
     }
 
-    static func entries(in tab: SettingsTab) -> [SettingEntry] {
+    struct Page {
+        enum Layout { case rows, permissions, shortcuts, toolbar }
+
+        let rows: [SettingEntry]
+        let layout: Layout
+        let searchLinks: [SettingEntry]
+
+        init(_ rows: [SettingEntry], layout: Layout = .rows, searchLinks: [SettingEntry] = []) {
+            self.rows = rows
+            self.layout = layout
+            self.searchLinks = searchLinks
+        }
+    }
+
+    static func page(_ tab: SettingsTab) -> Page {
         switch tab {
-        case .general: return general
-        case .captureAndPin: return capture
-        case .toolbar: return toolbarSearch
-        case .hotkeys: return hotkeySearch
-        case .editor: return editorSearch
-        case .ocr: return ocr
-        case .about: return about
+        case .general: return Page(general, layout: .permissions)
+        case .captureAndPin: return Page(capture)
+        case .toolbar: return Page([], layout: .toolbar, searchLinks: toolbarSearch)
+        case .hotkeys: return Page(hotkeys, layout: .shortcuts)
+        case .editor: return Page(editor, searchLinks: editorSearch)
+        case .ocr: return Page(ocr)
+        case .about: return Page(about)
         }
     }
 
     private static let searchable = SettingsTab.allCases.flatMap { tab in
-        entries(in: tab).filter { $0.keywords != nil }.map { Match(tab: tab, entry: $0) }
+        let page = page(tab)
+        return (page.rows + page.searchLinks).filter { $0.keywords != nil }.map { Match(tab: tab, entry: $0) }
     }
 
     private static let open: BilingualText = ("打开", "Open")
@@ -1748,27 +1502,56 @@ private enum SettingsCatalog {
               keywords: "工具栏 toolbar 按钮顺序 拖动调整顺序 排序 Button Order Drag to Reorder"),
     ]
 
-    private static let hotkeySearch: [SettingEntry] = [
-        shortcut("hk.shot", \.screenshot, "s.global.screenshot",
-                 keywords: "快捷键 shortcuts 热键 开始截图 ^A ⌃A screenshot hotkey"),
-        shortcut("hk.win", \.windowCapture, "s.global.window",
-                 keywords: "快捷键 shortcuts 热键 窗体截图 ^S ⌃S window hotkey"),
-        shortcut("hk.ls", \.longshotCapture, "s.global.ls",
-                 keywords: "快捷键 shortcuts 热键 页面长截图 ^D ⌃D longshot hotkey"),
-        shortcut("hk.ocr", \.ocrCapture, "s.global.ocr",
-                 keywords: "快捷键 shortcuts 热键 截图识字 ^F ⌃F ocr hotkey"),
-        shortcut("hk.trans", \.translateSelection, "s.global.trans",
-                 keywords: "快捷键 shortcuts 热键 划词翻译 截图翻译 translate selection Option D S"),
-        shortcut("hk.pinVisibility", \.togglePinsVisibility, nil,
-                 keywords: "快捷键 shortcuts 热键 隐藏/显示全部贴图 隐藏全部贴图 显示全部贴图 Hide / Show All Pins Hide All Pins"),
+    private typealias ShortcutSearch = (id: String, slotID: String?, keywords: String)
+    private static let shortcutSearch: [WritableKeyPath<HotkeyConfig, HotkeyBinding>: ShortcutSearch] = [
+        \.screenshot: ("hk.shot", "s.global.screenshot", "快捷键 shortcuts 热键 开始截图 ^A ⌃A screenshot hotkey"),
+        \.windowCapture: ("hk.win", "s.global.window", "快捷键 shortcuts 热键 窗体截图 ^S ⌃S window hotkey"),
+        \.longshotCapture: ("hk.ls", "s.global.ls", "快捷键 shortcuts 热键 页面长截图 ^D ⌃D longshot hotkey"),
+        \.ocrCapture: ("hk.ocr", "s.global.ocr", "快捷键 shortcuts 热键 截图识字 ^F ⌃F ocr hotkey"),
+        \.translateSelection: ("hk.trans", "s.global.trans", "快捷键 shortcuts 热键 划词翻译 截图翻译 translate selection Option D S"),
+        \.togglePinsVisibility: ("hk.pinVisibility", nil,
+                                 "快捷键 shortcuts 热键 隐藏/显示全部贴图 隐藏全部贴图 显示全部贴图 Hide / Show All Pins Hide All Pins"),
     ]
 
-    private static func shortcut(
-        _ id: String, _ key: WritableKeyPath<HotkeyConfig, HotkeyBinding>, _ searchSlotID: String?, keywords: String
-    ) -> SettingEntry {
-        let descriptor = HotkeyDescriptor.all.first { $0.keyPath == key }!
-        return SettingEntry(id, descriptor.settingsTitle, .hotkey(descriptor, searchSlotID: searchSlotID), keywords: keywords)
+    private static let hotkeys: [SettingEntry] = {
+        var rows: [SettingEntry] = [
+            .init("hk.header", ("快捷键绑定", "Keyboard Shortcuts"), .restoreHotkeys,
+                  subtitle: ("点击右侧键位录制新组合键或鼠标中键/侧键，按 Esc 取消录制",
+                             "Click a shortcut pill to record a new key combination or extra mouse button; press Esc to cancel")),
+            .init("hk.global", ("全局热键", "Global Shortcuts"), .sectionLabel(("系统级常驻响应", "Always active"))),
+        ]
+        rows += HotkeyDescriptor.all.filter { $0.scope == .global }.map(shortcut)
+        rows.append(.init("hk.overlay", ("截图会话内", "In-Capture"), .sectionLabel(("框选期间生效", "During selection"))))
+        rows += HotkeyDescriptor.all.filter { $0.scope == .overlay }.map(shortcut)
+        rows.append(.init("hk.tools", ("标注工具切换", "Annotation Tools"), .sectionLabel(("默认数字键 1–0", "Digits 1–0 by default"))))
+        rows += AnnotationTool.allOrdered.map { tool in
+            let slotID = "tool.\(tool.rawValue)"
+            return SettingEntry(slotID, (tool.shortLabel(in: .zhHans), tool.shortLabel(in: .en)),
+                                .hotkey(\.toolKeys[tool], slotID: slotID))
+        }
+        return rows
+    }()
+
+    private static func shortcut(_ descriptor: HotkeyDescriptor) -> SettingEntry {
+        let search = shortcutSearch[descriptor.keyPath]
+        let key = (\AirSnipConfig.hotkeys).appending(path: descriptor.keyPath)
+        return SettingEntry(
+            search?.id ?? descriptor.slotID, descriptor.settingsTitle,
+            .hotkey(key, slotID: descriptor.slotID, searchSlotID: search?.slotID), keywords: search?.keywords
+        )
     }
+
+    private static let editor: [SettingEntry] = [
+        .init("ed.stroke", ("线宽", "Stroke Width"), .slider(\.defaultLineWidth, range: 1...20, step: 1, unit: "px")),
+        .init("ed.blur", ("模糊强度", "Blur Radius"), .slider(\.defaultBlurRadius, range: 4...48, step: 2, unit: "px")),
+        .init("ed.font", ("默认字号", "Default Font Size"), .slider(\.defaultFontSize, range: 12...72, step: 2, unit: "pt")),
+        .init("ed.fill", ("实心填充", "Solid Fill"), .toggle(\.defaultFillEnabled)),
+        .init("ed.presets", ("预设调色板", "Color Presets"), .colors(.presets),
+              subtitle: ("选中色槽后可通过右侧取色器自定义对应预设色",
+                         "Select a preset slot, then use the color well on the right to customize it")),
+        .init("ed.preview", ("标注样式预览", "Style Preview"), .colors(.preview)),
+        .init("ed.cover", ("贴图标注时遮住桌面", "Cover Desktop When Annotating Pins"), .toggle(\.pinAnnotationCoversDesktop)),
+    ]
 
     private static let editorSearch: [SettingEntry] = [
         .init("ed.style", ("标注默认样式与颜色", "Annotation Style & Colors"),
@@ -1778,6 +1561,20 @@ private enum SettingsCatalog {
 }
 
 // MARK: - Settings renderer
+
+private extension ToolbarConfig {
+    subscript(visible group: ToolbarGroup) -> Bool {
+        get { groupState(group) != .none }
+        set { setGroupVisible(group, newValue) }
+    }
+}
+
+private extension ToolKeysConfig {
+    subscript(tool: AnnotationTool) -> HotkeyBinding {
+        get { binding(for: tool) }
+        set { setBinding(newValue, for: tool) }
+    }
+}
 
 @MainActor
 private extension AirSnipAppController {
@@ -1819,6 +1616,8 @@ private struct SettingsRenderer: View {
     @Environment(\.appLanguage) private var lang
     @ObservedObject var app: AirSnipAppController
     @ObservedObject var updateState: SettingsUpdateState
+    @Binding var toolbarPage: ToolbarSettingsPage
+    @EnvironmentObject private var recorder: ShortcutRecorder
     let mode: Mode
     let readPermissions: @MainActor () -> (screenCapture: Bool, accessibility: Bool)
     let onSelect: (SettingsSearchDestination) -> Void
@@ -1828,14 +1627,8 @@ private struct SettingsRenderer: View {
 
     var body: some View {
         switch mode {
-        case .page(.general):
-            page(.general)
-                .onAppear(perform: refreshPermissions)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    refreshPermissions()
-                }
         case .page(let tab):
-            page(tab)
+            renderPage(SettingsCatalog.page(tab))
         case .search(let query):
             let matches = SettingsCatalog.search(query)
             MagpieCard {
@@ -1850,10 +1643,51 @@ private struct SettingsRenderer: View {
         }
     }
 
-    private func page(_ tab: SettingsTab) -> some View {
+    @ViewBuilder
+    private func renderPage(_ page: SettingsCatalog.Page) -> some View {
+        switch page.layout {
+        case .rows:
+            rowsCard(page.rows)
+        case .permissions:
+            rowsCard(page.rows)
+                .onAppear(perform: refreshPermissions)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    refreshPermissions()
+                }
+        case .shortcuts:
+            VStack(alignment: .leading, spacing: 12) {
+                shortcutWarnings
+                rowsCard(page.rows)
+            }
+        case .toolbar:
+            ToolbarSettingsPane(app: app, page: $toolbarPage)
+        }
+    }
+
+    private func rowsCard(_ rows: [SettingEntry]) -> some View {
         MagpieCard {
-            MagpieDividedRows(items: SettingsCatalog.entries(in: tab)) { entry in
-                render(entry)
+            MagpieDividedRows(items: rows) { entry in render(entry) }
+        }
+    }
+
+    @ViewBuilder
+    private var shortcutWarnings: some View {
+        let warnings = app.config.hotkeyConflicts(in: lang) + app.hotkeyRegistrationErrors
+        if !warnings.isEmpty {
+            MagpieCard(cornerRadius: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(warnings, id: \.self) { warning in
+                        HStack(spacing: 7) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(warning)
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(palette.statusWarn)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
             }
         }
     }
@@ -1913,6 +1747,10 @@ private struct SettingsRenderer: View {
             text.row { menu(option, title: text.title, searching: searchTab != nil) }
         case .stepper(let key, let range, let step, let unit):
             text.row { stepper(key, range: range, step: step, unit: unit) }
+        case .slider(let key, let range, let step, let unit):
+            text.row { slider(key, title: text.title, range: range, step: step, unit: unit) }
+        case .colors(let mode):
+            text.row { AnnotationColorControls(app: app, mode: mode) }
         case .directory(let directory):
             text.row { DirectorySettingControl(app: app, directory: directory, searching: searchTab != nil) }
         case .permission(let permission):
@@ -1923,10 +1761,22 @@ private struct SettingsRenderer: View {
             text.row {
                 MagpieTextAction(localized(action, in: lang), prominent: prominent) { onSelect(destination) }
             }
-        case .hotkey(let descriptor, let searchSlotID):
-            HotkeyRow(title: text.title, subtitle: text.subtitle, slotID: searchSlotID ?? descriptor.slotID,
-                      binding: app.config.hotkeys[keyPath: descriptor.keyPath]) { value in
-                app.editSetting(\.hotkeys) { $0[keyPath: descriptor.keyPath] = value }
+        case .hotkey(let key, let slotID, let searchSlotID):
+            HotkeyRow(
+                title: text.title, subtitle: text.subtitle,
+                slotID: searchTab == nil ? slotID : (searchSlotID ?? slotID), binding: app.settingBinding(key)
+            )
+        case .sectionLabel(let detail):
+            MagpieSectionGroupRow(title: text.title, trailingText: localized(detail, in: lang))
+        case .restoreHotkeys:
+            text.row {
+                MagpieTextAction(L10n.tr("恢复默认", "Reset Defaults", in: lang)) {
+                    recorder.stop()
+                    app.updateConfig {
+                        $0.hotkeys = HotkeyConfig()
+                        $0.toolKeys = ToolKeysConfig()
+                    }
+                }
             }
         case .login:
             LoginItemRow(title: text.title)
@@ -1992,6 +1842,24 @@ private struct SettingsRenderer: View {
             onDecrement: { app.editSetting(key) { $0 = max(range.lowerBound, $0 - step) } },
             onIncrement: { app.editSetting(key) { $0 = min(range.upperBound, $0 + step) } }
         )
+    }
+
+    private func slider(
+        _ key: WritableKeyPath<AirSnipConfig, Double>, title: String, range: ClosedRange<Double>, step: Double, unit: String
+    ) -> some View {
+        HStack(spacing: 14) {
+            MagpieSlider(
+                title, unit: unit, value: app.settingBinding(key, transform: { ($0 / step).rounded() * step }),
+                in: range, step: step, onEnd: { app.flushPreferences() }
+            )
+            .frame(width: 210)
+
+            Text("\(Int(app.config[keyPath: key])) \(unit)")
+                .font(.system(size: 12.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(palette.inkMono)
+                .frame(width: 52, alignment: .trailing)
+        }
     }
 
     private func permissionRow(_ copy: SettingRowText, _ permission: SettingPermission) -> some View {
