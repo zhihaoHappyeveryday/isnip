@@ -27,7 +27,6 @@ final class ClipboardPublicationTests: XCTestCase {
         print("[clipboard] Real pngquant: raw=\(raw.count), published=\(png.count), revision delta=\(board.changeCount - initial)")
         XCTAssertLessThanOrEqual(png.count, raw.count) // A slow real helper may legitimately time out.
         try assertImage(on: board, width: image.width, height: image.height)
-        XCTAssertNil(board.data(forType: legacyMarker))
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(successes, 1)
         XCTAssertEqual(board.changeCount, initial + 1)
@@ -64,7 +63,6 @@ final class ClipboardPublicationTests: XCTestCase {
 }
 
 extension ClipboardPublicationTests {
-    private var legacyMarker: NSPasteboard.PasteboardType { .init("io.zzusec.airsnip.clipboard-rewrite") }
 
     // A 16 x 12 white RGB PNG with a Retina (5669 px/m) resolution.
     private var smallPNG: Data {
@@ -165,7 +163,6 @@ extension ClipboardPublicationTests {
                 XCTAssertEqual(writes, 1)
                 XCTAssertEqual(callbacks, succeeds ? 1 : 0)
                 XCTAssertEqual(board.changeCount, baseline + 1)
-                XCTAssertNil(board.data(forType: legacyMarker))
                 if succeeds {
                     XCTAssertEqual(board.pasteboardItems?.count, 1)
                 } else {
@@ -312,7 +309,6 @@ extension ClipboardPublicationTests {
             XCTAssertEqual(board.changeCount, baseline + 1, label)
             XCTAssertEqual(board.pasteboardItems?.count, 1, label)
             XCTAssertEqual(board.data(forType: .png), expected, label)
-            XCTAssertNil(board.data(forType: legacyMarker), label)
         }
 
         try Data().write(to: calls)
@@ -476,37 +472,6 @@ extension ClipboardPublicationTests {
 
 extension ClipboardPublicationTests {
     @MainActor
-    func testLegacyIdentityRequiresMatchingBootBoardAndWrittenRevision() throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        let image = try whiteImage()
-        OutputService.copyImageToClipboard(image, to: board)
-        let originalRevision = board.changeCount
-        let consumed = try XCTUnwrap(OutputService.readPinFromClipboard(from: board, excluding: nil)).copyID
-        XCTAssertNil(OutputService.readPinFromClipboard(from: board, excluding: consumed))
-        for mismatch in ["none", "boot", "board", "revision"] {
-            let revision = board.clearContents()
-            let marker: [String: Any] = [
-                "bootSessionID": (mismatch == "boot" ? UUID() : consumed.bootSessionID).uuidString,
-                "pasteboardName": mismatch == "board" ? "different board" : board.name.rawValue,
-                "changeCount": mismatch == "revision" ? revision - 1 : revision,
-                "originalChangeCount": originalRevision
-            ]
-            let item = NSPasteboardItem()
-            XCTAssertTrue(item.setData(smallPNG, forType: .png))
-            XCTAssertTrue(item.setPropertyList(marker, forType: legacyMarker))
-            XCTAssertTrue(board.writeObjects([item]))
-            let newPin = OutputService.readPinFromClipboard(from: board, excluding: consumed)
-            XCTAssertEqual(newPin == nil, mismatch == "none", mismatch)
-        }
-        OutputService.copyImageToClipboard(image, to: board)
-        XCTAssertNotNil(OutputService.readPinFromClipboard(from: board, excluding: consumed))
-        XCTAssertNil(board.data(forType: legacyMarker))
-    }
-}
-
-extension ClipboardPublicationTests {
-    @MainActor
     func testQuantizationAdmissionUsesFinalPixelsBeforeResolvingHelper() throws {
         for (width, height, admitted) in [(0, 5, false), (1, -1, false), (Int.max, 2, false),
                                           (1, 5_999_999, true), (1, 6_000_000, true), (1, 6_000_001, false)] {
@@ -607,155 +572,7 @@ extension ClipboardPublicationTests {
 
 extension ClipboardPublicationTests {
     @MainActor
-    func testDeferredPNGIsOneVersionEvenOnImmediateReadAndQuit() async throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        let image = try screenshotFixture()
-        let clipboard = DeferredClipboard()
-        let before = board.changeCount
-        let publication = try XCTUnwrap(clipboard.publish(.init(image, scale: 1.625), to: board, config: .init(), mode: .promised))
-        XCTAssertEqual(publication.version.changeCount, before + 1)
-        XCTAssertTrue(clipboard.borrow(from: board)?.source.loadImage() === image)
-        let ready = expectation(description: "System requested the promised item")
-        clipboard.fulfillBeforeQuit { success in XCTAssertTrue(success); ready.fulfill() }
-        await fulfillment(of: [ready], timeout: 5)
-        let png = try XCTUnwrap(board.data(forType: .png))
-        XCTAssertEqual(board.data(forType: .png), png)
-        XCTAssertEqual(board.changeCount, before + 1)
-        XCTAssertEqual(board.pasteboardItems?.map(\.types), [[.png]])
-        let decoded = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
-        XCTAssertEqual(CGImageSourceCreateImageAtIndex(decoded, 0, nil).flatMap(PixelBufferRGBA.init(cgImage:)), PixelBufferRGBA(cgImage: image))
-        XCTAssertEqual(PNGGeometry(source: decoded)?.dpiX ?? 0, 117, accuracy: 0.02)
-    }
-}
-
-extension ClipboardPublicationTests {
-    @MainActor
-    func testPromisedPNGSurvivesProducerQuitBeforeIndependentFirstPaste() async throws {
-        let env = ProcessInfo.processInfo.environment
-        let key = "ISNIP_3C_QUIT_BOARD"
-        let image = try screenshotFixture()
-        if let name = env[key] {
-            let application = NSApplication.shared
-            let board = NSPasteboard(name: .init(name))
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: root) }
-            let app = AirSnipAppController(configURL: root.appendingPathComponent("config.json"), pinPasteboard: board)
-            let delegate = AirSnipAppDelegate(controller: app)
-            let quit = expectation(description: "One safe quit reply")
-            var replies = 0
-            delegate.quitReply = { _, success in
-                replies += 1
-                XCTAssertTrue(success)
-                quit.fulfill()
-            }
-            let before = board.changeCount
-            app.clipboardDeliveryMode = .promised
-            let session = app.makeSessionCoordinator(mode: .normalCapture)
-            try XCTUnwrap(session.copyOutput)(PinAnnotationOutput(image: image, state: nil), 1.625)
-            XCTAssertNotNil(app.deferredClipboard.borrow(from: board))
-            let started = DispatchTime.now().uptimeNanoseconds
-            XCTAssertEqual(delegate.applicationShouldTerminate(application), .terminateLater)
-            XCTAssertEqual(delegate.applicationShouldTerminate(application), .terminateLater)
-            await fulfillment(of: [quit], timeout: 12)
-            XCTAssertEqual(replies, 1)
-            XCTAssertEqual(board.changeCount, before + 1)
-            print("[3C-02] producer quit reply ms=\(Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6)")
-            return
-        }
-
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        let before = board.changeCount
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        child.arguments = ["xctest", "-XCTest", "AirSnipAppTests.ClipboardPublicationTests/testPromisedPNGSurvivesProducerQuitBeforeIndependentFirstPaste",
-                           Bundle(for: Self.self).bundlePath]
-        child.environment = env.merging([key: board.name.rawValue]) { _, new in new }
-        let exited = expectation(description: "Producer process exited")
-        child.terminationHandler = { _ in exited.fulfill() }
-        try child.run()
-        await fulfillment(of: [exited], timeout: 20)
-        if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-        child.waitUntilExit()
-        XCTAssertEqual(child.terminationStatus, 0)
-        XCTAssertEqual(board.changeCount, before + 1)
-        let data = try XCTUnwrap(board.data(forType: .png))
-        let png = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
-        XCTAssertEqual(PNGGeometry(source: png)?.dpiX ?? 0, 117, accuracy: 0.02)
-        XCTAssertTrue(CGImageSourceCreateImageAtIndex(png, 0, nil).flatMap(PixelBufferRGBA.init(cgImage:)) == PixelBufferRGBA(cgImage: image))
-        XCTAssertEqual(board.changeCount, before + 1)
-    }
-
-    @MainActor
-    func testNewPreparationMayFailWithoutCancellingTheOldPromise() async throws {
-        let board = NSPasteboard.withUniqueName()
-        let other = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally(); other.releaseGlobally() }
-        let image = try whiteImage()
-        let clipboard = DeferredClipboard()
-        let config = AirSnipConfig()
-        let first = try XCTUnwrap(clipboard.publish(.init(image, scale: 2), to: board, config: config, mode: .promised))
-        XCTAssertNil(clipboard.publish(.init(image, scale: .greatestFiniteMagnitude), to: board, config: config, mode: .promised))
-        XCTAssertNil(clipboard.borrow(from: board))
-        XCTAssertEqual(board.changeCount, first.version.changeCount)
-        try assertImage(on: board, width: image.width, height: image.height)
-
-        let later = try XCTUnwrap(clipboard.publish(.init(image, scale: 2), to: other, config: config, mode: .promised))
-        XCTAssertNil(clipboard.borrow(from: board))
-        XCTAssertEqual(clipboard.borrow(from: other)?.receipt.version, later.version)
-        let external = NSPasteboard(name: other.name)
-        external.clearContents()
-        external.setString("external", forType: .string)
-        let ready = expectation(description: "Not indebted to the external version")
-        clipboard.fulfillBeforeQuit { success in XCTAssertTrue(success); ready.fulfill() }
-        await fulfillment(of: [ready], timeout: 5)
-        XCTAssertEqual(other.string(forType: .string), "external")
-    }
-
-    @MainActor
-    func testColdClipboardRetainsNativeP3SixteenBitAlphaAndRewritesOnlyDeliveryDensity() throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        let icc = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
-        let context = try XCTUnwrap(CGContext(data: nil, width: 91, height: 59, bitsPerComponent: 16, bytesPerRow: 0,
-            space: icc, bitmapInfo: CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue))
-        context.setFillColor(try XCTUnwrap(CGColor(colorSpace: icc, components: [0.82349, 0.11915, 0.52103, 0.56849])))
-        context.fill(CGRect(x: 4, y: 7, width: 87, height: 52))
-        let image = try XCTUnwrap(context.makeImage())
-        let clipboard = DeferredClipboard()
-        let owner = try ResourceWorkspace(root: FileManager.default.temporaryDirectory, prefix: "isnip-3c-p3-test-")
-        let original = owner.url.appendingPathComponent("native.png")
-        try ImageEncoder.writeOriginalPNG(image, scale: 1.25, to: original)
-        let cold = try XCTUnwrap(DeferredClipboard.Source(validatingPNG: original, ownedBy: owner, scale: 1.625))
-        let reference = try XCTUnwrap(cold.loadImage())
-        let before = try Data(contentsOf: original)
-        var config = AirSnipConfig()
-        config.smartPngCompression = true
-        for source in [cold, .init(image, scale: 1.625)] {
-            for high in [false, true] {
-                config.compressClipboardPng = high
-                XCTAssertNotNil(clipboard.publish(source, to: board, config: config, mode: .prepared))
-                let png = try XCTUnwrap(board.data(forType: .png))
-                let reader = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
-                let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(reader, 0, nil))
-                XCTAssertEqual(decoded.bitsPerComponent, 16)
-                XCTAssertEqual(decoded.alphaInfo, reference.alphaInfo)
-                XCTAssertEqual(decoded.colorSpace?.copyICCData() as Data?, reference.colorSpace?.copyICCData() as Data?)
-                XCTAssertEqual(decoded.dataProvider?.data as Data?, reference.dataProvider?.data as Data?)
-                XCTAssertEqual(PNGGeometry(source: reader)?.dpiX ?? 0, 117, accuracy: 0.02)
-                let idat = try XCTUnwrap(png.range(of: Data("IDAT".utf8)))
-                XCTAssertEqual(png[idat.upperBound + 1] >> 6, high ? 2 : 0)
-            }
-        }
-        XCTAssertEqual(try Data(contentsOf: original), before)
-        XCTAssertEqual(PNGGeometry(original)?.dpiX ?? 0, 90, accuracy: 0.02)
-    }
-}
-
-extension ClipboardPublicationTests {
-    @MainActor
-    func testBenchmarkDeferredAndLegacyImmediateReaders() async throws {
+    func testBenchmarkImmediateClipboardReaders() async throws {
         let env = ProcessInfo.processInfo.environment
         try XCTSkipUnless(env["ISNIP_RUN_3C_BENCH"] == "1", "Opt-in paired named-pasteboard benchmark")
         let readerKey = "ISNIP_3C_BENCH_READER"
@@ -774,7 +591,6 @@ extension ClipboardPublicationTests {
 
         let quartzInput = env["ISNIP_3C_QUARTZ_INPUT"] == "1"
         try XCTSkipUnless(!quartzInput || CGPreflightPostEventAccess(), "Process-targeted Quartz keys are not authorized")
-        let phase = Int(env["ISNIP_3C_BENCH_ORDER"] ?? "") ?? 0
         _ = NSApplication.shared
         if quartzInput { NSApp.setActivationPolicy(.accessory) }
         let screen = try XCTUnwrap(NSScreen.main)
@@ -803,7 +619,7 @@ extension ClipboardPublicationTests {
         let child = Process()
         let send = Pipe(), receive = Pipe()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        child.arguments = ["xctest", "-XCTest", "AirSnipAppTests.ClipboardPublicationTests/testBenchmarkDeferredAndLegacyImmediateReaders",
+        child.arguments = ["xctest", "-XCTest", "AirSnipAppTests.ClipboardPublicationTests/testBenchmarkImmediateClipboardReaders",
                            Bundle(for: Self.self).bundlePath]
         child.environment = env.merging([readerKey: board.name.rawValue]) { _, new in new }
         child.standardInput = send
@@ -829,54 +645,49 @@ extension ClipboardPublicationTests {
         }
         _ = try await nextReply("READY-3C")
 
-        let modes: [DeferredClipboard.Mode?] = [nil, .promised, .prepared]
         print("[3C-03] pid=\(getpid()) \(ProcessInfo.processInfo.operatingSystemVersionString) screen=\(backdrop.width)x\(backdrop.height) scale=\(scale) language=en input=\(quartzInput ? "Quartz-PID" : "AppKit-queue")")
         for blur in [false, true] {
             for high in [false, true] {
                 app.updateConfig { $0.compressClipboardPng = high }
-                for offset in modes.indices {
-                    let mode = modes[(offset + phase) % modes.count]
-                    let scenario = "\(blur ? "blur" : "plain")-\(high ? "high" : "fast")-\(mode?.rawValue ?? "legacy")"
-                    if let only = env["ISNIP_3C_COPY_CASE"], only != scenario { continue }
-                    app.clipboardDeliveryMode = mode
-                    var samples: [String: [Double]] = [:]
-                    var accepted = 0, missedKeys = 0
-                    var pngBytes = 0, maxGap = 0.0
-                    var heartbeat = DispatchTime.now().uptimeNanoseconds
-                    let timer = Timer(timeInterval: 0.002, repeats: true) { _ in
-                        MainActor.assumeIsolated {
-                            let now = DispatchTime.now().uptimeNanoseconds
-                            maxGap = max(maxGap, Double(now - heartbeat) / 1e6)
-                            heartbeat = now
-                        }
+                let scenario = "\(blur ? "blur" : "plain")-\(high ? "high" : "fast")"
+                if let only = env["ISNIP_3C_COPY_CASE"], only != scenario { continue }
+                var samples: [String: [Double]] = [:]
+                var accepted = 0, missedKeys = 0
+                var pngBytes = 0, maxGap = 0.0
+                var heartbeat = DispatchTime.now().uptimeNanoseconds
+                let timer = Timer(timeInterval: 0.002, repeats: true) { _ in
+                    MainActor.assumeIsolated {
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        maxGap = max(maxGap, Double(now - heartbeat) / 1e6)
+                        heartbeat = now
                     }
-                    RunLoop.main.add(timer, forMode: .common)
-                    defer { timer.invalidate() }
-                    while accepted < 40 && missedKeys < 5 {
-                        let before = board.changeCount
-                        guard let copy = try autoreleasepool(invoking: {
-                            try copyWithKey(app, snapshot: snapshot, blur: blur, quartzInput: quartzInput) {
-                                heartbeat = DispatchTime.now().uptimeNanoseconds
-                            }
-                        }) else {
-                            missedKeys += 1
-                            continue
-                        }
-                        try send.fileHandleForWriting.write(contentsOf: Data([1]))
-                        let reply = try await nextReply("READ-3C ").split(separator: " ")
-                        samples["keyToRead", default: []].append(Double(DispatchTime.now().uptimeNanoseconds - copy.start) / 1e6)
-                        pngBytes = try XCTUnwrap(Int(reply[1]))
-                        XCTAssertEqual(board.changeCount, before + 1)
-                        samples["firstRead", default: []].append(try XCTUnwrap(Double(reply[2])))
-                        for (stage, ms) in copy.steps { samples[stage, default: []].append(ms) }
-                        accepted += 1
-                        try await Task.sleep(for: .milliseconds(3))
-                    }
-                    let tag = "mode=\(mode?.rawValue ?? "legacy") high=\(high) blur=\(blur)"
-                    let stats = samples.keys.sorted().map { stage in "\(stage)=\(timingPercentiles(samples[stage]!))" }
-                    print("[3C-03] \(tag) n=\(accepted) missedKeys=\(missedKeys) P50/P95/max ms \(stats.joined(separator: " ")) maxMainGap=\(maxGap) PNG=\(pngBytes)")
-                    XCTAssertEqual(accepted, 40, tag)
                 }
+                RunLoop.main.add(timer, forMode: .common)
+                defer { timer.invalidate() }
+                while accepted < 40 && missedKeys < 5 {
+                    let before = board.changeCount
+                    guard let copy = try autoreleasepool(invoking: {
+                        try copyWithKey(app, snapshot: snapshot, blur: blur, quartzInput: quartzInput) {
+                            heartbeat = DispatchTime.now().uptimeNanoseconds
+                        }
+                    }) else {
+                        missedKeys += 1
+                        continue
+                    }
+                    try send.fileHandleForWriting.write(contentsOf: Data([1]))
+                    let reply = try await nextReply("READ-3C ").split(separator: " ")
+                    samples["keyToRead", default: []].append(Double(DispatchTime.now().uptimeNanoseconds - copy.start) / 1e6)
+                    pngBytes = try XCTUnwrap(Int(reply[1]))
+                    XCTAssertEqual(board.changeCount, before + 1)
+                    samples["firstRead", default: []].append(try XCTUnwrap(Double(reply[2])))
+                    for (stage, ms) in copy.steps { samples[stage, default: []].append(ms) }
+                    accepted += 1
+                    try await Task.sleep(for: .milliseconds(3))
+                }
+                let tag = "high=\(high) blur=\(blur)"
+                let stats = samples.keys.sorted().map { stage in "\(stage)=\(timingPercentiles(samples[stage]!))" }
+                print("[3C-03] \(tag) n=\(accepted) missedKeys=\(missedKeys) P50/P95/max ms \(stats.joined(separator: " ")) maxMainGap=\(maxGap) PNG=\(pngBytes)")
+                XCTAssertEqual(accepted, 40, tag)
             }
         }
         try send.fileHandleForWriting.close()
@@ -959,43 +770,5 @@ extension ClipboardPublicationTests {
         let p50 = (sorted.count + 1) / 2 - 1
         let p95 = (sorted.count * 95 + 99) / 100 - 1
         return String(format: "%.3f/%.3f/%.3f", sorted[p50], sorted[p95], sorted[sorted.count - 1])
-    }
-}
-
-extension ClipboardPublicationTests {
-    @MainActor
-    func testQuitVetoKeepsTheSamePasteboardVersionAndCanRetry() async throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        let owner = try ResourceWorkspace(root: FileManager.default.temporaryDirectory, prefix: "isnip-3c-retry-")
-        let sourceURL = owner.url.appendingPathComponent("source.png")
-        let held = owner.url.appendingPathComponent("held.png")
-        let image = try whiteImage()
-        try ImageEncoder.writeOriginalPNG(image, scale: 2, to: sourceURL)
-        let source = try XCTUnwrap(DeferredClipboard.Source(validatingPNG: sourceURL, ownedBy: owner, scale: 2))
-        let app = AirSnipAppController(configURL: owner.url.appendingPathComponent("config.json"), pinPasteboard: board)
-        let delegate = AirSnipAppDelegate(controller: app)
-        let before = board.changeCount
-        var moveError: Error?
-        XCTAssertNotNil(app.deferredClipboard.publish(source, to: board, config: .init(), mode: .promised) {
-            do { try FileManager.default.moveItem(at: sourceURL, to: held) }
-            catch { moveError = error }
-        })
-        XCTAssertNil(moveError)
-        let first = expectation(description: "Vetoed quit")
-        delegate.quitReply = { _, ok in XCTAssertFalse(ok); first.fulfill() }
-        let nsApp = NSApplication.shared
-        XCTAssertEqual(delegate.applicationShouldTerminate(nsApp), .terminateLater)
-        await fulfillment(of: [first], timeout: 12)
-        XCTAssertEqual(board.changeCount, before + 1)
-        XCTAssertNil(app.deferredClipboard.borrow(from: board), "The old F3 slot must not return after a veto")
-
-        try FileManager.default.moveItem(at: held, to: sourceURL)
-        let second = expectation(description: "Quit after retry")
-        delegate.quitReply = { _, ok in XCTAssertTrue(ok); second.fulfill() }
-        XCTAssertEqual(delegate.applicationShouldTerminate(nsApp), .terminateLater)
-        await fulfillment(of: [second], timeout: 12)
-        XCTAssertEqual(board.changeCount, before + 1)
-        try assertImage(on: board, width: image.width, height: image.height)
     }
 }

@@ -9,7 +9,6 @@ final class PinVisibilityHotkeyTests: XCTestCase {
 
         let old = Data("""
         {
-            "hotkeyDefaultsMigratedV2": true,
             "hotkeys": {
                 "pin": {"keyCode": \(kVK_F8), "modifiers": 0},
                 "longshot": {"keyCode": \(kVK_ANSI_L), "modifiers": 0}

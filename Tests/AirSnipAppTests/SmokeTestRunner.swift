@@ -6,10 +6,11 @@ import ImageIO
 import SwiftUI
 import Translation
 import AirSnipCore
+@testable import AirSnipApp
 
-public enum SmokeTestRunner {
+enum SmokeTestRunner {
     @MainActor
-    public static func runWindowCaptureChecks() -> Bool {
+    static func runWindowCaptureChecks() -> Bool {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         guard CGPreflightScreenCaptureAccess(), let screen = NSScreen.main else {
@@ -111,7 +112,7 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    public static func runTranslationChecks() -> Bool {
+    static func runTranslationChecks() -> Bool {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         guard #available(macOS 15.0, *) else {
@@ -763,27 +764,28 @@ public enum SmokeTestRunner {
     }
 
     @MainActor
-    private static func runLegacyClipboardRewriteAfterRelaunchCheck(output: PinAnnotationOutput, configURL: URL) -> Bool {
+    private static func runAnnotatedClipboardAfterRelaunchCheck(output: PinAnnotationOutput, configURL: URL) -> Bool {
         let image = output.image
         guard let historyImage = image.cropping(to: CGRect(x: 0, y: 0, width: 96, height: 48)) else { return false }
         let fixture = PinRestoreFixture(configURL: configURL)
         let pasteboard = fixture.pasteboard
         var app = fixture.open()
-        updateConfigAndWait(app) { $0.lastSaveDirectory = fixture.directory.path }
+        updateConfigAndWait(app) {
+            $0.lastSaveDirectory = fixture.directory.path
+            $0.compressClipboardPng = false
+        }
         defer { fixture.cleanUp(app, waitForWrites: false) }
-        app.clipboardDeliveryMode = .prepared
         let session = app.makeSessionCoordinator(mode: .normalCapture)
         let before = pasteboard.changeCount
         session.copyOutput?(output, 2)
-        let originalRevision = pasteboard.changeCount
-        guard originalRevision == before + 1, pasteboard.pasteboardItems?.map(\.types) == [[.png]],
+        let revision = pasteboard.changeCount
+        guard revision == before + 1, pasteboard.pasteboardItems?.map(\.types) == [[.png]],
               let originalPNG = pasteboard.data(forType: .png),
               let clip = OutputService.readPinFromClipboard(from: pasteboard, excluding: nil),
               PixelBufferRGBA(cgImage: clip.cgImage) == PixelBufferRGBA(cgImage: image),
               let expectedAsset = output.state?.assetID else {
-            return fail("Prepared clipboard output must be a single lossless PNG with a reversible draft")
+            return fail("Clipboard output must be a single lossless PNG with a reversible draft")
         }
-        let copyID = clip.copyID
         triggerPinAndWait(app)
         guard let opened = app.pinManager.windows.last, opened.cgImage.width == image.width,
               opened.pinAnnotationState?.assetID == expectedAsset,
@@ -794,36 +796,24 @@ public enum SmokeTestRunner {
         app.pinManager.windows.last?.closeSelf()
         waitForPinOperation(app.pinManager.finishHistoryWrites)
 
-        // Simulate a previous release updating a copy that F3 has already consumed.
-        let legacy = NSPasteboardItem()
-        let revision = pasteboard.clearContents()
-        let marker: [String: Any] = ["bootSessionID": copyID.bootSessionID.uuidString,
-                                     "pasteboardName": pasteboard.name.rawValue,
-                                     "changeCount": revision, "originalChangeCount": originalRevision]
-        guard legacy.setData(originalPNG, forType: .png),
-              legacy.setPropertyList(marker, forType: .init("io.zzusec.airsnip.clipboard-rewrite")),
-              pasteboard.writeObjects([legacy]) else { return false }
         fixture.reopen(&app)
         triggerPinAndWait(app)
         guard app.pinManager.count == 1, app.pinManager.windows.last?.cgImage.width == historyImage.width else {
-            return fail("After relaunch, compression of a used clipboard image should still let F3 restore history first")
+            return fail("After relaunch, a used clipboard image should still let F3 restore history first")
         }
         triggerPinAndWait(app)
         guard app.pinManager.count == 2, app.pinManager.windows.last?.cgImage.width == image.width,
-              let compressedItem = pasteboard.pasteboardItems?.first else { return false }
+              pasteboard.changeCount == revision else { return false }
 
-        // Clipboard managers can recopy the image along with all its pasteboard types.
         let recopied = NSPasteboardItem()
-        for type in compressedItem.types {
-            guard let data = compressedItem.data(forType: type), recopied.setData(data, forType: type) else { return false }
-        }
+        guard recopied.setData(originalPNG, forType: .png) else { return false }
         pasteboard.clearContents()
         guard pasteboard.writeObjects([recopied]) else { return false }
         triggerPinAndWait(app)
         guard app.pinManager.count == 3, app.pinManager.windows.last?.cgImage.width == image.width else {
-            return fail("Recopied compressed clipboard data should allow a new pin")
+            return fail("Recopied clipboard data should allow a new pin")
         }
-        print("[pins] PASS: 重开后旧版压缩标记仍属同一次复制，主动复制相同内容可以再贴")
+        print("[pins] PASS: 带标注图片单次发布，重开保持复制身份，主动复制相同内容可以再贴")
         return true
     }
 
@@ -1424,25 +1414,15 @@ public enum SmokeTestRunner {
         let files = FileManager.default
         let base = configURL.deletingLastPathComponent()
         let defaultDirectory = base.appendingPathComponent("iSnip Pin History", isDirectory: true)
-        let legacyParent = base.appendingPathComponent("previously-selected", isDirectory: true)
-        let legacyRoot = legacyParent.appendingPathComponent("iSnip Pin History", isDirectory: true)
-        let oldSession = defaultDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let otherDirectory = defaultDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let legacyRegistry = configURL.deletingPathExtension().appendingPathExtension("pin-history-sessions.json")
+        let customDirectory = base.appendingPathComponent("custom-history", isDirectory: true)
         do {
-            try files.createDirectory(at: oldSession, withIntermediateDirectories: true)
-            try files.createDirectory(at: otherDirectory, withIntermediateDirectories: false)
-            try files.createDirectory(at: legacyRoot, withIntermediateDirectories: true)
-            for directory in [oldSession, otherDirectory] {
-                try Data("keep".utf8).write(to: directory.appendingPathComponent("notes"))
-            }
-            try JSONEncoder().encode([oldSession]).write(to: legacyRegistry)
-            try JSONEncoder().encode([
-                "lastSaveDirectory": base.path,
-                "pinHistoryParentDirectory": legacyParent.path,
-            ]).write(to: configURL)
+            var config = AirSnipConfig()
+            config.lastSaveDirectory = base.path
+            config.pinHistoryDirectory = customDirectory.path
+            try config.save(to: configURL)
+            try files.createDirectory(at: customDirectory, withIntermediateDirectories: false)
         } catch {
-            return fail("Could not prepare the legacy history fixture")
+            return fail("Could not prepare the disk history fixture")
         }
 
         var calendar = Calendar(identifier: .gregorian)
@@ -1454,21 +1434,14 @@ public enum SmokeTestRunner {
         var app = fixture.open { closeTime }
         var pins = app.pinManager
         defer { fixture.cleanUp(app) }
-        waitForPinOperation(pins.finishHistoryWrites)
-        guard !files.fileExists(atPath: legacyRegistry.path),
-              [oldSession, otherDirectory].allSatisfy({ (try? Data(contentsOf: $0.appendingPathComponent("notes"))) == Data("keep".utf8) }) else {
-            return fail("Legacy migration must preserve every session directory and remove only the registry")
-        }
-        guard OutputService.pinHistoryRootURL(for: app.config).path == legacyRoot.path else {
-            return fail("The old directory setting should keep the history location users used to open")
+        guard OutputService.pinHistoryRootURL(for: app.config).path == customDirectory.path else {
+            return fail("The configured pin history directory should survive a reload")
         }
         app.updateConfig { $0.pinHistoryDirectory = nil }
         guard OutputService.pinHistoryRootURL(for: app.config).path == defaultDirectory.path else {
             return fail("Restoring defaults should use iSnip Pin History under the screenshot save directory")
         }
-        let customDirectory = base.appendingPathComponent("custom-history", isDirectory: true)
         let customDay = customDirectory.appendingPathComponent("2025-01-02", isDirectory: true)
-        guard (try? files.createDirectory(at: customDirectory, withIntermediateDirectories: false)) != nil else { return false }
 
         let text = "  原文 🚀\r\n\t第二行  "
         weak var firstImage: CGImage?
@@ -1575,7 +1548,7 @@ public enum SmokeTestRunner {
         guard pasteboard.string(forType: .string) == text else {
             return fail("Disk restoration should preserve the complete original text")
         }
-        print("[pins] PASS: 旧路径迁移、自选目录和恢复默认，重开后可跨目录恢复图像、状态和原文")
+        print("[pins] PASS: 自选目录和恢复默认，重开后可跨目录恢复图像、状态和原文")
         return true
     }
 
@@ -2018,10 +1991,10 @@ public enum SmokeTestRunner {
     @MainActor
     private static func mouseEvent(
         _ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow,
-        modifiers: NSEvent.ModifierFlags = [], timestamp: TimeInterval = 0
+        modifiers: NSEvent.ModifierFlags = [], timestamp: TimeInterval = 0, clickCount: Int = 1
     ) -> NSEvent? {
         NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: timestamp,
-                           windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                           windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clickCount, pressure: 1)
     }
 
     @MainActor
@@ -2322,7 +2295,8 @@ public enum SmokeTestRunner {
         return false
     }
 
-    public static func run() -> Bool {
+    @MainActor
+    static func run() -> Bool {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-smoke-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let fixtures = SmokeFixtures()
@@ -2347,7 +2321,7 @@ public enum SmokeTestRunner {
             }),
             ("验证菜单栏常驻 (.accessory) 模式下零抖动覆盖层 NSPanel 与 Studio 设置视图...", {
                 guard let artwork = fixtures.artwork, let image = fixtures.ocrImage else { return false }
-                return MainActor.assumeIsolated { verifyAppBehavior(artwork, ocrImage: image, in: tempDir) }
+                return verifyAppBehavior(artwork, ocrImage: image, in: tempDir)
             }),
         ]
         for (index, stage) in stages.enumerated() {
@@ -2363,9 +2337,7 @@ public enum SmokeTestRunner {
         // Opening and closing many pin windows can delay async OCR in the smoke process.
         print("[smoke] 验证贴图关闭、恢复与历史设置...")
         guard let artwork = fixtures.artwork else { return false }
-        guard MainActor.assumeIsolated({ runPinChecks(artwork, in: tempDir) }) else { return false }
-        print("smoke-test: ok (iSnip v\(UpdateChecker.currentVersion))")
-        return true
+        return runPinChecks(artwork, in: tempDir)
     }
 
     private static func checkConfig(in tempDir: URL) throws -> Bool {
@@ -2665,7 +2637,7 @@ public enum SmokeTestRunner {
             coordinator.cancelSession()
             return fail("Default screenshot toolbar buttons or dividers changed")
         }
-        coordinator.exportToolbarVerificationPreviews()
+        exportToolbarPreviews(in: coordinator, selection: sampleSel)
 
         // Verify Isolated Window Capture baking (transparent rounded corners + red annotation + macOS drop shadow)
         var isolatedWindowOK = false
@@ -2779,6 +2751,61 @@ public enum SmokeTestRunner {
             return fail("Capture overlay visibility or session lifecycle changed")
         }
         return isolatedWindowOK && firstMouseOK && smartSaveImmediateOK && longshotSaveAndEditOK
+    }
+
+    @MainActor
+    private static func exportToolbarPreviews(in session: CaptureSessionCoordinator, selection: ASRect) {
+        let env = ProcessInfo.processInfo.environment
+        guard let overlay = session.screenControllers.first else { return }
+        let canvas = overlay.canvasView
+        func writePreview(_ region: CGRect, to url: URL) {
+            guard let rep = canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds) else { return }
+            canvas.cacheDisplay(in: canvas.bounds, to: rep)
+            guard let fullImage = rep.cgImage else { return }
+            let scale = CGFloat(fullImage.width) / max(1, canvas.bounds.width)
+            let clamped = region.intersection(canvas.bounds)
+            let pixels = CGRect(x: (clamped.minX * scale).rounded(), y: (clamped.minY * scale).rounded(),
+                                width: max(1, (clamped.width * scale).rounded()),
+                                height: max(1, (clamped.height * scale).rounded()))
+            if let image = fullImage.cropping(to: pixels),
+               let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
+                try? png.write(to: url)
+            }
+        }
+        if let path = env["AIRSNIP_SMOKE_PREVIEW_PNG"], canvas.chromeFrame(.toolbar) != .zero {
+            writePreview(canvas.chromeFrame(.toolbar).insetBy(dx: -18, dy: -26), to: URL(fileURLWithPath: path))
+        }
+        guard let dirPath = env["AIRSNIP_SMOKE_PREVIEW_DIR"] else { return }
+        let directory = URL(fileURLWithPath: dirPath, isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func save(_ name: String, _ region: CGRect) {
+            writePreview(region, to: directory.appendingPathComponent(name))
+        }
+        func click(_ id: String, count: Int = 1) {
+            guard let rect = canvas.toolbarItemRect(id: id) else { return }
+            let point = canvas.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+            if let down = mouseEvent(.leftMouseDown, at: point, in: overlay.panel, clickCount: count),
+               let up = mouseEvent(.leftMouseUp, at: point, in: overlay.panel, clickCount: count) {
+                canvas.mouseDown(with: down)
+                canvas.mouseUp(with: up)
+            }
+        }
+        func toolbars() -> CGRect { canvas.chromeFrame(.toolbar).union(canvas.chromeFrame(.style)) }
+
+        save("01_selection_and_toolbar_light.png", selection.cgRect.union(canvas.chromeFrame(.toolbar)).insetBy(dx: -24, dy: -32))
+        click("tool.rect")
+        save("02_rect_subbar_light.png", toolbars().insetBy(dx: -18, dy: -16))
+        click("swatch.\(session.config.toolbar.settleColorIndex(session.config.activeColorIndex))", count: 2)
+        save("03_color_picker_light.png", toolbars().union(canvas.chromeFrame(.picker)).insetBy(dx: -18, dy: -16))
+        _ = session.renderToolbarVerificationSample()
+        click("tool.text")
+        save("04_text_subbar_light.png", toolbars().insetBy(dx: -18, dy: -16))
+        click("tool.text")
+        let theme = session.config.theme
+        session.mutateConfig { $0.theme = .dark }
+        _ = session.renderToolbarVerificationSample()
+        save("05_toolbar_dark.png", canvas.chromeFrame(.toolbar).insetBy(dx: -18, dy: -22))
+        session.mutateConfig { $0.theme = theme }
     }
 
     private struct SettingsPreview {
@@ -2935,12 +2962,12 @@ public enum SmokeTestRunner {
             ("copy before close", { withPins("clipboard-copy-before-close/config.json", runClipboardCopyBeforePinCloseCheck) }),
             ("pin and restore", { withPins("pin-config.json", runPinRestoreChecks) }),
             ("used image after relaunch", { runUsedClipboardImageAfterRelaunchCheck(image: image, configURL: config("used-clipboard-image/config.json")) }),
-            ("legacy clipboard rewrite", {
+            ("annotated image after relaunch", {
                 let state = PinAnnotationState(baseImage: image, pixelsPerPoint: CGSize(width: 2, height: 2),
                                                document: artwork.document)
-                return runLegacyClipboardRewriteAfterRelaunchCheck(
+                return runAnnotatedClipboardAfterRelaunchCheck(
                     output: PinAnnotationOutput(image: artwork.baked, state: state),
-                    configURL: config("used-clipboard-compression/config.json")
+                    configURL: config("used-annotated-clipboard/config.json")
                 )
             }),
             ("used text after relaunch", { runUsedClipboardTextAfterRelaunchCheck(image: image, configURL: config("used-clipboard-text/config.json")) }),

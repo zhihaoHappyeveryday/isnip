@@ -151,19 +151,15 @@ final class ReversiblePinAnnotationTests: XCTestCase {
 
     @MainActor
     func testColdAnnotationReopensAtNativePrecisionWithTheSameUndoAndRedo() async throws {
-        let variants: [(depth: Int, space: CFString, scale: Double, height: Int, alreadyPNG: Bool, visible: Bool)] = [
-            (8, CGColorSpace.sRGB, 2, 288, true, false),
-            (16, CGColorSpace.displayP3, 1.5, 288, false, false),
-            (8, CGColorSpace.displayP3, 1.5, 2400, true, false),
-            (8, CGColorSpace.displayP3, 1.5, 288, true, true)
+        let variants: [(depth: Int, space: CFString, scale: Double, height: Int, alreadyPNG: Bool)] = [
+            (8, CGColorSpace.sRGB, 2, 288, true),
+            (16, CGColorSpace.displayP3, 1.5, 288, false),
+            (8, CGColorSpace.displayP3, 1.5, 2400, true)
         ]
         for variant in variants {
             let fixture = try PinAnnotationFixture()
             defer { fixture.cleanUp() }
             let manager = fixture.app.pinManager
-            let idle = PinIdleClock()
-            let pinScale = variant.visible ? fixture.screen.backingScaleFactor * 2 : variant.scale
-            if variant.visible { fixture.enableShrunkenSpill(schedulingWith: idle.schedule) }
             let document = AnnotationDocument()
             let style = AnnotationStyle(color: RGBAColor(r: 20, g: 80, b: 255), lineWidth: 4)
             document.add(AnnotationObject(style: style, kind: .line(from: ASPoint(12, 16), to: ASPoint(96, 16))))
@@ -197,7 +193,7 @@ final class ReversiblePinAnnotationTests: XCTestCase {
                     manager.encodeAnnotationBase = { _ in XCTFail("Do not re-encode an existing PNG"); return nil }
                 }
                 let pin = try XCTUnwrap(manager.reservePin(
-                    cgImage: final, backingScale: pinScale, preferredScreenOriginAppKit: nil,
+                    cgImage: final, backingScale: variant.scale, preferredScreenOriginAppKit: nil,
                     config: fixture.config, annotationState: state
                 ))
                 pin.show()
@@ -207,11 +203,7 @@ final class ReversiblePinAnnotationTests: XCTestCase {
             let window = pin.window
             let frame = window.frame
             let projected = pin.projectedImageFrame
-            if variant.visible {
-                idle.advance(by: 2_500)
-            } else {
-                manager.changeVisibility(.hideAll)
-            }
+            manager.changeVisibility(.hideAll)
             await fixture.drainPinWriter()
             XCTAssertEqual(fixture.coldPinFiles().count, 2)
             XCTAssertNil(raw)
@@ -220,35 +212,10 @@ final class ReversiblePinAnnotationTests: XCTestCase {
             while committedImage != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
             XCTAssertNil(committedImage)
             if variant.alreadyPNG { XCTAssertNil(pngOwner, "The old PNG Data was not retained") }
-            XCTAssertEqual(window.isVisible, variant.visible)
-
-            if variant.visible {
-                let draftFile = try XCTUnwrap(pin.originalLease?.draft?.file)
-                let moved = fixture.directory.appendingPathComponent("draft-to-retry.png")
-                try FileManager.default.moveItem(at: draftFile.url, to: moved)
-                try pressPinKey(pin, kVK_Space, " ")
-                await fixture.drainPinReader()
-                XCTAssertNil(fixture.app.activeCaptureSession, "A readable flat image is not enough when its draft failed")
-                XCTAssertTrue(pin.originalLease?.draft?.file === draftFile)
-                XCTAssertTrue(window.isVisible)
-                XCTAssertNil(pin.pinAnnotationState)
-                try FileManager.default.moveItem(at: moved, to: draftFile.url)
-
-                manager.coldStore.readQueue.suspend()
-                do {
-                    defer { manager.coldStore.readQueue.resume() }
-                    try pressPinKey(pin, kVK_Space, " ")
-                    try pressPinKey(pin, kVK_Escape, "\u{1b}")
-                    XCTAssertNil(fixture.app.activeCaptureSession)
-                    XCTAssertTrue(window.isVisible, "Escape cancels opening, not the pin")
-                }
-                await fixture.drainPinReader()
-                XCTAssertNil(fixture.app.activeCaptureSession, "Cancellation must also survive the late read")
-            } else {
-                pin.requestAnnotation()
-                XCTAssertNil(fixture.app.activeCaptureSession)
-                try await fixture.showHiddenPin(pin)
-            }
+            XCTAssertFalse(window.isVisible)
+            pin.requestAnnotation()
+            XCTAssertNil(fixture.app.activeCaptureSession)
+            try await fixture.showHiddenPin(pin)
             XCTAssertTrue(pin.window === window)
             XCTAssertEqual(window.frame, frame)
             XCTAssertEqual(pin.projectedImageFrame, projected)
@@ -258,7 +225,7 @@ final class ReversiblePinAnnotationTests: XCTestCase {
             let state = try XCTUnwrap(pin.pinAnnotationState)
             XCTAssertEqual(state.assetID, assetID)
             XCTAssertEqual(state.document, snapshot)
-            XCTAssertEqual(pin.backingScale, pinScale)
+            XCTAssertEqual(pin.backingScale, variant.scale)
             XCTAssertEqual(state.pixelsPerPoint, CGSize(width: variant.scale, height: variant.scale))
             guard case .compressedPNG(let png) = state.baseImage else { return XCTFail("Expected the verified cold PNG") }
             let restoredBase = try XCTUnwrap(PinBaseImagePNG.decode(png, width: state.pixelWidth, height: state.pixelHeight))
@@ -266,17 +233,7 @@ final class ReversiblePinAnnotationTests: XCTestCase {
             XCTAssertEqual(restoredBase.colorSpace?.name, variant.space)
             XCTAssertEqual(try nativePixels(restoredBase), basePixels)
 
-            let editor: PinAnnotationEditor
-            if variant.visible {
-                idle.advance(by: 2_500)
-                await fixture.drainPinWriter()
-                XCTAssertNotNil(pin.originalLease)
-                try pressPinKey(pin, kVK_Space, " ")
-                await fixture.drainPinReader()
-                editor = try PinAnnotationEditor(XCTUnwrap(fixture.app.activeCaptureSession))
-            } else {
-                editor = try await fixture.reopenAfterDecoding(pin)
-            }
+            let editor = try await fixture.reopenAfterDecoding(pin)
             try editor.key(kVK_ANSI_Z, "z", modifiers: .command)
             try editor.key(kVK_ANSI_Z, "z", modifiers: [.command, .shift])
             try editor.key(kVK_Return, "\r")
@@ -290,8 +247,6 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         let fixture = try PinAnnotationFixture()
         defer { fixture.cleanUp() }
         let manager = fixture.app.pinManager
-        let idle = PinIdleClock()
-        fixture.enableShrunkenSpill(schedulingWith: idle.schedule)
         let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
         let bitmap = CGBitmapInfo.floatComponents.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
         let base = try XCTUnwrap(CGContext(data: nil, width: 100, height: 80, bitsPerComponent: 32,
@@ -305,12 +260,9 @@ final class ReversiblePinAnnotationTests: XCTestCase {
                                                    preferredScreenOriginAppKit: nil,
                                                    config: fixture.config, annotationState: state))
         pin.show()
-        idle.advance(by: 2_500)
-        await fixture.drainPinWriter()
-        XCTAssertTrue(pin.cgImage === final)
-        XCTAssertTrue(fixture.coldPinFiles().isEmpty, "The visible commit also needs a verified draft")
         manager.changeVisibility(.hideAll)
         await fixture.drainPinWriter()
+        XCTAssertTrue(fixture.coldPinFiles().isEmpty, "A hidden commit needs both a verified raster and draft")
         manager.changeVisibility(.showAll)
         XCTAssertTrue(pin.window.isVisible)
         XCTAssertTrue(pin.cgImage === final)
@@ -1444,20 +1396,6 @@ final class PinAnnotationFixture {
         await withCheckedContinuation { done in
             app.pinManager.annotationCompressionQueue.async { DispatchQueue.main.async { done.resume() } }
         }
-    }
-
-    func drainPinReader() async {
-        await withCheckedContinuation { done in
-            app.pinManager.coldStore.readQueue.async { DispatchQueue.main.async { done.resume() } }
-        }
-    }
-
-    func enableShrunkenSpill(schedulingWith schedule: @escaping (DispatchTimeInterval, DispatchWorkItem) -> Void) {
-        app.pinManager.visibleSpill = .init(schedule: schedule, publishCopy: { [weak app] source, annotation in
-            guard let app else { return nil }
-            return app.deferredClipboard.publish(source, annotation: annotation, to: app.pinManager.pasteboard,
-                                                 config: app.config, mode: .promised)
-        })
     }
 
     func showHiddenPin(_ pin: PinWindowController) async throws {

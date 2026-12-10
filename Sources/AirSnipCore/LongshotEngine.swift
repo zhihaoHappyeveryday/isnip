@@ -1231,7 +1231,7 @@ extension LongshotOutput {
     /// same sRGB pixels and physical scale from short bands instead.
     package static func writePNG(_ image: CGImage, scale: Double, to url: URL) throws {
         if StreamingPNG.acceptsRaster(image) {
-            try StreamingPNG.writeRaster(image, scale: scale, compression: .fast, to: url)
+            try StreamingPNG.writeRaster(image, scale: scale, to: url)
         } else {
             try ImageEncoder.writeOriginalPNG(image, scale: scale, to: url)
         }

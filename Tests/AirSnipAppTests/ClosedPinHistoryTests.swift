@@ -4,40 +4,8 @@ import AirSnipCore
 @testable import AirSnipApp
 
 final class ClosedPinHistoryTests: XCTestCase {
-    func testLegacyRegistryMigrationNeverFollowsLinksOrDeletesDirectories() async throws {
-        let files = FileManager.default
-        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let session = root.appendingPathComponent("iSnip Pin History").appendingPathComponent(UUID().uuidString)
-        try files.createDirectory(at: session, withIntermediateDirectories: true)
-        defer { try? files.removeItem(at: root) }
-        let config = root.appendingPathComponent("config.json")
-        let registry = root.appendingPathComponent("config.pin-history-sessions.json")
-        let notes = session.appendingPathComponent("notes.txt")
-        let contents = Data("keep me".utf8)
-        try contents.write(to: notes)
-        func restart() async {
-            let history = ClosedPinHistory(configURL: config)
-            await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
-        }
-        for data in [try JSONEncoder().encode([session]), Data([0xff])] {
-            try data.write(to: registry)
-            await restart()
-            XCTAssertFalse(files.fileExists(atPath: registry.path))
-            XCTAssertEqual(try Data(contentsOf: notes), contents)
-        }
-        try files.createSymbolicLink(at: registry, withDestinationURL: notes)
-        await restart()
-        XCTAssertFalse(files.fileExists(atPath: registry.path))
-        XCTAssertEqual(try Data(contentsOf: notes), contents)
-        try files.createDirectory(at: registry, withIntermediateDirectories: false)
-        let child = registry.appendingPathComponent("child")
-        try contents.write(to: child)
-        await restart()
-        XCTAssertEqual(try Data(contentsOf: child), contents)
-    }
-
     @MainActor
-    func testRemountedLegacyVolumeSurvivesOrdinaryCloseLimitZeroAndQuit() async throws {
+    func testRemountedVolumeKeepsUntrackedDirectoriesOnCloseLimitZeroAndQuit() async throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let volume = root.appendingPathComponent("volume")
@@ -54,12 +22,9 @@ final class ClosedPinHistoryTests: XCTestCase {
         try files.createSymbolicLink(at: link, withDestinationURL: note)
 
         let config = root.appendingPathComponent("config.json")
-        let registry = config.deletingPathExtension().appendingPathExtension("pin-history-sessions.json")
-        try JSONEncoder().encode([session, empty]).write(to: registry)
         try files.moveItem(at: volume, to: offline)
         let history = ClosedPinHistory(configURL: config)
         await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
-        XCTAssertFalse(files.fileExists(atPath: registry.path))
         try files.moveItem(at: offline, to: volume)
         history.remember([try makeSnapshot(width: 32)], historyRoot: historyRoot)
         await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
@@ -79,7 +44,7 @@ final class ClosedPinHistoryTests: XCTestCase {
     }
 
     @MainActor
-    func testTimestampedFilesAndLegacyPinsRestoreTogether() async throws {
+    func testTimestampedFilesRestoreInOrderWithoutOverwritingUserFiles() async throws {
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory.appendingPathComponent("isnip-history-test-\(UUID())")
         let day = root.appendingPathComponent("2026-11-21", isDirectory: true)
@@ -87,8 +52,6 @@ final class ClosedPinHistoryTests: XCTestCase {
         defer { try? fileManager.removeItem(at: root) }
 
         let configURL = root.appendingPathComponent("config.json")
-        let legacy = try makeSnapshot(width: 24, text: "legacy text")
-        let legacyName = try saveLegacyPin(legacy, in: day, configURL: configURL)
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
@@ -110,13 +73,12 @@ final class ClosedPinHistoryTests: XCTestCase {
         }
 
         XCTAssertEqual(Set(try fileManager.contentsOfDirectory(atPath: day.path)), [
-            "\(legacyName).png", "\(legacyName).txt",
             "\(baseName).png", "\(baseName)-2.png", "\(baseName)-2.txt",
             existingText.lastPathComponent, "\(baseName)-4.png"
         ])
 
         let restarted = ClosedPinHistory(configURL: configURL)
-        for expected in [third, second, first, legacy] {
+        for expected in [third, second, first] {
             let restored = await restoreLast(from: restarted)
             let snapshot = try XCTUnwrap(restored)
             XCTAssertEqual(snapshot.image.width, expected.image.width)
@@ -130,19 +92,16 @@ final class ClosedPinHistoryTests: XCTestCase {
     func testQueuedF3ChecksEligibilityBeforeClipboardAndAgainBeforeDroppingUnreadableHistory() async throws {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let day = root.appendingPathComponent("2026-11-21")
-        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
         let configURL = root.appendingPathComponent("config.json")
         let snapshot = try makeSnapshot(width: 42, text: "Recover me")
-        let name = try saveLegacyPin(snapshot, in: day, configURL: configURL)
-        let png = day.appendingPathComponent(name + ".png")
-        let original = try Data(contentsOf: png)
+        await savePin(snapshot, under: root, configURL: configURL)
         let reading = expectation(description: "The first F3 gate passed and history is reading the image")
         let resumeRead = DispatchSemaphore(value: 0)
+        let failNextRead = DispatchSemaphore(value: 0)
         let manager = PinManager(pasteboard: board, historyConfigURL: configURL, readHistoryImage: { url in
-            if let image = ClosedPinHistory.readImageFile(url) { return image }
+            guard failNextRead.wait(timeout: .now()) == .success else { return ClosedPinHistory.readImageFile(url) }
             reading.fulfill()
             XCTAssertEqual(resumeRead.wait(timeout: .now() + 5), .success)
             return nil
@@ -156,7 +115,7 @@ final class ClosedPinHistoryTests: XCTestCase {
                 XCTFail("Rejected F3 consumed clipboard"); return true
             }, completion: { done.resume() })
         }
-        try Data([0]).write(to: png)
+        failNextRead.signal()
         var requestFinished = false
         var checks = 0
         ToastHUD.dismiss(ToastHUD.show("Reset", kind: .information))
@@ -184,7 +143,6 @@ final class ClosedPinHistoryTests: XCTestCase {
         XCTAssertEqual(checks, 2)
         XCTAssertFalse(ToastHUD.isShowing)
         XCTAssertEqual(try Data(contentsOf: ClosedPinHistory.manifestURL(for: configURL)), filesBefore)
-        try original.write(to: png)
         await withCheckedContinuation { done in
             manager.restoreLastClosedPin(config: config, completion: { done.resume() })
         }
@@ -267,17 +225,17 @@ final class ClosedPinHistoryTests: XCTestCase {
     }
 
     @MainActor
-    func testLegacyTrimPreservesExternallyReplacedPNGAndText() async throws {
+    func testTrimPreservesExternallyReplacedPNGAndText() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let day = root.appendingPathComponent("2026-11-21")
-        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let config = root.appendingPathComponent("config.json")
-        let name = try saveLegacyPin(makeSnapshot(width: 24, text: "mine"), in: day, configURL: config)
+        try await savePin(makeSnapshot(width: 24, text: "mine"), under: root, configURL: config)
         let history = ClosedPinHistory(configURL: config)
         await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
         let replacement = Data("User-owned replacement".utf8)
-        let paths = ["png", "txt"].map { day.appendingPathComponent(name).appendingPathExtension($0) }
+        let paths = (FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? [])
+            .filter { ["png", "txt"].contains($0.pathExtension) }
+        XCTAssertEqual(paths.count, 2)
         for path in paths { try replacement.write(to: path, options: .atomic) }
         await withCheckedContinuation { done in
             history.updateLimit(to: 0) { value in XCTAssertEqual(value, 0); done.resume() }
@@ -306,29 +264,12 @@ final class ClosedPinHistoryTests: XCTestCase {
         await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
     }
 
-    private func saveLegacyPin(_ snapshot: PinSnapshot, in day: URL, configURL: URL) throws -> String {
-        let id = UUID()
-        let baseName = "pin-\(id.uuidString)"
-        let bitmap = NSBitmapImageRep(cgImage: snapshot.image)
-        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-        try png.write(to: day.appendingPathComponent("\(baseName).png"))
-        let text = try XCTUnwrap(snapshot.originalText)
-        try text.write(to: day.appendingPathComponent("\(baseName).txt"), atomically: true, encoding: .utf8)
-
-        let encoder = JSONEncoder()
-        let manifest: [String: Any] = [
-            "records": [[
-                "files": [
-                    "dayDirectory": try JSONSerialization.jsonObject(with: encoder.encode(day), options: .fragmentsAllowed),
-                    "id": id.uuidString,
-                    "hasOriginalText": true
-                ],
-                "displayState": try JSONSerialization.jsonObject(with: encoder.encode(snapshot.displayState))
-            ]],
-            "filesToRemove": []
-        ]
-        try JSONSerialization.data(withJSONObject: manifest).write(to: ClosedPinHistory.manifestURL(for: configURL))
-        return baseName
+    @MainActor
+    private func savePin(_ snapshot: PinSnapshot, under root: URL, configURL: URL) async {
+        let history = ClosedPinHistory(configURL: configURL)
+        history.remember([snapshot], historyRoot: root)
+        await withCheckedContinuation { done in history.finishPendingWrites { done.resume() } }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ClosedPinHistory.manifestURL(for: configURL).path))
     }
 
     private func makeSnapshot(width: Int, text: String? = nil) throws -> PinSnapshot {

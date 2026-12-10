@@ -82,15 +82,6 @@ final class ClipboardActionTests: XCTestCase {
         try body(app, board, dir)
     }
 
-    private func withCopyModes(_ body: (AirSnipAppController, NSPasteboard, URL) throws -> Void) throws {
-        for mode in [nil, .prepared, .promised] as [DeferredClipboard.Mode?] {
-            try withApp { app, board, dir in
-                app.clipboardDeliveryMode = mode
-                try body(app, board, dir)
-            }
-        }
-    }
-
     private func finishPendingSave(_ app: AirSnipAppController) {
         let finished = expectation(description: "File save returned")
         RunLoop.main.perform(inModes: [.common]) { finished.fulfill() }
@@ -128,7 +119,7 @@ final class ClipboardActionTests: XCTestCase {
     }
 
     func testCaptureActionsDismissBeforePublishingAndEndAfterward() throws {
-        try withCopyModes { app, board, _ in
+        try withApp { app, board, _ in
             let screen = try XCTUnwrap(NSScreen.main)
             let buffer = pixels(720, 520)
             let bounds = ASRect(x: 0, y: 0, width: 720, height: 520)
@@ -289,7 +280,7 @@ final class ClipboardActionTests: XCTestCase {
     }
 
     func testLongshotCopySaveAndCancelAndOrdinarySave() throws {
-        try withCopyModes { app, board, dir in
+        try withApp { app, board, dir in
             let screen = try XCTUnwrap(NSScreen.main)
             let registry = dir.appendingPathComponent("registry")
             let delivery = PNGFileDelivery(registry: registry)
@@ -678,7 +669,7 @@ final class ClipboardActionTests: XCTestCase {
     }
 
     func testPinCopyViaMenuAndKeyboardLeavesTheWindowOpen() throws {
-        try withCopyModes { app, board, _ in
+        try withApp { app, board, _ in
             let image = try XCTUnwrap(pixels(120, 2500).makeCGImage())
             XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config))
             let pin = try XCTUnwrap(app.pinManager.windows.first)
@@ -708,7 +699,7 @@ final class ClipboardActionTests: XCTestCase {
 
 extension ClipboardActionTests {
     func testLongshotPanelUsesThisOperationsFileNotTheClipboardOrAnotherEncoder() throws {
-        try withCopyModes { app, board, dir in
+        try withApp { app, board, dir in
             let screen = try XCTUnwrap(NSScreen.main)
             let buffer = pixels(120, 960)
             var inputs: [URL] = []
@@ -725,14 +716,7 @@ extension ClipboardActionTests {
                     original = inputs.first.flatMap { try? Data(contentsOf: $0) }
                     XCTAssertNotNil(original)
                     XCTAssertEqual(board.changeCount, before + 1)
-                    let delivery = board.data(forType: .png)
-                    if app.clipboardDeliveryMode != nil {
-                        XCTAssertTrue(app.deferredClipboard.borrow(from: board)?.source.isCold == true)
-                        XCTAssertEqual(board.pasteboardItems?.map(\.types), [[.png]])
-                        XCTAssertEqual(delivery.flatMap { NSBitmapImageRep(data: $0)?.cgImage }.flatMap(PixelBufferRGBA.init(cgImage:)), buffer)
-                    } else {
-                        XCTAssertEqual(delivery, original)
-                    }
+                    XCTAssertEqual(board.data(forType: .png), original)
                     OutputService.copyStringToClipboard("external C", to: board)
                     return .init(url: target, format: .png, smartPngCompression: false, quality: .compact)
                 }
@@ -1193,46 +1177,6 @@ extension ClipboardActionTests {
                 if route == "cancel" { XCTAssertFalse(FileManager.default.fileExists(atPath: target.path)) }
                 else { XCTAssertTrue(FileManager.default.contentsEqual(atPath: target.path, andPath: expected.path)) }
             }
-        }
-    }
-}
-
-extension ClipboardActionTests {
-    func testConcurrentLongshotLeasesShareTheSameOriginalAfterSaveOwnerLeaves() async throws {
-        let image = try XCTUnwrap(pixels(123, 789).makeCGImage())
-        let scale = 1.625
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: root) }
-        var encodes = 0
-        var files = LongshotSavePNG.IO()
-        files.delivery = PNGFileDelivery(registry: root.appendingPathComponent("owners"))
-        files.encode = { image, scale, url in
-            encodes += 1
-            try LongshotOutput.writePNG(image, scale: scale, to: url)
-        }
-        let saved = expectation(description: "Save writes the same original")
-        let target = root.appendingPathComponent("saved.png")
-        let leases: [DeferredClipboard.Source] = try await {
-            let original = LongshotSavePNG(image, scale: scale, files: files)
-            async let first = Task.detached { try original.clipboardSource() }.value
-            async let second = Task.detached { try original.clipboardSource() }.value
-            original.write(.init(image: image, target: .quick(target), format: .png, scale: scale,
-                                 smartPngCompression: false, quality: .balanced, permit: SaveCommitPermit()),
-                           onFinalCompressed: nil) { result in
-                XCTAssertEqual(try? result.get(), target)
-                saved.fulfill()
-            }
-            await fulfillment(of: [saved], timeout: 5)
-            return try await [first, second]
-        }()
-        XCTAssertEqual(encodes, 1)
-        let savedImage = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: target))?.cgImage)
-        XCTAssertEqual(PixelBufferRGBA(cgImage: savedImage), PixelBufferRGBA(cgImage: image))
-        for lease in leases {
-            XCTAssertTrue(lease.isCold)
-            XCTAssertEqual(lease.scale, scale)
-            XCTAssertTrue(lease.loadImage().flatMap(PixelBufferRGBA.init(cgImage:)) == PixelBufferRGBA(cgImage: image))
         }
     }
 }

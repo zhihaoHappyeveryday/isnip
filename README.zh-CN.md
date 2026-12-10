@@ -114,15 +114,15 @@ isnip/
 ## 本地开发与验证
 
 ```sh
-# 1. 构建 iSnip.app、校验签名与内置压缩引擎，并运行 7 项端到端冒烟自检
+# 1. 构建 iSnip.app、校验签名与内置压缩引擎，并运行打包冒烟测试
 sh scripts/test-app-smoke.sh
 
 # 2. 运行核心库单元测试与发布策略检查
 swift test
 python3 scripts/test-release-policy.py
 
-# 3. 翻译自检（仅使用已安装的语言包）
-dist/iSnip.app/Contents/MacOS/iSnip --translation-self-test
+# 3. 单独重跑翻译冒烟测试（仅使用已安装的语言包）
+ISNIP_PACKAGED_APP="$PWD/dist/iSnip.app" swift test --filter PackagedSmokeTests/testTranslation
 
 # 4. 打包并安装到本机 /Applications/iSnip.app
 sh scripts/install-local.sh --no-pull

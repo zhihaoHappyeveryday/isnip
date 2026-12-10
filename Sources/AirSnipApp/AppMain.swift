@@ -27,18 +27,27 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     private let lastPinnedClipboardCopyURL: URL
     private var lastPinnedClipboardCopy: OutputService.ClipboardCopyID?
     private var pendingClipboardReaders = 0
-    let deferredClipboard = DeferredClipboard()
-    // Explicit experiment only; normal launches continue to use ADR 0004.
-    var clipboardDeliveryMode = ProcessInfo.processInfo.environment["ISNIP_CLIPBOARD_DELIVERY"].flatMap(DeferredClipboard.Mode.init(rawValue:))
     var readClipboardOffer = OutputService.clipboardOffer(from:version:excluding:)
     var writeClipboardImage = OutputService.copyImageToClipboard(_:backingScale:config:to:onPublished:)
     private var preparedClipboardPin: OutputService.ClipboardOffer?
     private struct ClipboardDraft {
+        enum Backing {
+            case hot(PinAnnotationState)
+            case cold(PinColdStore.Draft)
+
+            var recipe: PinAnnotationState.Recipe {
+                switch self {
+                case .hot(let state): state.recipe
+                case .cold(let draft): draft.recipe
+                }
+            }
+        }
+
         let token: UUID
         let board: NSPasteboard
         let version: OutputService.ClipboardVersion
         let copyID: OutputService.ClipboardCopyID
-        var backing: DeferredClipboard.Annotation
+        var backing: Backing
         var write: PinColdStore.Write?
     }
 
@@ -617,7 +626,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     @objc private func clipboardPublicationBegan(_ notification: Notification) {
-        deferredClipboard.prune()
         clearClipboardDraft()
         publicationToken = pinManager.isQuitting ? nil : notification.object as? UUID
     }
@@ -638,7 +646,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     func beginQuit() {
-        deferredClipboard.beginQuit()
         clearClipboardDraft()
         publicationToken = nil
         pinManager.stopAdmission()
@@ -822,14 +829,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let historyRequest = pinManager.makeHistoryRestoreRequest()
         let board = pasteboard ?? pinManager.pasteboard
         let version = OutputService.ClipboardVersion(board)
-        let borrowed = deferredClipboard.borrow(from: board)?.receipt
-        let local = borrowed?.version == version ? borrowed : nil
-        let requestedCopyID = local?.copyID ?? OutputService.clipboardCopyID(for: board, currentRevision: version.changeCount)
+        let requestedCopyID = OutputService.clipboardCopyID(version)
         var wantsClipboard = requestedCopyID != lastPinnedClipboardCopy
-        if wantsClipboard, local == nil, preparedClipboardPin == nil {
+        if wantsClipboard, preparedClipboardPin == nil {
             preparedClipboardPin = readClipboardOffer(board, version, lastPinnedClipboardCopy)
             wantsClipboard = preparedClipboardPin != nil
-        } else if wantsClipboard, local == nil, preparedClipboardPin?.version != version {
+        } else if wantsClipboard, preparedClipboardPin?.version != version {
             wantsClipboard = board.availableType(from: NSImage.imageTypes.map(NSPasteboard.PasteboardType.init(rawValue:)) + [.string]) != nil
         }
         discardChangedClipboardDraft()
@@ -838,10 +843,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             self?.canPinOrRestore == true
         }, prepareClipboard: { [weak self] handled in
             guard let self, wantsClipboard, requestedCopyID != self.lastPinnedClipboardCopy else { handled(false); return }
-            if let local {
-                self.openDeferredClipboard(local, from: board) { handled(true) }
-                return
-            }
             // The copy ID deduplicates pins; the physical version freezes which bytes this request may read.
             if self.preparedClipboardPin?.version != version {
                 self.preparedClipboardPin = self.readClipboardOffer(board, version, self.lastPinnedClipboardCopy)
@@ -863,36 +864,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             }
             completion()
         })
-    }
-
-    private func openDeferredClipboard(_ receipt: DeferredClipboard.Receipt, from board: NSPasteboard,
-                                       completion: @escaping () -> Void) {
-        guard canPinOrRestore, let lease = deferredClipboard.borrow(from: board), lease.receipt == receipt,
-              pinManager.canPreparePin(config: config, oversized: lease.source.estimatedBytes > PixelCost.budget) else {
-            completion()
-            return
-        }
-        let scale = lease.source.scale
-        func open(_ output: PinAnnotationOutput?) {
-            defer { completion() }
-            guard canPinOrRestore, deferredClipboard.borrow(from: board)?.receipt == receipt,
-                  lastPinnedClipboardCopy != receipt.copyID else { return }
-            guard let output else {
-                ToastHUD.show(L10n.tr("无法读取本次复制的图片，可重试", "Could not read the copied image. Try again.",
-                                     in: config.language), kind: .warning)
-                return
-            }
-            guard pinManager.canPreparePin(config: config, oversized: PinManager.oversized(output.image)) else { return }
-            let size = NSSize(width: Double(output.image.width) / scale, height: Double(output.image.height) / scale)
-            if pinFromClipboard((output.image, size, receipt.copyID, nil, false), annotation: output.state, backingScale: scale) {
-                deferredClipboard.consumeAnnotation(receipt)
-            }
-        }
-        if lease.source.isCold || lease.annotation?.isCold == true {
-            pinManager.coldStore.read(lease.loadPin, completion: open)
-        } else {
-            open(lease.loadPin())
-        }
     }
 
     private func openClipboardOffer(_ clip: OutputService.ClipboardPin, from board: NSPasteboard,
@@ -923,8 +894,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 guard let self else { return }
                 self.discardChangedClipboardDraft()
                 guard self.canPinOrRestore, self.clipboardDraft?.token == token,
-                      OutputService.ClipboardVersion(board) == version, self.lastPinnedClipboardCopy != clip.copyID,
-                      OutputService.clipboardCopyID(for: board, currentRevision: version.changeCount) == clip.copyID else { return }
+                      OutputService.ClipboardVersion(board) == version, self.lastPinnedClipboardCopy != clip.copyID else { return }
                 guard let state else {
                     ToastHUD.show(L10n.tr("待接力的标注无法读取，可重试", "Could not read the copied annotation. Try again.",
                                          in: self.config.language), kind: .warning)
@@ -935,10 +905,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
     }
 
-    @discardableResult
     private func pinFromClipboard(_ clip: OutputService.ClipboardPin, annotation: PinAnnotationState? = nil,
-                                  token: UUID? = nil, backingScale: Double? = nil) -> Bool {
-        let scale = backingScale ?? Double(clip.cgImage.width) / max(1.0, Double(clip.pointSize.width))
+                                  token: UUID? = nil) {
+        let scale = Double(clip.cgImage.width) / max(1.0, Double(clip.pointSize.width))
         var pinCfg = config
         pinCfg.pinPosition = .center
         guard let pin = pinManager.reservePin(
@@ -948,7 +917,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             config: pinCfg,
             originalText: clip.originalText,
             annotationState: annotation
-        ) else { return false }
+        ) else { return }
         pin.show()
         if let token { discardClipboardDraft(token: token) }
         pin.scheduleBaseImageCompression()
@@ -960,7 +929,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 detail: L10n.tr("右键贴图，选择「复制原文」", "Right-click the pin and choose Copy Original Text", in: config.language)
             )
         }
-        return true
     }
 
     private func rememberPinnedClipboardCopy(_ copyID: OutputService.ClipboardCopyID) {
@@ -1067,21 +1035,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             guard config.showCompletionToast else { return }
             ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success, sourceDisplayID: source)
         }
-        if let mode = clipboardDeliveryMode {
-            let pixels = DeferredClipboard.Source(output.image, scale: scale)
-            let annotation = output.state?.matching(output.image).map(DeferredClipboard.Annotation.hot)
-            if deferredClipboard.publish(pixels, annotation: annotation, to: board, config: config, mode: mode) != nil {
-                announceCopy()
-            }
-            return
-        }
         let publication = writeClipboardImage(output.image, scale, config, board, announceCopy)
         guard let publication, publication.token == publicationToken, !pinManager.isQuitting,
               publication.version == OutputService.ClipboardVersion(board), publication.allowsAnnotationHandoff,
               let state = output.state?.matching(output.image) else { return }
         let token = publication.token
-        let copyID = OutputService.clipboardCopyID(for: board, currentRevision: publication.version.changeCount)
-        guard publication.version == OutputService.ClipboardVersion(board) else { return }
+        let copyID = OutputService.clipboardCopyID(publication.version)
         let job = PinColdStore.Write(annotation: state)
         clipboardDraft = ClipboardDraft(token: token, board: board, version: publication.version, copyID: copyID,
                                          backing: .hot(state), write: job)
@@ -1123,8 +1082,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         ls.onFinishSave = { [weak self, weak ls] cgImg, scale, forceDialog in
             guard let self, self.takeLongshotSession(ls) else { return }
             let original = LongshotSavePNG(cgImg, scale: scale, files: self.longshotSaveIO)
-            original.publish(config: self.config, to: self.pinManager.pasteboard,
-                             using: self.deferredClipboard, mode: self.clipboardDeliveryMode)
+            original.publish(config: self.config, to: self.pinManager.pasteboard)
             // Unwind the control-panel / hotkey action before entering a nested modal run loop.
             // Publication is already complete; only this operation's image and file cross the turn.
             let saveConfig = self.config
@@ -1276,7 +1234,6 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 waiter?.stop()
                 controller.saves.cancelQuit()
-                controller.deferredClipboard.cancelQuit()
                 controller.pinManager.finishQuit(false)
                 supervisor.cancelQuit()
                 ToastHUD.show(L10n.tr("文件、贴图历史或剪贴板尚未保全，已取消退出",
@@ -1290,20 +1247,16 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
         controller.saves.beginQuit { success in
             guard attempt.active else { return }
             guard success else { finish(false); return }
-            controller.deferredClipboard.fulfillBeforeQuit(attempt) { fulfilled in
+            controller.pinManager.prepareQuit(attempt, ready: {
+                guard let arguments else { return true }
+                do { waiter = try self.startWaiter(arguments); return true } catch { return false }
+            }) { saved in
                 guard attempt.active else { return }
-                guard fulfilled else { finish(false); return }
-                controller.pinManager.prepareQuit(attempt, ready: {
-                    guard let arguments else { return true }
-                    do { waiter = try self.startWaiter(arguments); return true } catch { return false }
-                }) { saved in
-                    guard attempt.active else { return }
-                    guard saved else { finish(false); return }
-                    cancelDeadline?()
-                    // A stuck preference copy cannot veto an already preserved original/history.
-                    cancelDeadline = self.quitClock(0.25) { finish(true) }
-                    controller.flushPreferences { finish(true) }
-                }
+                guard saved else { finish(false); return }
+                cancelDeadline?()
+                // A stuck preference copy cannot veto an already preserved original/history.
+                cancelDeadline = self.quitClock(0.25) { finish(true) }
+                controller.flushPreferences { finish(true) }
             }
         }
         return .terminateLater
@@ -1327,19 +1280,6 @@ public enum AirSnipMain {
         if CommandLine.arguments.dropFirst().first == RestartWaiter.argument {
             exit(RestartWaiter.runChild(Array(CommandLine.arguments.dropFirst(2))) ? 0 : 1)
         }
-        if CommandLine.arguments.contains("--window-capture-self-test") {
-            let ok = MainActor.assumeIsolated { SmokeTestRunner.runWindowCaptureChecks() }
-            exit(ok ? 0 : 1)
-        }
-        if CommandLine.arguments.contains("--translation-self-test") {
-            let ok = MainActor.assumeIsolated { SmokeTestRunner.runTranslationChecks() }
-            exit(ok ? 0 : 1)
-        }
-        if CommandLine.arguments.contains("--smoke-test") {
-            let ok = SmokeTestRunner.run()
-            exit(ok ? 0 : 1)
-        }
-
         AirSnipAppController.notifyExistingInstanceAndExitIfDuplicate()
 
         let app = NSApplication.shared
