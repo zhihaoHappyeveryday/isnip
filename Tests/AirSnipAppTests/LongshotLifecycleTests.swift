@@ -882,6 +882,27 @@ final class LongshotLifecycleTests: XCTestCase {
         await waitForExit(loop)
     }
 
+    func testHotkeyFallbackUsesTheSameBindingsAndYieldsEditingKeys() throws {
+        let batch = LongshotSessionController.HotkeyBatch()
+        let registered = Set(batch.registrations.map(\.id))
+        func action(_ key: Int, _ flags: NSEvent.ModifierFlags = [], global: Bool = false, editing: Bool = false) throws
+            -> LongshotSessionController.HotkeyBatch.Action? {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                                       timestamp: 0, windowNumber: 0, context: nil, characters: "",
+                                                       charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(key)))
+            return batch.action(for: event, fromGlobal: global, editing: editing, registered: registered)
+        }
+
+        XCTAssertEqual(try action(kVK_Return, .option), .saveWithDialog)
+        XCTAssertNil(try action(kVK_ANSI_KeypadEnter, .option, global: true))
+        XCTAssertEqual(try action(kVK_ANSI_S, [.control, .option, .shift], global: true), .saveWithDialog)
+        XCTAssertNil(try action(kVK_ANSI_S, [.command, .option, .shift], global: true))
+        XCTAssertNil(try action(kVK_ANSI_C, [.command, .shift], editing: true))
+        XCTAssertEqual(try action(kVK_ANSI_Z, .control, global: true), .undo)
+        XCTAssertEqual(try action(kVK_ANSI_T, .shift, global: true), .ocr)
+        XCTAssertNil(try action(kVK_Space, .shift))
+    }
+
     func testQueuedEnterIDCannotMapToNextSessionsSaveAction() throws {
         let previous = LongshotSessionController.HotkeyBatch()
         let next = LongshotSessionController.HotkeyBatch()

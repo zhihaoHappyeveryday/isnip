@@ -3,13 +3,34 @@ import Carbon
 import SwiftUI
 import AirSnipCore
 
-private class LongshotOverlayPanel: NSPanel {
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
-}
+private final class LongshotOverlayPanel: NSPanel {
+    enum Kind { case border, preview, control, hint }
+    private let kind: Kind
 
-private final class ControlBarPanel: LongshotOverlayPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
+    init(_ kind: Kind, frame: NSRect, appearance: NSAppearance?) {
+        self.kind = kind
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false
+        isOpaque = false
+        backgroundColor = .clear
+        ignoresMouseEvents = kind != .control
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        level = kind == .control || kind == .hint ? .init(rawValue: NSWindow.Level.statusBar.rawValue + 1) : .statusBar
+        if kind == .border || kind == .hint { animationBehavior = .none }
+        if kind == .border {
+            setFrame(frame, display: false)
+        } else {
+            hasShadow = true
+            self.appearance = appearance
+        }
+    }
+
+    override var canBecomeKey: Bool { kind == .control || super.canBecomeKey }
+    override var canBecomeMain: Bool { kind != .control && super.canBecomeMain }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        kind == .preview ? super.constrainFrameRect(frameRect, to: screen) : frameRect
+    }
 }
 
 final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
@@ -34,35 +55,79 @@ public final class LongshotSessionController: ObservableObject {
     @MainActor
     struct HotkeyBatch {
         enum Action {
-            case toggleScroll, save, saveWithDialog, cancel, copy, undo
+            case toggleScroll, save, saveWithDialog, cancel, copy, undo, ocr
+            var belongsToEditor: Bool { self == .copy || self == .undo }
         }
 
+        private enum Rule {
+            case plain, option, any, command, commandSave, noCommand
+
+            func modifiers(for flags: NSEvent.ModifierFlags) -> HotkeyModifiers? {
+                let commandOrControl = !flags.intersection([.command, .control]).isEmpty
+                switch self {
+                case .plain: return flags.intersection([.command, .control, .option, .shift]).isEmpty ? [] : nil
+                case .option: return flags.contains(.option) ? .option : []
+                case .any: return []
+                case .command: return commandOrControl ? .command : nil
+                case .noCommand: return commandOrControl ? nil : []
+                case .commandSave:
+                    guard commandOrControl else { return nil }
+                    if flags.contains(.shift) { return [.command, .shift] }
+                    return flags.contains(.option) ? [.command, .option] : .command
+                }
+            }
+        }
+
+        private typealias Key = (code: Int, carbon: HotkeyModifiers?, rule: Rule, action: Action)
+
+        private static let keySpecs: [Key] = [
+            (kVK_Space, [], .plain, .toggleScroll),
+            (kVK_Return, [], .option, .save),
+            (kVK_Return, .option, .option, .saveWithDialog),
+            (kVK_ANSI_KeypadEnter, [], .option, .save),
+            (kVK_ANSI_KeypadEnter, .option, .option, .saveWithDialog),
+            (kVK_Escape, [], .any, .cancel),
+            (kVK_ANSI_S, .command, .commandSave, .save),
+            (kVK_ANSI_S, [.command, .shift], .commandSave, .saveWithDialog),
+            (kVK_ANSI_S, [.command, .option], .commandSave, .saveWithDialog),
+            (kVK_ANSI_C, .command, .command, .copy),
+            (kVK_ANSI_Z, .command, .command, .undo),
+            (kVK_ANSI_T, nil, .noCommand, .ocr),
+        ]
+
         private static var nextID: UInt32 = 0
-        let registrations: [(id: UInt32, keyCode: Int, modifiers: HotkeyModifiers, action: Action)]
+        private let keys: [(key: Key, id: UInt32?)]
 
         init() {
-            let keys: [(Int, HotkeyModifiers, Action)] = [
-                (kVK_Space, [], .toggleScroll),
-                (kVK_Return, [], .save),
-                (kVK_Return, .option, .saveWithDialog),
-                (kVK_ANSI_KeypadEnter, [], .save),
-                (kVK_ANSI_KeypadEnter, .option, .saveWithDialog),
-                (kVK_Escape, [], .cancel),
-                (kVK_ANSI_S, .command, .save),
-                (kVK_ANSI_S, [.command, .shift], .saveWithDialog),
-                (kVK_ANSI_S, [.command, .option], .saveWithDialog),
-                (kVK_ANSI_C, .command, .copy),
-                (kVK_ANSI_Z, .command, .undo),
-            ]
-            // Queued Carbon events look up the current handler only when they reach the main queue.
-            registrations = keys.map { keyCode, modifiers, action in
+            // A queued Carbon event may reach the next session's handler.
+            keys = Self.keySpecs.map { key in
+                guard key.carbon != nil else { return (key, nil) }
                 Self.nextID += 1
-                return (Self.nextID, keyCode, modifiers, action)
+                return (key, Self.nextID)
+            }
+        }
+
+        var registrations: [(id: UInt32, keyCode: Int, modifiers: HotkeyModifiers, action: Action)] {
+            keys.compactMap { key, id in
+                guard let id, let modifiers = key.carbon else { return nil }
+                return (id, key.code, modifiers, key.action)
             }
         }
 
         func action(for id: UInt32) -> Action? {
-            registrations.first { $0.id == id }?.action
+            keys.first { $0.id == id }?.key.action
+        }
+
+        func action(for event: NSEvent, fromGlobal: Bool, editing: Bool, registered: Set<UInt32>) -> Action? {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard let (key, id) = keys.first(where: {
+                $0.key.code == Int(event.keyCode) && $0.key.rule.modifiers(for: flags) == ($0.key.carbon ?? [])
+            }) else { return nil }
+            if editing, !fromGlobal, key.action.belongsToEditor,
+               flags.intersection([.command, .control, .option]) == .command { return nil }
+            if fromGlobal, let id, registered.contains(id),
+               key.carbon?.contains(.command) != true || flags.contains(.command) { return nil }
+            return key.action
         }
     }
 
@@ -100,14 +165,11 @@ public final class LongshotSessionController: ObservableObject {
     private var canvas: LongshotCanvas?
     private var borderWindow: NSPanel?
     private var previewWindow: NSPanel?
-    private var controlWindow: ControlBarPanel?
+    private var controlWindow: NSPanel?
     private var hintWindow: NSPanel?
-    private var hintPlacementObservers: [NSObjectProtocol] = []
+    private var windowObservers: [NSObjectProtocol] = []
     private(set) var captureLoopTask: Task<Void, Never>?
-    private var globalKeyMonitor: Any?
-    private var localKeyMonitor: Any?
-    private var keyFocusObservers: [NSObjectProtocol] = []
-    private var globalScrollMonitor: Any?
+    private var inputMonitors: [Any] = []
     private var lifecycle = Lifecycle.ready
     private static var hotkeyOwners: [ObjectIdentifier: ObjectIdentifier] = [:]
     private var installedHotkeyManager: GlobalHotkeyManager?
@@ -235,14 +297,11 @@ public final class LongshotSessionController: ObservableObject {
             }
             self.installedHotkeyManager = nil
         }
-        if let g = globalKeyMonitor { NSEvent.removeMonitor(g); globalKeyMonitor = nil }
-        if let l = localKeyMonitor { NSEvent.removeMonitor(l); localKeyMonitor = nil }
-        keyFocusObservers.forEach(NotificationCenter.default.removeObserver)
-        keyFocusObservers.removeAll()
-        if let s = globalScrollMonitor { NSEvent.removeMonitor(s); globalScrollMonitor = nil }
+        inputMonitors.forEach(NSEvent.removeMonitor)
+        inputMonitors.removeAll()
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+        windowObservers.removeAll()
         removeActivationObserver()
-        for observer in hintPlacementObservers { NotificationCenter.default.removeObserver(observer) }
-        hintPlacementObservers.removeAll()
         canvas = nil
         frameSource = nil
         frameReader = nil
@@ -365,66 +424,32 @@ public final class LongshotSessionController: ObservableObject {
             height: CGFloat(viewportTopDown.height)
         )
 
-        // 1. Click-through viewport frame window covering `screen`
-        let bWin = LongshotOverlayPanel(
-            contentRect: sFrame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        bWin.isReleasedWhenClosed = false
-        bWin.hidesOnDeactivate = false
-        bWin.animationBehavior = .none
-        bWin.setFrame(sFrame, display: false)
-        bWin.isOpaque = false
-        bWin.backgroundColor = .clear
-        bWin.level = .statusBar
-        bWin.ignoresMouseEvents = true
-        bWin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let borderView = LongshotFrameOverlayView(
+        let appearance = windowAppearance
+        let border = LongshotOverlayPanel(.border, frame: sFrame, appearance: appearance)
+        border.contentView = LongshotFrameOverlayView(
             frame: NSRect(origin: .zero, size: sFrame.size),
-            viewportInView: NSRect(
-                x: vpAppKit.minX - sFrame.minX,
-                y: vpAppKit.minY - sFrame.minY,
-                width: vpAppKit.width,
-                height: vpAppKit.height
-            )
+            viewportInView: vpAppKit.offsetBy(dx: -sFrame.minX, dy: -sFrame.minY)
         )
-        bWin.contentView = borderView
-        bWin.orderFrontRegardless()
-        self.borderWindow = bWin
+        border.orderFrontRegardless()
+        borderWindow = border
 
-        // 2. Side live thumbnail preview window (right side if >=176pt space, else left side)
-        let rightSpace = sFrame.maxX - vpAppKit.maxX
-        let leftSpace = vpAppKit.minX - sFrame.minX
+        // Preview on the right if there is room, otherwise on the left.
         let previewW: CGFloat = 156
         let previewH = min(max(200, vpAppKit.height), sFrame.height - 80)
-        var previewX: CGFloat?
-        if rightSpace >= previewW + 20 {
+        let previewX: CGFloat?
+        if sFrame.maxX - vpAppKit.maxX >= previewW + 20 {
             previewX = vpAppKit.maxX + 12
-        } else if leftSpace >= previewW + 20 {
+        } else if vpAppKit.minX - sFrame.minX >= previewW + 20 {
             previewX = vpAppKit.minX - previewW - 12
+        } else {
+            previewX = nil
         }
-        if let px = previewX {
-            let pRect = NSRect(x: px, y: vpAppKit.minY, width: previewW, height: previewH)
-            let pWin = NSPanel(
-                contentRect: pRect,
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            pWin.isReleasedWhenClosed = false
-            pWin.hidesOnDeactivate = false
-            pWin.isOpaque = false
-            pWin.backgroundColor = .clear
-            pWin.hasShadow = true
-            pWin.level = .statusBar
-            pWin.ignoresMouseEvents = true
-            pWin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            applyWindowTheme(to: pWin)
-            pWin.contentView = NSHostingView(rootView: LongshotPreviewCard(controller: self))
-            pWin.orderFrontRegardless()
-            self.previewWindow = pWin
+        if let previewX {
+            let rect = NSRect(x: previewX, y: vpAppKit.minY, width: previewW, height: previewH)
+            let preview = LongshotOverlayPanel(.preview, frame: rect, appearance: appearance)
+            preview.contentView = NSHostingView(rootView: LongshotPreviewCard(controller: self))
+            preview.orderFrontRegardless()
+            previewWindow = preview
         }
 
         // 3. Control bar window below (or above / cleanly inside bottom of) viewport, always respecting Dock & menu bar
@@ -450,48 +475,19 @@ public final class LongshotSessionController: ObservableObject {
             barY = max(vis.minY + 14, vpAppKit.minY + 14)
         }
 
-        let cWin = ControlBarPanel(
-            contentRect: NSRect(x: barX, y: min(barY, vis.maxY - barH), width: barW, height: barH),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        cWin.isReleasedWhenClosed = false
-        cWin.hidesOnDeactivate = false
-        cWin.isOpaque = false
-        cWin.backgroundColor = .clear
-        cWin.hasShadow = true
-        cWin.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        cWin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        applyWindowTheme(to: cWin)
+        let controlRect = NSRect(x: barX, y: min(barY, vis.maxY - barH), width: barW, height: barH)
+        let control = LongshotOverlayPanel(.control, frame: controlRect, appearance: appearance)
         controls.sizingOptions = []
-        cWin.contentView = controls
-        cWin.orderFrontRegardless()
-        self.controlWindow = cWin
+        control.contentView = controls
+        control.orderFrontRegardless()
+        controlWindow = control
 
-        // Allocate the click-through companion up front so capture can exclude its window ID
-        // even when the first hint arrives after the capture source has been created.
-        let hWin = LongshotOverlayPanel(
-            contentRect: cWin.frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        hWin.isReleasedWhenClosed = false
-        hWin.hidesOnDeactivate = false
-        hWin.animationBehavior = .none
-        hWin.isOpaque = false
-        hWin.backgroundColor = .clear
-        hWin.hasShadow = true
-        hWin.level = cWin.level
-        hWin.ignoresMouseEvents = true
-        hWin.collectionBehavior = cWin.collectionBehavior
-        applyWindowTheme(to: hWin)
-        self.hintWindow = hWin
+        // Exclude the companion's ID from capture even before the first hint appears.
+        hintWindow = LongshotOverlayPanel(.hint, frame: control.frame, appearance: appearance)
         if !statusHint.isEmpty { updateStatusHint() }
 
         let placementChanges = [NSApplication.didChangeScreenParametersNotification, ToastHUD.presentedFrameDidChange]
-        hintPlacementObservers = placementChanges.map { name in
+        windowObservers += placementChanges.map { name in
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     if let self, !self.statusHint.isEmpty { self.updateStatusHint() }
@@ -549,11 +545,11 @@ public final class LongshotSessionController: ObservableObject {
     var appLanguage: AppLanguage { config.language }
     var maximumPixelHeight: Int { config.longshotMaxHeight }
 
-    private func applyWindowTheme(to win: NSWindow) {
+    private var windowAppearance: NSAppearance? {
         switch config.theme {
-        case .follow: win.appearance = nil
-        case .light: win.appearance = NSAppearance(named: .aqua)
-        case .dark: win.appearance = NSAppearance(named: .darkAqua)
+        case .follow: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
         }
     }
 
@@ -569,7 +565,7 @@ public final class LongshotSessionController: ObservableObject {
         if globalInput, let hotkeyManager = GlobalHotkeyManager.shared {
             func carbonSpecs() -> [(id: UInt32, keyCode: Int, modifiers: UInt32)] {
                 let editing = NSApp.isActive && Self.ownsEditShortcuts(NSApp.keyWindow)
-                return batch.registrations.filter { !editing || ($0.action != .copy && $0.action != .undo) }
+                return batch.registrations.filter { !editing || !$0.action.belongsToEditor }
                     .map { ($0.id, $0.keyCode, $0.modifiers.carbonFlags) }
             }
 
@@ -578,20 +574,13 @@ public final class LongshotSessionController: ObservableObject {
             registeredIDs = hotkeyManager.registerTransientHotKeys(carbonSpecs()) { [weak self] id in
                 guard let self, self.lifecycle == .running, registeredIDs.contains(id),
                       let action = batch.action(for: id) else { return }
-                switch action {
-                case .toggleScroll: self.toggleAutoScroll()
-                case .save: self.finishAndSave()
-                case .saveWithDialog: self.finishAndSave(forceDialog: true)
-                case .cancel: self.cancel()
-                case .copy: self.finishAndCopy()
-                case .undo: self.undoLastSegment()
-                }
+                self.perform(action)
             }
             // A registered Carbon hotkey consumes the key before the local monitor can yield it.
             let center = NotificationCenter.default
             for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                          NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
-                keyFocusObservers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self, weak hotkeyManager] _ in
+                windowObservers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self, weak hotkeyManager] _ in
                     MainActor.assumeIsolated {
                         guard let self, let hotkeyManager,
                               Self.hotkeyOwners[ObjectIdentifier(hotkeyManager)] == ObjectIdentifier(self) else { return }
@@ -601,76 +590,41 @@ public final class LongshotSessionController: ObservableObject {
             }
         }
 
-        let handleKey: (NSEvent, Bool) -> Bool = { [weak self] ev, fromGlobalMonitor in
-            guard let self, self.lifecycle == .running else { return false }
-            let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let keyCode = Int(ev.keyCode)
-            if !fromGlobalMonitor, Self.ownsEditShortcuts(ev.window ?? NSApp.keyWindow),
-               keyCode == kVK_ANSI_C || keyCode == kVK_ANSI_Z,
-               flags.intersection([.command, .control, .option]) == .command { return false }
-
-            func handledByCarbon(_ modifiers: HotkeyModifiers = []) -> Bool {
-                fromGlobalMonitor && batch.registrations.contains {
-                    registeredIDs.contains($0.id) && $0.keyCode == keyCode && $0.modifiers == modifiers
-                }
-            }
-
-            let cmdOrCtrl = flags.contains(.command) || flags.contains(.control)
-            let option = flags.contains(.option)
-            let shift = flags.contains(.shift)
-            let anyMod = cmdOrCtrl || option || shift
-            switch keyCode {
-            case kVK_Space where !anyMod:
-                if handledByCarbon() { return false }
-                self.toggleAutoScroll()
-                return true
-            case kVK_Return, kVK_ANSI_KeypadEnter:
-                if handledByCarbon(option ? .option : []) { return false }
-                self.finishAndSave(forceDialog: option)
-                return true
-            case kVK_Escape:
-                if handledByCarbon() { return false }
-                self.cancel()
-                return true
-            case kVK_ANSI_Z where cmdOrCtrl:
-                if flags.contains(.command) && handledByCarbon(.command) { return false }
-                self.undoLastSegment()
-                return true
-            case kVK_ANSI_S where cmdOrCtrl:
-                var modifiers: HotkeyModifiers = .command
-                if shift { modifiers.insert(.shift) }
-                else if option { modifiers.insert(.option) }
-                if flags.contains(.command) && handledByCarbon(modifiers) { return false }
-                self.finishAndSave(forceDialog: shift || option)
-                return true
-            case kVK_ANSI_C where cmdOrCtrl:
-                if flags.contains(.command) && handledByCarbon(.command) { return false }
-                self.finishAndCopy()
-                return true
-            case kVK_ANSI_T where !cmdOrCtrl:
-                self.finishAndOCR()
-                return true
-            default:
-                return false
-            }
+        let handleKey: (NSEvent, Bool) -> Bool = { [weak self] event, fromGlobal in
+            guard let self, self.lifecycle == .running,
+                  let action = batch.action(for: event, fromGlobal: fromGlobal,
+                                            editing: !fromGlobal && Self.ownsEditShortcuts(event.window ?? NSApp.keyWindow),
+                                            registered: registeredIDs) else { return false }
+            self.perform(action)
+            return true
         }
 
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
-            handleKey(ev, false) ? nil : ev
+        let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            handleKey(event, false) ? nil : event
         }
-
+        if let local { inputMonitors.append(local) }
         guard globalInput else { return }
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { ev in
-            Task { @MainActor in
-                _ = handleKey(ev, true)
+        let key = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
+            Task { @MainActor in _ = handleKey(event, true) }
+        }
+        let wheel = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.receiveWheel(delta: event.scrollingDeltaY, phase: event.phase, momentum: event.momentumPhase,
+                                   tag: event.cgEvent?.getIntegerValueField(.eventSourceUserData))
             }
         }
-        // 2. Automatically yield auto-scrolling if the user physically touches the trackpad or rolls a mouse wheel
-        globalScrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] ev in
-            MainActor.assumeIsolated {
-                self?.receiveWheel(delta: ev.scrollingDeltaY, phase: ev.phase, momentum: ev.momentumPhase,
-                                   tag: ev.cgEvent?.getIntegerValueField(.eventSourceUserData))
-            }
+        inputMonitors += [key, wheel].compactMap { $0 }
+    }
+
+    private func perform(_ action: HotkeyBatch.Action) {
+        switch action {
+        case .toggleScroll: toggleAutoScroll()
+        case .save: finishAndSave()
+        case .saveWithDialog: finishAndSave(forceDialog: true)
+        case .cancel: cancel()
+        case .copy: finishAndCopy()
+        case .undo: undoLastSegment()
+        case .ocr: finishAndOCR()
         }
     }
 
@@ -718,17 +672,11 @@ public final class LongshotSessionController: ObservableObject {
         }
     }
 
-    /// The request runner crosses suspension points. Only a synchronous commit may borrow its owner.
+    /// Borrow the session only for synchronous reads or commits, never across a system request.
     @MainActor
     private final class CaptureRun {
-        private struct SourceRequest {
-            let makeSource: SourceFactory
-            let screen: NSScreen
-            let viewportTopDown: ASRect
-            let frameSize: CGSize
-            let targetWindow: WindowSnapCandidate?
-            let excludedWindowIDs: Set<Int>
-        }
+        private typealias Frame = LongshotCaptureSource.Frame
+        private typealias Source = LongshotFrameSource
 
         weak var session: LongshotSessionController?
         let generation: UUID
@@ -738,22 +686,25 @@ public final class LongshotSessionController: ObservableObject {
             self.generation = generation
         }
 
-        private func owner() throws -> LongshotSessionController {
-            guard !Task.isCancelled, let session, session.generation == generation,
-                  session.lifecycle == .running, !session.exportOnly else { throw CancellationError() }
-            return session
+        private var current: LongshotSessionController {
+            get throws {
+                guard !Task.isCancelled, let session, session.generation == generation,
+                      session.lifecycle == .running, !session.exportOnly else { throw CancellationError() }
+                return session
+            }
         }
 
-        private func sourceRequest() throws -> SourceRequest {
-            let session = try owner()
-            return SourceRequest(
-                makeSource: session.makeSource,
-                screen: session.screen,
-                viewportTopDown: session.viewportTopDown,
-                frameSize: session.frameSize,
-                targetWindow: session.targetWindow,
-                excludedWindowIDs: session.currentOwnWindowIDs().union(session.excludedPinWindowIDs)
-            )
+        private func withSession<Value>(_ use: (LongshotSessionController) -> Value) throws -> Value {
+            use(try current)
+        }
+
+        private func recordingSession() throws -> LongshotSessionController {
+            let session = try current
+            guard session.hasRecordingPermission() else {
+                session.recordingUnavailable()
+                throw CancellationError()
+            }
+            return session
         }
 
         func runCaptureLoop(automatically: Bool, initialDelayMs: UInt64) async {
@@ -762,41 +713,36 @@ public final class LongshotSessionController: ObservableObject {
                     session.captureLoopTask = nil
                     // A wheel can arrive after the last manual read but before its task retires.
                     if !session.isAutoScrolling, !session.requiresExplicitResume, session.hasConfirmedFrame,
-                       session.pixelHeight < session.config.longshotMaxHeight, session.uptime() < session.manualScrollUntil {
+                       session.pixelHeight < session.maximumPixelHeight, session.uptime() < session.manualScrollUntil {
                         session.startSessionLoop()
                     }
                 }
             }
             do {
                 try await Task.sleep(nanoseconds: initialDelayMs * 1_000_000)
-                _ = try owner()
-                guard try owner().hasRecordingPermission() else { try owner().recordingUnavailable(); return }
-                let source: LongshotFrameSource?
-                if try owner().frameReader == nil { source = try await prepareFrameSource() } else { source = nil }
-                _ = try owner()
-                if try automatically && owner().isAutoScrolling, let source {
+                _ = try recordingSession()
+                let source = try await prepareSource()
+                if automatically, let source, try current.isAutoScrolling {
                     source.positionCursor()
                     try await Task.sleep(nanoseconds: 55_000_000)
-                    _ = try owner()
                 }
-                if try !owner().hasConfirmedFrame {
-                    let frame = try await readInitialFrame(from: source)
-                    let current = try owner()
-                    current.canvas?.seed(context: frame.context)
-                    current.confirmedPosition = frame.position
-                    current.originalPosition = frame.position
-                    current.hasConfirmedFrame = true
-                    current.refreshPreview()
-                    if current.pixelHeight >= current.config.longshotMaxHeight {
-                        current.stopAtHeightLimit()
+                if try !current.hasConfirmedFrame {
+                    let frame = try await initialFrame(from: source)
+                    let session = try current
+                    session.canvas?.seed(context: frame.context)
+                    session.confirmedPosition = frame.position
+                    session.originalPosition = frame.position
+                    session.hasConfirmedFrame = true
+                    session.refreshPreview()
+                    if session.pixelHeight >= session.maximumPixelHeight {
+                        session.stopAtHeightLimit()
                         return
                     }
-                } else if try automatically || owner().requiresExplicitResume {
+                } else if try automatically || current.requiresExplicitResume {
                     guard try await resumeAtVerifiedPosition(source) else { return }
                 }
-                _ = try owner()
-                try owner().requiresExplicitResume = false
-                if try automatically && owner().isAutoScrolling, let source {
+                try current.requiresExplicitResume = false
+                if automatically, let source, try current.isAutoScrolling {
                     try await runAutomaticScroll(source)
                 } else {
                     try await followManualScroll(source)
@@ -804,413 +750,379 @@ public final class LongshotSessionController: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
-                guard let session = try? owner() else { return }
-                guard session.hasRecordingPermission() else { session.recordingUnavailable(); return }
+                guard let session = try? recordingSession() else { return }
                 if case LongshotCaptureSource.Failure.targetChanged = error {
-                    session.pauseAutoScrolling(customHint: L10n.tr("目标窗口已变化，请重新框选", "Window changed. Select it again.", in: session.config.language))
+                    session.pause("目标窗口已变化，请重新框选", "Window changed. Select it again.")
                 } else {
-                    session.pauseAutoScrolling(customHint: L10n.tr("暂时无法读取画面", "Could not read the selected area", in: session.config.language))
+                    session.pause("暂时无法读取画面", "Could not read the selected area")
                 }
             }
         }
 
-        private func prepareFrameSource() async throws -> LongshotFrameSource {
-            _ = try owner()
-            if try !owner().needsSourceRebuild, let existing = try owner().frameSource { return existing }
-            let request = try sourceRequest()
-            let source = try await request.makeSource(
-                request.screen, request.viewportTopDown, request.frameSize, request.targetWindow, request.excludedWindowIDs
-            )
-            let current = try owner()
-            current.frameSource = source
-            current.needsSourceRebuild = false
+        private func prepareSource() async throws -> Source? {
+            let make: () async throws -> Source
+            do {
+                let session = try current
+                if session.frameReader != nil { return nil }
+                if !session.needsSourceRebuild, let source = session.frameSource { return source }
+                let excluded = session.currentOwnWindowIDs().union(session.excludedPinWindowIDs)
+                make = { [factory = session.makeSource, screen = session.screen, viewport = session.viewportTopDown,
+                          size = session.frameSize, target = session.targetWindow] in
+                    try await factory(screen, viewport, size, target, excluded)
+                }
+            }
+            let source = try await make()
+            let session = try current
+            session.frameSource = source
+            session.needsSourceRebuild = false
             return source
         }
 
-        private func readInitialFrame(
-            from source: LongshotFrameSource?, delays: [UInt64] = [0, 90, 180, 320],
-            matching: (LongshotCaptureSource.Frame) async throws -> Bool = { _ in true }
-        ) async throws -> LongshotCaptureSource.Frame {
-            for delay in delays {
+        private func retryFrames(
+            from source: Source?, delays: [UInt64], measuringOffset: Bool = false,
+            accepting inspect: (Frame, Bool) async throws -> Bool = { _, _ in true }
+        ) async throws -> Frame? {
+            for (attempt, delay) in delays.enumerated() {
                 try await Task.sleep(nanoseconds: delay * 1_000_000)
-                let frame = try await captureLiveFrame(from: source)
-                _ = try owner()
-                if let frame, try await matching(frame) { return frame }
+                if let frame = try await capture(from: source, measuringOffset: measuringOffset),
+                   try await inspect(frame, attempt == delays.count - 1) { return frame }
             }
-            throw LongshotCaptureSource.Failure.frameUnavailable
+            return nil
         }
 
-        private func captureLiveFrame(
-            from source: LongshotFrameSource?, measuringOffset: Bool = false
-        ) async throws -> LongshotCaptureSource.Frame? {
-            let lane = try owner().matches
-            try await lane.acquire()
-            defer { lane.release() }
-            _ = try owner()
-            do {
-                let frame: LongshotCaptureSource.Frame?
-                if let reader = try owner().frameReader {
-                    frame = try await reader(measuringOffset)
-                } else {
-                    frame = try await source?.capture(measuringOffset: measuringOffset)
-                }
-                let current = try owner()
-                guard let frame, frame.context.selection.width == Int(current.frameSize.width),
-                      frame.context.selection.height == Int(current.frameSize.height) else {
-                    throw LongshotCaptureSource.Failure.frameUnavailable
-                }
-                return frame
-            } catch {
-                // Even a late error must not be classified as a failure of the current session.
-                let current = try owner()
-                if error is CancellationError { throw error }
-                guard current.hasRecordingPermission() else {
-                    current.recordingUnavailable()
+        private func initialFrame(from source: Source?) async throws -> Frame {
+            guard let frame = try await retryFrames(from: source, delays: [0, 90, 180, 320])
+            else { throw LongshotCaptureSource.Failure.frameUnavailable }
+            return frame
+        }
+
+        private func capture(from source: Source?, measuringOffset: Bool = false) async throws -> Frame? {
+            let lane = try current.matches
+            return try await lane.withSlot {
+                let reader = try current.frameReader
+                do {
+                    let frame: Frame?
+                    if let reader { frame = try await reader(measuringOffset) }
+                    else { frame = try await source?.capture(measuringOffset: measuringOffset) }
+                    let size = try current.frameSize
+                    guard let frame, frame.context.selection.width == Int(size.width),
+                          frame.context.selection.height == Int(size.height) else {
+                        throw LongshotCaptureSource.Failure.frameUnavailable
+                    }
+                    return frame
+                } catch is CancellationError {
                     throw CancellationError()
-                }
-                switch error {
-                case LongshotCaptureSource.Failure.targetChanged:
-                    throw error
-                case LongshotCaptureSource.Failure.frameUnavailable:
-                    return nil
-                default:
+                } catch {
+                    // A late failure cannot pause or revoke the current session.
+                    _ = try recordingSession()
+                    if case LongshotCaptureSource.Failure.targetChanged = error { throw error }
                     return nil
                 }
             }
         }
 
-        private func runAutomaticScroll(_ source: LongshotFrameSource) async throws {
-            var stationarySince: TimeInterval?
-            var stationaryCount = 0
-            while try owner().isAutoScrolling {
-                if try owner().controlWindow?.frame.contains(owner().pointerLocation()) == true {
+        private func runAutomaticScroll(_ source: Source) async throws {
+            var stationary: (since: TimeInterval, count: Int)?
+            while try current.isAutoScrolling {
+                if try withSession({ $0.controlWindow?.frame.contains($0.pointerLocation()) == true }) {
                     try await Task.sleep(nanoseconds: 90_000_000)
                     continue
                 }
-
-                let points = try owner().pendingScroll ?? owner().scrollStep(source)
-                if try owner().pendingScroll == nil {
-                    try await source.rememberScrollAnchor(includeViewport: owner().segmentCount == 0)
-                    let current = try owner()
-                    guard current.isAutoScrolling else { return }
+                let pending = try current.pendingScroll
+                let points = try pending ?? current.scrollStep(source)
+                if pending == nil {
+                    try await source.rememberScrollAnchor(includeViewport: current.segmentCount == 0)
+                    let session = try current
+                    guard session.isAutoScrolling else { return }
                     guard source.postScroll(points) else { throw LongshotCaptureSource.Failure.targetChanged }
-                    current.pendingScroll = points
+                    session.pendingScroll = points
                 }
-                var observation = try await observeScroll(source, delays: [try owner().scrollSpeed.settleMilliseconds, 75, 150, 260])
-                _ = try owner()
-                if try owner().isAutoScrolling, observation.result == .failed, source.isAtEnd(observation.position) {
-                    try owner().pendingScroll = nil
-                    if try source.isAtEnd(owner().confirmedPosition), try owner().canvas?.isAtCapturedEnd == true, observation.offset == 0 {
-                        try owner().stopWhenStill(atEnd: true)
-                        return
-                    }
-                    if try owner().tailRecovery == nil {
-                        // Keep the same tail recovery active if the next frame needs a rollback.
-                        try owner().rememberIncompleteTail(observation)
-                        let tail = try await observeScroll(source, delays: [150])
-                        let current = try owner()
-                        let capturedEnd = source.isAtEnd(tail.position) && current.canvas?.isAtCapturedEnd == true
-                        if tail.result != .failed, tail.result != .still || capturedEnd || current.tailRecovery == nil {
-                            observation = tail
-                            if current.isAutoScrolling, tail.result != .limitReached, capturedEnd {
-                                current.stopWhenStill(atEnd: true)
-                                return
-                            }
-                        }
-                    }
-                }
-                if try !owner().isAutoScrolling {
-                    let current = try owner()
-                    current.pendingScroll = nil
-                    current.captureLoopTask = nil
-                    if observation.result == .limitReached { current.stopAtHeightLimit() }
+                let delays = [try current.scrollSpeed.settleMilliseconds, 75, 150, 260]
+                let scanned = try await observeScroll(source, delays: delays)
+                guard let observation = try await settleTail(after: scanned, source: source) else { return }
+
+                // Pausing lets an already-posted step confirm, but must not send another wheel event.
+                if try !current.isAutoScrolling {
+                    let session = try current
+                    session.pendingScroll = nil
+                    session.captureLoopTask = nil
+                    if observation.result == .limitReached { session.stopAtHeightLimit() }
                     return
                 }
-                let measuredEnd = source.isAtEnd(observation.position)
+
                 switch observation.result {
                 case .appended(let offset, _), .revisited(let offset):
-                    let current = try owner()
-                    current.pendingScroll = nil
-                    stationarySince = nil
-                    stationaryCount = 0
+                    let session = try current
+                    session.pendingScroll = nil
+                    stationary = nil
                     if (observation.position ?? 0) < 0.9999 {
-                        let gain = Double(offset) / current.backingScale / Double(points)
-                        current.scrollGain = max(0.5, min(4, gain))
+                        let gain = Double(offset) / session.backingScale / Double(points)
+                        session.scrollGain = max(0.5, min(4, gain))
                     }
                 case .still:
-                    let current = try owner()
-                    current.pendingScroll = nil
-                    if measuredEnd {
-                        current.stopWhenStill(atEnd: true)
+                    let session = try current
+                    session.pendingScroll = nil
+                    if source.isAtEnd(observation.position) {
+                        session.stopWhenStill(atEnd: true)
                         return
                     }
                     let now = ProcessInfo.processInfo.systemUptime
-                    stationarySince = stationarySince ?? now
-                    stationaryCount += 1
-                    guard stationaryCount >= 3, now - (stationarySince ?? now) >= 1.1 else { continue }
-                    if current.tailRecovery != nil {
-                        current.stopWithIncompleteTail()
+                    let streak = (since: stationary?.since ?? now, count: (stationary?.count ?? 0) + 1)
+                    stationary = streak
+                    guard streak.count >= 3, now - streak.since >= 1.1 else { continue }
+                    if session.tailRecovery != nil {
+                        session.stopIncomplete(tail: true)
                         return
                     }
-                    if current.segmentCount == 0 && source.tryAnotherScrollPoint() {
+                    if session.segmentCount == 0 && source.tryAnotherScrollPoint() {
                         source.positionCursor()
-                        stationarySince = nil
-                        stationaryCount = 0
+                        stationary = nil
                         continue
                     }
-                    current.stopWhenStill(atEnd: false)
+                    session.stopWhenStill(atEnd: false)
                     return
                 case .limitReached:
-                    try owner().stopAtHeightLimit()
+                    try current.stopAtHeightLimit()
                     return
                 case .failed:
-                    try owner().pendingScroll = nil
-                    var recovered = false
-                    if try owner().recoveredAtHeight != owner().pixelHeight {
-                        try owner().recoveredAtHeight = owner().pixelHeight
-                        let reverse = try observation.offset.flatMap { try $0 != 0 ? owner().wheelPoints(for: -$0) : nil } ?? -points
-                        recovered = try await recoverLastPosition(source, reverseScroll: reverse, preferWheel: owner().tailRecovery != nil)
-                        _ = try owner()
-                        if recovered {
-                            try owner().stepScale = max(0.12, owner().stepScale * 0.5)
-                        }
-                    }
-                    guard try owner().isAutoScrolling else {
-                        try owner().captureLoopTask = nil
-                        return
-                    }
-                    if try owner().pixelHeight >= owner().config.longshotMaxHeight {
-                        try owner().stopAtHeightLimit()
-                        return
-                    }
-                    if !recovered {
-                        if try owner().tailRecovery != nil {
-                            try owner().stopWithIncompleteTail()
-                            return
-                        }
-                        let restarted = try await restartFromStart(source)
-                        _ = try owner()
-                        guard restarted else {
-                            try owner().stopAfterInterruption()
-                            return
-                        }
-                    }
-                    stationarySince = nil
-                    stationaryCount = 0
+                    guard try await recoverScroll(source, after: observation, points: points) else { return }
+                    stationary = nil
                 }
             }
         }
 
-        private func observeScroll(
-            _ source: LongshotFrameSource, delays: [UInt64], reconnectEarlier: Bool = false
-        ) async throws -> ScrollObservation {
-            var observation: ScrollObservation = (.failed, nil, nil)
-            for (attempt, delay) in delays.enumerated() {
-                try await Task.sleep(nanoseconds: delay * 1_000_000)
-                let captured = try await captureLiveFrame(from: source, measuringOffset: true)
-                _ = try owner()
-                guard let frame = captured else { continue }
-                let finalAttempt = attempt == delays.count - 1
-                if try owner().segmentCount == 0, source.hasInnerViewportAnchor, frame.measurement?.viewportRows == nil, !finalAttempt {
-                    continue
+        private func settleTail(after observation: ScrollObservation, source: Source) async throws -> ScrollObservation? {
+            do {
+                let session = try current
+                guard session.isAutoScrolling, observation.result == .failed, source.isAtEnd(observation.position)
+                else { return observation }
+                session.pendingScroll = nil
+                if source.isAtEnd(session.confirmedPosition), session.canvas?.isAtCapturedEnd == true, observation.offset == 0 {
+                    session.stopWhenStill(atEnd: true)
+                    return nil
                 }
-                let previousPosition = try owner().confirmedPosition
-                var result = try await processFrame(frame, automatic: true, verifyStationary: finalAttempt)
-                if result == .failed, reconnectEarlier, finalAttempt, let step = try await reconnect(frame) {
-                    result = step
+                guard session.tailRecovery == nil else { return observation }
+                // Keep this recovery active across any rollback; the same tail gets only one extra frame.
+                session.rememberIncompleteTail(observation)
+            }
+            let tail = try await observeScroll(source, delays: [150])
+            let session = try current
+            let capturedEnd = source.isAtEnd(tail.position) && session.canvas?.isAtCapturedEnd == true
+            guard tail.result != .failed, tail.result != .still || capturedEnd || session.tailRecovery == nil
+            else { return observation }
+            if session.isAutoScrolling, tail.result != .limitReached, capturedEnd {
+                session.stopWhenStill(atEnd: true)
+                return nil
+            }
+            return tail
+        }
+
+        private func observeScroll(_ source: Source, delays: [UInt64], reconnectEarlier: Bool = false) async throws -> ScrollObservation {
+            var last: ScrollObservation = (.failed, nil, nil)
+            _ = try await retryFrames(from: source, delays: delays, measuringOffset: true) { frame, final in
+                if try current.segmentCount == 0, source.hasInnerViewportAnchor, frame.measurement?.viewportRows == nil, !final {
+                    return false
                 }
-                let movement = try owner().canvas?.unstitchedOffset ?? frame.measurement?.offset
+                let position = try current.confirmedPosition
+                var result = try await processFrame(frame, automatic: true, verifyStationary: final)
+                if result == .failed, reconnectEarlier, final, let step = try await reconnect(frame) { result = step }
+                let session = try current
+                let movement = session.canvas?.unstitchedOffset ?? frame.measurement?.offset
                 switch result {
                 case .appended, .revisited, .limitReached:
-                    source.confirmViewport(from: frame, previousPosition: previousPosition)
-                    try owner().updateTailRecovery(position: frame.position, source: source)
-                    return (result, frame.position, movement)
+                    source.confirmViewport(from: frame, previousPosition: position)
+                    session.updateTailRecovery(position: frame.position, source: source)
+                    last = (result, frame.position, movement)
+                    return true
                 case .still:
-                    if frame.measurement?.offset == 0, try owner().updateTailRecovery(position: frame.position, source: source) {
-                        try owner().confirmedPosition = frame.position
-                    } else if try owner().hasChangedPosition(frame.position) || (source.isAtEnd(frame.position) && owner().canvas?.isAtCapturedEnd != true) {
+                    if frame.measurement?.offset == 0, session.updateTailRecovery(position: frame.position, source: source) {
+                        session.confirmedPosition = frame.position
+                    } else if session.hasChangedPosition(frame.position)
+                        || (source.isAtEnd(frame.position) && session.canvas?.isAtCapturedEnd != true) {
                         result = .failed
                     }
-                    observation = (result, frame.position, movement)
                 case .failed:
-                    observation = (.failed, frame.position, movement)
+                    break
                 }
+                last = (result, frame.position, movement)
+                return false
             }
-            return observation
+            return last
         }
 
-        private func recoverLastPosition(_ source: LongshotFrameSource, reverseScroll: Int, preferWheel: Bool) async throws -> Bool {
-            var restored = false
-            if !preferWheel, let position = try owner().confirmedPosition {
-                restored = await source.restorePosition(position)
-                _ = try owner()
+        private func recoverScroll(_ source: Source, after observation: ScrollObservation, points: Int) async throws -> Bool {
+            let rollback = try withSession { session -> (wheel: Int, preferWheel: Bool)? in
+                session.pendingScroll = nil
+                guard session.recoveredAtHeight != session.pixelHeight else { return nil }
+                session.recoveredAtHeight = session.pixelHeight
+                let reverse = observation.offset.flatMap { $0 == 0 ? nil : session.wheelPoints(for: -$0) } ?? -points
+                return (reverse, session.tailRecovery != nil)
             }
-            guard try owner().isAutoScrolling else { return false }
-            if !restored, !source.postScroll(reverseScroll) { return false }
-            let observation = try await observeScroll(source, delays: [100, 140, 260], reconnectEarlier: true)
-            _ = try owner()
-            switch observation.result {
-            case .still:
-                return true
-            case .appended, .revisited:
-                return true
-            case .limitReached:
-                return false
+            var recovered = false
+            if let rollback {
+                recovered = try await recoverLastPosition(source, reverse: rollback.wheel, preferWheel: rollback.preferWheel)
+                if recovered { try withSession { $0.stepScale = max(0.12, $0.stepScale * 0.5) } }
+            }
+            do {
+                let session = try current
+                if !session.isAutoScrolling {
+                    session.captureLoopTask = nil
+                    return false
+                }
+                if session.pixelHeight >= session.maximumPixelHeight {
+                    session.stopAtHeightLimit()
+                    return false
+                }
+                if recovered { return true }
+                if session.tailRecovery != nil {
+                    session.stopIncomplete(tail: true)
+                    return false
+                }
+            }
+            if try await restartFromStart(source) { return true }
+            try current.stopIncomplete(tail: false)
+            return false
+        }
+
+        private func restore(_ source: Source, to position: Double?) async throws -> Bool {
+            guard let position else { return false }
+            let restored = await source.restorePosition(position)
+            _ = try current
+            return restored
+        }
+
+        private func recoverLastPosition(_ source: Source, reverse: Int, preferWheel: Bool) async throws -> Bool {
+            let restored = preferWheel ? false : try await restore(source, to: current.confirmedPosition)
+            guard try current.isAutoScrolling, restored || source.postScroll(reverse) else { return false }
+            let result = try await observeScroll(source, delays: [100, 140, 260], reconnectEarlier: true)
+            switch result.result {
+            case .still, .appended, .revisited: return true
+            case .limitReached: return false
             case .failed:
-                if source.isAtEnd(observation.position) {
-                    try owner().rememberIncompleteTail(observation)
-                }
+                if source.isAtEnd(result.position) { try current.rememberIncompleteTail(result) }
                 return false
             }
         }
 
-        private func restartFromStart(_ source: LongshotFrameSource) async throws -> Bool {
-            guard try !owner().triedRestart, try owner().canvas != nil else { return false }
-            try owner().triedRestart = true
-            let offset = try (owner().canvas?.viewportOffset ?? 0) + (owner().canvas?.unstitchedOffset ?? 0)
-            if offset != 0, try !source.postScroll(owner().wheelPoints(for: -offset)) { return false }
-            var firstFrame = try await readRestartFrame(from: source)
-            _ = try owner()
-            if firstFrame == nil, let position = try owner().originalPosition {
-                let restored = await source.restorePosition(position)
-                _ = try owner()
-                if restored {
-                    source.positionCursor()
-                    firstFrame = try await readRestartFrame(from: source)
-                    _ = try owner()
+        private func restartFromStart(_ source: Source) async throws -> Bool {
+            let offset = try withSession { session -> Int? in
+                guard !session.triedRestart, let canvas = session.canvas else { return nil }
+                session.triedRestart = true
+                return canvas.viewportOffset + (canvas.unstitchedOffset ?? 0)
+            }
+            guard let offset else { return false }
+            if offset != 0, try !source.postScroll(current.wheelPoints(for: -offset)) { return false }
+            var first = try await restartFrame(from: source)
+            if first == nil, try await restore(source, to: current.originalPosition) {
+                source.positionCursor()
+                first = try await restartFrame(from: source)
+            }
+            if first == nil, let nearby = try await capture(from: source) {
+                if try await matchesStart(nearby, in: source) {
+                    first = nearby
+                } else if let correction = try await match(commit: false, { $0.offsetFromStart(in: nearby.context) }), correction != 0 {
+                    guard try current.isAutoScrolling, try source.postScroll(current.wheelPoints(for: -correction)) else { return false }
+                    first = try await restartFrame(from: source)
                 }
             }
-            var correction: Int?
-            if firstFrame == nil, let nearbyFrame = try await captureLiveFrame(from: source) {
-                _ = try owner()
-                if try await matchesStart(nearbyFrame, in: source) {
-                    firstFrame = nearbyFrame
-                } else if let remainingOffset = try await match(commit: false, { $0.offsetFromStart(in: nearbyFrame.context) }), remainingOffset != 0 {
-                    correction = remainingOffset
-                }
-            }
-            if let correction {
-                guard try owner().isAutoScrolling, try source.postScroll(owner().wheelPoints(for: -correction)) else { return false }
-                firstFrame = try await readRestartFrame(from: source)
-            }
-            guard let frame = firstFrame else { return false }
+            guard let first else { return false }
 
-            let current = try owner()
-            guard let previousCanvas = current.canvas else { return false }
-            let newCanvas = LongshotCanvas(width: previousCanvas.width, frameHeight: previousCanvas.frameHeight,
-                                           params: previousCanvas.params, maxHeight: previousCanvas.maxHeight)
-            newCanvas.seed(context: frame.context)
-            current.canvas = newCanvas
-            current.confirmedPosition = frame.position
-            current.recoveredAtHeight = nil
-            current.stepScale = min(current.stepScale, 0.5)
+            let session = try current
+            guard let previous = session.canvas else { return false }
+            let canvas = LongshotCanvas(width: previous.width, frameHeight: previous.frameHeight,
+                                        params: previous.params, maxHeight: previous.maxHeight)
+            canvas.seed(context: first.context)
+            session.canvas = canvas
+            session.confirmedPosition = first.position
+            session.recoveredAtHeight = nil
+            session.stepScale = min(session.stepScale, 0.5)
             source.resetScrollAnchor()
-            current.statusHint = L10n.tr("正在从头重截", "Restarting from the original selection", in: current.config.language)
-            current.refreshPreview()
+            session.setHint("正在从头重截", "Restarting from the original selection")
+            session.refreshPreview()
             return true
         }
 
-        private func readRestartFrame(from source: LongshotFrameSource) async throws -> LongshotCaptureSource.Frame? {
-            do {
-                return try await readInitialFrame(from: source, delays: [try owner().scrollSpeed.settleMilliseconds, 90, 180, 320]) { frame in
-                    try await self.matchesStart(frame, in: source)
-                }
-            } catch LongshotCaptureSource.Failure.frameUnavailable {
-                return nil
+        private func restartFrame(from source: Source) async throws -> Frame? {
+            try await retryFrames(from: source, delays: [try current.scrollSpeed.settleMilliseconds, 90, 180, 320]) { frame, _ in
+                try await self.matchesStart(frame, in: source)
             }
         }
 
-        private func resumeAtVerifiedPosition(_ source: LongshotFrameSource?) async throws -> Bool {
-            do {
-                let current = try await readInitialFrame(from: source)
-                _ = try owner()
-                if try await reconnect(current) != nil { return true }
-            }
-
-            if let source, let position = try owner().confirmedPosition {
-                let restored = await source.restorePosition(position)
-                _ = try owner()
-                if restored {
-                    for delay: UInt64 in [130, 200, 300] {
-                        try await Task.sleep(nanoseconds: delay * 1_000_000)
-                        let frame = try await captureLiveFrame(from: source)
-                        _ = try owner()
-                        if let frame, try await reconnect(frame) != nil { return true }
-                    }
-                }
-            }
-            try owner().pauseAutoScrolling(customHint: L10n.tr("无法确认当前位置，请重新框选", "Could not confirm this position. Select again.", in: owner().config.language))
+        private func resumeAtVerifiedPosition(_ source: Source?) async throws -> Bool {
+            let frame = try await initialFrame(from: source)
+            if try await reconnect(frame) != nil { return true }
+            if let source, try await restore(source, to: current.confirmedPosition),
+               try await retryFrames(from: source, delays: [130, 200, 300], accepting: { frame, _ in
+                   try await self.reconnect(frame) != nil
+               }) != nil { return true }
+            try current.pause("无法确认当前位置，请重新框选", "Could not confirm this position. Select again.")
             return false
         }
 
         private func match<Value>(commit: Bool = true, _ compute: @escaping (LongshotCanvas) -> Value) async throws -> Value {
-            let lane = try owner().matches
-            guard let snapshot = try owner().canvas?.matchSnapshot() else { throw CancellationError() }
+            let (lane, snapshot) = try withSession { ($0.matches, $0.canvas?.matchSnapshot()) }
+            guard let snapshot else { throw CancellationError() }
             let result = try await lane.run { compute(snapshot) }
-            let current = try owner()
-            guard current.hasRecordingPermission() else {
-                current.recordingUnavailable()
-                throw CancellationError()
-            }
+            let session = try recordingSession()
             if commit {
-                current.canvas = snapshot
-                current.matchApplications += 1
+                session.canvas = snapshot
+                session.matchApplications += 1
             }
             return result
         }
 
-        private func matchesStart(_ frame: LongshotCaptureSource.Frame, in source: LongshotFrameSource) async throws -> Bool {
-            let position = try owner().originalPosition
+        private func matchesStart(_ frame: Frame, in source: Source) async throws -> Bool {
+            let position = try current.originalPosition
             let agrees = source.positionTracksViewport && position != nil && position == frame.position
             return try await match(commit: false) { $0.isAtStart(context: frame.context, positionMatches: agrees) }
         }
 
-        private func reconnect(_ frame: LongshotCaptureSource.Frame) async throws -> LongshotStepResult? {
-            let unchanged = try owner().isConfirmedPosition(frame.position)
+        private func reconnect(_ frame: Frame) async throws -> LongshotStepResult? {
+            let unchanged = try current.isConfirmedPosition(frame.position)
             let step = try await match { $0.reconnect(context: frame.context, positionIsUnchanged: unchanged) }
-            let current = try owner()
-            guard step != .failed, step != .still || !current.hasChangedPosition(frame.position) else { return nil }
-            current.accept(step, position: frame.position)
-            if step == .limitReached { current.stopAtHeightLimit() }
-            current.pendingScroll = nil
+            let session = try current
+            guard step != .failed, step != .still || !session.hasChangedPosition(frame.position) else { return nil }
+            session.accept(step, position: frame.position)
+            if step == .limitReached { session.stopAtHeightLimit() }
+            session.pendingScroll = nil
             return step
         }
 
-        private func processFrame(_ frame: LongshotCaptureSource.Frame, automatic: Bool,
-                                  verifyStationary: Bool = false) async throws -> LongshotStepResult {
-            let measurement = try frame.measurement.flatMap {
-                $0.offset != 0 || (verifyStationary && frame.position == nil) ? $0 : nil
-            } ?? (owner().isConfirmedPosition(frame.position) ? LongshotScrollMeasurement(offset: 0) : nil)
-            let preservingEnd = try automatic && owner().frameSource?.isAtEnd(owner().confirmedPosition) == true
-                && owner().frameSource?.isAtEnd(frame.position) == true
-            let refresh = try !owner().hasChangedPosition(frame.position)
+        private func processFrame(_ frame: Frame, automatic: Bool, verifyStationary: Bool = false) async throws -> LongshotStepResult {
+            let (refresh, measure, preserveEnd) = try withSession { session in
+                let measure = frame.measurement.flatMap {
+                    $0.offset != 0 || (verifyStationary && frame.position == nil) ? $0 : nil
+                } ?? (session.isConfirmedPosition(frame.position) ? LongshotScrollMeasurement(offset: 0) : nil)
+                let preserveEnd = automatic && session.frameSource?.isAtEnd(session.confirmedPosition) == true
+                    && session.frameSource?.isAtEnd(frame.position) == true
+                return (!session.hasChangedPosition(frame.position), measure, preserveEnd)
+            }
             let step = try await match {
                 $0.push(context: frame.context, downwardOnly: automatic, refreshStationaryFrame: refresh,
-                        measurement: measurement, preserveVerifiedEnd: preservingEnd)
+                        measurement: measure, preserveVerifiedEnd: preserveEnd)
             }
-            try owner().accept(step, position: frame.position)
+            try current.accept(step, position: frame.position)
             return step
         }
 
-        private func followManualScroll(_ source: LongshotFrameSource?) async throws {
-            while try owner().uptime() < owner().manualScrollUntil {
-                let delay = try owner().manualDelay
+        private func followManualScroll(_ source: Source?) async throws {
+            while try withSession({ $0.uptime() < $0.manualScrollUntil }) {
+                let delay = try current.manualDelay
                 try await delay()
-                _ = try owner()
-                guard try owner().uptime() < owner().manualScrollUntil else { return }
-                let captured = try await captureLiveFrame(from: source)
-                _ = try owner()
-                guard let frame = captured else { continue }
-                switch try await processFrame(frame, automatic: false) {
+                guard try withSession({ $0.uptime() < $0.manualScrollUntil }) else { return }
+                guard let frame = try await capture(from: source) else { continue }
+                let step = try await processFrame(frame, automatic: false)
+                let session = try current
+                switch step {
                 case .appended, .revisited:
-                    try owner().pendingScroll = nil
-                    try owner().statusHint = ""
+                    session.pendingScroll = nil
+                    session.statusHint = ""
                 case .still:
                     break
                 case .failed:
-                    try owner().statusHint = L10n.tr("拼接中断，可继续或保留结果", "Stitching stopped. Resume or keep the result.", in: owner().config.language)
+                    session.setHint("拼接中断，可继续或保留结果", "Stitching stopped. Resume or keep the result.")
                 case .limitReached:
-                    try owner().stopAtHeightLimit()
+                    session.stopAtHeightLimit()
                     return
                 }
             }
@@ -1300,34 +1212,37 @@ public final class LongshotSessionController: ObservableObject {
         thumbnailImage = canvas.makeThumbnail(maxWidth: 160, maxHeight: 420)
     }
 
+    private func setHint(_ chinese: String, _ english: String) {
+        statusHint = L10n.tr(chinese, english, in: config.language)
+    }
+
+    private func pause(_ chinese: String, _ english: String) {
+        pauseAutoScrolling(customHint: L10n.tr(chinese, english, in: config.language))
+    }
+
     private func stopAtHeightLimit() {
-        pauseAutoScrolling(customHint: L10n.tr("已达高度上限", "Height limit reached", in: config.language))
+        pause("已达高度上限", "Height limit reached")
     }
 
     private func stopWhenStill(atEnd: Bool) {
         canvas?.includeVisibleTail(positionAtRegionEnd: atEnd)
         refreshPreview()
-        if pixelHeight >= config.longshotMaxHeight {
+        if pixelHeight >= maximumPixelHeight {
             stopAtHeightLimit()
             return
         }
         reachedBottom = atEnd
-        pauseAutoScrolling(customHint: atEnd
-            ? L10n.tr("已到末尾", "Reached the end", in: config.language)
-            : L10n.tr("未检测到继续滚动", "The selected area did not scroll", in: config.language))
+        if atEnd { pause("已到末尾", "Reached the end") }
+        else { pause("未检测到继续滚动", "The selected area did not scroll") }
     }
 
-    private func stopAfterInterruption() {
-        pendingScroll = nil
-        pauseAutoScrolling(customHint: L10n.tr(
-            "长截图未完成，已保留结果", "Long screenshot incomplete. Captured result kept.", in: config.language
-        ))
-    }
-
-    private func stopWithIncompleteTail() {
-        pauseAutoScrolling(customHint: L10n.tr(
-            "末尾未接上，已保留结果", "Could not capture the end. Captured result kept.", in: config.language
-        ))
+    private func stopIncomplete(tail: Bool) {
+        if tail {
+            pause("末尾未接上，已保留结果", "Could not capture the end. Captured result kept.")
+        } else {
+            pendingScroll = nil
+            pause("长截图未完成，已保留结果", "Long screenshot incomplete. Captured result kept.")
+        }
     }
 
     public func undoLastSegment() {
@@ -1362,18 +1277,6 @@ public final class LongshotSessionController: ObservableObject {
 
     private func finalizeSession(_ end: SessionEnd) {
         guard lifecycle == .ready || lifecycle == .running else { return }
-        switch end {
-        case .cancel, .cleanup:
-            break
-        default:
-            if borderWindow != nil && targetWindow != nil && !hasConfirmedFrame {
-                statusHint = L10n.tr("正在读取选区画面", "Reading the selected area", in: config.language)
-                return
-            }
-        }
-        let previous = lifecycle
-        lifecycle = .finalizing
-
         let deliver: ((CGImage) -> Void)?
         switch end {
         case .copy:
@@ -1387,6 +1290,13 @@ public final class LongshotSessionController: ObservableObject {
         case .cancel, .cleanup:
             deliver = nil
         }
+        if deliver != nil, borderWindow != nil, targetWindow != nil, !hasConfirmedFrame {
+            setHint("正在读取选区画面", "Reading the selected area")
+            return
+        }
+        let previous = lifecycle
+        lifecycle = .finalizing
+
         let image: CGImage?
         if deliver != nil {
             invalidateCapture()
@@ -1545,12 +1455,7 @@ private struct LongshotBarPillStyle: ButtonStyle {
     var role: Role = .secondary
     @Environment(\.isEnabled) private var isEnabled
 
-    enum Role {
-        case secondary
-        case activeThumb
-        case warning
-        case primary
-    }
+    enum Role { case secondary, activeThumb, warning, primary }
 
     func makeBody(configuration: Configuration) -> some View {
         InnerBarPill(configuration: configuration, role: role, isEnabled: isEnabled)
@@ -1565,43 +1470,24 @@ private struct LongshotBarPillStyle: ButtonStyle {
 
         var body: some View {
             let p = MagpiePalette(colorScheme: colorScheme)
-            let bg: Color = {
+            let colors: (fg: Color, bg: Color) = {
                 switch role {
-                case .primary:
-                    return p.solidBtnBg.opacity(configuration.isPressed ? 0.82 : (isHovered ? 0.90 : 1.0))
-                case .activeThumb:
-                    return p.segmentedThumb
-                case .warning:
-                    return p.statusWarn.opacity(configuration.isPressed ? 0.24 : 0.14)
-                case .secondary:
-                    return isHovered ? p.navActivePill : p.segmentedTrack
+                case .primary: return (p.solidBtnFg, p.solidBtnBg.opacity(configuration.isPressed ? 0.82 : (isHovered ? 0.90 : 1)))
+                case .activeThumb: return (p.inkPrimary, p.segmentedThumb)
+                case .warning: return (p.statusWarn, p.statusWarn.opacity(configuration.isPressed ? 0.24 : 0.14))
+                case .secondary: return (p.inkPrimary, isHovered ? p.navActivePill : p.segmentedTrack)
                 }
             }()
-            let fg: Color = {
-                switch role {
-                case .primary:
-                    return p.solidBtnFg
-                case .activeThumb, .secondary:
-                    return p.inkPrimary
-                case .warning:
-                    return p.statusWarn
-                }
-            }()
+            let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
 
             configuration.label
                 .font(.system(size: 11.5, weight: role == .primary || role == .activeThumb ? .semibold : .medium))
-                .foregroundStyle(fg)
+                .foregroundStyle(colors.fg)
                 .padding(.horizontal, 8.5)
                 .frame(height: 25)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(bg)
-                )
+                .background(shape.fill(colors.bg))
                 .overlay {
-                    if role == .activeThumb {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(p.segmentedThumbBorder, lineWidth: 0.85)
-                    }
+                    if role == .activeThumb { shape.strokeBorder(p.segmentedThumbBorder, lineWidth: 0.85) }
                 }
                 .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
                 .opacity(isEnabled ? 1.0 : 0.38)
@@ -1648,6 +1534,15 @@ struct LongshotControlBarView: View {
         .lineLimit(1)
     }
 
+    private func pill<Label: View>(
+        _ role: LongshotBarPillStyle.Role = .secondary, action: @escaping () -> Void,
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        Button(action: action, label: label)
+            .buttonStyle(LongshotBarPillStyle(role: role))
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         let l = controller.appLanguage
@@ -1670,20 +1565,14 @@ struct LongshotControlBarView: View {
 
             Spacer(minLength: 2)
 
-            Button(L10n.tr("授权", "Grant", in: l)) {
-                controller.openAccessibilityAuthorization()
-            }
-            .buttonStyle(LongshotBarPillStyle(role: .warning))
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr("打开辅助功能权限设置", "Open Accessibility Settings", in: l))
-            .opacity(controller.needsAccessibilityAuth ? 1 : 0)
-            .disabled(!controller.needsAccessibilityAuth)
-            .allowsHitTesting(controller.needsAccessibilityAuth)
-            .accessibilityHidden(!controller.needsAccessibilityAuth)
+            pill(.warning, action: controller.openAccessibilityAuthorization) { Text(L10n.tr("授权", "Grant", in: l)) }
+                .help(L10n.tr("打开辅助功能权限设置", "Open Accessibility Settings", in: l))
+                .opacity(controller.needsAccessibilityAuth ? 1 : 0)
+                .disabled(!controller.needsAccessibilityAuth)
+                .allowsHitTesting(controller.needsAccessibilityAuth)
+                .accessibilityHidden(!controller.needsAccessibilityAuth)
 
-            Button {
-                controller.toggleAutoScroll()
-            } label: {
+            pill(controller.isAutoScrolling ? .activeThumb : .secondary, action: controller.toggleAutoScroll) {
                 HStack(spacing: 4) {
                     Image(systemName: controller.isAutoScrolling ? "pause.fill" : "play.fill")
                         .font(.system(size: 9.5, weight: .bold))
@@ -1692,81 +1581,43 @@ struct LongshotControlBarView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                 }
             }
-            .buttonStyle(LongshotBarPillStyle(role: controller.isAutoScrolling ? .activeThumb : .secondary))
-            .fixedSize(horizontal: true, vertical: false)
             .disabled(controller.exportOnly)
             .help(L10n.tr("自动翻页 / 暂停 (Space)", "Auto-Scroll / Pause (Space)", in: l))
 
-            Button {
-                controller.cycleScrollSpeed()
-            } label: {
+            pill(action: controller.cycleScrollSpeed) {
                 reservedLabel(controller.scrollSpeed.title(in: l), sizingTo: LongshotScrollSpeed.normal.title(in: l))
                     .frame(minWidth: 24)
             }
-            .buttonStyle(LongshotBarPillStyle())
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr(
-                "翻页速度：\(controller.scrollSpeed.title(in: l))（点击切换）",
-                "Scroll speed: \(controller.scrollSpeed.title(in: l)) (click to cycle)",
-                in: l
-            ))
+            .help(L10n.tr("翻页速度：\(controller.scrollSpeed.title(in: l))（点击切换）",
+                          "Scroll speed: \(controller.scrollSpeed.title(in: l)) (click to cycle)", in: l))
 
             Rectangle()
                 .fill(p.cardBorder)
                 .frame(width: 1, height: 15)
                 .padding(.horizontal, 1)
 
-            Button {
-                controller.undoLastSegment()
-            } label: {
-                Image(systemName: "arrow.uturn.backward")
-                    .font(.system(size: 11, weight: .medium))
+            pill(action: controller.undoLastSegment) {
+                Image(systemName: "arrow.uturn.backward").font(.system(size: 11, weight: .medium))
             }
-            .buttonStyle(LongshotBarPillStyle())
-            .fixedSize(horizontal: true, vertical: false)
             .disabled(!controller.undoAvailable)
             .accessibilityLabel(L10n.tr("撤销上一段", "Undo last segment", in: l))
             .help(L10n.tr("撤销上一段 (⌘Z)", "Undo last segment (⌘Z)", in: l))
 
-            Button("OCR") {
-                controller.finishAndOCR()
-            }
-            .buttonStyle(LongshotBarPillStyle())
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr("识字 (T)", "Extract Text (T)", in: l))
+            pill(action: controller.finishAndOCR) { Text("OCR") }
+                .help(L10n.tr("识字 (T)", "Extract Text (T)", in: l))
+            pill(action: controller.finishAndAnnotate) { Text(L10n.tr("标注", "Annotate", in: l)) }
+                .help(L10n.tr("标注", "Annotate", in: l))
+            pill(action: controller.finishAndCopy) { Text(L10n.tr("复制", "Copy", in: l)) }
+                .help(L10n.tr("仅复制到剪贴板 (⌘C)", "Copy to Clipboard (⌘C)", in: l))
 
-            Button(L10n.tr("标注", "Annotate", in: l)) {
-                controller.finishAndAnnotate()
-            }
-            .buttonStyle(LongshotBarPillStyle())
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr("标注", "Annotate", in: l))
-
-            Button(L10n.tr("复制", "Copy", in: l)) {
-                controller.finishAndCopy()
-            }
-            .buttonStyle(LongshotBarPillStyle())
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr("仅复制到剪贴板 (⌘C)", "Copy to Clipboard (⌘C)", in: l))
-
-            Button {
-                let forceDialog = NSEvent.modifierFlags.contains(.option)
-                controller.finishAndSave(forceDialog: forceDialog)
-            } label: {
+            pill(.primary, action: { controller.finishAndSave(forceDialog: NSEvent.modifierFlags.contains(.option)) }) {
                 HStack(spacing: 3.5) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .bold))
-                    Text(L10n.tr("保存", "Save", in: l))
-                        .lineLimit(1)
+                    Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
+                    Text(L10n.tr("保存", "Save", in: l)).lineLimit(1)
                 }
             }
-            .buttonStyle(LongshotBarPillStyle(role: .primary))
-            .fixedSize(horizontal: true, vertical: false)
-            .help(L10n.tr(
-                "保存到默认位置并复制（Enter / ⌘S，按住 ⌥ 另存为）",
-                "Save to default folder & copy (Enter / ⌘S, hold ⌥ for Save As)",
-                in: l
-            ))
+            .help(L10n.tr("保存到默认位置并复制（Enter / ⌘S，按住 ⌥ 另存为）",
+                          "Save to default folder & copy (Enter / ⌘S, hold ⌥ for Save As)", in: l))
 
             Button {
                 controller.cancel()

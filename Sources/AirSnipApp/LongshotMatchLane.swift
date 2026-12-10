@@ -9,7 +9,7 @@ final class LongshotMatchLane {
 
     var hasWaiter: Bool { waiting != nil }
 
-    func acquire() async throws {
+    func withSlot<Value>(_ work: () async throws -> Value) async throws -> Value {
         while running {
             try Task.checkCancellation()
             try await withCheckedThrowingContinuation {
@@ -19,20 +19,20 @@ final class LongshotMatchLane {
         }
         try Task.checkCancellation()
         running = true
-    }
-
-    func release() {
-        running = false
-        waiting?.resume()
-        waiting = nil
+        defer {
+            running = false
+            waiting?.resume()
+            waiting = nil
+        }
+        return try await work()
     }
 
     func run<Value>(_ compute: @escaping () -> Value) async throws -> Value {
-        try await acquire()
-        defer { release() }
-        return await Task.detached(priority: .userInitiated) { [beforeCompute] in
-            beforeCompute()
-            return compute()
-        }.value
+        try await withSlot {
+            await Task.detached(priority: .userInitiated) { [beforeCompute] in
+                beforeCompute()
+                return compute()
+            }.value
+        }
     }
 }
