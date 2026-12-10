@@ -11,6 +11,7 @@ Cross-session historical record for the first-principles code-slimming and perfo
 - [stage0-baseline-2026-12-10.md](stage0-baseline-2026-12-10.md) — Empirical SLOC, test suite, bundle size, idle footprint, and A1–A4 hotspot measurements anchored at `isnip-integrated@ba740d6`.
 - [wave1-integrated-results-2026-12-10.md](wave1-integrated-results-2026-12-10.md) — Integrated Wave 1 (1A + 1B + 1D) verification gate, Tier A 24×–4,400× perf/memory wins, and empirical SLOC reality check at `isnip-integrated@e225c4f`.
 - [wave2-integrated-results-2026-12-10.md](wave2-integrated-results-2026-12-10.md) — Integrated Wave 2 (1C + 1E) & full Stage 1 gate (479/479 passed, 7/7 smoke), real 20×4K −590.8 MiB pin spill, 11.4× PNG validation peak drop, and Stage 1 ledger at `isnip-integrated@b455d71`.
+- [stage2-deep-perf-results-2026-12-10.md](stage2-deep-perf-results-2026-12-10.md) — Integrated Stage 2 (2A + 2B) breakthroughs: 46.6×–55.8× real 20×4K hidden-pin memory drop (same `NSWindow` instances), 51.6× zero-diff 5K loupe, and 4.65× faster streaming PNG (202 ms, 51× lower peak than ImageIO) at `isnip-integrated@2eba7fb`.
 
 ## Execution Plan
 
