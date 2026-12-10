@@ -302,10 +302,10 @@ public final class CaptureSessionCoordinator: NSObject {
             self.discardConfirmation = nil
             let canvas = self.noticeCanvas
             self.noticeCanvas = nil
-            canvas?.repaint(content: false)
+            canvas?.repaint()
         }
         noticeCanvas = canvas
-        canvas.repaint(content: false)
+        canvas.repaint()
     }
 
     private func dismissDraftNotice() {
@@ -884,7 +884,7 @@ public final class CaptureSessionCoordinator: NSObject {
     func refreshWindowedPinConfig(_ config: AirSnipConfig) {
         guard case .windowedPin = presentation else { return }
         self.config = config
-        screenControllers.forEach { $0.canvasView.repaint(content: false) }
+        screenControllers.forEach { $0.canvasView.repaint() }
     }
 
     func finishPrimaryAction(image: CGImage, scale: Double, source: CGDirectDisplayID? = nil) {
@@ -2739,6 +2739,15 @@ enum CanvasPlane: String {
     case backing, mask, committed, active, chrome
 }
 
+private struct CanvasDamage {
+    var reproject = false
+    var backing = false
+    var mask = false
+    var committed = CGRect.null
+    var active = CGRect.null
+    var chrome = CGRect.null
+}
+
 private final class OverlayPaintLayer: CALayer {
     var paint: ((CGContext, CGRect) -> Void)?
 
@@ -2820,14 +2829,18 @@ private struct OverlayMask: Equatable {
 @MainActor
 private final class LayeredOverlaySurface {
     let root = CALayer()
+    let underpaint = CALayer()
     let backing = CALayer()
     let foreground = OverlayPaintLayer()
     let dim = CAShapeLayer()
     let outerRim = CAShapeLayer()
     let innerRim = CAShapeLayer()
     let committed = OverlayPaintLayer()
+    let active = OverlayPaintLayer()
     let chrome = OverlayPaintLayer()
     private let windowedFootprint = CAShapeLayer()
+    private let underpaintMask = CAShapeLayer()
+    private let committedMask = CAShapeLayer()
     private var footprintRects: [CGRect] = []
 
     init() {
@@ -2837,20 +2850,37 @@ private final class LayeredOverlaySurface {
         dim.fillRule = .evenOdd
         dim.addSublayer(outerRim)
         dim.addSublayer(innerRim)
-        for layer in [backing, dim, committed, chrome] {
-            root.addSublayer(layer)
-        }
+        underpaint.addSublayer(backing)
+        underpaint.addSublayer(dim)
+        for layer in [underpaint, committed, active, chrome] { root.addSublayer(layer) }
     }
 
     func project(to bounds: CGRect, scale: CGFloat) {
         root.frame = bounds
         root.bounds = bounds
-        for layer in [backing, foreground, dim, outerRim, innerRim, committed, chrome, windowedFootprint] {
+        for layer in [underpaint, backing, foreground, dim, outerRim, innerRim,
+                      active, chrome, underpaintMask, windowedFootprint] {
             layer.frame = bounds
             layer.bounds = bounds
             layer.contentsScale = scale
             layer.isGeometryFlipped = true
         }
+        committed.contentsScale = scale
+        committedMask.contentsScale = scale
+    }
+
+    func setCommittedFootprint(_ footprint: CGRect) -> Bool {
+        let frame = footprint.isEmpty ? CGRect.zero : footprint
+        guard committed.bounds != frame else { return false }
+        committed.frame = frame
+        committed.bounds = frame
+        committed.isGeometryFlipped = true
+        committed.isHidden = frame.isEmpty
+        committed.contents = nil
+        committedMask.frame = frame
+        committedMask.bounds = frame
+        committedMask.isGeometryFlipped = true
+        return true
     }
 
     func setMask(_ mask: OverlayMask?, grid: OverlayPixelGrid) {
@@ -2869,8 +2899,28 @@ private final class LayeredOverlaySurface {
         root.mask = windowedFootprint
     }
 
+    func replacePatches(committed committedPatch: CGRect, active activePatch: CGRect) {
+        func mask(_ layer: CALayer, with shape: CAShapeLayer, removing holes: [CGRect]) {
+            let cuts = holes.filter { !$0.isEmpty }
+            guard !cuts.isEmpty else { layer.mask = nil; return }
+            shape.path = cuts.reduce(CGPath(rect: layer.bounds, transform: nil)) { path, cut in
+                path.subtracting(CGPath(rect: cut, transform: nil), using: .winding)
+            }
+            layer.mask = shape
+        }
+        mask(underpaint, with: underpaintMask, removing: [committedPatch, activePatch])
+        mask(committed, with: committedMask, removing: [activePatch])
+    }
+
+    func invalidate(_ damage: CanvasDamage) {
+        for (layer, rect) in [(committed, damage.committed), (active, damage.active), (chrome, damage.chrome)] {
+            let visible = rect.intersection(layer.bounds)
+            if !visible.isEmpty { layer.setNeedsDisplay(visible) }
+        }
+    }
+
     func displayPendingLayers() {
-        for layer in [foreground, committed, chrome] { layer.displayIfNeeded() }
+        for layer in [foreground, committed, active, chrome] { layer.displayIfNeeded() }
     }
 }
 
@@ -2956,7 +3006,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         didSet {
             guard windowPickerMode != oldValue else { return }
             resetWindowHits()
-            repaint(content: false)
+            repaint()
         }
     }
 
@@ -2990,7 +3040,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private var cursorPoint: ASPoint = ASPoint(200, 200)
     fileprivate private(set) var hasPointerHover = false
     fileprivate var showsColorCopyConfirmation = false {
-        didSet { if showsColorCopyConfirmation != oldValue { repaint(content: false) } }
+        didSet { if showsColorCopyConfirmation != oldValue { repaint() } }
     }
 
     private let document: AnnotationDocument
@@ -3224,14 +3274,15 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     fileprivate func endDrag() {
-        if isProvisional { selection = nil; isProvisional = false; repaint() }
+        if isProvisional {
+            selection = nil
+            isProvisional = false
+        }
         clickCandidate = nil
         document.endGesture()
         dragOp = .none
-        if pressedItemID != nil {
-            pressedItemID = nil
-            repaint(content: false)
-        }
+        pressedItemID = nil
+        repaint()
     }
 
     fileprivate func releaseResources() {
@@ -3337,6 +3388,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         guard let selection else { return }
         let environment = ProcessInfo.processInfo.environment
         func writePreview(to url: URL, computeRect: () -> CGRect) {
+            repaint()
             guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return }
             cacheDisplay(in: bounds, to: rep)
             guard let fullCG = rep.cgImage else { return }
@@ -3539,6 +3591,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         (window?.backingScaleFactor ?? screen.backingScaleFactor) * frame.width / max(1, bounds.width)
     }
 
+    private var viewportTransform: CGAffineTransform {
+        let scale = layerScale
+        return CGAffineTransform(a: scale, b: 0, c: 0, d: -scale,
+                                 tx: -bounds.minX * scale, ty: bounds.maxY * scale)
+    }
+
     private var overlayMask: OverlayMask? {
         guard screenSnapshot != nil, annotationImage == nil else { return nil }
         if let sel = drawableSelection { return OverlayMask(rect: sel.cgRect, mode: .selection) }
@@ -3552,7 +3610,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         surface.committed.paint = { [weak self] ctx, dirty in
             guard let self else { return }
             observeLayerDraw?(.committed, dirty)
-            drawAnnotationContent(in: ctx)
+            drawCommitted(in: ctx, dirty: dirty)
+        }
+        surface.active.paint = { [weak self] ctx, dirty in
+            guard let self else { return }
+            observeLayerDraw?(.active, dirty)
+            drawActive(in: ctx, dirty: dirty)
         }
         surface.chrome.paint = { [weak self] ctx, dirty in
             guard let self, let displayedChrome else { return }
@@ -3561,7 +3624,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         }
     }
 
-    fileprivate func repaint(content: Bool = true) {
+    fileprivate func repaint() {
         guard surface.root.superlayer != nil else { return }
         let scale = layerScale
         let reproject = surface.root.bounds != bounds || surface.chrome.contentsScale != scale
@@ -3570,7 +3633,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         let currentSelection = drawableSelection
         // Resolve the retained first blur frame before publishing either layer,
         // so the base and the annotation layer never show different revisions.
-        if firstBlurFrame != nil { resolveFirstBlurFrame(scale: scale) }
+        if firstBlurFrame != nil { resolveFirstBlurFrame() }
         let image = annotationImage
         let backing = BackingState(desktop: screenSnapshot?.cgImage, image: firstBlurFrame ?? image?.cgImage,
                                    projection: image == nil ? nil : image?.projectedRect ?? currentSelection,
@@ -3578,9 +3641,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        if reproject { surface.project(to: bounds, scale: scale) }
-        let backingChanged = displayedBacking != backing || reproject
-        if backingChanged {
+        var damage = CanvasDamage(reproject: reproject, backing: displayedBacking != backing || reproject,
+                                  mask: displayedMask != mask || reproject)
+        if damage.reproject { surface.project(to: bounds, scale: scale) }
+        if damage.backing {
             if displayedBacking?.desktop !== backing.desktop {
                 surface.backing.contents = backing.desktop
                 observeLayerDraw?(.backing, bounds)
@@ -3592,12 +3656,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 observeLayerDraw?(.backing, bounds)
             }
         }
-        if displayedMask != mask || reproject {
+        if damage.mask {
             displayedMask = mask
             surface.setMask(mask, grid: grid)
             if mask != nil || !reproject { observeLayerDraw?(.mask, bounds) }
         }
-        let chromeDirty = reproject ? bounds : displayedChrome.map { chrome.dirtyRect(diffFrom: $0) } ?? bounds
+        damage.chrome = reproject ? bounds : displayedChrome.map { chrome.dirtyRect(diffFrom: $0) } ?? bounds
         displayedChrome = chrome
         if isWindowedPinAnnotation {
             var footprint = chrome.cards.map { $0.dirtyFrame(windowed: true) }
@@ -3607,15 +3671,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             }
             surface.restrictWindowedFootprint(to: footprint)
         }
-        if !chromeDirty.isEmpty { surface.chrome.setNeedsDisplay(chromeDirty) }
-
-        if content || backingChanged {
-            let dirty = (displayedSelection?.cgRect ?? .null).union(currentSelection?.cgRect ?? .null)
-                .insetBy(dx: -14, dy: -14).intersection(bounds)
-            if !dirty.isEmpty { surface.committed.setNeedsDisplay(dirty) }
-            displayedSelection = currentSelection
-        }
+        updateInk(in: currentSelection, replacingBacking: damage.backing, damage: &damage)
+        surface.invalidate(damage)
     }
+
+    func displayPendingCanvasLayers() { surface.displayPendingLayers() }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
@@ -3624,22 +3684,38 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        repaint(content: false)
+        repaint()
     }
 
     override func cacheDisplay(in rect: NSRect, to rep: NSBitmapImageRep) {
-        repaint(content: false)
-        surface.displayPendingLayers()
-        if hasInlineEditor {
-            // Use AppKit's native field editor/IME composition while editing.
-            super.cacheDisplay(in: rect, to: rep)
-            return
-        }
+        repaint()
+        displayPendingCanvasLayers()
         let snapshot = OverlaySnapshotView(frame: bounds)
         snapshot.bounds = bounds
         snapshot.appearance = effectiveAppearance
-        snapshot.paint = { [self] in drawSnapshot(in: $0, dirty: $1) }
+        snapshot.paint = { [self] ctx, dirty in
+            drawSnapshot(in: ctx, dirty: dirty)
+            drawNativeEditors(in: ctx, dirty: dirty)
+        }
         snapshot.cacheDisplay(in: rect, to: rep)
+    }
+
+    private func drawNativeEditors(in ctx: CGContext, dirty: CGRect) {
+        // Capture the real text view/field editor over the same frozen scene,
+        // including marked text, without re-rasterizing the scene in a second color space.
+        for editor in subviews where !editor.isHidden {
+            let visible = editor.frame.intersection(dirty)
+            guard !visible.isEmpty else { continue }
+            let local = editor.convert(visible, from: self)
+            guard let bitmap = editor.bitmapImageRepForCachingDisplay(in: local) else { continue }
+            editor.cacheDisplay(in: local, to: bitmap)
+            guard let image = bitmap.cgImage else { continue }
+            ctx.saveGState()
+            ctx.translateBy(x: visible.minX, y: visible.maxY)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(image, in: CGRect(origin: .zero, size: visible.size))
+            ctx.restoreGState()
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -3651,10 +3727,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     private func drawSnapshot(in ctx: CGContext, dirty: CGRect) {
         ctx.clear(dirty)
-        drawDesktop(in: ctx)
-        drawForeground(in: ctx)
-        overlayMask?.draw(in: ctx, bounds: bounds, grid: grid)
-        drawAnnotationContent(in: ctx, composite: true)
+        drawCanvasBase(in: ctx)
+        if let selection = drawableSelection {
+            if firstBlurFrame == nil { drawAnnotations(visibleObjects, selection: selection, in: ctx) }
+            drawSelectionFrameAndHandles(in: ctx, selection: selection)
+            drawSelectedAnnotationFrame(in: ctx, selection: selection)
+        }
         drawChrome(chromeLayout, in: ctx, dirty: dirty)
     }
 
@@ -3713,47 +3791,212 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         return document.objects
     }
 
-    private func drawAnnotationContent(in ctx: CGContext, composite: Bool = false) {
-        guard let sel = drawableSelection else { return }
-        let objects = visibleObjects
-        if firstBlurFrame == nil, !objects.isEmpty {
-            // For an opaque editor the per-pixel multiply operation needs the
-            // original image underneath the highlighter, not a transparent plane.
-            if !composite, !isWindowedPinAnnotation, objects.contains(where: { $0.kind.toolbarTool == .highlight }) {
-                ctx.saveGState()
-                ctx.clip(to: sel.cgRect)
-                drawDesktop(in: ctx)
-                drawForeground(in: ctx)
-                ctx.restoreGState()
-            }
-            drawAnnotations(objects, selection: sel, in: ctx)
+    private var activeObjectID: UUID? {
+        switch dragOp {
+        case .drawingNewAnnotation(_, let id, _):
+            return id
+        case .movingObject(let id, _), .resizingObject(let id, _, _, _),
+             .adjustingCornerRadius(let id, _), .adjustingCurveControl(let id, _):
+            return id
+        default:
+            return nil
         }
-        drawSelectionFrameAndHandles(in: ctx, selection: sel)
-        drawSelectedAnnotationFrame(in: ctx, selection: sel)
     }
 
-    private func drawAnnotations(_ objects: [AnnotationObject], selection sel: ASRect, in ctx: CGContext) {
-        let projection = documentProjection
-        let documentClip = projection.documentRect(sel)
-        let preview = coordinator?.preview(for: self)
-        preview?.beginFrame(selection: documentClip, objects: visibleObjects, transform: projection.transform.concatenating(ctx.ctm))
-        defer { preview?.endFrame() }
+    private var activeObject: AnnotationObject? {
+        guard let activeObjectID else { return nil }
+        return document.objects.first { $0.id == activeObjectID }
+    }
+
+    private struct InkStamp: Equatable {
+        let id: UUID
+        let bounds: CGRect
+        let revision: UInt64
+    }
+
+    private var committedObjects: [AnnotationObject] = []
+    private var activeInk: InkStamp?
+    private var selectionGizmos: InkStamp?
+    private var displayedHandle: ResizeHandle?
+    private var displayedLock = false
+    private var committedPatch = CGRect.null
+    private var activePatch = CGRect.null
+
+    private func inkBounds(_ object: AnnotationObject) -> CGRect {
+        AnnotationRenderer.visualBounds(for: object, projection: documentProjection)
+    }
+
+    private func pixelAligned(_ rect: CGRect) -> CGRect {
+        guard !rect.isEmpty else { return .null }
+        let scale = CGAffineTransform(scaleX: layerScale, y: layerScale)
+        return rect.applying(scale).integral.applying(scale.inverted()).intersection(bounds)
+    }
+
+    private func committedDamage(from old: [AnnotationObject], to new: [AnnotationObject], selection: CGRect) -> CGRect {
+        guard old != new else { return .null }
+        let oldGlows = old.contains { AnnotationRenderer.spotlightHole($0) != nil }
+        let newGlows = new.contains { AnnotationRenderer.spotlightHole($0) != nil }
+        if oldGlows != newGlows { return selection }
+        let previous = Dictionary(uniqueKeysWithValues: old.map { ($0.id, $0) })
+        let current = Dictionary(uniqueKeysWithValues: new.map { ($0.id, $0) })
+        var dirty = CGRect.null
+        for object in old where current[object.id] != object { dirty = dirty.union(inkBounds(object)) }
+        for object in new where previous[object.id] != object { dirty = dirty.union(inkBounds(object)) }
+        return dirty.intersection(selection)
+    }
+
+    private func updateInk(in selection: ASRect?, replacingBacking: Bool, damage: inout CanvasDamage) {
+        let sel = selection?.cgRect ?? .null
+        let oldSelection = displayedSelection?.cgRect ?? .null
+        let drag = sel.isEmpty || firstBlurFrame != nil ? nil : activeObject
+        let visible = sel.isEmpty || firstBlurFrame != nil ? [] : visibleObjects
+        // Do not retain the live freehand stroke here: its storage must remain
+        // unique between pointer samples, except for the real undo snapshot.
+        let committed = drag.map { drag in visible.filter { $0.id != drag.id } } ?? visible
+        let newCommittedPatch = pixelAligned(committed.reduce(CGRect.null) { rect, object in
+            object.kind.toolbarTool == .highlight ? rect.union(inkBounds(object)) : rect
+        }.intersection(sel))
+        var newActivePatch = CGRect.null
+        let activeBounds = drag.map { inkBounds($0).intersection(sel) } ?? .null
+        if let drag {
+            if AnnotationRenderer.spotlightHole(drag) != nil {
+                let hasOtherHole = committed.contains { AnnotationRenderer.spotlightHole($0) != nil }
+                newActivePatch = hasOtherHole ? activeBounds : sel
+            } else if drag.kind.toolbarTool == .highlight || visible.drop(while: { $0.id != drag.id }).dropFirst().contains(where: {
+                inkBounds($0).intersects(activeBounds)
+            }) {
+                newActivePatch = activeBounds
+            }
+        }
+        newActivePatch = pixelAligned(newActivePatch)
+        let footprint = committed.contains { AnnotationRenderer.spotlightHole($0) != nil } ? sel
+            : committed.reduce(CGRect.null) { $0.union(inkBounds($1)) }.intersection(sel)
+        // If CoreAnimation needs to rebuild its backing store, it only has to
+        // allocate around the current ink, not an otherwise empty viewport.
+        let resized = surface.setCommittedFootprint(pixelAligned(footprint))
+        if resized || newActivePatch != activePatch || newCommittedPatch != committedPatch || damage.reproject {
+            surface.replacePatches(committed: newCommittedPatch, active: newActivePatch)
+        }
+
+        let newActive = drag.map { InkStamp(id: $0.id, bounds: activeBounds, revision: document.revision) }
+        let newGizmos = (selection != nil && textEdit == nil ? document.selectedObject : nil).map {
+            InkStamp(id: $0.id, bounds: AnnotationRenderer.gizmoBounds(for: $0, projection: documentProjection), revision: document.revision)
+        }
+        let selectionChanged = selection != displayedSelection || damage.reproject
+        if resized || selectionChanged || replacingBacking {
+            damage.committed = footprint
+        } else {
+            damage.committed = committedDamage(from: committedObjects, to: committed, selection: sel)
+        }
+        if newCommittedPatch != committedPatch {
+            damage.committed = damage.committed.union(committedPatch).union(newCommittedPatch)
+        }
+
+        if newActive != activeInk || activePatch != newActivePatch || selectionChanged {
+            damage.active = (activeInk?.bounds ?? .null).union(activeBounds).union(activePatch).union(newActivePatch)
+        }
+        if newGizmos != selectionGizmos || selectionChanged {
+            damage.active = damage.active.union(selectionGizmos?.bounds ?? .null).union(newGizmos?.bounds ?? .null)
+        }
+        if selectionChanged || displayedLock != selectionLocked {
+            damage.active = damage.active.union(oldSelection.union(sel).insetBy(dx: -14, dy: -14))
+        } else if displayedHandle != hoveredResizeHandle, let selection {
+            for handle in [displayedHandle, hoveredResizeHandle].compactMap({ $0 }) {
+                let knot = CGRect(origin: handle.position(in: selection).cgPoint, size: .zero).insetBy(dx: -12, dy: -12)
+                damage.active = damage.active.union(knot)
+            }
+        }
+        displayedSelection = selection
+        displayedLock = selectionLocked
+        displayedHandle = hoveredResizeHandle
+        committedObjects = committed
+        committedPatch = newCommittedPatch
+        activePatch = newActivePatch
+        activeInk = newActive
+        selectionGizmos = newGizmos
+    }
+
+    private func drawCommitted(in ctx: CGContext, dirty: CGRect) {
+        guard let selection = drawableSelection, !committedObjects.isEmpty else { return }
+        if committedPatch.isEmpty {
+            drawAnnotations(committedObjects, selection: selection, in: ctx, live: true)
+            return
+        }
+        // Multiplication samples the real underpaint. Replace just this region
+        // of the lower layers, including when the underlying pin is transparent.
         ctx.saveGState()
-        ctx.concatenate(projection.transform)
+        let outside = CGMutablePath()
+        outside.addRect(bounds)
+        outside.addRect(committedPatch)
+        ctx.addPath(outside)
+        ctx.clip(using: .evenOdd)
+        drawAnnotations(committedObjects, selection: selection, in: ctx, live: true)
+        ctx.restoreGState()
+
+        if committedPatch.intersects(dirty) {
+            ctx.saveGState()
+            ctx.clip(to: committedPatch)
+            drawCanvasBase(in: ctx)
+            drawAnnotations(committedObjects, selection: selection, in: ctx, live: true)
+            ctx.restoreGState()
+        }
+    }
+
+    private func drawActive(in ctx: CGContext, dirty: CGRect) {
+        guard let selection = drawableSelection else { return }
+        if !activePatch.isEmpty {
+            if activePatch.intersects(dirty) {
+                // Restore original z-order locally, and let one spotlight pass
+                // punch all the holes. No change to the committed backing store.
+                ctx.saveGState()
+                ctx.clip(to: activePatch)
+                drawCanvasBase(in: ctx)
+                drawAnnotations(visibleObjects, selection: selection, in: ctx, live: true)
+                ctx.restoreGState()
+            }
+        } else if firstBlurFrame == nil, let activeObject {
+            drawAnnotations([activeObject], selection: selection, in: ctx, live: true)
+        }
+        drawSelectionFrameAndHandles(in: ctx, selection: selection)
+        drawSelectedAnnotationFrame(in: ctx, selection: selection)
+    }
+
+    private func drawCanvasBase(in ctx: CGContext) {
+        drawDesktop(in: ctx)
+        drawForeground(in: ctx)
+        overlayMask?.draw(in: ctx, bounds: bounds, grid: grid)
+    }
+
+    private func drawAnnotations(_ objects: [AnnotationObject], selection sel: ASRect, in ctx: CGContext, live: Bool = false) {
+        let projection = documentProjection
+        let clip = projection.documentRect(sel)
+        let transform = projection.transform.concatenating(live ? viewportTransform : ctx.ctm)
+        let preview = coordinator?.preview(for: self)
+        preview?.beginFrame(selection: clip, objects: visibleObjects, transform: transform)
+        defer { preview?.endFrame() }
+        let source: ImagePixelSource?
+        let origin: ASPoint
+        let scale: CGSize
         if let image = annotationImage {
             let projected = image.projectedRect ?? sel
-            AnnotationRenderer.drawAnnotations(in: ctx, objects: objects, source: image.pixels,
-                rawOrigin: image.pinProjection == nil ? ASPoint(projected.minX, projected.minY) : ASPoint(0, 0),
-                pixelsPerPoint: image.pixelsPerPoint, clipBounds: documentClip, preview: preview)
+            source = image.pixels
+            origin = image.pinProjection == nil ? ASPoint(projected.minX, projected.minY) : ASPoint(0, 0)
+            scale = image.pixelsPerPoint
         } else if let snapshot = screenSnapshot {
-            let blurred = objects.contains { $0.kind.toolbarTool == .blur }
-            AnnotationRenderer.drawAnnotations(in: ctx, objects: objects, source: blurred ? selectionPixels.map(ImagePixelSource.init) : nil,
-                rawOrigin: selectionPixelOrigin, pixelScale: snapshot.backingScale, clipBounds: sel, preview: preview)
+            source = objects.contains { $0.kind.toolbarTool == .blur } ? selectionPixels.map(ImagePixelSource.init) : nil
+            origin = selectionPixelOrigin
+            scale = CGSize(width: snapshot.backingScale, height: snapshot.backingScale)
+        } else {
+            return
         }
+        ctx.saveGState()
+        ctx.concatenate(projection.transform)
+        AnnotationRenderer.drawAnnotations(in: ctx, objects: objects, source: source, rawOrigin: origin,
+                                           pixelsPerPoint: scale, clipBounds: clip, preview: preview, viewportTransform: transform)
         ctx.restoreGState()
     }
 
-    private func resolveFirstBlurFrame(scale: CGFloat) {
+    private func resolveFirstBlurFrame() {
         if let entryState, document.objects != entryState.document.objects {
             firstBlurFrame = nil
             return
@@ -3761,9 +4004,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         guard let sel = drawableSelection, let image = annotationImage, let preview = coordinator?.preview(for: self),
               let ctx = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
-        ctx.translateBy(x: -bounds.minX * scale, y: bounds.maxY * scale)
-        ctx.scaleBy(x: scale, y: -scale)
-        ctx.concatenate(documentProjection.transform)
+        ctx.concatenate(documentProjection.transform.concatenating(viewportTransform))
         let clip = documentProjection.documentRect(sel)
         preview.beginFrame(selection: clip, objects: visibleObjects, transform: ctx.ctm)
         defer { preview.endFrame() }
@@ -3784,10 +4025,14 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     fileprivate func blurPreviewTileReady(in rect: CGRect) {
         if firstBlurFrame != nil {
-            repaint(content: false)
-        } else {
-            surface.committed.setNeedsDisplay(rect.applying(documentProjection.transform))
+            repaint()
+            return
         }
+        let dirty = rect.applying(documentProjection.transform)
+        let committed = committedObjects.contains { $0.kind.toolbarTool == .blur && inkBounds($0).intersects(dirty) }
+        let active = activeObject.map { $0.kind.toolbarTool == .blur && inkBounds($0).intersects(dirty) } ?? false
+        surface.invalidate(CanvasDamage(committed: committed ? dirty : .null,
+                                        active: active || activePatch.intersects(dirty) ? dirty : .null))
     }
 
     private func drawSelectedAnnotationFrame(in ctx: CGContext, selection: ASRect) {
@@ -3970,7 +4215,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         updateWindowHits(at: pt)
         guard let sel = selection else {
             if (!windowPickerMode && loupeMoved) || previous != hoveredWindowCandidate
-                || count != windowHits.count || index != effectiveDepth { repaint(content: false) }
+                || count != windowHits.count || index != effectiveDepth { repaint() }
             return
         }
 
@@ -3993,9 +4238,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             hoveredResizeHandle = !selectionLocked && !canPlaceText(at: pt, in: sel)
                 ? visibleSelectionHandles(for: sel).first { pt.distance(to: $0.position(in: sel)) <= 8.5 } : nil
         }
-        if previousItem != hoveredItemID || previousHandle != hoveredResizeHandle {
-            repaint(content: previousHandle != hoveredResizeHandle)
-        }
+        if previousItem != hoveredItemID || previousHandle != hoveredResizeHandle { repaint() }
     }
 
     private func scheduleTooltip(id: String? = nil, text: String = "", anchor: CGRect = .zero) {
@@ -4009,7 +4252,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
             self?.activeTooltip = ChromeLabel(text: text, anchor: anchor)
-            self?.repaint(content: false)
+            self?.repaint()
         }
     }
 
@@ -4022,13 +4265,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     fileprivate func clearTransientHover() {
-        let changedHandle = hoveredResizeHandle != nil
         // Keep the last hit stack for Tab depth and leave any in-flight click alone.
         hasPointerHover = false
         scheduleTooltip()
         activeTooltip = nil
         hoveredResizeHandle = nil
-        repaint(content: changedHandle)
+        repaint()
     }
 
     override func cursorUpdate(with event: NSEvent) {
@@ -4100,7 +4342,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         activeTooltip = nil
         coordinator?.endDrags()
         defer {
-            repaint(content: false)
+            repaint()
             coordinator?.refreshCursor(from: self)
         }
 
@@ -4129,14 +4371,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                     applySwatchColor(color, at: picker.swatchIndex)
                     let hsv = ColorPalette.rgbToHSV(color)
                     colorPicker = ChromeColorPicker(swatchIndex: picker.swatchIndex, hue: hsv.h, sat: hsv.s, val: hsv.v)
-                    repaint(content: document.selectedID != nil)
                 default:
                     break
                 }
                 return
             }
             colorPicker = nil
-            repaint()
         }
 
         // Toolbar controls take precedence over annotation handles and the image.
@@ -4153,14 +4393,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             } else {
                 pressedItemID = hit.id
                 dragOp = .pressingToolbarItem(id: hit.id)
-                repaint(content: false)
             }
             return
         }
 
         if hasInlineEditor {
             commitInlineEditorsIfNeeded()
-            repaint()
         }
 
         // Becoming key may refresh hover on a different window. Bind a new selection first.
@@ -4173,7 +4411,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 coordinator?.interact(with: self)
                 windowPickerBeforeSelection = windowPickerMode
                 selection = ASRect(x: 0, y: 0, width: Double(bounds.width), height: Double(bounds.height))
-                repaint()
                 return
             }
             isProvisional = transferring
@@ -4207,7 +4444,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 if pt.distance(to: documentProjection.canvasPoint(curve.c1)) <= 8.5 {
                     if event.clickCount == 2 {
                         document.updateObject(id: selObj.id, recordUndo: true) { _ = $0.resetCurveToStraight() }
-                        repaint()
                         return
                     }
                     document.recordSnapshotForMutation()
@@ -4217,7 +4453,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 if pt.distance(to: documentProjection.canvasPoint(curve.c2)) <= 8.5 {
                     if event.clickCount == 2 {
                         document.updateObject(id: selObj.id, recordUndo: true) { _ = $0.resetCurveToStraight() }
-                        repaint()
                         return
                     }
                     document.recordSnapshotForMutation()
@@ -4247,7 +4482,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         // 5. Selection 8 resize knots + 4 border edges
         if !selectionLocked, let h = hitSelectionResizeHandle(at: pt, in: sel) {
             dragOp = .resizingSelection(handle: h, initialRect: sel)
-            repaint()
             return
         }
 
@@ -4276,7 +4510,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             document.selectedID = hitObj.id
             document.recordSnapshotForMutation()
             dragOp = .movingObject(id: hitObj.id, lastPoint: pointInDocument)
-            repaint()
             return
         }
 
@@ -4300,14 +4533,12 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                         dragOp = .movingSelection(startMouse: pt, initialRect: sel)
                     }
                 }
-                repaint()
                 return
             }
 
             if tool == .text {
                 if let hc = hitCandidate, case .text = hc.kind {
                     document.selectedID = hc.id
-                    repaint()
                 } else {
                     beginInlineTextEdit(existingObject: nil, at: pointInDocument)
                 }
@@ -4325,7 +4556,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 )
                 document.add(obj, select: true)
                 dragOp = .drawingNewAnnotation(origin: pointInDocument, draftObjectID: obj.id, hitCandidateID: nil)
-                repaint()
                 return
             }
 
@@ -4339,7 +4569,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             if document.isEmpty {
                 beginSelection(at: pt)
             }
-            repaint()
         }
     }
 
@@ -4358,7 +4587,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             max(0, min(Double(bounds.height), rawPt.y))
         )
         if case .none = dragOp { return }
-        defer { coordinator?.refreshCursor(from: self, flags: event.modifierFlags) }
+        defer {
+            repaint()
+            coordinator?.refreshCursor(from: self, flags: event.modifierFlags)
+        }
         let shift = event.modifierFlags.contains(.shift)
         let pointInDocument = documentProjection.documentPoint(clampedPt)
 
@@ -4373,7 +4605,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             let nextPressed = inside ? id : nil
             if pressedItemID != nextPressed {
                 pressedItemID = nextPressed
-                repaint(content: false)
             }
 
         case .adjustingColorSV(let idx):
@@ -4395,7 +4626,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                     windowPickerMode = false
                 }
                 selection = ASRect.between(origin, endPt)
-                repaint()
             }
 
         case .movingSelection(let startMouse, let initialRect):
@@ -4404,13 +4634,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             let nx = max(0, min(Double(bounds.width) - initialRect.width, initialRect.x + dx))
             let ny = max(0, min(Double(bounds.height) - initialRect.height, initialRect.y + dy))
             selection = ASRect(x: nx, y: ny, width: initialRect.width, height: initialRect.height)
-            repaint()
 
         case .resizingSelection(let handle, let initialRect):
             cursorPoint = clampedPt
             selection = computeResizedRect(initial: initialRect, handle: handle, to: clampedPt, proportional: shift)
                 .clampedToBounds(width: Double(bounds.width), height: Double(bounds.height))
-            repaint()
 
         case .movingObject(let id, let lastPoint):
             var dx = pointInDocument.x - lastPoint.x
@@ -4422,7 +4650,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 obj.translate(dx: dx, dy: dy)
             }
             dragOp = .movingObject(id: id, lastPoint: ASPoint(lastPoint.x + dx, lastPoint.y + dy))
-            repaint()
 
         case .resizingObject(let id, let handle, let initialBox, let initialObj):
             let newBox = computeResizedRect(initial: initialBox, handle: handle, to: pointInDocument, proportional: shift)
@@ -4431,7 +4658,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 obj = initialObj
                 obj.applyResize(from: initialBox, to: newBox)
             }
-            repaint()
 
         case .adjustingCornerRadius(let id, let box):
             let dx = max(0, box.maxX - pointInDocument.x)
@@ -4441,13 +4667,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             document.updateObject(id: id, recordUndo: false) { obj in
                 obj.setCornerRadius(newR)
             }
-            repaint()
 
         case .adjustingCurveControl(let id, let idx):
             document.updateObject(id: id, recordUndo: false) { obj in
                 obj.setCurveControlPoint(index: idx, to: pointInDocument)
             }
-            repaint()
 
         case .drawingNewAnnotation(let origin, let draftObjectID, let hitCandidateID):
             guard let sel = selection, let tool = activeTool else { break }
@@ -4465,7 +4689,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                             obj.kind = .number(center: center, tip: target, number: n, fontSize: fs)
                         }
                     }
-                    repaint()
                 }
                 return
             }
@@ -4478,7 +4701,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
             if tool == .freehand, let draftObjectID {
                 document.updateObject(id: draftObjectID, recordUndo: false) { $0.appendFreehandSample(constrainedPt) }
-                repaint()
                 return
             }
 
@@ -4496,7 +4718,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 document.add(newObj, select: true)
                 dragOp = .drawingNewAnnotation(origin: origin, draftObjectID: newObj.id, hitCandidateID: nil)
             }
-            repaint()
         }
     }
 
@@ -4509,6 +4730,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         document.endGesture()
         dragOp = .none
         defer {
+            repaint()
             if case .pressingToolbarItem = finishedDrag {
                 // An action can run a native menu or save dialog. The pointer
                 // may have moved while that nested event loop was in control.
@@ -4526,7 +4748,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             if wasActivePress, let hit = chromeLayout.item(id: id), let action = hit.action {
                 performChromeAction(action, from: hit.rect)
             }
-            repaint(content: false)
 
         case .creatingSelection(let start, let moved):
             if isProvisional {
@@ -4535,7 +4756,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 guard moved, let selection, selection.width >= minimum, selection.height >= minimum,
                       let owner = ownerController, coordinator?.protectsOtherSource(from: self) == false else {
                     self.selection = nil
-                    repaint()
                     return
                 }
                 coordinator?.clearSelectionOnOtherScreens(except: owner)
@@ -4551,7 +4771,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                     return
                 }
                 selection = candidate.rect
-            } else if let sel = selection, (sel.width < 4 || sel.height < 4) {
+            } else if let sel = selection, sel.width < 4 || sel.height < 4 {
                 selection = nil
             }
             windowPickerBeforeSelection = start.windowPickerMode
@@ -4573,16 +4793,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                     )
                 }
             }
-            repaint()
-
-        case .resizingSelection:
-            repaint()
 
         case .drawingNewAnnotation(_, let draftObjectID, let hitCandidateID):
             if activeTool != .number && draftObjectID == nil {
                 // Click without drag inside selection -> select hit object (or deselect if blank)! (EDT-11)
                 document.selectedID = hitCandidateID
-                repaint()
             }
 
         default:
@@ -4592,6 +4807,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     override func rightMouseDown(with event: NSEvent) {
         guard let coordinator else { return }
+        defer { repaint() }
         coordinator.handleRightClick(on: self)
         refreshCursor(for: event)
     }
@@ -4604,7 +4820,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             endDrag()
             selection = start.selection
             windowPickerMode = start.windowPickerMode
-            repaint()
         default:
             break // The left button still owns the edit.
         }
@@ -4618,7 +4833,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         } else {
             return false
         }
-        repaint()
         return true
     }
 
@@ -4627,6 +4841,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             if event.phase == .ended || event.momentumPhase == .ended { coordinator?.endPreferenceGesture?() }
         }
         guard coordinator?.phase == .editing else { return }
+        defer { repaint() }
         coordinator?.interact(with: self)
         guard selection != nil, textEdit == nil else { return }
         let delta = abs(event.scrollingDeltaY) > 0.01 ? event.scrollingDeltaY : event.deltaY
@@ -4662,7 +4877,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                     obj.style.lineWidth = nextW
                 }
             }
-            repaint()
             return
         }
 
@@ -4685,7 +4899,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             currentLineWidth = nextW
             coordinator?.mutateConfig { $0.defaultLineWidth = nextW }
         }
-        repaint()
     }
 
     // MARK: - Keyboard Shortcuts
@@ -4719,7 +4932,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             coordinator.invalidateSelection()
             clickCandidate = nil
             windowDepthIndex += shift ? -1 : 1
-            repaint(content: false)
+            repaint()
         case .copyColor:
             coordinator.clearColorCopyConfirmation(on: self)
             guard let snapshot = screenSnapshot else { return }
@@ -4757,11 +4970,11 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     override func keyDown(with event: NSEvent) {
         guard ownerController != nil, coordinator?.phase == .editing else { return }
+        defer { repaint() }
         if entryState != nil, Int(event.keyCode) != kVK_Escape { coordinator?.draftInputChanged() }
         if textEdit != nil || activeNumberField != nil {
             if Int(event.keyCode) == kVK_Escape, textEdit?.editor.textView.hasMarkedText() != true {
                 cancelInlineEditors()
-                repaint()
             }
             return
         }
@@ -4812,21 +5025,18 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         case kVK_Escape:
             if colorPicker != nil {
                 colorPicker = nil
-                repaint()
             } else {
                 attemptCancel()
             }
         case kVK_Delete, kVK_ForwardDelete:
             if document.selectedID != nil { coordinator?.invalidateSelection() }
             if document.deleteSelected() {
-                repaint()
             } else if foregroundImage?.window != nil, document.isEmpty {
                 foregroundImage = nil
                 selection = nil
                 selectionLocked = false
                 activeTool = nil
                 windowPickerMode = true
-                repaint()
             }
         case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow:
             let step = shift ? 5.0 : 1.0
@@ -4835,7 +5045,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             if document.selectedID != nil {
                 coordinator?.invalidateSelection()
                 document.nudgeSelected(dx: dx, dy: dy, at: event.timestamp)
-                repaint()
             } else if var sel = selection, !selectionLocked {
                 if flags.contains(.option) {
                     // Option + Arrow: 1pt / 5pt precision width/height micro-resize
@@ -4846,7 +5055,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                     sel.y = max(0, min(Double(bounds.height) - sel.height, sel.y + dy))
                 }
                 selection = sel
-                repaint()
             }
         default:
             break
@@ -4892,7 +5100,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         document.selectedID = nil
         colorPicker = nil
         coordinator?.mutateConfig { $0.lastTool = tool }
-        repaint()
     }
 
     private func selectLineWidthPreset(_ width: Double) {
@@ -4901,7 +5108,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         if let selID = document.selectedID {
             document.updateObject(id: selID, recordUndo: true) { $0.style.lineWidth = width }
         }
-        repaint()
     }
 
     private func selectBlurRadiusPreset(_ radius: Double) {
@@ -4914,7 +5120,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 }
             }
         }
-        repaint()
     }
 
     private func selectColorSwatch(_ index: Int) {
@@ -4924,7 +5129,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         if let selID = document.selectedID {
             document.updateObject(id: selID, recordUndo: true) { $0.style.color = col }
         }
-        repaint()
     }
 
     private func openColorPicker(for index: Int) {
@@ -4932,7 +5136,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         let col = currentSwatchColor
         let hsv = ColorPalette.rgbToHSV(col)
         colorPicker = ChromeColorPicker(swatchIndex: index, hue: hsv.h, sat: hsv.s, val: hsv.v)
-        repaint(content: false)
     }
 
     private func applyColorPickerSV(at pt: CGPoint, swatchIndex: Int) {
@@ -4944,7 +5147,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         colorPicker = picker
         let rgb = ColorPalette.hsvToRGB(h: picker.hue, s: s, v: v)
         applySwatchColor(rgb, at: swatchIndex)
-        repaint(content: document.selectedID != nil)
     }
 
     private func applyColorPickerHue(at pt: CGPoint, swatchIndex: Int) {
@@ -4954,7 +5156,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         colorPicker = picker
         let rgb = ColorPalette.hsvToRGB(h: h, s: picker.sat, v: picker.val)
         applySwatchColor(rgb, at: swatchIndex)
-        repaint(content: document.selectedID != nil)
     }
 
     private func applySwatchColor(_ color: RGBAColor, at index: Int) {
@@ -4994,7 +5195,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             newFill = fillEnabled
         }
         coordinator?.mutateConfig { $0.defaultFillEnabled = newFill }
-        repaint()
     }
 
     private func performUndo() {
@@ -5003,7 +5203,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         coordinator?.invalidateSelection()
         document.undo()
         endDrag()
-        repaint()
     }
 
     private func performRedo() {
@@ -5012,7 +5211,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         coordinator?.invalidateSelection()
         document.redo()
         endDrag()
-        repaint()
     }
 
     // Text styling helpers
@@ -5058,7 +5256,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         textBold = nextBold
         coordinator?.mutateConfig { $0.defaultFontBold = nextBold }
         updateSelectedTextTypography { $0.bold = nextBold }
-        repaint()
     }
 
     private func toggleItalic() {
@@ -5066,7 +5263,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         textItalic = nextItalic
         coordinator?.mutateConfig { $0.defaultFontItalic = nextItalic }
         updateSelectedTextTypography { $0.italic = nextItalic }
-        repaint()
     }
 
     private func stepFontSize(_ delta: Double) {
@@ -5075,7 +5271,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         currentFontSize = next
         coordinator?.mutateConfig { $0.defaultFontSize = next }
         updateSelectedTextTypography { $0.size = next }
-        repaint()
     }
 
     private func updateSelectedTextTypography(_ update: (inout TextTypography) -> Void) {
@@ -5131,7 +5326,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             let index = editor.textView.characterIndexForInsertion(at: local)
             editor.textView.setSelectedRange(NSRange(location: index, length: 0))
         }
-        repaint()
     }
 
     private func beginInlineNumberEdit(for object: AnnotationObject) {
@@ -5218,7 +5412,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(self)
         edit.editor.removeFromSuperview()
         textEdit = nil
-        repaint()
     }
 
     private func cancelInlineEditors() {
@@ -5228,6 +5421,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         activeNumberField = nil
         editingNumberObjectID = nil
         window?.makeFirstResponder(self)
+        repaint()
         coordinator?.refreshCursor(from: self)
     }
 

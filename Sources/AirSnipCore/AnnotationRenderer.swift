@@ -32,8 +32,8 @@ private struct BlurRegion {
                width: Double(rect.width) / scale.width, height: Double(rect.height) / scale.height)
     }
 
-    func forEachPreviewTile(in ctx: CGContext, sourceID: UUID, visible: CGRect, visit: (PreviewTile, CGRect) -> Void) {
-        let device = ctx.convertToDeviceSpace(CGRect(x: origin.x, y: origin.y, width: 1 / scale.width, height: 1 / scale.height))
+    func forEachPreviewTile(transform: CGAffineTransform, sourceID: UUID, visible: CGRect, visit: (PreviewTile, CGRect) -> Void) {
+        let device = CGRect(x: origin.x, y: origin.y, width: 1 / scale.width, height: 1 / scale.height).applying(transform)
         let grid = BlurGrid(source: sourceID, region: pixels, radius: radius, scaleX: device.width, scaleY: device.height,
                             phaseX: device.minX, phaseY: device.minY, originX: origin.x, originY: origin.y)
         let dx = Double(pixels.width) / Double(grid.width) / scale.width
@@ -243,6 +243,17 @@ public enum AnnotationRenderer {
                               pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage, preview: preview)
     }
 
+    // A layer's storage may cover only a fragment of the viewport. Derive
+    // tile keys from the viewport transform, not from the fragment's origin.
+    package static func drawAnnotations(
+        in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?, rawOrigin: ASPoint,
+        pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview?, viewportTransform: CGAffineTransform
+    ) {
+        _ = renderAnnotations(in: ctx, objects: objects, source: source, rawOrigin: rawOrigin,
+                              pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurImage: makeBlurImage,
+                              preview: preview, viewportTransform: viewportTransform)
+    }
+
     package static func prepareBlurPreview(
         in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource, rawOrigin: ASPoint,
         pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview
@@ -255,7 +266,7 @@ public enum AnnotationRenderer {
                   let region = BlurRegion(bounds: bounds, radiusInPoints: radius, source: source,
                                           origin: rawOrigin, scale: pixelsPerPoint) else { continue }
             let visible = clipBounds.cgRect.intersection(bounds.cgRect)
-            region.forEachPreviewTile(in: ctx, sourceID: preview.sourceID, visible: visible) { visibleTiles[$0] = $1 }
+            region.forEachPreviewTile(transform: ctx.ctm, sourceID: preview.sourceID, visible: visible) { visibleTiles[$0] = $1 }
         }
         // Keep the committed preview when this viewport cannot warm up without evicting its own tiles.
         let bytes = visibleTiles.keys.reduce(0) { $0 + $1.core.width * $1.core.height * 4 }
@@ -269,7 +280,8 @@ public enum AnnotationRenderer {
 
     private static func renderAnnotations(
         in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?, rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize, clipBounds: ASRect, blurImage: (PixelBufferRGBA, Int) -> CGImage?, preview: BlurPreview? = nil
+        pixelsPerPoint: CGSize, clipBounds: ASRect, blurImage: (PixelBufferRGBA, Int) -> CGImage?,
+        preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil
     ) -> Bool {
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -298,7 +310,8 @@ public enum AnnotationRenderer {
         var complete = true
         for object in objects where visualBounds(for: object).intersects(visible) {
             if !drawSingleObject(in: ctx, object: object, source: source, rawOrigin: rawOrigin,
-                                 pixelsPerPoint: pixelsPerPoint, blurImage: blurImage, preview: preview) {
+                                 pixelsPerPoint: pixelsPerPoint, blurImage: blurImage, preview: preview,
+                                 viewportTransform: viewportTransform) {
                 complete = false
             }
         }
@@ -406,7 +419,8 @@ public enum AnnotationRenderer {
         object: AnnotationObject,
         source: ImagePixelSource?,
         rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize, blurImage: (PixelBufferRGBA, Int) -> CGImage?, preview: BlurPreview? = nil
+        pixelsPerPoint: CGSize, blurImage: (PixelBufferRGBA, Int) -> CGImage?,
+        preview: BlurPreview? = nil, viewportTransform: CGAffineTransform? = nil
     ) -> Bool {
         let color = object.style.color
         let lineW = CGFloat(object.style.lineWidth)
@@ -430,7 +444,7 @@ public enum AnnotationRenderer {
             defer { ctx.restoreGState() }
             let visible = ctx.boundingBoxOfClipPath
             if let preview {
-                region.forEachPreviewTile(in: ctx, sourceID: preview.sourceID, visible: visible) { key, dest in
+                region.forEachPreviewTile(transform: viewportTransform ?? ctx.ctm, sourceID: preview.sourceID, visible: visible) { key, dest in
                     if let tile = preview.request(key, source: raw, dest: dest) {
                         drawBlurTile(tile, at: dest, in: ctx)
                     } else if preview.missingTile == .coverSource {

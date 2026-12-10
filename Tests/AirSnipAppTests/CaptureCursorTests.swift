@@ -3980,3 +3980,170 @@ extension CaptureCursorTests {
 
     }
 }
+
+extension CaptureCursorTests {
+    func testNewAndExistingInkDragOnlyRepaintsTheirActiveFootprints() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 35, y: 60, width: 540, height: 340))
+        try seedLayeredAnnotations(overlay)
+        for existing in [false, true] {
+            let start = existing ? CGPoint(x: 65, y: 107) : CGPoint(x: 320, y: 260)
+            try overlay.down(at: start, flags: existing ? .command : [])
+            overlay.canvas.displayPendingCanvasLayers()
+            var paint: [(CanvasPlane, CGRect)] = []
+            overlay.canvas.observeLayerDraw = { paint.append(($0, $1)) }
+            defer { overlay.canvas.observeLayerDraw = nil }
+            for step in 1...5 {
+                let end = CGPoint(x: start.x + 8 + CGFloat(step) * 4, y: start.y + 18)
+                paint.removeAll()
+                try overlay.drag(to: end)
+                overlay.canvas.displayPendingCanvasLayers()
+                XCTAssertEqual(paint.map(\.0), [.active], "Only live ink changes when an edit is in flight")
+                let dirty = try XCTUnwrap(paint.first?.1)
+                // The first point of a new mark also removes the previous object's handles.
+                let limit: CGFloat = !existing && step == 1 ? 240 : 120
+                XCTAssertLessThan(dirty.width, limit)
+                XCTAssertLessThan(dirty.height, 110)
+                XCTAssertTrue(dirty.insetBy(dx: -12, dy: -12).contains(end))
+            }
+            paint.removeAll()
+            try overlay.up(at: CGPoint(x: start.x + 28, y: start.y + 18))
+            overlay.canvas.displayPendingCanvasLayers()
+            XCTAssertEqual(Set(paint.map(\.0)), [.committed, .active])
+        }
+    }
+
+    func testTwoSpotlightsShareTheSameDimmingWhileEditingAnExistingHole() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 30, y: 55, width: 550, height: 370))
+        try overlay.click(at: overlay.button("tool.glow").center)
+        try overlay.stroke(from: CGPoint(x: 160, y: 160), to: CGPoint(x: 265, y: 244))
+        try overlay.stroke(from: CGPoint(x: 240, y: 190), to: CGPoint(x: 370, y: 288))
+        try overlay.down(at: CGPoint(x: 325, y: 230), flags: .command)
+        overlay.canvas.displayPendingCanvasLayers()
+        var moves: [(CanvasPlane, CGRect)] = []
+        overlay.canvas.observeLayerDraw = { moves.append(($0, $1)) }
+        defer { overlay.canvas.observeLayerDraw = nil }
+        try overlay.drag(to: CGPoint(x: 345, y: 246))
+        let live = try overlay.canvasPixels()
+        XCTAssertEqual(moves.map(\.0), [.active])
+        XCTAssertLessThan(try XCTUnwrap(moves.first?.1.width), 230)
+        try overlay.up(at: CGPoint(x: 345, y: 246))
+        let committed = try overlay.canvasPixels()
+        XCTAssertTrue(live == committed, "Moving one hole does not double-dim the other hole or change export coverage")
+        let scale = CGFloat(live.width) / overlay.canvas.bounds.width
+        func gray(_ x: CGFloat, _ y: CGFloat) -> UInt8 {
+            live.pixel(x: Int(x * scale), y: Int(y * scale)).g
+        }
+        XCTAssertEqual(gray(185, 180), 255)
+        XCTAssertEqual(gray(320, 245), 255)
+        XCTAssertLessThan(gray(115, 195), 140)
+    }
+
+    func testCompletedBlurTileDoesNotWakeTheOtherLayers() async throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let session = fixture.makeSession(.normalCapture)
+        let worker = DispatchQueue(label: "test.canvas.tile")
+        worker.suspend()
+        var suspended = true
+        defer { if suspended { worker.resume() } }
+        session.blurPreviewQueue = worker
+        session.startWithSnapshots([try fixture.snapshot()])
+        let overlay = try fixture.overlay(in: session)
+        try overlay.select(CGRect(x: 35, y: 60, width: 540, height: 340))
+        try overlay.click(at: overlay.button("tool.blur").center)
+        try overlay.stroke(from: CGPoint(x: 190, y: 170), to: CGPoint(x: 274, y: 211))
+        try await Task.sleep(for: .milliseconds(80)) // Finish any initial WindowServer display while the tile is held.
+        overlay.canvas.displayPendingCanvasLayers()
+        var paint: [(CanvasPlane, CGRect)] = []
+        overlay.canvas.observeLayerDraw = { paint.append(($0, $1)) }
+        defer { overlay.canvas.observeLayerDraw = nil }
+        worker.resume()
+        suspended = false
+        for _ in 0..<100 where paint.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+            overlay.canvas.displayPendingCanvasLayers()
+        }
+        XCTAssertFalse(paint.isEmpty)
+        for (plane, dirty) in paint {
+            XCTAssertEqual(plane, .committed)
+            XCTAssertTrue(CGRect(x: 188, y: 168, width: 88, height: 45).contains(dirty), "Tile repaint: \(dirty)")
+        }
+    }
+
+    func testA1LayeredOverlayRedraw() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_RUN_BASELINE_BENCH"] == "1",
+                          "Set ISNIP_RUN_BASELINE_BENCH=1 to time real CALayer dirty draws")
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let scale = fixture.screen.backingScaleFactor
+        let image = try fixture.image(width: 5120, height: 2880)
+        let logical = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
+        let frame = CGRect(x: fixture.frame.minX, y: fixture.frame.maxY - logical.height,
+                           width: logical.width, height: logical.height)
+        let snapshot = CapturedScreenSnapshot(screen: fixture.screen, frameInGlobalAppKit: frame,
+            frameTopDown: ASRect(x: 0, y: 0, width: frame.width, height: frame.height),
+            cgImage: image, backingScale: scale, windowsLocalTopDown: [])
+        let (_, overlay) = try fixture.start(snapshot: snapshot)
+        var draws: [(CanvasPlane, CGRect)] = []
+        defer { overlay.canvas.observeLayerDraw = nil }
+
+        func time(_ scenario: String, plane: CanvasPlane, step: (Int) throws -> Void) throws {
+            overlay.canvas.displayPendingCanvasLayers()
+            overlay.canvas.observeLayerDraw = { draws.append(($0, $1)) }
+            var ms: [Double] = [], pixels = 0, counts: [CanvasPlane: Int] = [:]
+            for i in 0..<43 {
+                draws.removeAll(keepingCapacity: true)
+                let start = DispatchTime.now().uptimeNanoseconds
+                try step(i)
+                overlay.canvas.displayPendingCanvasLayers()
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                if i < 3 { continue }
+                ms.append(elapsed)
+                for (kind, rect) in draws {
+                    counts[kind, default: 0] += 1
+                    pixels = max(pixels, Int(ceil(rect.width * scale) * ceil(rect.height * scale)))
+                }
+            }
+            XCTAssertEqual(counts, [plane: 40])
+            XCTAssertLessThan(pixels, 5120 * 2880 / 8)
+            ms.sort()
+            let mean = ms.reduce(0, +) / Double(ms.count)
+            let timings = String(format: "mean_ms=%.3f p50_ms=%.3f p95_ms=%.3f stage0_speedup=%.2f", mean, ms[20], ms[38], 37.515 / mean)
+            let countsReport = [CanvasPlane.backing, .mask, .committed, .active, .chrome].map { "\($0.rawValue):\(counts[$0, default: 0])" }
+            print("[A1-layered] \(scenario) \(timings) max_dirty_pixels=\(pixels) draws=\(countsReport.joined(separator: ","))")
+        }
+
+        try time("magnifier", plane: .chrome) { i in
+            try overlay.move(to: CGPoint(x: 220 + i % 2 * 4, y: 200))
+        }
+        try overlay.select(CGRect(x: 35, y: 60, width: 540, height: 340))
+        try seedLayeredAnnotations(overlay)
+        let trash = try overlay.button("file.cancel").center
+        try time("toolbar-hover", plane: .chrome) { i in
+            try overlay.move(to: i.isMultiple(of: 2) ? trash : CGPoint(x: 120, y: 30))
+        }
+
+        let start = CGPoint(x: 320, y: 260)
+        try overlay.down(at: start)
+        try time("active-ink", plane: .active) { i in
+            try overlay.drag(to: CGPoint(x: start.x + 75 + CGFloat(i % 2) * 4, y: start.y + 50))
+        }
+        try overlay.up(at: CGPoint(x: start.x + 75, y: start.y + 50))
+    }
+
+    private func seedLayeredAnnotations(_ overlay: CursorOverlay) throws {
+        try overlay.click(at: overlay.button("tool.rect").center)
+        for i in 0..<24 {
+            let x = 65 + (i % 8) * 59
+            let y = 95 + (i / 8) * 50
+            try overlay.stroke(from: CGPoint(x: x, y: y), to: CGPoint(x: x + 26, y: y + 22))
+        }
+        overlay.canvas.displayPendingCanvasLayers()
+    }
+}
