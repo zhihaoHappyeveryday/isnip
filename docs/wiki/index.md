@@ -16,6 +16,7 @@ Cross-session historical record for the first-principles code-slimming and perfo
 ## Execution Plan
 
 - [stage1-parallel-wave-plan.md](stage1-parallel-wave-plan.md) — Four-stage gated roadmap and Stage 1 two-wave parallel `git worktree` / fresh-session ownership map.
+- [stage25-parallel-wave-plan.md](stage25-parallel-wave-plan.md) — Approved Stage 2.5 (3A / 3B / 3C) zero-overlap territories, two-subwave parallel execution plan, and zero-UX-degradation guardrails anchored at `isnip-integrated@e05c053`.
 
 ## Preferences
 
