@@ -189,10 +189,13 @@ public final class PinManager: ObservableObject {
         revealAttempt = attempt
         let order = hiddenPins
         let byID = Dictionary(uniqueKeysWithValues: windows.map { (ObjectIdentifier($0), $0) })
+        let displays = visibilityDisplays()
+        var windowAbove = orderedVisiblePins().last?.window.windowNumber
         for hidden in order {
             guard let pin = byID[hidden.id], pin.residentImage != nil else { continue }
             pin.cancelColdWrite()
-            reveal(pin, hidden: hidden, order: order)
+            reveal(pin, hidden: hidden, displays: displays, relativeTo: windowAbove)
+            windowAbove = pin.window.windowNumber
         }
         onHiddenPinCountChanged?()
         revealCold(order[...], order: order, attempt: attempt, failed: false)
@@ -212,7 +215,7 @@ public final class PinManager: ObservableObject {
                 if let pin, pin.coldAssets?.raster === raster, self.isUserHidden(pin) {
                     if let output {
                         pin.warm(output)
-                        self.reveal(pin, hidden: hidden, order: order)
+                        self.revealDecoded(pin, hidden: hidden, order: order)
                         self.onHiddenPinCountChanged?()
                     } else {
                         unreadable = true
@@ -228,19 +231,22 @@ public final class PinManager: ObservableObject {
         }
     }
 
-    private func reveal(_ pin: PinWindowController, hidden: HiddenPin, order: [HiddenPin]) {
-        guard let hiddenIndex = hiddenPins.firstIndex(where: { $0.id == hidden.id }) else { return }
-        let displays = visibilityDisplays()
-        let layoutChanged = !displays.elementsEqual(hidden.displays) { $0.id == $1.id && $0.frame == $1.frame }
-        pin.restoreFrameAfterHiding(hidden.frame, on: layoutChanged ? displays.map(\.visibleFrame) : [])
-
-        // Hot members can come back before an earlier cold one, but never reorder the batch.
+    private func revealDecoded(_ pin: PinWindowController, hidden: HiddenPin, order: [HiddenPin]) {
+        // While this file was read, hot members or new pins may have become visible.
         let lowerIDs = Set(order.drop(while: { $0.id != hidden.id }).dropFirst().map(\.id))
         let visible = orderedVisiblePins()
-        if let below = visible.first(where: { lowerIDs.contains(ObjectIdentifier($0)) }) {
-            pin.window.order(.above, relativeTo: below.window.windowNumber)
-        } else if let above = visible.last {
-            pin.window.order(.below, relativeTo: above.window.windowNumber)
+        let below = visible.first { lowerIDs.contains(ObjectIdentifier($0)) }
+        reveal(pin, hidden: hidden, displays: visibilityDisplays(),
+               relativeTo: (below ?? visible.last)?.window.windowNumber, ordering: below == nil ? .below : .above)
+    }
+
+    private func reveal(_ pin: PinWindowController, hidden: HiddenPin, displays: [PinDisplay],
+                        relativeTo reference: Int?, ordering: NSWindow.OrderingMode = .below) {
+        guard let hiddenIndex = hiddenPins.firstIndex(where: { $0.id == hidden.id }) else { return }
+        let layoutChanged = !displays.elementsEqual(hidden.displays) { $0.id == $1.id && $0.frame == $1.frame }
+        pin.restoreFrameAfterHiding(hidden.frame, on: layoutChanged ? displays.map(\.visibleFrame) : [])
+        if let reference {
+            pin.window.order(ordering, relativeTo: reference)
         } else {
             pin.window.orderFrontRegardless()
         }

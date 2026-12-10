@@ -91,20 +91,43 @@ final class PinBaseImageCompression: @unchecked Sendable {
 final class PinColdStore: @unchecked Sendable {
     static let prefix = ".isnip-cold-pin-"
 
+    fileprivate struct RasterFormat {
+        let width: Int
+        let height: Int
+        let untaggedSpace: CGColorSpace?
+
+        func decode(_ data: Data) -> CGImage? {
+            PinBaseImagePNG.decode(data, width: width, height: height).flatMap(restoreColorSpace)
+        }
+
+        // A draft only moves compressed bytes. Don't populate a detached full-size pixel buffer to validate it.
+        func readDraft(_ data: Data) -> CGImage? {
+            let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, options),
+                  CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
+            return restoreColorSpace(image)
+        }
+
+        private func restoreColorSpace(_ image: CGImage) -> CGImage? {
+            guard let untaggedSpace else { return image }
+            return image.copy(colorSpace: untaggedSpace)
+        }
+    }
+
     final class File {
         let url: URL
         let oversized: Bool
         private let workspace: ResourceWorkspace
         private let identity: FileFingerprint
-        private let untaggedSpace: CGColorSpace?
+        fileprivate let format: RasterFormat
 
-        fileprivate init(url: URL, workspace: ResourceWorkspace, identity: FileFingerprint, oversized: Bool,
-                         untaggedSpace: CGColorSpace?) {
+        fileprivate init(url: URL, workspace: ResourceWorkspace, identity: FileFingerprint, oversized: Bool, format: RasterFormat) {
             self.url = url
             self.workspace = workspace
             self.identity = identity
             self.oversized = oversized
-            self.untaggedSpace = untaggedSpace
+            self.format = format
         }
 
         deinit {
@@ -119,12 +142,12 @@ final class PinColdStore: @unchecked Sendable {
         fileprivate var isIntact: Bool { FileFingerprint(at: url) == identity }
 
         func decode() -> CGImage? {
-            guard isIntact, let image = PinColdStore.decode(url, untaggedSpace: untaggedSpace), isIntact else { return nil }
+            guard let data = readPNG(options: .alwaysMapped), let image = format.decode(data), isIntact else { return nil }
             return image
         }
 
-        fileprivate func readPNG() -> Data? {
-            guard isIntact, let data = try? Data(contentsOf: url), isIntact else { return nil }
+        fileprivate func readPNG(options: Data.ReadingOptions = []) -> Data? {
+            guard isIntact, let data = try? Data(contentsOf: url, options: options), isIntact else { return nil }
             return data
         }
 
@@ -143,7 +166,7 @@ final class PinColdStore: @unchecked Sendable {
 
         func load() -> PinAnnotationState? {
             guard let data = file.readPNG(), autoreleasepool(invoking: {
-                PinColdStore.decode(CGImageSourceCreateWithData(data as CFData, nil)).map(recipe.matches) == true
+                file.format.readDraft(data).map(recipe.matches) == true
             }) else { return nil }
             return PinAnnotationState(recipe: recipe, baseImage: .compressedPNG(data))
         }
@@ -231,13 +254,13 @@ final class PinColdStore: @unchecked Sendable {
             let workspace = try openWorkspace()
             var assets = Assets()
             if let image = input.raster {
-                let untaggedSpace = Self.untaggedSpace(of: image)
+                let format = RasterFormat(width: image.width, height: image.height, untaggedSpace: Self.untaggedSpace(of: image))
                 let cost = PixelCost.bytes(width: image.width, height: image.height, stride: image.bytesPerRow) ?? Int.max
                 assets.raster = try autoreleasepool {
-                    try stage(in: workspace, job: job, oversized: cost > PixelCost.budget, untaggedSpace: untaggedSpace) { url in
+                    try stage(in: workspace, job: job, format: format, oversized: cost > PixelCost.budget) { url in
                         guard Self.supportsPNG(image) else { return false }
                         try ImageEncoder.writeOriginalPNG(image, scale: 1, to: url)
-                        return Self.verify(url, against: image, untaggedSpace: untaggedSpace, job: job)
+                        return Self.verify(url, against: image, job: job, decode: format.decode)
                     }
                 }
                 guard assets.raster != nil else { return nil }
@@ -247,16 +270,17 @@ final class PinColdStore: @unchecked Sendable {
                 if case .raw(let image) = annotation.baseImage {
                     recipe.untaggedBaseSpace = Self.untaggedSpace(of: image)
                 }
-                guard let file = try stage(in: workspace, job: job, prepare: { url in
+                let format = RasterFormat(width: recipe.pixelWidth, height: recipe.pixelHeight, untaggedSpace: recipe.untaggedBaseSpace)
+                guard let file = try stage(in: workspace, job: job, format: format, prepare: { url in
                     switch annotation.baseImage {
                     case .raw(let image):
                         guard Self.supportsPNG(image), let data = encodeBase(image), !job.isCancelled else { return false }
                         try data.write(to: url)
-                        return Self.verify(url, against: image, untaggedSpace: recipe.untaggedBaseSpace, job: job)
+                        return Self.verify(url, against: image, job: job, decode: format.readDraft)
                     case .compressedPNG(let data):
                         try data.write(to: url)
-                        guard !job.isCancelled, try Data(contentsOf: url, options: .alwaysMapped) == data,
-                              let image = Self.decode(url) else { return false }
+                        let stored = try Data(contentsOf: url, options: .alwaysMapped)
+                        guard !job.isCancelled, stored == data, let image = format.readDraft(stored) else { return false }
                         return annotation.recipe.matches(image)
                     }
                 }) else { return nil }
@@ -268,15 +292,15 @@ final class PinColdStore: @unchecked Sendable {
         }
     }
 
-    private func stage(in workspace: ResourceWorkspace, job: Write, oversized: Bool = false,
-                       untaggedSpace: CGColorSpace? = nil, prepare: (URL) throws -> Bool) throws -> File? {
+    private func stage(in workspace: ResourceWorkspace, job: Write, format: RasterFormat, oversized: Bool = false,
+                       prepare: (URL) throws -> Bool) throws -> File? {
         let url = workspace.url.appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
         let stage = url.appendingPathExtension("partial")
         defer { _ = unlink(stage.path) }
         guard !job.isCancelled, try prepare(stage), !job.isCancelled, chmod(stage.path, 0o600) == 0,
               let identity = FileFingerprint(at: stage),
               renamex_np(stage.path, url.path, UInt32(RENAME_EXCL)) == 0 else { return nil }
-        return File(url: url, workspace: workspace, identity: identity, oversized: oversized, untaggedSpace: untaggedSpace)
+        return File(url: url, workspace: workspace, identity: identity, oversized: oversized, format: format)
     }
 
     private static func supportsPNG(_ image: CGImage) -> Bool {
@@ -289,24 +313,11 @@ final class PinColdStore: @unchecked Sendable {
         return space
     }
 
-    private static func verify(_ url: URL, against image: CGImage, untaggedSpace: CGColorSpace?, job: Write) -> Bool {
+    private static func verify(_ url: URL, against image: CGImage, job: Write, decode: (Data) -> CGImage?) -> Bool {
         guard let bytes = try? Data(contentsOf: url, options: .alwaysMapped),
-              PinBaseImagePNG.matches(bytes, image: image, valid: { !job.isCancelled }),
-              let restored = decode(url, untaggedSpace: untaggedSpace) else { return false }
+              PinBaseImagePNG.matches(bytes, image: image, valid: { !job.isCancelled }), !job.isCancelled,
+              let restored = decode(bytes) else { return false }
         return sameRaster(image, restored, valid: { !job.isCancelled })
-    }
-
-    private static func decode(_ url: URL, untaggedSpace: CGColorSpace? = nil) -> CGImage? {
-        let image = decode(CGImageSourceCreateWithURL(url as CFURL, nil))
-        guard let untaggedSpace else { return image }
-        return image?.copy(colorSpace: untaggedSpace)
-    }
-
-    private static func decode(_ source: CGImageSource?) -> CGImage? {
-        let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        guard let source, let image = CGImageSourceCreateImageAtIndex(source, 0, options),
-              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
-        return image
     }
 
     private static func sameRaster(_ original: CGImage, _ restored: CGImage, valid: () -> Bool) -> Bool {
@@ -325,7 +336,7 @@ final class PinColdStore: @unchecked Sendable {
         default: return false
         }
 
-        // Compare at original precision/color in small bands, not two more full rasters.
+        // Compare at original precision/color using two bands, not two more full rasters.
         let rows = min(height, 64)
         func band() -> CGContext? {
             CGContext(data: nil, width: width, height: rows, bitsPerComponent: depth,
@@ -338,13 +349,14 @@ final class PinColdStore: @unchecked Sendable {
             let equal = autoreleasepool {
                 let count = min(rows, height - y)
                 let region = CGRect(x: 0, y: y, width: width, height: count)
+                guard valid(), let sourceBand = original.cropping(to: region),
+                      let restoredBand = restored.cropping(to: region) else { return false }
                 let destination = CGRect(x: 0, y: 0, width: width, height: rows)
-                guard valid(), let a = original.cropping(to: region), let b = restored.cropping(to: region) else { return false }
                 let drawRect = CGRect(x: 0, y: rows - count, width: width, height: count)
                 lhs.clear(destination)
                 rhs.clear(destination)
-                lhs.draw(a, in: drawRect)
-                rhs.draw(b, in: drawRect)
+                lhs.draw(sourceBand, in: drawRect)
+                rhs.draw(restoredBand, in: drawRect)
                 return memcmp(lhsBytes, rhsBytes, lhs.bytesPerRow * count) == 0
             }
             if !equal { return false }
