@@ -45,6 +45,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     var isCapturingSnapshots: Bool { snapshotAttempt != nil }
     var hasRecordingPermission = ScreenCaptureService.hasScreenCapturePermission
     let firstCapture = FirstCapture()
+    let captureMenuGate = CaptureMenuGate()
     var captureDisplays: (() async throws -> [CapturedScreenSnapshot])?
     var reportCaptureNotice: (CaptureNotice) -> Void = { notice in
         let message: String = switch notice {
@@ -129,10 +130,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             return self.isCapturingSnapshots || self.activeCaptureSession != nil || self.activeLongshotSession != nil
         }
         pinManager.onHiddenPinCountChanged = { [weak self] in self?.refreshStatusBarIcon() }
-        firstCapture.enumerate = { [weak pinManager] displays in
-            try await ScreenCaptureService.displayReaders(
-                for: displays, excludingWindowNumbers: pinManager?.hiddenWindowNumbers ?? []
-            )
+        firstCapture.enumerate = { [weak pinManager, captureMenuGate] displays in
+            let excluded = (pinManager?.hiddenWindowNumbers ?? []).union(captureMenuGate.excludedWindows)
+            return try await ScreenCaptureService.displayReaders(for: displays, excludingWindowNumbers: excluded)
         }
         pinManager.onRequestOCRPin = { [weak self] pin in
             guard let self else { return }
@@ -807,7 +807,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                     self.snapshotTask = nil
                 }
             }
-            if fromMenu { try? await Task.sleep(nanoseconds: 150_000_000) }
+            await self.captureMenuGate.prepareCapture(fromMenu: fromMenu)
             guard isCurrent() else { return }
             guard self.hasRecordingPermission() else {
                 self.showRecordingGuidance()

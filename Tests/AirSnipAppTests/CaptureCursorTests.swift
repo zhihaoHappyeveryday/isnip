@@ -1934,12 +1934,25 @@ final class CaptureCursorTests: XCTestCase {
         let pixels = PixelBufferRGBA(width: 200, height: 100, rgba: Array(repeating: 255, count: 80000))
         let image = try XCTUnwrap(pixels.makeCGImage())
         controller.hasRecordingPermission = { true }
-        controller.captureDisplays = {
-            [CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: frame,
+        let popup = NSPanel(contentRect: CGRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.minY + 40,
+                                               width: 25, height: 25),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        popup.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)))
+        popup.orderFrontRegardless()
+        popup.display()
+        var entryTime: TimeInterval?
+        var modeAtEntry: RunLoop.Mode?
+        var excluded: Set<Int> = []
+        controller.captureDisplays = { [gate = controller.captureMenuGate] in
+            entryTime = ProcessInfo.processInfo.systemUptime
+            modeAtEntry = RunLoop.main.currentMode
+            excluded = gate.excludedWindows
+            return [CapturedScreenSnapshot(screen: screen, frameInGlobalAppKit: frame,
                 frameTopDown: ASRect(x: 0, y: 0, width: 200, height: 100), cgImage: image,
                 backingScale: 1, windowsLocalTopDown: [])]
         }
         defer {
+            popup.close()
             controller.settingsController = nil
             pasteboard.releaseGlobally()
             try? FileManager.default.removeItem(at: config.deletingLastPathComponent())
@@ -1988,8 +2001,31 @@ final class CaptureCursorTests: XCTestCase {
         await fulfillment(of: [captureReached], timeout: 4)
         XCTAssertEqual(probe.stages, ["didBeginTracking", "didEndTracking", "willSendAction", "didSendAction"])
         let actionTime = try XCTUnwrap(probe.actionTime)
-        let captureTime = try XCTUnwrap(probe.captureTime, "Expected the real capture entry to reach a window")
-        XCTAssertGreaterThan(captureTime - actionTime, 0.1, "Capture must not start synchronously inside menu tracking")
+        let latency = try XCTUnwrap(entryTime) - actionTime
+        XCTAssertGreaterThanOrEqual(latency, 0, "Capture must start after the menu action returns")
+        XCTAssertNotEqual(modeAtEntry, .eventTracking)
+        XCTAssertLessThan(latency, 0.05, "Capture should start on the next default-mode turn, without a fixed sleep")
+        XCTAssertTrue(excluded.contains(popup.windowNumber), "An owned popup still on screen must be excluded")
+        print(String(format: "[Capture menu] action-return to capture-entry: %.3f ms", latency * 1000))
+    }
+
+    func testCaptureMenuGateDoesNotStartWhileAMenuIsStillTracking() async throws {
+        let gate = CaptureMenuGate()
+        let notifications = NotificationCenter.default
+        let menu = NSMenu()
+        notifications.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+        let ready = expectation(description: "Capture can start after menu tracking")
+        var entered = false
+        let request = Task { @MainActor in
+            await gate.prepareCapture(fromMenu: true)
+            entered = true
+            ready.fulfill()
+        }
+        try await Task.sleep(for: .milliseconds(10))
+        XCTAssertFalse(entered)
+        notifications.post(name: NSMenu.didEndTrackingNotification, object: menu)
+        await fulfillment(of: [ready], timeout: 2)
+        await request.value
     }
 
     private func assertOnlyKeycapChanged(from before: PixelBufferRGBA, in overlay: CursorOverlay) throws {
@@ -4081,6 +4117,8 @@ extension CaptureCursorTests {
                           "Set ISNIP_RUN_BASELINE_BENCH=1 to time real CALayer dirty draws")
         let fixture = try CursorFixture { $0.windowSnap = false }
         defer { fixture.cleanup() }
+        // Raster timing does not require changing which app owns keyboard focus.
+        fixture.probe.appActive = true
         let scale = fixture.screen.backingScaleFactor
         let image = try fixture.image(width: 5120, height: 2880)
         let logical = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
@@ -4096,15 +4134,19 @@ extension CaptureCursorTests {
         func time(_ scenario: String, plane: CanvasPlane, step: (Int) throws -> Void) throws {
             overlay.canvas.displayPendingCanvasLayers()
             overlay.canvas.observeLayerDraw = { draws.append(($0, $1)) }
-            var ms: [Double] = [], pixels = 0, counts: [CanvasPlane: Int] = [:]
+            var ms: [Double] = [], eventAndDraw: [Double] = [], pixels = 0, counts: [CanvasPlane: Int] = [:]
             for i in 0..<43 {
                 draws.removeAll(keepingCapacity: true)
                 let start = DispatchTime.now().uptimeNanoseconds
                 try step(i)
+                let deferred = draws.isEmpty
+                let drawStart = DispatchTime.now().uptimeNanoseconds
                 overlay.canvas.displayPendingCanvasLayers()
-                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                let end = DispatchTime.now().uptimeNanoseconds
                 if i < 3 { continue }
-                ms.append(elapsed)
+                XCTAssertTrue(deferred, "The pointer handler should schedule, not perform, the raster")
+                ms.append(Double(end - drawStart) / 1_000_000)
+                eventAndDraw.append(Double(end - start) / 1_000_000)
                 for (kind, rect) in draws {
                     counts[kind, default: 0] += 1
                     pixels = max(pixels, Int(ceil(rect.width * scale) * ceil(rect.height * scale)))
@@ -4114,7 +4156,9 @@ extension CaptureCursorTests {
             XCTAssertLessThan(pixels, 5120 * 2880 / 8)
             ms.sort()
             let mean = ms.reduce(0, +) / Double(ms.count)
-            let timings = String(format: "mean_ms=%.3f p50_ms=%.3f p95_ms=%.3f stage0_speedup=%.2f", mean, ms[20], ms[38], 37.515 / mean)
+            let combined = eventAndDraw.reduce(0, +) / Double(eventAndDraw.count)
+            let timings = String(format: "draw_mean_ms=%.3f draw_p50_ms=%.3f draw_p95_ms=%.3f event_and_draw_mean_ms=%.3f stage0_speedup=%.2f",
+                                 mean, ms[20], ms[38], combined, 37.515 / mean)
             let countsReport = [CanvasPlane.backing, .mask, .committed, .active, .chrome].map { "\($0.rawValue):\(counts[$0, default: 0])" }
             print("[A1-layered] \(scenario) \(timings) max_dirty_pixels=\(pixels) draws=\(countsReport.joined(separator: ","))")
         }

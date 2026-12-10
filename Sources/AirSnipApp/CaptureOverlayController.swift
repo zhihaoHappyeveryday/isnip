@@ -123,6 +123,71 @@ fileprivate enum OverlayCanvasSource {
     case fixedImage(AnnotationImage, displayRect: ASRect)
 }
 
+// AppKit may send a menu action before the tracking loop has returned.
+// The default-mode fence is still needed when didEndTracking precedes the action.
+@MainActor
+final class CaptureMenuGate: NSObject {
+    private var tracking: Set<ObjectIdentifier> = []
+    private var pending: [CheckedContinuation<Void, Never>] = []
+    private var closingWindows: Set<Int> = []
+    private(set) var excludedWindows: Set<Int> = []
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(beginTracking(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
+        center.addObserver(self, selector: #selector(endTracking(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
+    }
+
+    func prepareCapture(fromMenu: Bool) async {
+        excludedWindows = []
+        guard fromMenu else { return }
+        let visible = Self.ownPopupWindows()
+        await withCheckedContinuation { continuation in
+            pending.append(continuation)
+            scheduleReadyCaptures()
+        }
+        excludedWindows = closingWindows.union(visible).union(Self.ownPopupWindows())
+        closingWindows.removeAll()
+    }
+
+    @objc private func beginTracking(_ notice: Notification) {
+        guard let menu = notice.object as? NSMenu else { return }
+        if tracking.isEmpty { closingWindows.removeAll() }
+        tracking.insert(ObjectIdentifier(menu))
+    }
+
+    @objc private func endTracking(_ notice: Notification) {
+        guard let menu = notice.object as? NSMenu, tracking.remove(ObjectIdentifier(menu)) != nil else { return }
+        closingWindows.formUnion(Self.ownPopupWindows())
+        scheduleReadyCaptures()
+    }
+
+    private func scheduleReadyCaptures() {
+        guard tracking.isEmpty, !pending.isEmpty else { return }
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.tracking.isEmpty else { return }
+                let ready = self.pending
+                self.pending.removeAll()
+                ready.forEach { $0.resume() }
+            }
+        }
+    }
+
+    private static func ownPopupWindows() -> Set<Int> {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] else { return [] }
+        let pid = Int(ProcessInfo.processInfo.processIdentifier)
+        let level = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        return Set(windows.compactMap { entry -> Int? in
+            guard entry[kCGWindowOwnerPID as String] as? Int == pid,
+                  let layer = entry[kCGWindowLayer as String] as? Int, layer >= level else { return nil }
+            return entry[kCGWindowNumber as String] as? Int
+        })
+    }
+}
+
 @MainActor
 public final class CaptureSessionCoordinator: NSObject {
     public enum SessionMode {
@@ -1554,6 +1619,73 @@ private enum OverlayShadowSpace {
     }
 }
 
+// On integral device pixels, a moved loupe can reuse its fixed shadow.
+// The screen-dependent glass is still painted by Quartz at its real position.
+@MainActor
+private final class LoupeShadowCache {
+    struct Grid: Equatable {
+        let scale: CGFloat
+        let colorSpace: CGColorSpace
+
+        init?(_ ctx: CGContext) {
+            let transform = ctx.ctm
+            guard transform.a > 0, transform.a == -transform.d,
+                  transform.a == transform.a.rounded(), transform.b == 0, transform.c == 0,
+                  transform.tx == transform.tx.rounded(), transform.ty == transform.ty.rounded(),
+                  let colorSpace = ctx.colorSpace, colorSpace.model == .rgb else { return nil }
+            self.scale = transform.a
+            self.colorSpace = colorSpace
+        }
+    }
+
+    private struct Tile {
+        let image: CGImage
+        let rect: CGRect
+
+        init?(_ rect: CGRect, grid: Grid, render: (CGContext, CGRect) -> Void) {
+            let factor = CGAffineTransform(scaleX: grid.scale, y: grid.scale)
+            let pixels = rect.applying(factor).integral
+            let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            guard let raster = CGContext(data: nil, width: Int(pixels.width), height: Int(pixels.height),
+                                         bitsPerComponent: 8, bytesPerRow: 0, space: grid.colorSpace,
+                                         bitmapInfo: info) else { return nil }
+            raster.translateBy(x: -pixels.minX, y: pixels.maxY)
+            raster.scaleBy(x: grid.scale, y: -grid.scale)
+            self.rect = pixels.applying(factor.inverted())
+            render(raster, self.rect)
+            guard let image = raster.makeImage() else { return nil }
+            self.image = image
+        }
+
+        func draw(in ctx: CGContext, offset: CGPoint = .zero) {
+            ctx.saveGState()
+            ctx.interpolationQuality = .none
+            ctx.translateBy(x: rect.minX + offset.x, y: rect.maxY + offset.y)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(image, in: CGRect(origin: .zero, size: rect.size))
+            ctx.restoreGState()
+        }
+    }
+
+    private var shadow: (grid: Grid, size: CGSize, tile: Tile)?
+
+    func drawShadow(in ctx: CGContext, grid: Grid, frame: CGRect, margin: CGFloat,
+                    render: (CGContext, CGRect, CGPath) -> Void) -> Bool {
+        if shadow?.grid != grid || shadow?.size != frame.size {
+            let local = CGRect(origin: .zero, size: frame.size)
+            let radius = ChromeCard.Kind.magnifier.material.0
+            let shape = CGPath(roundedRect: local, cornerWidth: radius, cornerHeight: radius, transform: nil)
+            shadow = Tile(local.insetBy(dx: -margin, dy: -margin), grid: grid) { raster, bounds in
+                render(raster, bounds, shape)
+            }.map { (grid, frame.size, $0) }
+        }
+        guard let shadow else { return false }
+        shadow.tile.draw(in: ctx, offset: frame.origin)
+        return true
+    }
+
+}
+
 @MainActor
 struct OverlayChromeEngine {
     static func layout(_ state: OverlayChromeState) -> OverlayChromeLayout {
@@ -1843,16 +1975,23 @@ struct OverlayChromeEngine {
     }
 
     fileprivate static func draw(_ layout: OverlayChromeLayout, in ctx: CGContext, dirtyRect: CGRect,
-                                 shadows: OverlayShadowSpace, backdrop: () -> CGImage?, sample: (Int, Int) -> RGBAColor?) {
+                                 shadows: OverlayShadowSpace, loupeCache: LoupeShadowCache?,
+                                 backdrop: () -> CGImage?, sample: (Int, Int) -> RGBAColor?) {
         let engine = Self(layout: layout, shadows: shadows)
-        for card in layout.cards where card.dirtyFrame(windowed: layout.windowed).intersects(dirtyRect) {
+        var painted = CGRect.null
+        for card in layout.cards {
+            let frame = card.dirtyFrame(windowed: layout.windowed)
+            guard frame.intersects(dirtyRect) else { continue }
             let (radius, arrowW, arrowH, offset, blur, lightAlpha, darkAlpha) = card.kind.material
             let dark = card.kind == .magnifier || layout.dark
             let path = engine.makeCalloutBubblePath(rect: card.frame, cornerRadius: radius * card.scale,
                                                    arrowX: card.arrowX, arrowOnTop: card.arrowOnTop,
                                                    arrowWidth: arrowW * card.scale, arrowHeight: arrowH * card.scale)
+            let cache = card.kind == .magnifier && !painted.intersects(frame) ? loupeCache : nil
             engine.drawFrostedMaterial(in: ctx, path: path, dark: dark, backdrop: backdrop,
-                                       shadowOffsetY: offset, shadowBlur: blur, shadowAlpha: dark ? darkAlpha : lightAlpha)
+                                       shadowOffsetY: offset, shadowBlur: blur, shadowAlpha: dark ? darkAlpha : lightAlpha,
+                                       loupeCache: cache)
+            painted = painted.union(frame)
             switch card.kind {
             case .toolbar, .style:
                 engine.drawControls(card, in: ctx, dirtyRect: dirtyRect)
@@ -2109,57 +2248,62 @@ struct OverlayChromeEngine {
         return p
     }
 
-    private func drawFrostedMaterial(
-        in ctx: CGContext,
-        path: CGPath,
-        dark: Bool,
-        backdrop: () -> CGImage?,
-        shadowOffsetY: CGFloat = 3.5,
-        shadowBlur: CGFloat = 16.0,
-        shadowAlpha: CGFloat = 0.22
-    ) {
-        let bbox = path.boundingBoxOfPath
-        let solidShadowFill = dark
-            ? CGColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 1.0)
-            : CGColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 1.0)
-
-        // A shadow drawn into the pin panel would intercept clicks outside the toolbar.
-        if !isWindowedPinAnnotation {
-            // 1. Dual physical shadow (ambient + crisp contact shadow) clipped OUTSIDE the glass body
+    private func drawCardShadows(in ctx: CGContext, path: CGPath, bounds: CGRect, dark: Bool,
+                                 offset: CGFloat, blur: CGFloat, alpha: CGFloat, space: OverlayShadowSpace,
+                                 deviceScale: CGFloat = 1) {
+        let fill = dark ? CGColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 1)
+            : CGColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 1)
+        ctx.saveGState()
+        let outside = CGMutablePath()
+        outside.addRect(bounds)
+        outside.addPath(path)
+        ctx.addPath(outside)
+        ctx.clip(using: .evenOdd)
+        for (offset, blur, alpha) in [(offset, blur, alpha), (1.0, 2.5, dark ? 0.28 : 0.12)] {
             ctx.saveGState()
-            let outside = CGMutablePath()
-            outside.addRect(bounds)
-            outside.addPath(path)
-            ctx.addPath(outside)
-            ctx.clip(using: .evenOdd)
-
-            for (offset, blur, alpha) in [(shadowOffsetY, shadowBlur, shadowAlpha), (1.0, 2.5, dark ? 0.28 : 0.12)] {
-                ctx.saveGState()
-                shadows.set(in: ctx, offset: offset, blur: blur,
-                              color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: alpha))
-                ctx.fill(path, color: solidShadowFill)
-                ctx.restoreGState()
-            }
+            space.set(in: ctx, offset: offset * deviceScale, blur: blur * deviceScale,
+                      color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: alpha))
+            ctx.fill(path, color: fill)
             ctx.restoreGState()
         }
+        ctx.restoreGState()
+    }
 
-        // 2. Real underlying screen optical blur + vertical Liquid Glass tint wash
-        ctx.saveGState()
-        ctx.addPath(path)
-        ctx.clip()
-
-        if let blurCG = backdrop() {
-            ctx.saveGState()
-            ctx.interpolationQuality = .high
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(blurCG, in: CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height))
-            ctx.restoreGState()
+    private func drawFrostedMaterial(in ctx: CGContext, path: CGPath, dark: Bool, backdrop: () -> CGImage?,
+                                     shadowOffsetY: CGFloat, shadowBlur: CGFloat, shadowAlpha: CGFloat,
+                                     loupeCache: LoupeShadowCache?) {
+        let bbox = path.boundingBoxOfPath
+        // Shadows must not extend the hit region of a windowed pin editor.
+        if !isWindowedPinAnnotation {
+            // The combined raster is exact over a clear chrome plane. An
+            // earlier card underneath must see the two shadow passes separately.
+            let cached: Bool
+            if let cache = loupeCache, let grid = LoupeShadowCache.Grid(ctx) {
+                cached = cache.drawShadow(in: ctx, grid: grid, frame: bbox, margin: 3 * shadowBlur + shadowOffsetY) { tile, rect, shape in
+                    drawCardShadows(in: tile, path: shape, bounds: rect, dark: dark, offset: shadowOffsetY,
+                                    blur: shadowBlur, alpha: shadowAlpha, space: .detachedBitmap, deviceScale: grid.scale)
+                }
+            } else { cached = false }
+            if !cached {
+                drawCardShadows(in: ctx, path: path, bounds: bounds, dark: dark, offset: shadowOffsetY,
+                                blur: shadowBlur, alpha: shadowAlpha, space: shadows)
+            }
         }
 
         let glassFill = dark
             ? CGColor(srgbRed: 0.110, green: 0.110, blue: 0.125, alpha: 0.95)
             : CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.clip()
+        if let image = backdrop() {
+            ctx.saveGState()
+            ctx.interpolationQuality = .high
+            ctx.translateBy(x: 0, y: bounds.height)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(image, in: CGRect(origin: .zero, size: bounds.size))
+            ctx.restoreGState()
+        }
         ctx.fill(bbox, color: glassFill)
         ctx.restoreGState()
 
@@ -2513,6 +2657,9 @@ struct OverlayChromeEngine {
         }
     }
 
+    private static let magnifierHexFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+    private static let magnifierPositionFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+    private static let magnifierKeycapFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
     private static let colorCopyCheckmark = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
         .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
             .applying(NSImage.SymbolConfiguration(paletteColors: [
@@ -2537,17 +2684,22 @@ struct OverlayChromeEngine {
         ctx.addPath(gridClip)
         ctx.clip()
         let half = gridCells / 2
-        for dy in -half...half {
-            for dx in -half...half {
-                let c = sample(pxX + dx, pxY + dy)
-                let r = CGRect(
-                    x: gx0 + CGFloat(dx + half) * cellSize,
-                    y: gy0 + CGFloat(dy + half) * cellSize,
-                    width: cellSize,
-                    height: cellSize
-                )
-                ctx.fill(r, color: c?.cgColor ?? CGColor(gray: 0.35, alpha: 1))
-                ctx.stroke(r, color: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.05), width: 0.5)
+        let missing = CGColor(gray: 0.35, alpha: 1)
+        var previousColor: RGBAColor?
+        ctx.setFillColor(missing)
+        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.05))
+        ctx.setLineWidth(0.5)
+        for y in -half...half {
+            for x in -half...half {
+                let color = sample(pxX + x, pxY + y)
+                if color != previousColor {
+                    ctx.setFillColor(color?.cgColor ?? missing)
+                    previousColor = color
+                }
+                let rect = CGRect(x: gx0 + CGFloat(x + half) * cellSize, y: gy0 + CGFloat(y + half) * cellSize,
+                                  width: cellSize, height: cellSize)
+                ctx.fill(rect)
+                ctx.stroke(rect)
             }
         }
         // Subtle optical crosshair bands + crisp center pixel reticle
@@ -2575,13 +2727,9 @@ struct OverlayChromeEngine {
         ctx.fillEllipse(in: swatchRect, color: centerColor?.cgColor ?? CGColor(gray: 0.35, alpha: 1))
         ctx.strokeEllipse(in: swatchRect, color: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.72), width: 1.0)
 
-        let monoFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
-        let coordFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
-        let keycapFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
-
         drawMagnifierLabel(
             centerColor?.hexString ?? "—", at: CGPoint(x: gx0 + 17.5, y: infoY),
-            font: monoFont, color: CGColor(gray: 1, alpha: 1), in: ctx
+            font: Self.magnifierHexFont, color: CGColor(gray: 1, alpha: 1), in: ctx
         )
 
         // Mini [C] keycap pill on the right of HEX
@@ -2605,13 +2753,13 @@ struct OverlayChromeEngine {
         } else {
             drawMagnifierLabel(
                 "C", at: CGPoint(x: capRect.minX + 5.5, y: capRect.minY + 1.5),
-                font: keycapFont, color: CGColor(gray: 0.88, alpha: 1), in: ctx
+                font: Self.magnifierKeycapFont, color: CGColor(gray: 0.88, alpha: 1), in: ctx
             )
         }
 
         drawMagnifierLabel(
             magnifier.label, at: CGPoint(x: gx0, y: infoY + 19.5),
-            font: coordFont, color: CGColor(gray: 0.74, alpha: 1), in: ctx
+            font: Self.magnifierPositionFont, color: CGColor(gray: 0.74, alpha: 1), in: ctx
         )
         ctx.restoreGState()
 
@@ -3524,6 +3672,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private let surface = LayeredOverlaySurface()
+    private let loupeCache = LoupeShadowCache()
     private var displayedMask: OverlayMask?
     private var displayedBacking: BackingState?
     private var displayedChrome: OverlayChromeLayout?
@@ -3578,7 +3727,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         surface.chrome.paint = { [weak self] ctx, dirty in
             guard let self, let displayedChrome else { return }
             observeLayerDraw?(.chrome, dirty)
-            drawChrome(displayedChrome, in: ctx, dirty: dirty)
+            drawChrome(displayedChrome, in: ctx, dirty: dirty, loupeCache: loupeCache)
         }
     }
 
@@ -3695,14 +3844,15 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func drawChrome(_ layout: OverlayChromeLayout, in ctx: CGContext, dirty: CGRect,
-                            shadows: OverlayShadowSpace = .window) {
+                            shadows: OverlayShadowSpace = .window, loupeCache: LoupeShadowCache? = nil) {
         let sample: ((Int, Int) -> RGBAColor?)?
         if let snapshot = screenSnapshot, let loupe = layout.magnifier, layout.frame(.magnifier).intersects(dirty) {
             sample = coordinator?.colorSample(snapshot.cgImage, x: loupe.pixelX, y: loupe.pixelY)
         } else {
             sample = nil
         }
-        OverlayChromeEngine.draw(layout, in: ctx, dirtyRect: dirty, shadows: shadows, backdrop: backdrop, sample: { sample?($0, $1) })
+        OverlayChromeEngine.draw(layout, in: ctx, dirtyRect: dirty, shadows: shadows, loupeCache: loupeCache,
+                                 backdrop: backdrop, sample: { sample?($0, $1) })
     }
 
     private func drawDesktop(in ctx: CGContext) {
