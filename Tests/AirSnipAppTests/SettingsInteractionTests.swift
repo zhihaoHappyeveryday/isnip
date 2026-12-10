@@ -720,6 +720,21 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testCompressionLevelFollowsMasterSwitchInCategoryAndSearch() async throws {
+        for query in ["", "compress"] {
+            for enabled in [false, true] {
+                try await withSettingsWindow(tab: .captureAndPin, query: query, configure: {
+                    $0.smartPngCompression = enabled
+                }) { window, app in
+                    let balanced = try await waitForSetting("Balanced", in: window)
+                    _ = (balanced as AnyObject).accessibilityPerformPress?()
+                    XCTAssertEqual(app.config.pngCompressionQuality, enabled ? .balanced : .visuallyLossless)
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testPinHistoryDirectoryIsEditableInCaptureAndReadOnlyInAbout() async throws {
         try await withSettingsWindow(language: .zhHans, tab: .captureAndPin) { window, app in
             let saveFrame = try settingFrame(await waitForSetting("保存位置", in: window))
@@ -781,6 +796,7 @@ final class SettingsInteractionTests: XCTestCase {
         tab: SettingsTab = .toolbar, query: String = "", page: ToolbarSettingsPage = .visibility,
         recorder: ShortcutRecorder? = nil, login: LoginItemSettings? = nil,
         openURL: @escaping (URL) -> Void = { XCTFail("Unexpected URL: \($0)") },
+        configure: (inout AirSnipConfig) -> Void = { _ in },
         _ check: (NSWindow, AirSnipAppController) async throws -> Void
     ) async throws {
         _ = NSApplication.shared
@@ -801,6 +817,7 @@ final class SettingsInteractionTests: XCTestCase {
         config.language = language
         config.toolbar = toolbar
         config.lastSaveDirectory = root.path
+        configure(&config)
         try config.save(to: configURL)
         let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
         let login = login ?? LoginItemSettings(read: { .notRegistered }, register: { XCTFail() }, unregister: { XCTFail() })
