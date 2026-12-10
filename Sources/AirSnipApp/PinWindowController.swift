@@ -367,15 +367,21 @@ public final class PinManager: ObservableObject {
         handleClipboard: @escaping () -> Bool = { false },
         completion: @escaping () -> Void = {}
     ) {
+        restoreLastClosedPin(
+            config: config, historyRequest: historyRequest, canAcceptRestore: canAcceptRestore,
+            prepareClipboard: { handled in handled(handleClipboard()) }, completion: completion
+        )
+    }
+
+    func restoreLastClosedPin(
+        config: AirSnipConfig, historyRequest: HistoryRestoreRequest?, canAcceptRestore: @escaping () -> Bool,
+        prepareClipboard: @escaping (@escaping (Bool) -> Void) -> Void, completion: @escaping () -> Void
+    ) {
         let request = historyRequest ?? makeHistoryRestoreRequest()
         performHistoryAction { [weak self] in
-            guard let self else {
-                completion()
-                return
-            }
-            self.restoreAfterSettings(
-                request, config: config, canAcceptRestore: canAcceptRestore, handleClipboard: handleClipboard, completion: completion
-            )
+            guard let self else { completion(); return }
+            self.restoreAfterSettings(request, config: config, canAcceptRestore: canAcceptRestore,
+                                      prepareClipboard: prepareClipboard, completion: completion)
         }
     }
 
@@ -383,18 +389,20 @@ public final class PinManager: ObservableObject {
         _ request: HistoryRestoreRequest,
         config: AirSnipConfig,
         canAcceptRestore: @escaping () -> Bool,
-        handleClipboard: @escaping () -> Bool,
+        prepareClipboard: @escaping (@escaping (Bool) -> Void) -> Void,
         completion: @escaping () -> Void
     ) {
         func acceptsHistory(in manager: PinManager) -> Bool {
             !manager.isQuitting && canAcceptRestore() && request.hideAllGeneration == manager.hideAllGeneration
         }
 
-        history.restoreLast(if: { [weak self] hasHistory in
-            guard let self, canAcceptRestore(), !self.isQuitting, !handleClipboard() else { return false }
+        history.restoreLast(whenReady: { [weak self] hasHistory, proceed in
+            guard let self, canAcceptRestore(), !self.isQuitting else { proceed(false); return }
             // Only history expires. A queued clipboard copy still has priority.
-            return hasHistory && request.hideAllGeneration == self.hideAllGeneration
-                && self.canOpenPin(config: self.getConfig?() ?? config)
+            prepareClipboard { handled in
+                proceed(!handled && hasHistory && request.hideAllGeneration == self.hideAllGeneration
+                    && self.canOpenPin(config: self.getConfig?() ?? config))
+            }
         }, reserveOversized: { [weak self] in
             guard let self, acceptsHistory(in: self),
                   self.canPreparePin(config: self.getConfig?() ?? config, oversized: true) else { return false }
@@ -485,7 +493,7 @@ public final class PinManager: ObservableObject {
         }
     }
 
-    fileprivate static func oversized(_ image: CGImage) -> Bool {
+    static func oversized(_ image: CGImage) -> Bool {
         (PixelCost.bytes(width: image.width, height: image.height, stride: image.bytesPerRow) ?? Int.max) > PixelCost.budget
     }
 

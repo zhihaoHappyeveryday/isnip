@@ -31,11 +31,24 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     var writeClipboardImage = OutputService.copyImageToClipboard(_:backingScale:config:to:onPublished:)
     private var preparedClipboardPin: OutputService.ClipboardOffer?
     private struct ClipboardDraft {
+        enum Backing {
+            case hot(PinAnnotationState)
+            case cold(PinColdStore.Draft)
+
+            var recipe: PinAnnotationState.Recipe {
+                switch self {
+                case .hot(let state): state.recipe
+                case .cold(let draft): draft.recipe
+                }
+            }
+        }
+
         let token: UUID
         let board: NSPasteboard
         let version: OutputService.ClipboardVersion
-        var state: PinAnnotationState
-        var compression: PinBaseImageCompression?
+        let copyID: OutputService.ClipboardCopyID
+        var backing: Backing
+        var write: PinColdStore.Write?
     }
 
     private var publicationToken: UUID?
@@ -688,7 +701,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     private func clearClipboardDraft() {
-        clipboardDraft?.compression?.cancel()
+        clipboardDraft?.write?.cancel()
         clipboardDraft = nil
     }
 
@@ -871,11 +884,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         ocrBubbleManager.recognizeFile(OutputService.selectOCRFile(), config: config)
     }
 
+    private var canPinOrRestore: Bool {
+        !saves.blocksNewEditor && !isCapturingSnapshots && activeCaptureSession == nil && !pinManager.isQuitting
+    }
+
     public func triggerPinOrRestore(from pasteboard: NSPasteboard? = nil, completion: @escaping () -> Void = {}) {
-        guard !saves.blocksNewEditor, !isCapturingSnapshots, activeCaptureSession == nil, !pinManager.isQuitting else {
-            completion()
-            return
-        }
+        guard canPinOrRestore else { completion(); return }
         discardChangedClipboardDraft()
         let historyRequest = pinManager.makeHistoryRestoreRequest()
         let board = pasteboard ?? pinManager.pasteboard
@@ -891,24 +905,23 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         discardChangedClipboardDraft()
         if wantsClipboard { pendingClipboardReaders += 1 }
         pinManager.restoreLastClosedPin(config: config, historyRequest: historyRequest, canAcceptRestore: { [weak self] in
-            guard let self else { return false }
-            return !self.saves.blocksNewEditor && !self.pinManager.isQuitting && !self.isCapturingSnapshots && self.activeCaptureSession == nil
-        }, handleClipboard: { [weak self] in
-            guard let self, wantsClipboard, requestedCopyID != self.lastPinnedClipboardCopy else { return false }
+            self?.canPinOrRestore == true
+        }, prepareClipboard: { [weak self] handled in
+            guard let self, wantsClipboard, requestedCopyID != self.lastPinnedClipboardCopy else { handled(false); return }
             // The copy ID deduplicates pins; the physical version freezes which bytes this request may read.
             if self.preparedClipboardPin?.version != version {
                 self.preparedClipboardPin = self.readClipboardOffer(board, version, self.lastPinnedClipboardCopy)
             }
             self.discardChangedClipboardDraft()
-            guard let offer = self.preparedClipboardPin, offer.version == version, offer.copyID == requestedCopyID else { return true }
+            guard let offer = self.preparedClipboardPin, offer.version == version, offer.copyID == requestedCopyID else { handled(true); return }
             let oversized = (offer.estimatedBytes ?? 0) > PixelCost.budget
-            guard self.pinManager.canPreparePin(config: self.config, oversized: oversized) else { return true }
+            guard self.pinManager.canPreparePin(config: self.config, oversized: oversized) else { handled(true); return }
             guard let clip = offer.prepare() else {
                 self.discardChangedClipboardDraft()
-                return false
+                handled(false)
+                return
             }
-            self.pinFromClipboard(clip, version: offer.version)
-            return true
+            self.openClipboardOffer(clip, from: board, version: version) { handled(true) }
         }, completion: { [weak self] in
             if wantsClipboard, let self {
                 self.pendingClipboardReaders -= 1
@@ -918,16 +931,47 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         })
     }
 
-    private func pinFromClipboard(_ clip: OutputService.ClipboardPin, version: OutputService.ClipboardVersion) {
+    private func openClipboardOffer(_ clip: OutputService.ClipboardPin, from board: NSPasteboard,
+                                    version: OutputService.ClipboardVersion, completion: @escaping () -> Void) {
         discardChangedClipboardDraft()
-        var borrowed: ClipboardDraft?
-        if clip.originalText == nil, let draft = clipboardDraft, draft.version == version {
-            if draft.state.matching(clip.cgImage) != nil {
-                borrowed = draft
-            } else {
-                discardClipboardDraft(token: draft.token)
+        guard canPinOrRestore else { completion(); return }
+        guard clip.originalText == nil, let draft = clipboardDraft, draft.version == version, draft.copyID == clip.copyID else {
+            pinFromClipboard(clip)
+            completion()
+            return
+        }
+        guard draft.backing.recipe.matches(clip.cgImage) else {
+            discardClipboardDraft(token: draft.token)
+            pinFromClipboard(clip)
+            completion()
+            return
+        }
+
+        switch draft.backing {
+        case .hot(let state):
+            pinFromClipboard(clip, annotation: state, token: draft.token)
+            completion()
+        case .cold(let cold):
+            guard pinManager.canPreparePin(config: config, oversized: PinManager.oversized(clip.cgImage)) else { completion(); return }
+            let token = draft.token
+            pinManager.coldStore.read(cold.load) { [weak self] state in
+                defer { completion() }
+                guard let self else { return }
+                self.discardChangedClipboardDraft()
+                guard self.canPinOrRestore, self.clipboardDraft?.token == token,
+                      OutputService.ClipboardVersion(board) == version, self.lastPinnedClipboardCopy != clip.copyID,
+                      OutputService.clipboardCopyID(for: board, currentRevision: version.changeCount) == clip.copyID else { return }
+                guard let state else {
+                    ToastHUD.show(L10n.tr("待接力的标注无法读取，可重试", "Could not read the copied annotation. Try again.",
+                                         in: self.config.language), kind: .warning)
+                    return
+                }
+                self.pinFromClipboard(clip, annotation: state, token: token)
             }
         }
+    }
+
+    private func pinFromClipboard(_ clip: OutputService.ClipboardPin, annotation: PinAnnotationState? = nil, token: UUID? = nil) {
         let scale = Double(clip.cgImage.width) / max(1.0, Double(clip.pointSize.width))
         var pinCfg = config
         pinCfg.pinPosition = .center
@@ -937,10 +981,10 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             preferredScreenOriginAppKit: nil,
             config: pinCfg,
             originalText: clip.originalText,
-            annotationState: borrowed?.state
+            annotationState: annotation
         ) else { return }
-        if let borrowed { discardClipboardDraft(token: borrowed.token) }
         pin.show()
+        if let token { discardClipboardDraft(token: token) }
         pin.scheduleBaseImageCompression()
         rememberPinnedClipboardCopy(clip.copyID)
         if clip.isTextPreviewClipped {
@@ -1060,24 +1104,17 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
               publication.version == OutputService.ClipboardVersion(board), publication.allowsAnnotationHandoff,
               let state = output.state?.matching(output.image) else { return }
         let token = publication.token
-        clipboardDraft = ClipboardDraft(token: token, board: board, version: publication.version, state: state)
-        guard case .raw(let image) = state.baseImage else { return }
-        let job = PinBaseImageCompression(assetID: state.assetID, image: image)
-        clipboardDraft?.compression = job
-        pinManager.compressAnnotationBase(job) { [weak self] data in
-            self?.finishClipboardCompression(job, token: token, data: data)
+        let copyID = OutputService.clipboardCopyID(for: board, currentRevision: publication.version.changeCount)
+        guard publication.version == OutputService.ClipboardVersion(board) else { return }
+        let job = PinColdStore.Write(annotation: state)
+        clipboardDraft = ClipboardDraft(token: token, board: board, version: publication.version, copyID: copyID,
+                                         backing: .hot(state), write: job)
+        pinManager.coldStore.write(job, encodeBase: pinManager.encodeAnnotationBase) { [weak self] assets in
+            guard let self, self.clipboardDraft?.token == token else { return }
+            self.discardChangedClipboardDraft()
+            self.clipboardDraft?.write = nil
+            if let draft = assets?.draft { self.clipboardDraft?.backing = .cold(draft) }
         }
-    }
-
-    private func finishClipboardCompression(_ job: PinBaseImageCompression, token: UUID, data: Data?) {
-        guard let draft = clipboardDraft, draft.token == token, draft.compression === job else { return }
-        guard draft.board.changeCount == draft.version.changeCount else {
-            discardClipboardDraft(token: token)
-            return
-        }
-        clipboardDraft?.compression = nil
-        guard draft.state.assetID == job.assetID, case .raw = draft.state.baseImage, let data else { return }
-        clipboardDraft?.state.baseImage = .compressedPNG(data)
     }
 
     var longshotSaveIO = LongshotSavePNG.IO()

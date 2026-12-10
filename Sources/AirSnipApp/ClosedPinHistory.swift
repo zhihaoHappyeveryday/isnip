@@ -425,6 +425,17 @@ final class ClosedPinHistory: @unchecked Sendable {
         accept: @escaping @MainActor (PinSnapshot?) -> Bool,
         completion: @escaping @MainActor (_ restored: Bool, _ skippedUnreadable: Bool) -> Void
     ) {
+        restoreLast(whenReady: { hasHistory, proceed in proceed(shouldRestore(hasHistory)) },
+                    reserveOversized: reserveOversized, releaseOversized: releaseOversized, accept: accept, completion: completion)
+    }
+
+    func restoreLast(
+        whenReady: @escaping @MainActor (Bool, @escaping (Bool) -> Void) -> Void,
+        reserveOversized: @escaping @MainActor () -> Bool,
+        releaseOversized: @escaping @MainActor () -> Void,
+        accept: @escaping @MainActor (PinSnapshot?) -> Bool,
+        completion: @escaping @MainActor (Bool, Bool) -> Void
+    ) {
         queue.async {
             self.retryUnreadableManifest()
             self.failedIDs.removeAll()
@@ -434,14 +445,13 @@ final class ClosedPinHistory: @unchecked Sendable {
             let eligible = self.entries.suffix(self.limit).reversed().map { $0.id }
             self.restoreQueue.append {
                 Self.onMain {
-                    let proceed = shouldRestore(!eligible.isEmpty)
-                    self.queue.async {
-                        if proceed {
+                    whenReady(!eligible.isEmpty) { proceed in
+                        self.queue.async {
+                            guard proceed else { self.finishRestore(false, false, completion); return }
                             let request = RestoreRequest(reserveOversized: reserveOversized, releaseOversized: releaseOversized,
                                                          accept: accept, completion: completion)
                             self.offer(eligible[...], to: request, skipped: false)
                         }
-                        else { self.finishRestore(false, false, completion) }
                     }
                 }
             }
