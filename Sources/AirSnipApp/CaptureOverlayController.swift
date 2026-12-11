@@ -509,6 +509,7 @@ public final class CaptureSessionCoordinator: NSObject {
         previewCanvas = canvas
         if let previewCache { previewCache.changeSource(invalidate: invalidate); return previewCache }
         let cache = BlurPreview(workerQueue: blurPreviewQueue, missingTile: isPinAnnotation ? .coverSource : .showSource,
+                                coveredObjectIDs: isPinAnnotation ? canvas.entryBlurIDs : nil,
                                 invalidate: invalidate)
         previewCache = cache
         return cache
@@ -4026,7 +4027,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         ctx.clear(dirty)
         drawCanvasBase(in: ctx, shadows: shadows)
         if let selection = drawableSelection {
-            if firstBlurFrame == nil { drawAnnotations(visibleObjects, selection: selection, in: ctx) }
+            if firstBlurFrame == nil { drawAnnotations(selection: selection, in: ctx) }
             drawSelectionFrameAndHandles(in: ctx, selection: selection, shadows: shadows)
             drawSelectedAnnotationFrame(in: ctx, selection: selection, shadows: shadows)
         }
@@ -4103,6 +4104,15 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private var activeObject: AnnotationObject? {
         guard let activeObjectID else { return nil }
         return document.objects.first { $0.id == activeObjectID }
+    }
+
+    fileprivate var entryBlurIDs: Set<UUID> {
+        Set((entryState?.document.objects ?? []).compactMap { $0.kind.toolbarTool == .blur ? $0.id : nil })
+    }
+
+    private var activeBlurID: UUID? {
+        guard let activeObject, activeObject.kind.toolbarTool == .blur else { return nil }
+        return activeObject.id
     }
 
     private struct InkStamp: Equatable {
@@ -4249,11 +4259,13 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 ctx.saveGState()
                 ctx.clip(to: activePatch)
                 drawCanvasBase(in: ctx)
-                drawAnnotations(visibleObjects, selection: selection, in: ctx, live: true)
+                drawAnnotations(selection: selection, in: ctx, live: true)
                 ctx.restoreGState()
             }
         } else if firstBlurFrame == nil, let activeObject {
-            drawAnnotations([activeObject], selection: selection, in: ctx, live: true)
+            // An empty paint pass still retires any pending tiles for the blur being edited.
+            let objects = activeObject.kind.toolbarTool == .blur ? [] : [activeObject]
+            drawAnnotations(objects, selection: selection, in: ctx, live: true)
         }
         drawSelectionFrameAndHandles(in: ctx, selection: selection)
         drawSelectedAnnotationFrame(in: ctx, selection: selection)
@@ -4265,13 +4277,17 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         overlayMask?.draw(in: ctx, bounds: bounds, grid: grid)
     }
 
-    private func drawAnnotations(_ objects: [AnnotationObject], selection sel: ASRect, in ctx: CGContext, live: Bool = false) {
+    private func drawAnnotations(_ objects: [AnnotationObject]? = nil, selection sel: ASRect, in ctx: CGContext, live: Bool = false) {
+        let visible = visibleObjects
+        let scene = activeBlurID.map { id in visible.filter { $0.id != id } } ?? visible
+        let objects = objects ?? scene
         let projection = documentProjection
         let clip = projection.documentRect(sel)
         let transform = projection.transform.concatenating(live ? viewportTransform : ctx.ctm)
         let preview = coordinator?.preview(for: self)
-        preview?.beginFrame(selection: clip, objects: visibleObjects, transform: transform)
+        preview?.beginFrame(selection: clip, objects: scene, transform: transform)
         defer { preview?.endFrame() }
+        guard !objects.isEmpty else { return }
         let source: ImagePixelSource?
         let origin: ASPoint
         let scale: CGSize
@@ -4295,7 +4311,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func resolveFirstBlurFrame() {
-        if let entryState, document.objects != entryState.document.objects {
+        if activeBlurID != nil || document.objects != entryState?.document.objects {
             firstBlurFrame = nil
             return
         }
@@ -4327,10 +4343,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             return
         }
         let dirty = rect.applying(documentProjection.transform)
-        let committed = committedObjects.contains { $0.kind.toolbarTool == .blur && inkBounds($0).intersects(dirty) }
-        let active = activeObject.map { $0.kind.toolbarTool == .blur && inkBounds($0).intersects(dirty) } ?? false
-        surface.invalidate(CanvasDamage(committed: committed ? dirty : .null,
-                                        active: active || activePatch.intersects(dirty) ? dirty : .null))
+        guard committedObjects.contains(where: { $0.kind.toolbarTool == .blur && inkBounds($0).intersects(dirty) }) else { return }
+        surface.invalidate(CanvasDamage(committed: dirty, active: activePatch.intersects(dirty) ? dirty : .null))
     }
 
     private func drawSelectedAnnotationFrame(in ctx: CGContext, selection: ASRect,

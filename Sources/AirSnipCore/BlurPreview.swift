@@ -68,14 +68,16 @@ public final class BlurPreview {
     public private(set) var sourceID: UUID
     private var invalidate: (CGRect) -> Void
     private let queue: DispatchQueue
-    let missingTile: MissingTile
+    private let missingTile: MissingTile
+    private let coveredObjectIDs: Set<UUID>?
     private var tiles: [PreviewTile: (image: CGImage, cost: Int, use: UInt64)] = [:]
     let textLayouts = AnnotationTextLayoutCache()
 
     private var use: UInt64 = 0
     private(set) var bytes = 0
-    private var batch: [PreviewTile: (ImagePixelSource, CGRect)] = [:]
-    private var pending: [PreviewTile: (ImagePixelSource, CGRect)] = [:]
+    private typealias Job = (source: ImagePixelSource, rect: CGRect, demands: Set<Demand>)
+    private var batch: [PreviewTile: Job] = [:]
+    private var pending: [PreviewTile: Job] = [:]
     private var running: (PreviewTile, PreviewRead)?
     private var stopped = false
 
@@ -84,13 +86,19 @@ public final class BlurPreview {
     }
 
     package init(sourceID: UUID = UUID(), workerQueue: DispatchQueue? = nil, missingTile: MissingTile,
-                 invalidate: @escaping (CGRect) -> Void) {
+                 coveredObjectIDs: Set<UUID>? = nil, invalidate: @escaping (CGRect) -> Void) {
         self.sourceID = sourceID
         self.queue = workerQueue ?? DispatchQueue(label: "io.zzusec.isnip.blur-preview", qos: .userInitiated)
         self.missingTile = missingTile
+        self.coveredObjectIDs = coveredObjectIDs
         self.invalidate = invalidate
     }
-    private struct Demand: Equatable { let bounds: ASRect; let radius: Double }
+
+    func coversMissingTile(for objectID: UUID) -> Bool {
+        missingTile == .coverSource && (coveredObjectIDs?.contains(objectID) ?? true)
+    }
+
+    struct Demand: Hashable { let bounds: ASRect; let radius: Double }
     private var scene: [Demand] = []
     private var selection: ASRect?
     private var displayTransform = CGAffineTransform.identity
@@ -115,26 +123,35 @@ public final class BlurPreview {
             guard case .blur(let a, let b, let radius, _) = object.kind else { return nil }
             return Demand(bounds: .between(a, b), radius: radius)
         }
-        if demand != scene || self.selection != selection || displayTransform != transform {
-            pending.removeAll()
-            running?.1.cancel()
+        let viewportChanged = self.selection != selection || displayTransform != transform
+        if viewportChanged || demand != scene {
+            if viewportChanged {
+                pending.removeAll()
+            } else {
+                // Picking up one blur must not retire work for the other committed blurs.
+                let remaining = Set(demand)
+                pending = pending.filter { !$0.value.demands.isDisjoint(with: remaining) }
+            }
+            if let (key, read) = running, pending[key] == nil { read.cancel() }
             scene = demand
             self.selection = selection
             displayTransform = transform
         }
         batch.removeAll(keepingCapacity: true)
     }
-    func request(_ tile: PreviewTile, source: ImagePixelSource, dest: CGRect) -> CGImage? {
+    func request(_ tile: PreviewTile, source: ImagePixelSource, dest: CGRect, demands: Set<Demand> = []) -> CGImage? {
         use &+= 1
         if let hit = tiles[tile] {
             tiles[tile]?.use = use
             return hit.image
         }
-        batch[tile] = (source, dest)
+        batch[tile, default: (source, dest, [])].demands.formUnion(demands)
         return nil
     }
     public func endFrame() {
-        pending.merge(batch) { _, latest in latest }
+        pending.merge(batch) { previous, latest in
+            (latest.source, latest.rect, previous.demands.union(latest.demands))
+        }
         batch.removeAll()
         schedule()
     }
@@ -151,7 +168,7 @@ public final class BlurPreview {
 
     private func schedule() {
         guard !stopped, running == nil, let (key, job) = pending.first else { return }
-        let read = PreviewRead(job.0)
+        let read = PreviewRead(job.source)
         running = (key, read)
         queue.async { [weak self] in
             let image = autoreleasepool { key.render(read) }
@@ -162,7 +179,7 @@ public final class BlurPreview {
     private func receive(_ image: CGImage?, for key: PreviewTile) {
         let accepted = running?.1.current == true
         running = nil
-        if accepted, !stopped, let (_, rect) = pending.removeValue(forKey: key), let image {
+        if accepted, !stopped, let job = pending.removeValue(forKey: key), let image {
             let cost = image.bytesPerRow * image.height
             while bytes + cost > Self.byteBudget, let least = tiles.min(by: { $0.value.use < $1.value.use }) {
                 bytes -= least.value.cost
@@ -171,7 +188,7 @@ public final class BlurPreview {
             use &+= 1
             tiles[key] = (image, cost, use)
             bytes += cost
-            invalidate(rect)
+            invalidate(job.rect)
         }
         schedule()
     }

@@ -270,7 +270,7 @@ public enum AnnotationRenderer {
         in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource, rawOrigin: ASPoint,
         pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview
     ) -> Bool {
-        var visibleTiles: [PreviewTile: CGRect] = [:]
+        var visibleTiles: [PreviewTile: (rect: CGRect, demands: Set<BlurPreview.Demand>)] = [:]
         for object in objects {
             guard case let .blur(a, b, radius, _) = object.kind else { continue }
             let bounds = ASRect.between(a, b)
@@ -278,14 +278,17 @@ public enum AnnotationRenderer {
                   let region = BlurRegion(bounds: bounds, radiusInPoints: radius, source: source,
                                           origin: rawOrigin, scale: pixelsPerPoint) else { continue }
             let visible = clipBounds.cgRect.intersection(bounds.cgRect)
-            region.forEachPreviewTile(transform: ctx.ctm, sourceID: preview.sourceID, visible: visible) { visibleTiles[$0] = $1 }
+            let demand = BlurPreview.Demand(bounds: bounds, radius: radius)
+            region.forEachPreviewTile(transform: ctx.ctm, sourceID: preview.sourceID, visible: visible) { tile, dest in
+                visibleTiles[tile, default: (dest, [])].demands.insert(demand)
+            }
         }
         // Keep the committed preview when this viewport cannot warm up without evicting its own tiles.
         let bytes = visibleTiles.keys.reduce(0) { $0 + $1.core.width * $1.core.height * 4 }
         guard bytes <= BlurPreview.byteBudget else { return false }
         var ready = true
-        for (tile, dest) in visibleTiles {
-            if preview.request(tile, source: source, dest: dest) == nil { ready = false }
+        for (tile, job) in visibleTiles {
+            if preview.request(tile, source: source, dest: job.rect, demands: job.demands) == nil { ready = false }
         }
         return ready
     }
@@ -456,10 +459,12 @@ public enum AnnotationRenderer {
             defer { ctx.restoreGState() }
             let visible = ctx.boundingBoxOfClipPath
             if let preview {
+                let demands: Set<BlurPreview.Demand> = [.init(bounds: box, radius: blurRadius)]
+                let coverSource = preview.coversMissingTile(for: object.id)
                 region.forEachPreviewTile(transform: viewportTransform ?? ctx.ctm, sourceID: preview.sourceID, visible: visible) { key, dest in
-                    if let tile = preview.request(key, source: raw, dest: dest) {
+                    if let tile = preview.request(key, source: raw, dest: dest, demands: demands) {
                         drawBlurTile(tile, at: dest, in: ctx)
-                    } else if preview.missingTile == .coverSource {
+                    } else if coverSource {
                         ctx.setFillColor(CGColor(gray: 0.16, alpha: 1))
                         ctx.fill(dest)
                     }
