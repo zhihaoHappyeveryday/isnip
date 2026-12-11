@@ -752,13 +752,79 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testSaveLocationFollowsAskBeforeSaveOnTheCapturePage() async throws {
+        try await withSettingsWindow(tab: .captureAndPin) { window, app in
+            let askFrame = try settingFrame(await waitForSetting("Ask Where to Save Each Time", in: window))
+            let saveFrame = try settingFrame(await waitForSetting("Save Location", in: window))
+            XCTAssertGreaterThan(askFrame.midY, saveFrame.midY)
+            let hasRowBetween = try LocalAccessibility.matches(in: window) {
+                LocalAccessibility.value("accessibilityRole", on: $0) as? String == NSAccessibility.Role.staticText.rawValue
+            }.contains { element in
+                let frame = try settingFrame(element)
+                // Titles share the same left edge; ignore path and control labels.
+                return abs(frame.minX - askFrame.minX) < 1 && frame.midY < askFrame.midY && frame.midY > saveFrame.midY
+            }
+            XCTAssertFalse(hasRowBetween, "Save Location must immediately follow Ask Where to Save Each Time")
+
+            @MainActor func button(_ label: String, inRow row: NSRect) throws -> NSObject {
+                let buttons = LocalAccessibility.matches(in: window) {
+                    LocalAccessibility.value("accessibilityRole", on: $0) as? String == NSAccessibility.Role.button.rawValue
+                        && LocalAccessibility.value("accessibilityLabel", on: $0) as? String == label
+                }
+                return try XCTUnwrap(buttons.first { abs(try settingFrame($0).midY - row.midY) < 16 }, label)
+            }
+
+            let path = OutputService.displayPath(for: OutputService.defaultSaveDirectoryURL(for: app.config))
+            @MainActor func saveLocationContrasts(enabled: Bool) throws -> [(label: String, contrast: CGFloat)] {
+                let pathFrame = try settingFrame(XCTUnwrap(setting(path, in: window)))
+                var contrasts = [("Path", try renderedContrast(at: pathFrame, in: window))]
+                for label in ["Copy", "Open", "Change…"] {
+                    let action = try button(label, inRow: saveFrame)
+                    // Check interaction without invoking the clipboard, Finder or the folder picker.
+                    XCTAssertEqual(LocalAccessibility.value("isAccessibilityEnabled", on: action) as? Bool, enabled, label)
+                    contrasts.append((label, try renderedContrast(at: settingFrame(action), in: window)))
+                }
+                return contrasts
+            }
+
+            XCTAssertFalse(app.config.askBeforeSave)
+            let enabledContrasts = try saveLocationContrasts(enabled: true)
+            for ask in [true, false] {
+                let choice = try button(ask ? "On" : "Off", inRow: askFrame)
+                XCTAssertTrue((choice as AnyObject).accessibilityPerformPress?() ?? false)
+                XCTAssertEqual(app.config.askBeforeSave, ask)
+                // Let the segmented switch's 0.14 s animation finish before sampling pixels.
+                try await Task.sleep(for: .milliseconds(200))
+                for (initial, current) in zip(enabledContrasts, try saveLocationContrasts(enabled: !ask)) {
+                    if ask {
+                        XCTAssertLessThan(current.contrast, initial.contrast * 0.8, initial.label)
+                    } else {
+                        XCTAssertEqual(current.contrast, initial.contrast, accuracy: 0.03, initial.label)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSaveLocationCanBePreconfiguredInSearchWhileAskBeforeSaveIsOn() async throws {
+        try await withSettingsWindow(tab: .captureAndPin, query: "save location", configure: {
+            $0.askBeforeSave = true
+        }) { window, _ in
+            _ = try await waitForSetting("Save Location", in: window)
+            let change = try await waitForSetting("Change…", in: window)
+            XCTAssertEqual(LocalAccessibility.value("isAccessibilityEnabled", on: change) as? Bool, true)
+            XCTAssertNil(setting("Copy", in: window))
+            XCTAssertNil(setting("Open", in: window))
+        }
+    }
+
+    @MainActor
     func testPinHistoryDirectoryIsEditableInCaptureAndReadOnlyInAbout() async throws {
         try await withSettingsWindow(language: .zhHans, tab: .captureAndPin) { window, app in
             let saveFrame = try settingFrame(await waitForSetting("保存位置", in: window))
             let historyFrame = try settingFrame(await waitForSetting("贴图历史目录", in: window))
-            let askFrame = try settingFrame(await waitForSetting("每次询问保存位置", in: window))
             XCTAssertGreaterThan(saveFrame.midY, historyFrame.midY)
-            XCTAssertGreaterThan(historyFrame.midY, askFrame.midY)
 
             @MainActor func rowButtons(titleFrame: NSRect) throws -> [String] {
                 try LocalAccessibility.matches(in: window) {
@@ -891,6 +957,12 @@ final class SettingsInteractionTests: XCTestCase {
         // The handle is decorative and isn't in the AX tree. Sample the rendered
         // row's trailing edge (aligned with Restore Default Order), away from dividers.
         let area = NSRect(x: trailingEdge - 23, y: row.midY - 6, width: 23, height: 12)
+        // At 1× the antialiased hairlines can be fainter than at 2×.
+        return try renderedContrast(at: area, in: window) > 0.10
+    }
+
+    @MainActor
+    private func renderedContrast(at area: NSRect, in window: NSWindow) throws -> CGFloat {
         window.displayIfNeeded()
         let view = try XCTUnwrap(window.contentView)
         let local = view.convert(window.convertFromScreen(area), from: nil)
@@ -905,8 +977,7 @@ final class SettingsInteractionTests: XCTestCase {
                 lightest = max(lightest, color.redComponent)
             }
         }
-        // At 1× the antialiased hairlines can be fainter than at 2×.
-        return lightest - darkest > 0.10
+        return lightest - darkest
     }
 
     @MainActor

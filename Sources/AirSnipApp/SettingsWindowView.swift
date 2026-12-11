@@ -1328,6 +1328,10 @@ private struct SettingEntry: Identifiable {
     }
 }
 
+private extension AirSnipConfig {
+    var usesFixedSaveLocation: Bool { !askBeforeSave }
+}
+
 private enum SettingsCatalog {
     struct Match: Identifiable {
         let tab: SettingsTab
@@ -1416,14 +1420,15 @@ private enum SettingsCatalog {
         .init("cap.clipcompress", ("压缩剪贴板图片", "Compress Clipboard Images"), .toggle(\.compressClipboardPng),
               pageEnabledWhen: \.smartPngCompression,
               keywords: "截图 capture 压缩剪贴板图片 复制 clipboard compress"),
+        .init("cap.ask", ("每次询问保存位置", "Ask Where to Save Each Time"), .toggle(\.askBeforeSave)),
         .init("cap.savedir", ("保存位置", "Save Location"), .directory(.saveLocation),
+              pageEnabledWhen: \.usesFixedSaveLocation,
               keywords: "截图 capture 保存位置 目录 路径 下载 save location directory downloads"),
         .init("cap.pin-history", pinHistoryDirectory, .directory(.pinHistory(editable: true)),
               infoTip: ("按关闭日期存放贴图。默认跟随截图保存目录。",
                         "Stores closed pins by date. By default, follows the screenshot save location."),
               keywords: "截图 capture 关于 about 贴图历史目录 存储路径 恢复缓存 pin history directory storage cache",
               search: .keepInfoTip),
-        .init("cap.ask", ("每次询问保存位置", "Ask Where to Save Each Time"), .toggle(\.askBeforeSave)),
         .init("cap.format", ("默认格式", "Default Format"), .segmented(.format),
               keywords: "截图 capture 默认格式 PNG JPEG WebP导出 default format"),
         .init("cap.filename", ("文件命名", "Filename Format"), .segmented(.filename)),
@@ -1781,7 +1786,10 @@ private struct SettingsRenderer: View {
         case .colors(let mode):
             text.row { AnnotationColorControls(app: app, mode: mode) }
         case .directory(let directory):
-            text.row { DirectorySettingControl(app: app, directory: directory, searching: searchTab != nil) }
+            text.row {
+                DirectorySettingControl(app: app, directory: directory, searching: searchTab != nil)
+                    .disabled(disabled)
+            }
         case .permission(let permission):
             permissionRow(text, permission)
         case .link(let url, let action, let value):
@@ -1990,6 +1998,7 @@ private struct SettingsRenderer: View {
 private struct DirectorySettingControl: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var lang
+    @Environment(\.isEnabled) private var isEnabled
     @ObservedObject var app: AirSnipAppController
     let directory: SettingDirectory
     let searching: Bool
@@ -2021,9 +2030,11 @@ private struct DirectorySettingControl: View {
 
     var body: some View {
         let url = self.url
+        let opacity = isEnabled ? 1.0 : 0.48
         let path = Text(OutputService.displayPath(for: url))
             .font(.system(size: 12.5, design: .monospaced))
             .foregroundStyle(MagpiePalette(colorScheme: colorScheme).inkMono)
+            .opacity(opacity)
         HStack(spacing: 6) {
             if let pathWidth {
                 path.lineLimit(1).truncationMode(.middle).frame(maxWidth: pathWidth, alignment: .trailing)
@@ -2031,7 +2042,7 @@ private struct DirectorySettingControl: View {
                 path
             }
             if !searching || !isSaveLocation {
-                MagpieCopyButton(value: url.path)
+                MagpieCopyButton(value: url.path).opacity(opacity)
                 MagpieTextAction(L10n.tr("打开", "Open", in: lang)) { open(url) }
             }
             if let editablePath {
