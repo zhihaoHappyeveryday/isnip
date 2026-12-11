@@ -3432,6 +3432,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         case movingObject(id: UUID, lastPoint: ASPoint)
         case resizingObject(id: UUID, handle: ResizeHandle, initialBox: ASRect, initialObject: AnnotationObject)
         case adjustingCornerRadius(id: UUID, box: ASRect)
+        case draggingEndpoint(EndpointHandle, initial: AnnotationObject)
         case adjustingCurveControl(id: UUID, controlIndex: Int)
         case adjustingColorSV(swatchIndex: Int)
         case adjustingColorHue(swatchIndex: Int)
@@ -3964,7 +3965,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         if isWindowedPinAnnotation {
             var footprint = chrome.cards.map { $0.dirtyFrame(windowed: true) }
             if let currentSelection { footprint.append(currentSelection.cgRect.insetBy(dx: -2, dy: -2)) }
-            if textEdit == nil, let selected = document.selectedObject {
+            if let selected = displayedSelectedObject {
                 footprint.append(AnnotationRenderer.gizmoBounds(for: selected, projection: documentProjection))
             }
             surface.restrictWindowedFootprint(to: footprint)
@@ -4089,10 +4090,22 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         return document.objects
     }
 
+    var displayedSelectedObject: AnnotationObject? {
+        guard textEdit == nil, let selected = document.selectedObject else { return nil }
+        if case .drawingNewAnnotation = dragOp {
+            switch activeTool {
+            case .line, .arrow, .freehand, .number: return nil
+            default: break
+            }
+        }
+        return selected
+    }
+
     private var activeObjectID: UUID? {
         switch dragOp {
         case .drawingNewAnnotation(_, let id, _):
             return id
+        case .draggingEndpoint(_, let initial): return initial.id
         case .movingObject(let id, _), .resizingObject(let id, _, _, _),
              .adjustingCornerRadius(let id, _), .adjustingCurveControl(let id, _):
             return id
@@ -4187,7 +4200,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         }
 
         let newActive = drag.map { InkStamp(id: $0.id, bounds: activeBounds, revision: document.revision) }
-        let newGizmos = (selection != nil && textEdit == nil ? document.selectedObject : nil).map {
+        let newGizmos = (selection != nil ? displayedSelectedObject : nil).map {
             InkStamp(id: $0.id, bounds: AnnotationRenderer.gizmoBounds(for: $0, projection: documentProjection), revision: document.revision)
         }
         let selectionChanged = selection != displayedSelection || damage.reproject
@@ -4349,7 +4362,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     private func drawSelectedAnnotationFrame(in ctx: CGContext, selection: ASRect,
                                              shadows: OverlayShadowSpace = .window) {
-        guard textEdit == nil, let selected = document.selectedObject else { return }
+        guard let selected = displayedSelectedObject else { return }
         ctx.saveGState()
         if case .text = selected.kind { ctx.clip(to: selection.cgRect) }
         AnnotationRenderer.drawSelectionGizmos(in: ctx, for: selected, projection: documentProjection, shadowOffset: shadows.y)
@@ -4419,8 +4432,26 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         object.cornerHandlePoint.map(documentProjection.canvasPoint)
     }
 
-    private func hitsAnnotationBorder(_ object: AnnotationObject, at point: ASPoint) -> Bool {
-        object.hitTestFrameBorder(documentProjection.documentPoint(point), band: 6 / documentProjection.minimumScale)
+    private func endpointHandle(at point: ASPoint, for object: AnnotationObject) -> EndpointHandle? {
+        func distance(_ handle: EndpointHandle) -> Double {
+            point.distance(to: documentProjection.canvasPoint(handle.position))
+        }
+        guard let nearest = object.endpointHandles.min(by: { distance($0) < distance($1) }) else { return nil }
+        let radius = distance(nearest)
+        guard radius <= 8 else { return nil }
+        // On short arrows the endpoint and bend hit areas overlap. Keep the closer control reachable.
+        if let curve = object.curveControlPoints,
+           [curve.c1, curve.c2].contains(where: { point.distance(to: documentProjection.canvasPoint($0)) < radius }) {
+            return nil
+        }
+        return nearest
+    }
+
+    private func hitsAnnotationMoveTarget(_ object: AnnotationObject, at point: ASPoint) -> Bool {
+        let local = documentProjection.documentPoint(point)
+        let scale = documentProjection.minimumScale
+        return object.showsSelectionFrame ? object.hitTestFrameBorder(local, band: 6 / scale)
+            : object.hitTestBody(local, tolerance: 6, displayScale: scale)
     }
 
     private func editablePoint(_ point: ASPoint, in selection: ASRect) -> ASPoint {
@@ -4592,7 +4623,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         switch dragOp {
         case .none:
             return nil
-        case .creatingSelection, .drawingNewAnnotation, .adjustingColorSV, .adjustingColorHue:
+        case .creatingSelection, .drawingNewAnnotation, .draggingEndpoint, .adjustingColorSV, .adjustingColorHue:
             return .crosshair
         case .movingSelection, .movingObject:
             return .closedHand
@@ -4612,6 +4643,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             return .openHand
         }
         if textEdit == nil, let selObj = document.selectedObject {
+            if endpointHandle(at: pt, for: selObj) != nil { return .crosshair }
             if let h = annotationResizeHandle(at: pt, for: selObj) {
                 return DirectionalResizeCursor.cursor(for: h)
             }
@@ -4622,7 +4654,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                [curve.c1, curve.c2].contains(where: { pt.distance(to: documentProjection.canvasPoint($0)) <= 8 }) {
                 return .pointingHand
             }
-            if hitsAnnotationBorder(selObj, at: pt) {
+            if hitsAnnotationMoveTarget(selObj, at: pt) {
                 return .openHand
             }
         }
@@ -4750,6 +4782,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         // 4. Selected object handles & double-click actions (EDT-11 priority order)
         let visibleSelection = editedTextID == nil ? document.selectedObject : nil
         if let selObj = visibleSelection {
+            if event.clickCount != 2, let handle = endpointHandle(at: pt, for: selObj) {
+                edit(.draggingEndpoint(handle, initial: selObj))
+                return
+            }
             // 4a. Double-click curve control handle -> reset straight arrow (EDT-3)
             if let curve = selObj.curveControlPoints,
                let index = [curve.c1, curve.c2].firstIndex(where: { pt.distance(to: documentProjection.canvasPoint($0)) <= 8.5 }) {
@@ -4805,8 +4841,8 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // 9. Selected object's 6pt frame border -> move object (EDT-11 channel 2)
-        if let selObj = visibleSelection, hitsAnnotationBorder(selObj, at: pt) {
+        // 9. Selected frame border (or the line/arrow itself) -> move object (EDT-11 channel 2)
+        if let selObj = visibleSelection, hitsAnnotationMoveTarget(selObj, at: pt) {
             edit(.movingObject(id: selObj.id, lastPoint: pointInDocument))
             return
         }
@@ -4952,6 +4988,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 obj.setCornerRadius(newR)
             }
 
+        case .draggingEndpoint(let handle, let initial):
+            let end = ToolDescriptor.Snap.direction.end(from: handle.anchor, to: pointInDocument, constrained: shift)
+            document.updateObject(id: initial.id, recordUndo: false) { $0.kind = initial.movingEndpoint(handle, to: end) }
+
         case .adjustingCurveControl(let id, let idx):
             document.updateObject(id: id, recordUndo: false) { obj in
                 obj.setCurveControlPoint(index: idx, to: pointInDocument)
@@ -4997,6 +5037,13 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         let candidate = clickVersion == coordinator?.selectionVersion ? clickCandidate : nil
         clickCandidate = nil
         let finishedDrag = dragOp
+        if case .draggingEndpoint = finishedDrag,
+           let selected = activeObject, case .number(let center, _, let n, let size) = selected.kind,
+           selected.kind.numberLeaderTip == nil {
+            document.updateObject(id: selected.id, recordUndo: false) {
+                $0.kind = .number(center: center, tip: center, number: n, fontSize: size)
+            }
+        }
         document.endGesture()
         dragOp = .none
         defer {

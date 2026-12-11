@@ -3120,8 +3120,8 @@ private struct CursorOverlay {
         canvas.mouseDown(with: try mouseEvent(.leftMouseDown, at: point, count: count, flags: flags))
     }
 
-    func drag(to point: NSPoint) throws {
-        canvas.mouseDragged(with: try mouseEvent(.leftMouseDragged, at: point))
+    func drag(to point: NSPoint, flags: NSEvent.ModifierFlags = []) throws {
+        canvas.mouseDragged(with: try mouseEvent(.leftMouseDragged, at: point, flags: flags))
     }
 
     func up(at point: NSPoint, count: Int = 1, flags: NSEvent.ModifierFlags = []) throws {
@@ -4159,6 +4159,175 @@ extension CaptureCursorTests {
         XCTAssertEqual(undone.cropped(to: glyphs), before.cropped(to: glyphs))
     }
 
+    func testDraftInkWaitsUntilReleaseToPaintItsSelection() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 40, y: 50, width: 490, height: 290))
+        let start = CGPoint(x: 150, y: 135), end = CGPoint(x: 330, y: 225)
+        let scale = try XCTUnwrap(overlay.canvas.layer).contentsScale
+        let area = blurPixelRect(CGRect(x: 100, y: 85, width: 250, height: 155), scale: scale)
+
+        func hasBlue(_ frame: PixelBufferRGBA, in area: PixelRect) throws -> Bool {
+            let patch = try XCTUnwrap(frame.cropped(to: area))
+            return stride(from: 0, to: patch.rgba.count, by: 4).contains {
+                Int(patch.rgba[$0 + 2]) - Int(patch.rgba[$0]) > 40
+            }
+        }
+
+        for tool: AnnotationTool in [.line, .arrow, .freehand, .number] {
+            try overlay.click(at: overlay.button(ToolbarSlot.tool(tool).key).center)
+            try overlay.down(at: start)
+            for point in [CGPoint(x: 240, y: 180), end] {
+                let draft = try checkedCanvasFrame(overlay, "\(tool) drag") { try overlay.drag(to: point) }
+                XCTAssertFalse(try hasBlue(draft, in: area), "No blue frame, handle or tangent on draft \(tool)")
+            }
+            let released = try checkedCanvasFrame(overlay, "\(tool) release") { try overlay.up(at: end) }
+            let object = try XCTUnwrap(overlay.canvas.displayedSelectedObject)
+            let framed = tool == .number || tool == .freehand
+            XCTAssertEqual(object.showsSelectionFrame, framed)
+            XCTAssertTrue(object.resizeHandles.isEmpty)
+            // Along the top edge, away from the diagonal stroke, end handles and arrow tangents.
+            let box = object.boundingBox
+            let edge = CGRect(x: box.midX - 9, y: box.minY - 2, width: 18, height: 4)
+            XCTAssertEqual(try hasBlue(released, in: blurPixelRect(edge, scale: scale)), framed)
+            let ends: [ASPoint]
+            switch tool {
+            case .line, .arrow: ends = [ASPoint(start), ASPoint(end)]
+            case .number: ends = [ASPoint(end)]
+            default: ends = []
+            }
+            XCTAssertEqual(object.endpointHandles.map(\.position), ends)
+            var handles = ends
+            if tool == .arrow {
+                let curve = try XCTUnwrap(object.curveControlPoints)
+                handles += [curve.c1, curve.c2]
+            }
+            for point in handles {
+                let handle = CGRect(x: point.x - 5, y: point.y - 5, width: 10, height: 10)
+                XCTAssertTrue(try hasBlue(released, in: blurPixelRect(handle, scale: scale)))
+            }
+            try overlay.key(kVK_ANSI_Z, flags: .command)
+        }
+    }
+
+    func testSelectedLineAndArrowEndpointDragAndBodyMoveWithToolActive() throws {
+        let fixture = try CursorFixture { $0.windowSnap = false }
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 40, y: 50, width: 490, height: 290))
+        let start = ASPoint(140, 140), end = ASPoint(380, 220)
+        let pointer = ASPoint(350, 153)
+        let snapped = GeometrySnap.snapDirection(from: start, to: pointer)
+        for tool: AnnotationTool in [.line, .arrow] {
+            try overlay.click(at: overlay.button(ToolbarSlot.tool(tool).key).center)
+            try overlay.stroke(from: start.cgPoint, to: end.cgPoint)
+            let original = try XCTUnwrap(overlay.canvas.displayedSelectedObject)
+            try overlay.cursorUpdate(at: end.cgPoint)
+            XCTAssertEqual(NSCursor.current, .crosshair)
+            try overlay.down(at: end.cgPoint)
+            try overlay.drag(to: pointer.cgPoint, flags: .shift)
+            try assertLiveCanvasMatchesReference(overlay, "Old endpoint and stroke cleared during drag")
+            try overlay.up(at: pointer.cgPoint, flags: .shift)
+            let edited = try XCTUnwrap(overlay.canvas.displayedSelectedObject)
+            let expected: AnnotationKind = tool == .line ? .line(from: start, to: snapped) : .straightArrow(from: start, to: snapped)
+            XCTAssertEqual(edited.kind, expected)
+            try overlay.key(kVK_ANSI_Z, flags: .command)
+            XCTAssertEqual(overlay.canvas.displayedSelectedObject, original)
+            try overlay.key(kVK_ANSI_Z, flags: [.command, .shift])
+            XCTAssertEqual(overlay.canvas.displayedSelectedObject, edited)
+
+            try overlay.key(kVK_ANSI_Z, flags: .command)
+            let startPointer = ASPoint(172, 177)
+            try overlay.down(at: start.cgPoint)
+            try overlay.drag(to: startPointer.cgPoint, flags: .shift)
+            try overlay.up(at: startPointer.cgPoint, flags: .shift)
+            let newStart = GeometrySnap.snapDirection(from: end, to: startPointer)
+            let fromStart: AnnotationKind = tool == .line ? .line(from: newStart, to: end) : .straightArrow(from: newStart, to: end)
+            XCTAssertEqual(overlay.canvas.displayedSelectedObject?.kind, fromStart)
+            try overlay.key(kVK_ANSI_Z, flags: .command)
+
+            // Inside the old rectangle, but far from its border and the arrow's bend controls.
+            let mid = ASPoint.lerp(start, end, t: 0.5)
+            try overlay.cursorUpdate(at: mid.cgPoint)
+            XCTAssertEqual(NSCursor.current, .openHand)
+            try overlay.stroke(from: mid.cgPoint, to: mid.offset(dx: 0, dy: 30).cgPoint)
+            var moved = original
+            moved.translate(dx: 0, dy: 30)
+            XCTAssertEqual(overlay.canvas.displayedSelectedObject, moved)
+            try overlay.key(kVK_Delete)
+        }
+    }
+
+    func testBentArrowEndpointsCarryOnlyTheirAdjacentControl() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 40, y: 50, width: 490, height: 290))
+        try overlay.click(at: overlay.button("tool.arrow").center)
+        let start = ASPoint(140, 140), end = ASPoint(380, 200)
+        try overlay.stroke(from: start.cgPoint, to: end.cgPoint)
+        let controls = try XCTUnwrap(overlay.canvas.displayedSelectedObject?.curveControlPoints)
+        let bent = ASPoint(205, 220)
+        try overlay.stroke(from: controls.c1.cgPoint, to: bent.cgPoint)
+        let newStart = start.offset(dx: 15, dy: 20), newEnd = end.offset(dx: 10, dy: -10)
+        try overlay.stroke(from: start.cgPoint, to: newStart.cgPoint)
+        let c1 = bent.offset(dx: 15, dy: 20)
+        XCTAssertEqual(overlay.canvas.displayedSelectedObject?.kind, .arrow(from: newStart, c1: c1, c2: controls.c2, to: end))
+        try overlay.stroke(from: end.cgPoint, to: newEnd.cgPoint)
+        XCTAssertEqual(overlay.canvas.displayedSelectedObject?.kind,
+                       .arrow(from: newStart, c1: c1, c2: controls.c2.offset(dx: 10, dy: -10), to: newEnd))
+        try overlay.click(at: c1.cgPoint, count: 2)
+        XCTAssertEqual(overlay.canvas.displayedSelectedObject?.kind, .straightArrow(from: newStart, to: newEnd))
+    }
+
+    func testBadgeLeaderCanLeaveTheBadgeAgainBeforeReleaseAndCollapseOnRelease() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 40, y: 50, width: 490, height: 290))
+        try overlay.click(at: overlay.button("tool.number").center)
+        let center = ASPoint(150, 140), tip = ASPoint(300, 195)
+        try overlay.stroke(from: center.cgPoint, to: tip.cgPoint)
+        try overlay.down(at: tip.cgPoint)
+        let inside = center.offset(dx: 2, dy: 1)
+        try overlay.drag(to: inside.cgPoint)
+        XCTAssertTrue(try XCTUnwrap(overlay.canvas.displayedSelectedObject).endpointHandles.isEmpty)
+        let outside = ASPoint(180, 249)
+        try overlay.drag(to: outside.cgPoint, flags: .shift)
+        let redirected = try XCTUnwrap(overlay.canvas.displayedSelectedObject)
+        let snapped = GeometrySnap.snapDirection(from: center, to: outside)
+        XCTAssertEqual(redirected.endpointHandles.map(\.position), [snapped])
+        try overlay.up(at: outside.cgPoint)
+        try overlay.stroke(from: snapped.cgPoint, to: inside.cgPoint)
+        let badge = try XCTUnwrap(overlay.canvas.displayedSelectedObject)
+        guard case .number(_, _, let n, let size) = redirected.kind else { return XCTFail("Expected badge") }
+        XCTAssertEqual(badge.kind, .number(center: center, tip: center, number: n, fontSize: size))
+        XCTAssertTrue(badge.showsSelectionFrame && badge.endpointHandles.isEmpty && badge.resizeHandles.isEmpty)
+        try overlay.key(kVK_ANSI_Z, flags: .command)
+        XCTAssertEqual(overlay.canvas.displayedSelectedObject, redirected)
+        try overlay.key(kVK_ANSI_Z, flags: [.command, .shift])
+        XCTAssertEqual(overlay.canvas.displayedSelectedObject, badge)
+        try overlay.click(at: center.cgPoint, count: 2)
+        XCTAssertTrue(try XCTUnwrap(overlay.window.firstResponder as? NSTextView).isFieldEditor)
+    }
+
+    func testFreehandFrameMovesTheWholeStroke() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let (_, overlay) = try fixture.start()
+        try overlay.select(CGRect(x: 40, y: 50, width: 490, height: 290))
+        try overlay.click(at: overlay.button(ToolbarSlot.tool(.freehand).key).center)
+        try overlay.down(at: CGPoint(x: 150, y: 140))
+        try overlay.drag(to: CGPoint(x: 200, y: 230))
+        try overlay.drag(to: CGPoint(x: 300, y: 180))
+        try overlay.up(at: CGPoint(x: 300, y: 180))
+        var stroke = try XCTUnwrap(overlay.canvas.displayedSelectedObject)
+        try overlay.stroke(from: CGPoint(x: 225, y: 140), to: CGPoint(x: 245, y: 150))
+        stroke.translate(dx: 20, dy: 10)
+        XCTAssertEqual(overlay.canvas.displayedSelectedObject, stroke)
+    }
+
     func testLiveVectorToolsAndHistoryMatchTheReference() throws {
         let fixture = try CursorFixture { $0.windowSnap = false }
         defer { fixture.cleanup() }
@@ -4736,7 +4905,7 @@ extension CaptureCursorTests {
         // Keep the real underpaint mask installed while the committed footprint grows.
         try overlay.key(kVK_ANSI_4)
         try overlay.stroke(from: CGPoint(x: 66, y: 219), to: CGPoint(x: 85, y: 241))
-        let raw = try blurCanvasFrame(overlay, "select number") { try overlay.click(at: overlay.button("tool.number").center) }
+        let raw = try checkedCanvasFrame(overlay, "select number") { try overlay.click(at: overlay.button("tool.number").center) }
         let first = CGPoint(x: 100.25, y: 100.25), second = CGPoint(x: 305.25, y: 213.25)
         let badgeAreas = [first, second].map {
             blurPixelRect(CGRect(x: $0.x - 20, y: $0.y - 20, width: 40, height: 40), scale: scale)
@@ -4744,18 +4913,18 @@ extension CaptureCursorTests {
         var footprints: [CGRect] = []
         overlay.canvas.observeLayerDraw = { if $0 == .committed { footprints.append($1) } }
         defer { overlay.canvas.observeLayerDraw = nil }
-        _ = try blurCanvasFrame(overlay, "first badge committed") { try overlay.click(at: first) }
+        _ = try checkedCanvasFrame(overlay, "first badge committed") { try overlay.click(at: first) }
         let originalFootprint = try XCTUnwrap(footprints.last)
-        let beforeResize = try blurCanvasFrame(overlay, "second badge mouseDown") { try overlay.down(at: second) }
+        let beforeResize = try checkedCanvasFrame(overlay, "second badge mouseDown") { try overlay.down(at: second) }
         footprints.removeAll()
-        let afterResize = try blurCanvasFrame(overlay, "second badge committed") { try overlay.up(at: second) }
+        let afterResize = try checkedCanvasFrame(overlay, "second badge committed") { try overlay.up(at: second) }
         XCTAssertGreaterThan(try XCTUnwrap(footprints.last).width, originalFootprint.width)
         let badgeCenter = blurPixelRect(CGRect(x: first.x - 8, y: first.y - 8, width: 16, height: 16), scale: scale)
         XCTAssertTrue(afterResize.cropped(to: badgeCenter) == beforeResize.cropped(to: badgeCenter),
                       "Expanding the committed layer must not stretch the first badge")
         overlay.canvas.observeLayerDraw = nil
         let blank = CGPoint(x: 270, y: 115)
-        let beforeDrag = try blurCanvasFrame(overlay, "select blur and deselect badges") {
+        let beforeDrag = try checkedCanvasFrame(overlay, "select blur and deselect badges") {
             try overlay.click(at: overlay.button("tool.blur").center)
             try overlay.click(at: blank)
         }
@@ -4786,12 +4955,12 @@ extension CaptureCursorTests {
         do {
             worker.suspend()
             defer { worker.resume() }
-            released = try blurCanvasFrame(overlay, "blur mouseUp") { try overlay.up(at: end) }
+            released = try checkedCanvasFrame(overlay, "blur mouseUp") { try overlay.up(at: end) }
             XCTAssertTrue(released.cropped(to: interior) == unblurred, "Mouse-up must not render blur synchronously")
         }
 
         await drainBlurWorker(worker)
-        let blurred = try blurCanvasFrame(overlay, "committed tile delivered")
+        let blurred = try checkedCanvasFrame(overlay, "committed tile delivered")
         let area = blurPixelRect(box, scale: scale)
         let expected = try referenceBlur(source, area: area, pointRadius: fixture.controller.config.defaultBlurRadius, scale: scale)
         let localInterior = PixelRect(x: interior.x - area.x, y: interior.y - area.y, width: interior.width, height: interior.height)
@@ -4799,9 +4968,9 @@ extension CaptureCursorTests {
         assertPixelsOutsideBlur(area, in: blurred, match: released)
 
         // Remove just the editing gizmos so even the blur's edge pixels can be compared.
-        let committed = try blurCanvasFrame(overlay, "deselect blur") { try overlay.click(at: blank) }
+        let committed = try checkedCanvasFrame(overlay, "deselect blur") { try overlay.click(at: blank) }
         XCTAssertTrue(committed.cropped(to: area) == expected, "The entire committed box must match BoxBlurEngine")
-        let undone = try blurCanvasFrame(overlay, "undo blur") { try overlay.key(kVK_ANSI_Z, flags: .command) }
+        let undone = try checkedCanvasFrame(overlay, "undo blur") { try overlay.key(kVK_ANSI_Z, flags: .command) }
         XCTAssertTrue(undone.cropped(to: area) == source.cropped(to: area), "Undo must restore the source")
     }
 
@@ -4814,9 +4983,9 @@ extension CaptureCursorTests {
         let interior = blurPixelRect(CGRect(x: 163, y: 127, width: 39, height: 22), scale: scale)
         let unblurred = try XCTUnwrap(source.cropped(to: interior))
         let start = CGPoint(x: 135, y: 105), end = CGPoint(x: 233, y: 187)
-        _ = try blurCanvasFrame(overlay, "first blur committed") { try overlay.stroke(from: start, to: end) }
+        _ = try checkedCanvasFrame(overlay, "first blur committed") { try overlay.stroke(from: start, to: end) }
         await drainBlurWorker(worker)
-        let firstBlur = try blurCanvasFrame(overlay, "first tile delivered")
+        let firstBlur = try checkedCanvasFrame(overlay, "first tile delivered")
         XCTAssertTrue(firstBlur.cropped(to: interior) != unblurred, "The object being picked up must start out blurred")
 
         let otherStart = CGPoint(x: 158, y: 164), otherEnd = CGPoint(x: 242, y: 232)
@@ -4831,8 +5000,8 @@ extension CaptureCursorTests {
             do {
                 worker.suspend()
                 defer { worker.resume() }
-                _ = try blurCanvasFrame(overlay, "second blur committed") { try overlay.stroke(from: otherStart, to: otherEnd) }
-                let moving = try blurCanvasFrame(overlay, "first blur moved over the second") {
+                _ = try checkedCanvasFrame(overlay, "second blur committed") { try overlay.stroke(from: otherStart, to: otherEnd) }
+                let moving = try checkedCanvasFrame(overlay, "first blur moved over the second") {
                     try overlay.down(at: pickup, flags: .command)
                     XCTAssertEqual(NSCursor.current, .closedHand)
                     try overlay.drag(to: firstMove)
@@ -4845,7 +5014,7 @@ extension CaptureCursorTests {
                 }
             }
             await fulfillment(of: [firstDelivery], timeout: 3)
-            let moving = try blurCanvasFrame(overlay, "other tile delivered under the active patch")
+            let moving = try checkedCanvasFrame(overlay, "other tile delivered under the active patch")
             XCTAssertTrue(moving.cropped(to: interior) == unblurred)
             otherBlur = try XCTUnwrap(moving.cropped(to: overlap))
             XCTAssertTrue(otherBlur != source.cropped(to: overlap), "The active patch must show the other tile on its first delivery")
@@ -4857,9 +5026,9 @@ extension CaptureCursorTests {
                 XCTAssertTrue(dragging.cropped(to: interior) == unblurred, "\(step): the edited blur must leave the source intact")
                 XCTAssertTrue(dragging.cropped(to: overlap) == otherBlur, "\(step): the upper committed blur must keep every pixel")
             }
-            _ = try blurCanvasFrame(overlay, "\(step) mouseUp") { try overlay.up(at: XCTUnwrap(points.last)) }
+            _ = try checkedCanvasFrame(overlay, "\(step) mouseUp") { try overlay.up(at: XCTUnwrap(points.last)) }
             await drainBlurWorker(worker)
-            let committed = try blurCanvasFrame(overlay, "\(step) committed")
+            let committed = try checkedCanvasFrame(overlay, "\(step) committed")
             XCTAssertTrue(committed.cropped(to: interior) != unblurred, "\(step): the edited blur must return on mouse-up")
             XCTAssertTrue(committed.cropped(to: overlap) == otherBlur, "\(step): the upper committed blur must stay intact")
         }
@@ -4898,7 +5067,7 @@ extension CaptureCursorTests {
         let origin = CGPoint(x: selection.minX, y: selection.minY)
         let start = CGPoint(x: origin.x + 65, y: origin.y + 42), end = CGPoint(x: start.x + 103, y: start.y + 90)
         let interior = blurPixelRect(CGRect(x: start.x + 18, y: start.y + 18, width: 42, height: 24), scale: scale)
-        let raw = try blurCanvasFrame(overlay, "select pin blur") { try overlay.click(at: overlay.button("tool.blur").center) }
+        let raw = try checkedCanvasFrame(overlay, "select pin blur") { try overlay.click(at: overlay.button("tool.blur").center) }
         let unblurred = try XCTUnwrap(raw.cropped(to: interior))
         try overlay.down(at: start)
         for (index, point) in [CGPoint(x: end.x - 20, y: end.y - 18), CGPoint(x: end.x - 10, y: end.y - 9), end].enumerated() {
@@ -4910,11 +5079,11 @@ extension CaptureCursorTests {
         do {
             worker.suspend()
             defer { worker.resume() }
-            released = try blurCanvasFrame(overlay, "pin blur mouseUp with tile pending") { try overlay.up(at: end) }
+            released = try checkedCanvasFrame(overlay, "pin blur mouseUp with tile pending") { try overlay.up(at: end) }
             XCTAssertTrue(released.cropped(to: interior) == unblurred, "A new pin blur must not flash the entry-state cover")
         }
         await drainBlurWorker(worker)
-        let blurred = try blurCanvasFrame(overlay, "pin tile delivered")
+        let blurred = try checkedCanvasFrame(overlay, "pin tile delivered")
         let box = ASRect.between(ASPoint(start), ASPoint(end)).cgRect
         let area = blurPixelRect(box, scale: scale)
         let sourceArea = blurPixelRect(box.offsetBy(dx: -origin.x, dy: -origin.y), scale: scale)
@@ -4953,7 +5122,7 @@ extension CaptureCursorTests {
         return PixelBufferRGBA(width: width, height: height, rgba: rgba)
     }
 
-    private func blurCanvasFrame(_ overlay: CursorOverlay, _ step: String, _ event: () throws -> Void = {}) throws -> PixelBufferRGBA {
+    private func checkedCanvasFrame(_ overlay: CursorOverlay, _ step: String, _ event: () throws -> Void = {}) throws -> PixelBufferRGBA {
         let host = try XCTUnwrap(overlay.canvas.layer)
         func checkAnimations(_ layer: CALayer) {
             XCTAssertEqual(layer.animationKeys() ?? [], [], "\(step): \(type(of: layer)) must not animate")
@@ -4977,9 +5146,9 @@ extension CaptureCursorTests {
 
     private func heldBlurFrame(_ overlay: CursorOverlay, worker: DispatchQueue, to point: CGPoint, step: String) async throws -> PixelBufferRGBA {
         // Display first so any erroneously requested tile is queued before the marker.
-        _ = try blurCanvasFrame(overlay, step) { try overlay.drag(to: point) }
+        _ = try checkedCanvasFrame(overlay, step) { try overlay.drag(to: point) }
         await drainBlurWorker(worker)
-        return try blurCanvasFrame(overlay, "\(step), worker drained before mouseUp")
+        return try checkedCanvasFrame(overlay, "\(step), worker drained before mouseUp")
     }
 
     private func drainBlurWorker(_ worker: DispatchQueue) async {

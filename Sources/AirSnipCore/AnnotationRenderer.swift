@@ -369,7 +369,7 @@ public enum AnnotationRenderer {
     package static func gizmoBounds(for object: AnnotationObject, projection: AnnotationProjection) -> CGRect {
         var box = projection.canvasRect(object.boundingBox).cgRect
         let points = [object.cornerHandlePoint, object.curveControlPoints?.c1, object.curveControlPoints?.c2]
-        for point in points.compactMap({ $0 }) {
+        for point in points.compactMap({ $0 }) + object.endpointHandles.map(\.position) {
             box = box.union(CGRect(origin: projection.canvasPoint(point).cgPoint, size: .zero))
         }
         return box.insetBy(dx: -12, dy: -12)
@@ -551,7 +551,7 @@ public enum AnnotationRenderer {
             ctx.saveGState()
             // Leader arrow if dragged outside badge
             let dist = center.distance(to: tip)
-            if dist > badgeR + 6.0 {
+            if object.kind.numberLeaderTip != nil {
                 let dx = (tip.x - center.x) / dist
                 let dy = (tip.y - center.y) / dist
                 let start = ASPoint(center.x + dx * (badgeR - 1.0), center.y + dy * (badgeR - 1.0))
@@ -677,7 +677,7 @@ public enum AnnotationRenderer {
         ctx.restoreGState()
     }
 
-    /// Screen-only selection adornments (bounding frame, 8 resize handles, corner-radius handle, Bezier curve handles).
+    /// Screen-only frame and editing handles for the selected annotation.
     public static func drawSelectionGizmos(in ctx: CGContext, for object: AnnotationObject) {
         drawSelectionGizmos(in: ctx, for: object, projection: .identity)
     }
@@ -705,9 +705,11 @@ public enum AnnotationRenderer {
         let isText = if case .text = object.kind { true } else { false }
         ctx.setStrokeColor(CGColor(srgbRed: 0.09, green: 0.56, blue: 1.0, alpha: 0.85))
         ctx.setLineWidth(1.0)
-        if !isText { ctx.setLineDash(phase: 0, lengths: [4, 3]) }
-        ctx.stroke(box.cgRect)
-        ctx.setLineDash(phase: 0, lengths: [])
+        if object.showsSelectionFrame {
+            if !isText { ctx.setLineDash(phase: 0, lengths: [4, 3]) }
+            ctx.stroke(box.cgRect)
+            ctx.setLineDash(phase: 0, lengths: [])
+        }
 
         // Keep small corner handles on the text frame for resizing.
         let handleDiameter: CGFloat = isText ? 5 : 6.8
@@ -741,6 +743,10 @@ public enum AnnotationRenderer {
                 drawHandle(at: pt, diameter: 9.2, fill: accent,
                            rim: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), width: 1.4, shadowAlpha: 0.28)
             }
+        }
+        for handle in object.endpointHandles {
+            drawHandle(at: projection.canvasPoint(handle.position).cgPoint, diameter: 8,
+                       fill: CGColor(gray: 1, alpha: 1), rim: accent, width: 1.4)
         }
         ctx.restoreGState()
     }

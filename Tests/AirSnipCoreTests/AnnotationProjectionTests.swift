@@ -3,6 +3,33 @@ import XCTest
 @testable import AirSnipCore
 
 final class AnnotationProjectionTests: XCTestCase {
+    func testProjectedGizmoBoundsLeaveRoomForEndpointsAndTheirShadows() {
+        let start = ASPoint(15, 20), end = ASPoint(115, 20)
+        let style = AnnotationStyle(color: .init(r: 255, g: 0, b: 0))
+        let projection = AnnotationProjection(origin: ASPoint(31, -42), scale: CGSize(width: 0.4, height: 0.55))
+        let kinds: [AnnotationKind] = [.line(from: start, to: end), .straightArrow(from: start, to: end),
+                                       .number(center: start, tip: end, number: 100, fontSize: 18)]
+        for kind in kinds {
+            let object = AnnotationObject(style: style, kind: kind)
+            let bounds = AnnotationRenderer.gizmoBounds(for: object, projection: projection)
+            for handle in object.endpointHandles {
+                let p = projection.canvasPoint(handle.position)
+                XCTAssertTrue(bounds.contains(CGRect(x: p.x - 8, y: p.y - 8, width: 16, height: 16)))
+            }
+        }
+    }
+
+    func testBadgeLeaderHandleAppearsOnlyPastTheRenderedThreshold() {
+        let center = ASPoint(0, 0), size = 20.0, n = 123
+        let threshold = AnnotationKind.badgeRadius(fontSize: size, number: n) + 6
+        for distance in [threshold - 1, threshold, threshold + 1] {
+            let tip = ASPoint(distance, 0)
+            let object = AnnotationObject(style: AnnotationStyle(color: .init(r: 255, g: 0, b: 0)),
+                                          kind: .number(center: center, tip: tip, number: n, fontSize: size))
+            XCTAssertEqual(object.endpointHandles.map(\.position), distance > threshold ? [tip] : [])
+        }
+    }
+
     func testFractionalCropNormalizesEveryObjectAndHistoryFrameWithoutChangingPixels() throws {
         let selection = ASRect(x: 10.25, y: 8.75, width: 300.5, height: 192)
         let crop = try XCTUnwrap(AnnotationCrop(selection: selection, scale: 2, imageWidth: 620, imageHeight: 400))

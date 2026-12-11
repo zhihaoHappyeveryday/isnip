@@ -359,9 +359,22 @@ public enum AnnotationKind: Equatable, Codable, Sendable {
         return digits <= 2 ? base : base + Double(digits - 2) * fontSize * 0.22
     }
 
+    package var numberLeaderTip: ASPoint? {
+        guard case .number(let center, let tip, let n, let size) = self,
+              center.distance(to: tip) > Self.badgeRadius(fontSize: size, number: n) + 6 else { return nil }
+        return tip
+    }
+
     public static func arrowHeadLength(lineWidth: Double) -> Double {
         max(12.0, lineWidth * 3.6 + 4.0)
     }
+}
+
+package struct EndpointHandle {
+    package enum End { case start, end }
+    package let end: End
+    package let position: ASPoint
+    package let anchor: ASPoint
 }
 
 public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
@@ -425,8 +438,50 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
     }
 
     public var resizeHandles: [ResizeHandle] {
-        if case .text = kind { return [.topLeft, .topRight, .bottomLeft, .bottomRight] }
-        return ResizeHandle.allCases
+        switch kind {
+        case .line, .arrow, .freehand, .number: return []
+        case .text: return [.topLeft, .topRight, .bottomLeft, .bottomRight]
+        default: return ResizeHandle.allCases
+        }
+    }
+
+    package var showsSelectionFrame: Bool {
+        switch kind {
+        case .line, .arrow: return false
+        default: return true
+        }
+    }
+
+    package var endpointHandles: [EndpointHandle] {
+        switch kind {
+        case .line(let from, let to), .arrow(let from, _, _, let to):
+            return [EndpointHandle(end: .start, position: from, anchor: to),
+                    EndpointHandle(end: .end, position: to, anchor: from)]
+        case .number(let center, _, _, _):
+            return kind.numberLeaderTip.map { [EndpointHandle(end: .end, position: $0, anchor: center)] } ?? []
+        default: return []
+        }
+    }
+
+    // Derive every drag sample from the geometry at mouse-down, not the previous sample.
+    package func movingEndpoint(_ handle: EndpointHandle, to point: ASPoint) -> AnnotationKind {
+        let start = handle.end == .start ? point : handle.anchor
+        let end = handle.end == .end ? point : handle.anchor
+        switch kind {
+        case .line: return .line(from: start, to: end)
+        case .number(let center, _, let n, let size):
+            return .number(center: center, tip: point, number: n, fontSize: size)
+        case .arrow(let from, let c1, let c2, let to):
+            // Translating a straight arrow can round its thirds differently from re-interpolating.
+            if c1.distance(to: .lerp(from, to, t: 1.0 / 3)) < 1e-8,
+               c2.distance(to: .lerp(from, to, t: 2.0 / 3)) < 1e-8 {
+                return .straightArrow(from: start, to: end)
+            }
+            let dx = point.x - handle.position.x, dy = point.y - handle.position.y
+            return .arrow(from: start, c1: handle.end == .start ? c1.offset(dx: dx, dy: dy) : c1,
+                          c2: handle.end == .end ? c2.offset(dx: dx, dy: dy) : c2, to: end)
+        default: return kind
+        }
     }
 
     package func visibleResizeHandles(in projectedBounds: ASRect) -> [ResizeHandle] {
@@ -577,7 +632,7 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         hitTestBody(point, tolerance: tolerance, displayScale: 1)
     }
 
-    fileprivate func hitTestBody(_ point: ASPoint, tolerance: Double, displayScale: Double) -> Bool {
+    package func hitTestBody(_ point: ASPoint, tolerance: Double, displayScale: Double) -> Bool {
         let margin = 3.0 / displayScale
         let pad = max(tolerance / displayScale, style.lineWidth * 0.5 + margin)
         switch kind {
@@ -613,7 +668,7 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         case .number(let center, let tip, let n, let fs):
             let r = AnnotationKind.badgeRadius(fontSize: fs, number: n)
             if point.distance(to: center) <= r + 4.0 / displayScale { return true }
-            if center.distance(to: tip) > r + 4.0 {
+            if kind.numberLeaderTip != nil {
                 return CubicCurve.distanceToSegment(p: point, a: center, b: tip) <= max(pad, 7.0 / displayScale)
             }
             return false
