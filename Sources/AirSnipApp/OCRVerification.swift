@@ -23,7 +23,8 @@ final class OCRVerification {
     }
 
     /// A retry belongs to a result session, never to a pixel hash or a file name.
-    func assess(_ outcome: Result<OCRRecognitionResult, Error>, attempt: OCRAttempt) async throws -> Decision {
+    func assess(_ outcome: Result<OCRRecognitionResult, Error>, attempt: OCRAttempt,
+                suspected: () -> Void = {}) async throws -> Decision {
         try Task.checkCancellation()
         let previous = lastEmpty
         lastEmpty = nil
@@ -40,6 +41,7 @@ final class OCRVerification {
             guard kind == .suspected else { return .present }
         }
 
+        suspected()
         do {
             let answer = try await probe(attempt.profile)
             try Task.checkCancellation()

@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 
 enum OCRWorker {
+    static let timeout: TimeInterval = 180
     static let argument = "--ocr-rescue-worker"
 
     static func process(executable: URL? = Bundle.main.executableURL) -> Process {
@@ -107,7 +108,7 @@ private final class OCRWorkerConnection: @unchecked Sendable {
     private var response = Data()
     private var buffer = [UInt8](repeating: 0, count: 64 * 1024)
     private var outputEnded = false, errorsEnded = false
-    private let deadline = ContinuousClock.now + .seconds(180)
+    private let deadline = ContinuousClock.now + .seconds(OCRWorker.timeout)
 
     init(process: Process) { self.process = process }
 

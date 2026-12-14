@@ -110,6 +110,8 @@ public final class OCRBubbleManager: ObservableObject {
     @Published public var barcodes: [String] = []
     @Published public var isRecognizing: Bool = false
     @Published public var errorMessage: String?
+    @Published private(set) var recognitionPhase: OCRRecovery.Phase = .healthy
+    @Published private(set) var storageAdvice: OCRStorageAdvice?
     @Published public var sourceImage: CGImage?
     @Published public var isPinnedOnTop: Bool = true {
         didSet {
@@ -162,7 +164,9 @@ public final class OCRBubbleManager: ObservableObject {
     private var detectBarcodesEnabled: Bool = true
     private var suppressCallback: Bool = false
     private var translateAfterRecognition = false
-    private let recognizeImage: @MainActor (CGImage, String, Bool) async throws -> OCRRecognitionResult
+    private let recognizeImage: OCRRecovery.MainRecognition
+    private let recovery: OCRRecovery
+    private var attemptID: UUID?
     let usesSystemTranslation: Bool
     static let sourceLanguages = TranslationConfig.languageOptions + [(tag: "zh-Hant", label: "繁體中文")]
     private let writeText: (String) -> Bool
@@ -191,9 +195,12 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     init(
-        recognizeImage: @escaping @MainActor (CGImage, String, Bool) async throws -> OCRRecognitionResult,
-        writeText: @escaping (String) -> Bool, usesSystemTranslation: Bool = false
+        recognizeImage: @escaping OCRRecovery.MainRecognition,
+        writeText: @escaping (String) -> Bool, usesSystemTranslation: Bool = false, recovery: OCRRecovery? = nil
     ) {
+        self.recovery = recovery ?? OCRRecovery(verification: OCRVerification()) { image, attempt in
+            try await OCRWorker.run(image, attempt: attempt)
+        }
         self.usesSystemTranslation = usesSystemTranslation
         self.recognizeImage = recognizeImage
         self.writeText = writeText
@@ -275,7 +282,12 @@ public final class OCRBubbleManager: ObservableObject {
         startRecognition(on: img)
     }
 
-    private func startRecognition(on image: CGImage, showFallbackPanel: (() -> Void)? = nil) {
+    func retryRecognition() {
+        guard let sourceImage, !isRecognizing else { return }
+        startRecognition(on: sourceImage, manual: true)
+    }
+
+    private func startRecognition(on image: CGImage, manual: Bool = false, showFallbackPanel: (() -> Void)? = nil) {
         panel?.retireSelectionCopyToast()
         let interval = Self.timing.beginInterval("OCR request to result", id: Self.timing.makeSignpostID())
         cancelRecognition()
@@ -288,12 +300,15 @@ public final class OCRBubbleManager: ObservableObject {
 
         let profile = OCRProfile(language: selectedLanguage, detectBarcodes: detectBarcodesEnabled)
         let recognizeImage = recognizeImage
-        let request = resultID
+        let recovery = recovery
+        let attempt = OCRAttempt(resultID: resultID, profile: profile, manual: manual)
+        attemptID = attempt.id
+        let current = { [weak self] in self?.resultID == attempt.resultID && self?.attemptID == attempt.id }
 
         if showFallbackPanel != nil {
             recognitionProgressTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self, self.resultID == request else { return }
+                guard !Task.isCancelled, current(), let self else { return }
                 self.recognitionProgressToast = ToastHUD.show(
                     L10n.tr("正在识别", "Recognizing Text", in: self.appLanguage),
                     kind: .information, duration: .infinity
@@ -304,9 +319,19 @@ public final class OCRBubbleManager: ObservableObject {
         recognitionTask = Task { [weak self] in
             defer { Self.timing.endInterval("OCR request to result", interval) }
             let recognition: Result<OCRRecognitionResult, Error>
-            do { recognition = .success(try await recognizeImage(image, profile.language, profile.detectBarcodes)) }
-            catch { recognition = .failure(error) }
-            guard !Task.isCancelled, let self, self.resultID == request else { return }
+            do {
+                let result = try await recovery.recognize(image, attempt: attempt, main: recognizeImage, current: current) { [weak self] phase in
+                    guard current(), let self else { return }
+                    self.recognitionPhase = phase
+                    if phase == .rescuing(slow: false) {
+                        self.stopRecognitionProgress()
+                        showFallbackPanel?()
+                    }
+                }
+                recognition = .success(result)
+            } catch { recognition = .failure(error) }
+            guard !Task.isCancelled, current(), let self else { return }
+            self.attemptID = nil
             self.stopRecognitionProgress()
             self.isRecognizing = false
             switch recognition {
@@ -336,13 +361,37 @@ public final class OCRBubbleManager: ObservableObject {
                 showFallbackPanel?()
                 if self.translateAfterRecognition { self.requestTranslation() }
             case .failure(let error):
-                self.errorMessage = L10n.tr("识别失败：\(error.localizedDescription)", "OCR failed: \(error.localizedDescription)", in: self.appLanguage)
+                if error is CancellationError { return }
+                self.showRecognitionFailure(error)
                 showFallbackPanel?()
             }
         }
     }
 
+    private func showRecognitionFailure(_ error: Error) {
+        if let failure = error as? OCRRecovery.Failure {
+            storageAdvice = failure.volume.advice(writeFailed: failure.reason == .outOfSpace)
+            if let storageAdvice {
+                errorMessage = storageAdvice.message(in: appLanguage)
+            } else if failure.reason == .limit {
+                errorMessage = L10n.tr("图片或识别结果过大，请缩小选区后重试。",
+                                       "The image or result is too large. Try a smaller selection.", in: appLanguage)
+            } else {
+                errorMessage = L10n.tr("系统文字识别服务异常。请先保存未完成的截图，再重新启动 iSnip。",
+                                       "Text recognition is unavailable. Save unfinished screenshots and restart iSnip.", in: appLanguage)
+            }
+        } else if OCRIssue.classify(error) == .image {
+            errorMessage = L10n.tr("无法读取识别图片，请重新截图或选择其他图片。",
+                                   "Cannot read the image. Capture again or select a different image.", in: appLanguage)
+        } else {
+            errorMessage = L10n.tr("识别失败，请重试或选择其他图片。", "OCR failed. Retry or choose a different image.", in: appLanguage)
+        }
+    }
+
     private func cancelRecognition() {
+        attemptID = nil
+        recognitionPhase = .healthy
+        storageAdvice = nil
         recognitionTask?.cancel()
         recognitionTask = nil
         stopRecognitionProgress()
@@ -961,9 +1010,17 @@ private struct OCRBubbleCardView: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text(L10n.tr("识别中…", "Recognizing…", in: lang))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(p.inkSecondary)
+                    if case .rescuing(let slow) = manager.recognitionPhase {
+                        Text(L10n.tr("正在恢复文字识别服务…", "Restoring text recognition…", in: lang))
+                            .font(.system(size: 12.5))
+                        if slow {
+                            MagpieTextAction(L10n.tr("取消", "Cancel", in: lang)) { manager.dismiss() }
+                        }
+                    } else {
+                        Text(L10n.tr("识别中…", "Recognizing…", in: lang))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(p.inkSecondary)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let err = manager.errorMessage {
@@ -976,8 +1033,15 @@ private struct OCRBubbleCardView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(p.inkPrimary)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        if manager.storageAdvice != nil {
+                            MagpieTextAction(L10n.tr("查看存储空间", "View Storage", in: lang)) {
+                                if let path = OCRStorageAdvice.openSettings(in: lang, open: NSWorkspace.shared.open) {
+                                    ToastHUD.show(path, kind: .information)
+                                }
+                            }
+                        }
                         MagpieTextAction(L10n.tr("重试", "Retry", in: lang), prominent: true) {
-                            manager.rerunRecognitionIfPossible()
+                            manager.retryRecognition()
                         }
                     }
                     .padding(12)
