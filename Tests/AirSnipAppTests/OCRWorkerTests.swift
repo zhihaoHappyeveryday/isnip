@@ -368,3 +368,48 @@ extension OCRWorkerTests {
         }
     }
 }
+
+extension OCRWorkerTests {
+    @MainActor
+    func testBusinessFrameAndErrorStreamCannotEnterTheDiagnosticChannel() async throws {
+        let image = try fixture()
+        for mode in ["missing", "mismatch", "complete"] {
+            let process = try fixtureProcess(#"""
+                read(STDIN, $n, 4) == 4 or die;
+                read(STDIN, $h, unpack('N', $n)) or die;
+                ($id) = $h =~ /"id":"([A-Fa-f0-9-]+)"/ or die;
+                while (read(STDIN, $data, 8192)) {}
+                print STDERR 'SECRET_STDERR' x 12000;
+                exit 0 if '\#(mode)' eq 'missing';
+                $id = '00000000-0000-0000-0000-000000000000' if '\#(mode)' eq 'mismatch';
+                $m = '{"version":1,"id":"' . $id . '","status":"success","milliseconds":17}';
+                print pack('N',length($m)), $m;
+                for ('SECRET_TEXT', 'SECRET_PARAGRAPH') { print pack('N',length), $_; }
+                print pack('N',1), pack('N',9), 'SECRET_QR';
+                """#)
+            process.environment?["USER"] = "SECRET_ENV"
+            process.arguments?.append("SECRET_COMMAND")
+            let attempt = OCRAttempt(resultID: UUID(), profile: .init(language: "auto", detectBarcodes: true), manual: false)
+            let recovery = OCRRecovery(verification: OCRVerification(capacity: { .init(available: nil, important: nil) },
+                probe: { _ in .missingAnchors }), scan: { _ in [] }) { image, request in
+                    try await OCRWorker.run(image, attempt: request, process: process)
+                }
+            var log = ""
+            recovery.log = { log = $0 }
+            do {
+                let value = try await recovery.recognize(image, attempt: attempt, main: { _, _, _ in
+                    throw NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
+                })
+                XCTAssertEqual(mode, "complete")
+                XCTAssertEqual(value.rawText, "SECRET_TEXT")
+                XCTAssertEqual(value.paragraphText, "SECRET_PARAGRAPH")
+                XCTAssertEqual(value.barcodes, ["SECRET_QR"])
+            } catch { XCTAssertNotEqual(mode, "complete") }
+            XCTAssertEqual(attempt.diagnostics.summary, log)
+            XCTAssertTrue(log.contains("frame=\(mode) exit=zero"), log)
+            XCTAssertTrue(log.contains("workerPID=\(process.processIdentifier)"))
+            XCTAssertFalse(log.contains("SECRET"))
+            XCTAssertFalse(process.isRunning)
+        }
+    }
+}

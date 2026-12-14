@@ -31,6 +31,7 @@ final class OCRRecovery {
 
     // Application-wide admission is separate from per-profile evidence.
     private static var active: Task<OCRRecognitionResult, Error>?
+    var log: (String) -> Void = OCRDiagnostics.record
     var schedule: FeedbackScheduler = scheduleFeedback
     var now: () -> ContinuousClock.Instant = { .now }
     private var failures: [OCRProfile: Failure] = [:]
@@ -47,7 +48,7 @@ final class OCRRecovery {
 
     func recognize(
         _ image: CGImage, attempt: OCRAttempt, main: MainRecognition,
-        current: @escaping () -> Bool = { true }, lowStorage: () -> Void = {},
+        current: @escaping () -> Bool = { true },
         progress: @escaping (Phase) -> Void = { _ in }
     ) async throws -> OCRRecognitionResult {
         func check() throws {
@@ -59,31 +60,61 @@ final class OCRRecovery {
             // A published phase can synchronously close or replace the result.
             try check()
         }
+        let diagnostics = attempt.diagnostics
+        defer {
+            if Task.isCancelled || !current() { diagnostics.action = .cancelled }
+            diagnostics.finish(log: log)
+        }
         try check()
         let profile = attempt.profile
         if !attempt.manual, let failure = failures[profile], now() < failure.retryAfter {
+            diagnostics.route = .cooldown
+            diagnostics.action = .cooldown
+            diagnostics.reason = failure.reason
+            diagnostics.failures = failure.count
+            diagnostics.volume = failure.volume
             try report(.unavailable)
             throw failure
         }
         let route = routes[profile] ?? .main
+        if route == .direct { diagnostics.route = .direct }
+        if case .candidate = route { diagnostics.route = .candidate }
         var volume: OCRVolume?
         var needsScan = false
         @MainActor @Sendable func independentCodes() async throws -> [String] {
             try check()
             let codes: [String]
             do { codes = try await scan(image) }
-            catch { try check(); return [] }
+            catch {
+                try check()
+                diagnostics.scan = .failed
+                return []
+            }
+            diagnostics.scan = codes.isEmpty ? .empty : .hit
             try check()
             var seen = Set<String>()
             return codes.filter { seen.insert($0).inserted }
         }
         func failure(_ error: Error, codes: [String]) -> Error {
-            codes.isEmpty ? error : CodesOnly(codes: codes, failure: error)
+            if let failure = error as? Failure {
+                diagnostics.reason = failure.reason
+                diagnostics.failures = failure.count
+                diagnostics.volume = failure.volume
+            }
+            return codes.isEmpty ? error : CodesOnly(codes: codes, failure: error)
         }
         if route != .direct {
             let outcome: Result<OCRRecognitionResult, Error>
-            do { outcome = .success(try await main(image, profile.language, profile.detectBarcodes)) }
-            catch { outcome = .failure(error) }
+            let start = DispatchTime.now().uptimeNanoseconds
+            do {
+                let result = try await main(image, profile.language, profile.detectBarcodes)
+                diagnostics.mainIssues = result.issues.prefix(8).map(OCRDiagnosticIssue.init)
+                outcome = .success(result)
+            } catch {
+                diagnostics.mainIssues = OCRIssue.history(of: error).prefix(8).map(OCRDiagnosticIssue.init)
+                outcome = .failure(error)
+            }
+            diagnostics.mainMS = OCRDiagnostics.elapsed(start)
             try check()
             let decision = try await verification.assess(outcome, attempt: attempt) { try report(.suspected) }
             try check()
@@ -102,16 +133,19 @@ final class OCRRecovery {
                 if result.hasText { failures[profile] = nil }
                 return result
             case .outOfSpace(let snapshot):
+                diagnostics.action = .stopped
                 let codes = needsScan ? try await independentCodes() : []
                 try report(.unavailable)
                 throw failure(fail(profile, reason: .outOfSpace, volume: snapshot), codes: codes)
             case .rescue(let snapshot):
                 volume = snapshot
+                diagnostics.volume = snapshot
             }
         }
 
         // The fallback and the whole-image worker are independent. Never schedule a second scan
         // when both the main engine and the worker fail on the same authorized image.
+        diagnostics.action = route == .direct ? .direct : .rescue
         let scanMain = needsScan
         async let extra = scanMain ? independentCodes() : []
         var result: OCRRecognitionResult
@@ -138,7 +172,6 @@ final class OCRRecovery {
         try check()
         var seen = Set(result.barcodes)
         result.barcodes.append(contentsOf: additional.filter { seen.insert($0).inserted })
-        if volume?.isLow == true { lowStorage(); try check() }
         try report(.healthy)
         if result.hasText { failures[profile] = nil }
         if route != .direct {
@@ -156,6 +189,8 @@ final class OCRRecovery {
     private func runWorker(
         _ image: CGImage, attempt: OCRAttempt, current: @escaping () -> Bool, progress: @escaping (Phase) -> Void
     ) async throws -> OCRRecognitionResult {
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer { attempt.diagnostics.workerMS = OCRDiagnostics.elapsed(start) }
         let deadline = now() + .seconds(OCRWorker.timeout)
         progress(.rescuing(slow: false))
         let previous = Self.active

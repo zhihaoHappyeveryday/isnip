@@ -3,6 +3,7 @@ import Foundation
 
 struct OCRAttempt {
     let id = UUID()
+    let diagnostics = OCRDiagnostics()
     let resultID: UUID
     let profile: OCRProfile
     let manual: Bool
@@ -46,11 +47,22 @@ final class OCRVerification {
         }
 
         try suspected()
+        let start = DispatchTime.now().uptimeNanoseconds
+        let diagnostics = attempt.diagnostics
         do {
             let answer = try await probe(attempt.profile)
+            diagnostics.probeMS = OCRDiagnostics.elapsed(start)
+            switch answer {
+            case .healthy: diagnostics.probe = .passed
+            case .missingAnchors: diagnostics.probe = .missing
+            case .inconclusive: diagnostics.probe = .inconclusive
+            }
             try Task.checkCancellation()
             guard answer == .missingAnchors else { return .present }
         } catch {
+            diagnostics.probeMS = OCRDiagnostics.elapsed(start)
+            diagnostics.probe = .failed
+            diagnostics.probeIssues = OCRIssue.history(of: error).prefix(6).map(OCRDiagnosticIssue.init)
             try Task.checkCancellation()
             if let decision = try await stopDecision(for: error) { return decision }
         }

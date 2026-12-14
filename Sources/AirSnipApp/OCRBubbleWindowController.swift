@@ -113,6 +113,7 @@ public final class OCRBubbleManager: ObservableObject {
     @Published private(set) var recognitionPhase: OCRRecovery.Phase = .healthy
     @Published private(set) var storageAdvice: OCRStorageAdvice?
     @Published private(set) var feedbackID: UUID?
+    private var diagnosticSummary: String?
     private var confirmingRestart = false
     var restart: () -> Void = { ScreenCaptureService.relaunchApplication(extraArguments: []) }
     var confirmRestart: (AppLanguage) -> Bool = { language in
@@ -301,6 +302,18 @@ public final class OCRBubbleManager: ObservableObject {
                        "Storage is low. Free up space to keep text recognition working.", in: appLanguage)
     }
 
+    var canCopyDiagnostics: Bool {
+        diagnosticSummary != nil && !isRecognizing && (errorMessage != nil || storageAdvice != nil)
+    }
+
+    func copyDiagnostics(for action: UUID) {
+        guard feedbackID == action, canCopyDiagnostics, let diagnosticSummary,
+              writeResult(diagnosticSummary), feedbackID == action else { return }
+        if showCompletionToast {
+            ToastHUD.show(L10n.tr("已复制诊断信息", "Diagnostics copied", in: appLanguage), kind: .success, above: panel)
+        }
+    }
+
     var canRestartOCR: Bool {
         if isRecognizing { return recognitionPhase == .rescuing(slow: true) }
         return recognitionPhase == .unavailable && storageAdvice == nil && errorMessage != nil
@@ -364,8 +377,7 @@ public final class OCRBubbleManager: ObservableObject {
             defer { Self.timing.endInterval("OCR request to result", interval) }
             let recognition: Result<OCRRecognitionResult, Error>
             do {
-                let result = try await recovery.recognize(image, attempt: attempt, main: recognizeImage, current: current,
-                    lowStorage: { [weak self] in if current() { self?.storageAdvice = .low } }) { [weak self] phase in
+                let result = try await recovery.recognize(image, attempt: attempt, main: recognizeImage, current: current) { [weak self] phase in
                     guard current(), let self else { return }
                     self.recognitionPhase = phase
                     guard current() else { return }
@@ -384,12 +396,14 @@ public final class OCRBubbleManager: ObservableObject {
                 }
             }
             self.stopRecognitionProgress()
+            self.diagnosticSummary = attempt.diagnostics.summary
             self.feedbackID = UUID()
             self.isRecognizing = false
             // Published changes and pasteboard callbacks can synchronously replace the result.
             guard current() else { return }
             switch recognition {
             case .success(let result):
+                if attempt.diagnostics.volume?.isLow == true { self.storageAdvice = .low }
                 self.barcodes = result.barcodes
                 guard current() else { return }
                 self.rawRecognizedText = result.rawText
@@ -458,6 +472,7 @@ public final class OCRBubbleManager: ObservableObject {
     private func cancelRecognition() {
         attemptID = nil
         feedbackID = nil
+        diagnosticSummary = nil
         recognitionPhase = .healthy
         storageAdvice = nil
         recognitionTask?.cancel()
@@ -938,10 +953,13 @@ private struct OCRBubbleCardView: View {
                 .accessibilityLabel(L10n.tr("关闭", "Close", in: lang))
             }
 
-            if let notice = manager.lowStorageNotice {
-                Text(notice)
-                    .font(.system(size: 12))
-                    .foregroundStyle(p.inkSecondary)
+            if let notice = manager.lowStorageNotice, let action = manager.feedbackID {
+                HStack {
+                    Text(notice)
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.inkSecondary)
+                    diagnosticButton(action, lang: lang)
+                }
             }
 
             // Detected QR / Barcodes Card
@@ -1099,6 +1117,12 @@ private struct OCRBubbleCardView: View {
         .padding(.bottom, 4)
     }
 
+    private func diagnosticButton(_ action: UUID, lang: AppLanguage) -> some View {
+        MagpieTextAction(L10n.tr("复制诊断信息", "Copy Diagnostics", in: lang)) {
+            manager.copyDiagnostics(for: action)
+        }
+    }
+
     private func restartButton(_ action: UUID, lang: AppLanguage) -> some View {
         MagpieTextAction(L10n.tr("重新启动 iSnip", "Restart iSnip", in: lang)) {
             manager.restartOCR(for: action)
@@ -1155,6 +1179,7 @@ private struct OCRBubbleCardView: View {
                                 restartButton(action, lang: lang)
                             }
                         }
+                        if manager.canCopyDiagnostics { diagnosticButton(action, lang: lang) }
                     }
                     .padding(12)
                 }

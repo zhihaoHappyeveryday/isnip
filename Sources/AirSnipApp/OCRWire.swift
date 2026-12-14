@@ -3,7 +3,7 @@ import CoreGraphics
 import Foundation
 import Vision
 
-enum OCRWorkerError: Error, Equatable {
+enum OCRWorkerError: String, Error, Equatable {
     case invalidFrame, limit, transport, exit, recognition, outOfSpace, timeout
 }
 
@@ -146,10 +146,11 @@ extension OCRWire {
         let id: UUID
         let status: Status
         let milliseconds: UInt64
+        var issues: [OCRDiagnosticIssue]?
     }
 
     // Only the terminal metadata is JSON. The business strings have their own byte budgets.
-    static func response(id: UUID, payload: Payload, milliseconds: UInt64) throws -> Data {
+    static func response(id: UUID, payload: Payload, milliseconds: UInt64, issues: [OCRIssue] = []) throws -> Data {
         let status: Terminal.Status
         switch payload {
         case .success: status = .success
@@ -158,8 +159,15 @@ extension OCRWire {
         case .resultTooLarge: status = .resultTooLarge
         case .invalidInput: status = .invalidInput
         }
-        let terminal = Terminal(version: version, id: id, status: status, milliseconds: milliseconds)
-        let metadata = try JSONEncoder().encode(terminal)
+        var terminal = Terminal(version: version, id: id, status: status, milliseconds: milliseconds)
+        var metadata = try JSONEncoder().encode(terminal)
+        // Error history is optional. It must never crowd a successful result out of its budget.
+        for issue in issues.prefix(8) {
+            terminal.issues = (terminal.issues ?? []) + [OCRDiagnosticIssue(issue)]
+            let next = try JSONEncoder().encode(terminal)
+            guard next.count <= diagnosticLimit else { break }
+            metadata = next
+        }
         guard metadata.count <= diagnosticLimit else { throw OCRWorkerError.limit }
         var data = Data()
         func appendCount(_ count: Int) {
@@ -184,6 +192,12 @@ extension OCRWire {
     }
 
     static func deliver(_ data: Data, id: UUID, exitStatus: Int32?) throws -> OCRRecognitionResult {
+        var report = OCRWorkerReport()
+        return try deliver(data, id: id, exitStatus: exitStatus, report: &report)
+    }
+
+    static func deliver(_ data: Data, id: UUID, exitStatus: Int32?, report: inout OCRWorkerReport) throws -> OCRRecognitionResult {
+        report.frame = data.isEmpty ? .missing : .invalid
         guard let exitStatus else { throw OCRWorkerError.exit }
         guard data.count <= responseLimit else { throw OCRWorkerError.limit }
         var remaining = data[...]
@@ -206,12 +220,19 @@ extension OCRWire {
         }
 
         let metadata = try bytes(limit: diagnosticLimit)
-        // Codable ignores extra keys. A terminal frame must contain only the four allowlisted fields.
-        guard let fields = try? JSONSerialization.jsonObject(with: metadata) as? [String: Any], fields.count == 4,
-              let terminal = try? JSONDecoder().decode(Terminal.self, from: metadata),
-              terminal.id == id, terminal.version == version else { throw OCRWorkerError.invalidFrame }
+        // Codable alone ignores arbitrary keys. Accept only the versioned diagnostic envelope.
+        guard let fields = try? JSONSerialization.jsonObject(with: metadata) as? [String: Any],
+              fields.keys.allSatisfy({ ["version", "id", "status", "milliseconds", "issues"].contains($0) }),
+              let terminal = try? JSONDecoder().decode(Terminal.self, from: metadata) else { throw OCRWorkerError.invalidFrame }
+        guard terminal.id == id, terminal.version == version else {
+            report.frame = .mismatch
+            throw OCRWorkerError.invalidFrame
+        }
+        report.childMS = terminal.milliseconds
+        report.issues = terminal.issues ?? []
         if terminal.status != .success {
             guard remaining.isEmpty, exitStatus != 0 else { throw OCRWorkerError.invalidFrame }
+            report.frame = .failure
         }
         switch terminal.status {
         case .recognitionFailed: throw OCRWorkerError.recognition
@@ -225,6 +246,7 @@ extension OCRWire {
         let paragraph = try string(limit: textLimit)
         let codes = try (0..<count(limit: maxBarcodes)).map { _ in try string(limit: barcodeLimit) }
         guard remaining.isEmpty else { throw OCRWorkerError.invalidFrame }
+        report.frame = .complete
         return OCRRecognitionResult(rawText: raw, paragraphText: paragraph, barcodes: codes)
     }
 }

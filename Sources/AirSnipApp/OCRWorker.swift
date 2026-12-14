@@ -19,15 +19,17 @@ enum OCRWorker {
                     identify: @escaping Identify = ResourceWorkspace.ProcessOwner.identify) async throws -> OCRRecognitionResult {
         try Task.checkCancellation()
         let connection = OCRWorkerConnection(process: process)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+        let result: Result<OCRRecognitionResult, Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try connection.exchange(image, attempt: attempt, identify: identify) })
+                    continuation.resume(returning: Result { try connection.exchange(image, attempt: attempt, identify: identify) })
                 }
             }
         } onCancel: {
             connection.cancel()
         }
+        await MainActor.run { attempt.diagnostics.worker = connection.report }
+        return try result.get()
     }
 
     static func identity(of process: Process, identify: Identify) -> ResourceWorkspace.ProcessOwner? {
@@ -78,10 +80,10 @@ enum OCRWorker {
 
         let start = DispatchTime.now().uptimeNanoseconds
         var id: UUID?
-        func finish(_ payload: OCRWire.Payload) throws {
+        func finish(_ payload: OCRWire.Payload, issues: [OCRIssue] = []) throws {
             guard let id else { throw OCRWorkerError.invalidFrame }
             let elapsed = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-            let frame = try OCRWire.response(id: id, payload: payload, milliseconds: elapsed)
+            let frame = try OCRWire.response(id: id, payload: payload, milliseconds: elapsed, issues: issues)
             try frame.withUnsafeBytes { bytes in
                 var sent = 0
                 while sent < bytes.count {
@@ -113,11 +115,11 @@ enum OCRWorker {
             result = try LocalVisionOCR.recognizeDetailed(cgImage: image, languagePreference: header.language,
                                                           detectBarcodes: header.detectBarcodes)
         } catch {
-            try? finish(OCRVolume.writeFailed(error) ? .outOfSpace : .recognitionFailed)
+            try? finish(OCRVolume.writeFailed(error) ? .outOfSpace : .recognitionFailed, issues: OCRIssue.history(of: error))
             return 1
         }
         do {
-            try finish(.success(result))
+            try finish(.success(result), issues: result.issues)
             return 0
         } catch OCRWorkerError.limit {
             try? finish(.resultTooLarge)
@@ -132,6 +134,8 @@ private final class OCRWorkerConnection: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private let input = Pipe(), output = Pipe(), errors = Pipe()
+    private(set) var report = OCRWorkerReport()
+    private var lastRead: UInt64?
     private var response = Data()
     private var buffer = [UInt8](repeating: 0, count: 64 * 1024)
     private var outputEnded = false, errorsEnded = false
@@ -168,6 +172,12 @@ private final class OCRWorkerConnection: @unchecked Sendable {
             throw OCRWorkerError.transport
         }
         try process.run()
+        report.pid = process.processIdentifier
+        report.frame = .missing
+        defer {
+            report.exit = process.terminationReason == .exit ? (process.terminationStatus == 0 ? .zero : .nonzero) : .signal
+            report.exitMS = lastRead.map(OCRDiagnostics.elapsed)
+        }
         // Do not release any input until we can identify this child again at cancellation.
         guard let owner = OCRWorker.identity(of: process, identify: identify) else {
             closePipes()
@@ -175,13 +185,15 @@ private final class OCRWorkerConnection: @unchecked Sendable {
             throw OCRWorkerError.transport
         }
         do {
+            let start = DispatchTime.now().uptimeNanoseconds
             try OCRWire.write(image, id: attempt.id, profile: attempt.profile) { try pump($0) }
             try writer.close()
+            report.sendMS = OCRDiagnostics.elapsed(start)
             try pump(nil)
             process.waitUntilExit()
             try check()
             let status = process.terminationReason == .exit ? process.terminationStatus : nil
-            return try OCRWire.deliver(response, id: attempt.id, exitStatus: status)
+            return try OCRWire.deliver(response, id: attempt.id, exitStatus: status, report: &report)
         } catch {
             closePipes()
             OCRWorker.terminate(process, owner: owner, identify: identify)
@@ -220,6 +232,8 @@ private final class OCRWorkerConnection: @unchecked Sendable {
         if count < 0, errno == EINTR || errno == EAGAIN { return false }
         guard count >= 0 else { throw OCRWorkerError.transport }
         if keep {
+            lastRead = DispatchTime.now().uptimeNanoseconds
+            report.frame = .invalid
             guard count <= OCRWire.responseLimit - response.count else { throw OCRWorkerError.limit }
             response.append(contentsOf: buffer.prefix(count))
         }

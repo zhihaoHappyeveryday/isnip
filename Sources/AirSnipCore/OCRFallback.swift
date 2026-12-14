@@ -19,7 +19,7 @@ package struct OCRProfile: Hashable, Sendable {
 
 /// Keep the reasons for skipped tiers separate from failures of requests that actually ran.
 package struct OCRIssue: Equatable, Sendable {
-    package enum Tier: Sendable { case concurrent, accurate, cpuAccurate, cpuFast, barcode, cpuBarcode }
+    package enum Tier: String, Codable, Sendable { case concurrent, accurate, cpuAccurate, cpuFast, barcode, cpuBarcode }
     package enum Stage: Equatable, Sendable {
         case execution, deviceQuery, noStages, unsupportedCPU(String), assignment(String), languageQuery, missingLanguage
     }
@@ -39,11 +39,11 @@ package struct OCRIssue: Equatable, Sendable {
         var pending = error is OCRCapabilities.Skip ? [] : [error as NSError]
         var seen = Set<ObjectIdentifier>()
         var chain: [Cause] = []
-        while let failure = pending.popLast() {
+        while chain.count < 64, let failure = pending.popLast() {
             guard seen.insert(ObjectIdentifier(failure)).inserted else { continue }
             chain.append(Cause(domain: failure.domain, code: failure.code))
             let info = failure.userInfo
-            if let many = info[NSMultipleUnderlyingErrorsKey] as? [NSError] { pending.append(contentsOf: many.reversed()) }
+            if let many = info[NSMultipleUnderlyingErrorsKey] as? [NSError] { pending.append(contentsOf: many.prefix(64).reversed()) }
             if let one = info[NSUnderlyingErrorKey] as? NSError { pending.append(one) }
         }
         causes = chain
