@@ -7,6 +7,13 @@ final class OCRRecovery {
     typealias MainRecognition = @MainActor (CGImage, String, Bool) async throws -> OCRRecognitionResult
     typealias Worker = @MainActor (CGImage, OCRAttempt) async throws -> OCRRecognitionResult
 
+    typealias Scan = @MainActor (CGImage) async throws -> [String]
+
+    struct CodesOnly: Error {
+        let codes: [String]
+        let failure: Error
+    }
+
     enum Phase: Equatable {
         case healthy, suspected, rescuing(slow: Bool), unavailable
     }
@@ -29,10 +36,12 @@ final class OCRRecovery {
     private var failures: [OCRProfile: Failure] = [:]
     private let verification: OCRVerification
     private let worker: Worker
+    private let scan: Scan
     private var routes: [OCRProfile: Route] = [:]
 
-    init(verification: OCRVerification, worker: @escaping Worker) {
+    init(verification: OCRVerification, scan: @escaping Scan = LocalVisionOCR.recognizeBarcodes, worker: @escaping Worker) {
         self.verification = verification
+        self.scan = scan
         self.worker = worker
     }
 
@@ -57,6 +66,19 @@ final class OCRRecovery {
         }
         let route = routes[profile] ?? .main
         var volume: OCRVolume?
+        var needsScan = false
+        @MainActor @Sendable func independentCodes() async throws -> [String] {
+            try check()
+            let codes: [String]
+            do { codes = try await scan(image) }
+            catch { try check(); return [] }
+            try check()
+            var seen = Set<String>()
+            return codes.filter { seen.insert($0).inserted }
+        }
+        func failure(_ error: Error, codes: [String]) -> Error {
+            codes.isEmpty ? error : CodesOnly(codes: codes, failure: error)
+        }
         if route != .direct {
             let outcome: Result<OCRRecognitionResult, Error>
             do { outcome = .success(try await main(image, profile.language, profile.detectBarcodes)) }
@@ -64,22 +86,34 @@ final class OCRRecovery {
             try check()
             let decision = try await verification.assess(outcome, attempt: attempt) { try report(.suspected) }
             try check()
+            if case .failure(let error) = outcome, profile.detectBarcodes, OCRIssue.classify(error) != .image {
+                needsScan = OCRIssue.history(of: error).contains {
+                    $0.stage == .execution && $0.tier != .barcode && $0.tier != .cpuBarcode
+                }
+            }
             switch decision {
             case .present:
+                let codes = needsScan ? try await independentCodes() : []
                 try report(.healthy)
                 routes[profile] = nil
+                if case .failure(let error) = outcome { throw failure(error, codes: codes) }
                 let result = try outcome.get()
                 if result.hasText { failures[profile] = nil }
                 return result
             case .outOfSpace(let snapshot):
+                let codes = needsScan ? try await independentCodes() : []
                 try report(.unavailable)
-                throw fail(profile, reason: .outOfSpace, volume: snapshot)
+                throw failure(fail(profile, reason: .outOfSpace, volume: snapshot), codes: codes)
             case .rescue(let snapshot):
                 volume = snapshot
             }
         }
 
-        let result: OCRRecognitionResult
+        // The fallback and the whole-image worker are independent. Never schedule a second scan
+        // when both the main engine and the worker fail on the same authorized image.
+        let scanMain = needsScan
+        async let extra = scanMain ? independentCodes() : []
+        var result: OCRRecognitionResult
         do {
             result = try await runWorker(image, attempt: attempt, current: current, progress: progress)
         } catch is CancellationError {
@@ -90,10 +124,19 @@ final class OCRRecovery {
             let snapshot: OCRVolume
             if let volume { snapshot = volume } else { snapshot = await verification.capacity() }
             try check()
+            let codes: [String]
+            if !needsScan, profile.detectBarcodes, reason == .recognition || reason == .outOfSpace {
+                codes = try await independentCodes()
+            } else {
+                codes = try await extra
+            }
             try report(.unavailable)
-            throw fail(profile, reason: reason, volume: snapshot)
+            throw failure(fail(profile, reason: reason, volume: snapshot), codes: codes)
         }
+        let additional = try await extra
         try check()
+        var seen = Set(result.barcodes)
+        result.barcodes.append(contentsOf: additional.filter { seen.insert($0).inserted })
         try report(.healthy)
         if result.hasText { failures[profile] = nil }
         if route != .direct {

@@ -46,6 +46,8 @@ final class OCRWorkerTests: XCTestCase {
         let expected = try await LocalVisionOCR.recognizeInBackground(cgImage: image, languagePreference: "auto", detectBarcodes: true)
         XCTAssertTrue(expected.rawText.contains("Hello 123"))
         XCTAssertEqual(expected.barcodes, ["synthetic"])
+        let codes = try await LocalVisionOCR.recognizeBarcodes(image)
+        XCTAssertEqual(codes, expected.barcodes)
         let process = try isolated(OCRWorker.process(executable: executable))
         XCTAssertEqual(process.arguments, ["--ocr-rescue-worker"])
         let center = DistributedNotificationCenter.default()

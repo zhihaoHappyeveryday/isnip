@@ -615,6 +615,32 @@ public enum LocalVisionOCR {
         }
     }
 
+    private enum BarcodeError: Error { case detectionFailed }
+
+    package static func recognizeBarcodes(_ image: CGImage) async throws -> [String] {
+        try await runInBackground(priority: .userInitiated) { work in
+            guard image.width > 2, image.height > 2 else { return [] }
+            let tiles = recognitionTiles(width: image.width, height: image.height)
+            var codes: [String] = []
+            var seen = Set<String>()
+            var failed = false
+            for tile in tiles {
+                try work.check()
+                try autoreleasepool {
+                    guard let crop = image.cropping(to: tile) else { throw CocoaError(.fileReadCorruptFile) }
+                    if try isUniformOpaque(crop, checkpoint: work.check) { return }
+                    let handler = VNImageRequestHandler(cgImage: crop, options: [:])
+                    var result = TileResult()
+                    try readBarcodes(handler, tile: tile, work: work, result: &result)
+                    if result.issues.contains(where: { $0.tier == .cpuBarcode }) { failed = true }
+                    for code in result.barcodes where seen.insert(code).inserted { codes.append(code) }
+                }
+            }
+            if failed && codes.isEmpty { throw BarcodeError.detectionFailed }
+            return codes
+        }
+    }
+
     struct TileResult {
         var lines: [RecognizedLine] = []
         var barcodes: [String] = []
@@ -840,22 +866,25 @@ public enum LocalVisionOCR {
             }
         }
 
-        if detectBarcodes {
+        if detectBarcodes { try readBarcodes(handler, tile: tile, work: work, result: &result) }
+        return result
+    }
+
+    private static func readBarcodes(_ handler: VNImageRequestHandler, tile: CGRect, work: VisionWork,
+                                     result: inout TileResult) throws {
+        try work.check()
+        let interval = timing.beginInterval("OCR barcodes", id: timing.makeSignpostID())
+        defer { timing.endInterval("OCR barcodes", interval) }
+        // Optional barcode failures must never trigger another pass over the text tiles.
+        let barcodes = try performBarcodeRecognition(record: { result.issues.append($0) }) {
+            try work.perform($0, using: handler)
+        }
+        try work.check()
+        for item in barcodes {
             try work.check()
-            let interval = timing.beginInterval("OCR barcodes", id: timing.makeSignpostID())
-            defer { timing.endInterval("OCR barcodes", interval) }
-            // Optional barcode failures must never trigger another pass over the text tiles.
-            let barcodes = try performBarcodeRecognition(record: { result.issues.append($0) }) {
-                try work.perform($0, using: handler)
-            }
-            try work.check()
-            for item in barcodes {
-                try work.check()
-                if let hit = barcode(item.payloadStringValue, normalizedBox: item.boundingBox, in: tile) {
-                    result.barcodes.append(hit.payload)
-                }
+            if let hit = barcode(item.payloadStringValue, normalizedBox: item.boundingBox, in: tile) {
+                result.barcodes.append(hit.payload)
             }
         }
-        return result
     }
 }

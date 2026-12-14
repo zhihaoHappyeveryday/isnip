@@ -373,3 +373,94 @@ extension OCRRecoveryTests {
         XCTAssertEqual([calls, workers], [2, 1])
     }
 }
+
+extension OCRRecoveryTests {
+    func testIndependentScanMergesOnceAndDirectFailureStillOffersCodesWithoutTranslation() async throws {
+        _ = NSApplication.shared
+        let raster = try image()
+        var main = 0, scans = 0, workers = 0
+        var writes: [String] = []
+        let verification = OCRVerification(capacity: { .init(available: 100, important: nil) }, probe: { _ in .missingAnchors })
+        let recovery = OCRRecovery(verification: verification, scan: { image in
+            XCTAssertTrue(image === raster)
+            scans += 1
+            return ["QR", "other", "QR"]
+        }) { image, attempt in
+            XCTAssertTrue(image === raster)
+            XCTAssertTrue(attempt.profile.detectBarcodes)
+            workers += 1
+            if workers >= 3 { throw OCRWorkerError.recognition }
+            return self.rescue
+        }
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            main += 1
+            throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
+        }, writeText: { writes.append($0); return true }, recovery: recovery)
+        defer { manager.dismiss() }
+        var config = AirSnipConfig(language: .en)
+        config.ocr.autoCopy = true
+        config.ocr.closeAfterCopy = false
+        config.showCompletionToast = false
+        for _ in 0..<2 {
+            manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
+            try await waitForEditRecognition(manager)
+            XCTAssertEqual(manager.barcodes, ["QR", "other"])
+            XCTAssertNil(manager.errorMessage)
+        }
+        config.ocr.closeAfterCopy = true
+        manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config, translateOnCompletion: true)
+        try await waitForEditRecognition(manager)
+        XCTAssertEqual([main, workers, scans], [2, 3, 3])
+        XCTAssertEqual(manager.barcodes, ["QR", "other"])
+        XCTAssertTrue(manager.errorMessage?.contains("QR") == true)
+        XCTAssertEqual(manager.storageAdvice, .low)
+        XCTAssertNil(manager.translationRequest)
+        XCTAssertEqual(writes, [rescue.rawText, rescue.rawText, "QR\nother"])
+        manager.retryRecognition()
+        try await waitForEditRecognition(manager)
+        XCTAssertEqual([main, workers, scans], [2, 4, 4])
+    }
+}
+
+extension OCRRecoveryTests {
+    func testDisabledBlankAndRevokedScansCannotDeliverAndScanFailureCannotLoseText() async throws {
+        let raster = try image()
+        let error = NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
+        var attempts = 0, scans = 0
+        var parked: CheckedContinuation<[String], Never>?
+        let recovery = OCRRecovery(verification: OCRVerification(capacity: { .init(available: nil, important: nil) },
+            probe: { _ in .missingAnchors }), scan: { _ in
+                scans += 1
+                if scans == 1 { return await withCheckedContinuation { parked = $0 } }
+                throw error
+            }) { _, attempt in
+                attempts += 1
+                if !attempt.profile.detectBarcodes { return self.hot }
+                return self.rescue
+            }
+        let off = OCRProfile(language: "auto", detectBarcodes: false)
+        let disabled = try await recovery.recognize(raster, attempt: .init(resultID: UUID(), profile: off, manual: false),
+                                                     main: { _, _, _ in throw error })
+        XCTAssertEqual(disabled, hot)
+        let blank = try await recovery.recognize(raster, attempt: .init(resultID: UUID(), profile: normal, manual: false),
+                                                  main: { _, _, _ in .init(rawText: "", paragraphText: "") })
+        XCTAssertTrue(blank.isEmpty)
+        XCTAssertEqual(scans, 0)
+        var writes: [String] = []
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in throw error },
+                                        writeText: { writes.append($0); return true }, recovery: recovery)
+        defer { manager.dismiss() }
+        var config = AirSnipConfig()
+        config.ocr.autoCopy = true
+        config.showCompletionToast = false
+        manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
+        while parked == nil || attempts < 2 { await Task.yield() }
+        manager.dismiss()
+        parked?.resume(returning: ["obsolete"])
+        manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
+        try await waitForEditRecognition(manager)
+        XCTAssertEqual(writes, [rescue.rawText])
+        XCTAssertEqual([attempts, scans], [3, 2])
+        XCTAssertTrue(manager.barcodes.isEmpty)
+    }
+}

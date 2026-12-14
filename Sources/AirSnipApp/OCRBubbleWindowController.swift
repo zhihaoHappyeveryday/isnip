@@ -373,10 +373,21 @@ public final class OCRBubbleManager: ObservableObject {
                 let copied = self.autoCopy && self.copyOriginalText(chosen, closePanel: closePanel)
                 guard current(), !(copied && closePanel) else { return }
                 showFallbackPanel?()
-                if current(), self.translateAfterRecognition { self.requestTranslation() }
+                if current(), result.hasText, self.translateAfterRecognition { self.requestTranslation() }
             case .failure(let error):
                 if error is CancellationError { return }
-                self.showRecognitionFailure(error)
+                if let fallback = error as? OCRRecovery.CodesOnly {
+                    self.showRecognitionFailure(fallback.failure)
+                    guard current() else { return }
+                    self.barcodes = fallback.codes
+                    self.errorMessage = L10n.tr("文字识别服务异常，已仅识别二维码",
+                                                "Text recognition unavailable. Only QR codes were detected.", in: self.appLanguage)
+                    if current(), self.autoCopy {
+                        self.copyOriginalText(fallback.codes.joined(separator: "\n"), closePanel: false)
+                    }
+                } else {
+                    self.showRecognitionFailure(error)
+                }
                 if current() { showFallbackPanel?() }
             }
         }
