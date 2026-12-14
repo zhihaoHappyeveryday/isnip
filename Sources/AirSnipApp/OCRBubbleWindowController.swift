@@ -303,7 +303,9 @@ public final class OCRBubbleManager: ObservableObject {
         let recovery = recovery
         let attempt = OCRAttempt(resultID: resultID, profile: profile, manual: manual)
         attemptID = attempt.id
-        let current = { [weak self] in self?.resultID == attempt.resultID && self?.attemptID == attempt.id }
+        let current = { [weak self] in
+            !Task.isCancelled && self?.resultID == attempt.resultID && self?.attemptID == attempt.id
+        }
 
         if showFallbackPanel != nil {
             recognitionProgressTask = Task { [weak self] in
@@ -325,6 +327,7 @@ public final class OCRBubbleManager: ObservableObject {
                 let result = try await recovery.recognize(image, attempt: attempt, main: recognizeImage, current: current) { [weak self] phase in
                     guard current(), let self else { return }
                     self.recognitionPhase = phase
+                    guard current() else { return }
                     if phase == .rescuing(slow: false) {
                         self.stopRecognitionProgress()
                         showFallbackPanel?()
@@ -332,19 +335,27 @@ public final class OCRBubbleManager: ObservableObject {
                 }
                 recognition = .success(result)
             } catch { recognition = .failure(error) }
-            guard !Task.isCancelled, current(), let self else { return }
-            self.attemptID = nil
+            guard current(), let self else { return }
+            defer {
+                if current() {
+                    self.attemptID = nil
+                    self.recognitionTask = nil
+                }
+            }
             self.stopRecognitionProgress()
             self.isRecognizing = false
+            // Published changes and pasteboard callbacks can synchronously replace the result.
+            guard current() else { return }
             switch recognition {
             case .success(let result):
                 self.barcodes = result.barcodes
+                guard current() else { return }
                 self.rawRecognizedText = result.rawText
                 self.paragraphRecognizedText = result.paragraphText
 
                 guard !result.isEmpty else {
                     self.errorMessage = L10n.tr("未识别到文字", "No text detected", in: self.appLanguage)
-                    showFallbackPanel?()
+                    if current() { showFallbackPanel?() }
                     return
                 }
 
@@ -357,15 +368,16 @@ public final class OCRBubbleManager: ObservableObject {
                     chosen = self.mergeLineBreaks ? result.paragraphText : result.rawText
                 }
                 self.text = chosen
+                guard current() else { return }
                 let closePanel = showFallbackPanel != nil || self.shouldCloseAfterCopy
                 let copied = self.autoCopy && self.copyOriginalText(chosen, closePanel: closePanel)
-                if copied && closePanel { return }
+                guard current(), !(copied && closePanel) else { return }
                 showFallbackPanel?()
-                if self.translateAfterRecognition { self.requestTranslation() }
+                if current(), self.translateAfterRecognition { self.requestTranslation() }
             case .failure(let error):
                 if error is CancellationError { return }
                 self.showRecognitionFailure(error)
-                showFallbackPanel?()
+                if current() { showFallbackPanel?() }
             }
         }
     }
@@ -444,7 +456,11 @@ public final class OCRBubbleManager: ObservableObject {
     @discardableResult
     private func copyOriginalText(_ text: String, closePanel: Bool) -> Bool {
         let source = copyDisplayID
-        guard writeText(text) else {
+        let request = resultID
+        let attempt = attemptID
+        let written = writeText(text)
+        guard request == resultID, attempt == attemptID else { return written }
+        guard written else {
             ToastHUD.show(L10n.tr("无法复制识别结果", "Could Not Copy OCR Result", in: appLanguage), kind: .warning)
             return false
         }
@@ -606,15 +622,26 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     func recognizeFile(_ url: URL?, config: AirSnipConfig,
-                       decode: @escaping (URL) async throws -> CGImage = { try await OCRFileImage.load($0) }) {
+                       decode: ((URL) async throws -> CGImage)? = nil) {
         guard let url else { return }
         let request = beginResult()
+        // Bind the file before returning to the event loop. Decode and fallback share one read.
+        let load: () async throws -> CGImage
+        if let decode {
+            load = { try await decode(url) }
+        } else {
+            let file = Result { try FileHandle(forReadingFrom: url) }
+            load = { try await OCRFileImage.load(file.get()) }
+        }
         fileTask = Task { [weak self] in
+            defer { if self?.resultID == request { self?.fileTask = nil } }
             do {
-                let image = try await decode(url)
+                try Task.checkCancellation()
+                let image = try await load()
+                try Task.checkCancellation()
                 self?.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config, request: request)
             } catch {
-                guard self?.resultID == request else { return }
+                guard !Task.isCancelled, self?.resultID == request else { return }
                 ToastHUD.show(L10n.tr("无法读取图片", "Unable to read image", in: config.language), kind: .warning)
             }
         }

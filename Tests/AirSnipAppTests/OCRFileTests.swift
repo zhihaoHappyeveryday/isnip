@@ -6,6 +6,36 @@ import XCTest
 import AirSnipCore
 
 final class OCRFileTests: XCTestCase {
+    @MainActor
+    func testReplacingSelectedFileBeforeDecodeAndRetryCannotChangeTheAuthorizedImage() async throws {
+        _ = NSApplication.shared
+        let url = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        func write(_ width: Int) throws {
+            let image = PixelBufferRGBA(width: width, height: 10, rgba: Array(repeating: 255, count: width * 40))
+            let file = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(file, try XCTUnwrap(image.makeCGImage()), nil)
+            XCTAssertTrue(CGImageDestinationFinalize(file))
+        }
+        var widths: [Int] = []
+        let manager = OCRBubbleManager(recognizeImage: { image, _, _ in
+            widths.append(image.width)
+            return .init(rawText: "original", paragraphText: "original")
+        }, writeText: { _ in XCTFail(); return false })
+        defer { manager.dismiss() }
+        var config = AirSnipConfig()
+        config.ocr.autoCopy = false
+        try write(13)
+        manager.recognizeFile(url, config: config)
+        try FileManager.default.removeItem(at: url)
+        try write(29)
+        let end = ContinuousClock.now + .seconds(3)
+        while widths.isEmpty, ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
+        manager.retryRecognition()
+        try await waitForEditRecognition(manager)
+        XCTAssertEqual(widths, [13, 13])
+    }
+
     func testFullResolutionOrientedPixelsBeforeRecognition() async throws {
         // Storage is the inverse EXIF transform of the same upright 3-column, 2-row image.
         let storage = [[1,2,3,4,5,6], [3,2,1,6,5,4], [6,5,4,3,2,1], [4,5,6,1,2,3],

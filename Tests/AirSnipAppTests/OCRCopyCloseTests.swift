@@ -77,6 +77,37 @@ final class OCRCopyCloseTests: XCTestCase {
     }
 
     @MainActor
+    func testClipboardReplacementDoesNotChangeRetryPixels() async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let url = root.appendingPathComponent("config.json")
+        var config = AirSnipConfig()
+        config.ocr.autoCopy = false
+        try config.save(to: url)
+        var seen: [CGImage] = []
+        let manager = OCRBubbleManager(recognizeImage: { image, _, _ in
+            seen.append(image)
+            return .init(rawText: "authorized", paragraphText: "authorized")
+        }, writeText: { _ in XCTFail(); return false })
+        defer { manager.dismiss(); board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
+        let app = AirSnipAppController(configURL: url, pinPasteboard: board, pinHistoryCloseTime: Date.init, ocrManager: manager)
+        let source = try image()
+        XCTAssertTrue(board.writeObjects([NSImage(cgImage: source, size: .zero)]))
+        app.triggerOCRFromClipboard()
+        board.clearContents()
+        board.setString("replacement", forType: .string)
+        try await waitForRecognition(manager)
+        manager.retryRecognition()
+        try await waitForRecognition(manager)
+        XCTAssertEqual(seen.count, 2)
+        XCTAssertTrue(seen.first === seen.last)
+        XCTAssertEqual(seen.first?.width, source.width)
+        XCTAssertEqual(board.string(forType: .string), "replacement")
+    }
+
+    @MainActor
     func testManualSelectionAndFileShareAdmissionOrderEvenWhenBothReturnLate() async throws {
         _ = NSApplication.shared
         var copies: [String] = []
@@ -376,6 +407,41 @@ final class OCRCopyCloseTests: XCTestCase {
         XCTAssertNil(toast(titled: "Recognizing Text"))
         XCTAssertNil(toast(titled: "Copied"))
         XCTAssertNil(newPanel(since: existing), "A request started in the background stays hidden after a successful copy")
+    }
+
+    @MainActor
+    func testRevocationAtDeliveryCannotCopyOrCloseTheNextResult() async throws {
+        _ = NSApplication.shared
+        var writes: [String] = []
+        var config = AirSnipConfig()
+        config.ocr.autoCopy = true
+        config.showCompletionToast = false
+        var manager: OCRBubbleManager!
+        manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            .init(rawText: "old", paragraphText: "old")
+        }, writeText: {
+            writes.append($0)
+            manager.presentSelectedText("new", anchorScreenPoint: nil, config: config)
+            return true
+        })
+        defer { manager.dismiss(); manager = nil }
+        var revoked = false
+        let observer = manager.$isRecognizing.dropFirst(2).sink { busy in
+            guard !busy, !revoked else { return }
+            revoked = true
+            manager.dismiss()
+        }
+        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        try await waitUntil { revoked }
+        observer.cancel()
+        XCTAssertTrue(writes.isEmpty)
+        XCTAssertNil(manager.sourceImage)
+        XCTAssertTrue(manager.text.isEmpty)
+
+        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        try await waitForRecognition(manager)
+        XCTAssertEqual(writes, ["old"])
+        XCTAssertEqual(manager.text, "new")
     }
 
     @MainActor

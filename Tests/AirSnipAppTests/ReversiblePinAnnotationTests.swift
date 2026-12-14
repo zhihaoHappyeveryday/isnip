@@ -1017,6 +1017,18 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         editor.session.onStartOCR = { image, _ in draft = image }
         try editor.button(.ocr)
         let result = try XCTUnwrap(draft)
+        let id = UUID()
+        var wire = Data()
+        try OCRWire.write(result, id: id, profile: OCRProfile(language: "auto", detectBarcodes: true)) {
+            wire.append(contentsOf: $0)
+        }
+        let (_, decoded) = try OCRWire.read { buffer in
+            let count = wire.copyBytes(to: buffer.bindMemory(to: UInt8.self))
+            wire.removeFirst(count)
+            return count
+        }
+        XCTAssertTrue(wire.isEmpty)
+        XCTAssertEqual(PixelBufferRGBA(cgImage: decoded), PixelBufferRGBA(cgImage: result))
         XCTAssertEqual(try pixel(in: result, at: CGPoint(x: 130, y: 95)), RGBAColor(r: 255, g: 0, b: 0))
         XCTAssertLessThan(try pixel(in: result, at: CGPoint(x: 60, y: 43)).g, 50)
         XCTAssertEqual(try pixel(in: committed, at: CGPoint(x: 60, y: 43)).g, 255)

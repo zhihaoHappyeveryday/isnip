@@ -11,7 +11,7 @@ final class OCRWorkerTests: XCTestCase {
     }
 
     private func isolated(_ process: Process) throws -> Process {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let home = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         addTeardownBlock { try FileManager.default.removeItem(at: home) }
         var environment = ProcessInfo.processInfo.environment
@@ -265,6 +265,37 @@ extension OCRWorkerTests {
 }
 
 extension OCRWorkerTests {
+    func testRevokingAHalfOrCompleteFrameWhileChildIsStillAliveReapsIt() async throws {
+        let image = try fixture()
+        for complete in [false, true] {
+            let attempt = OCRAttempt(resultID: UUID(), profile: .init(language: "auto", detectBarcodes: false), manual: false)
+            let script = #"""
+                $| = 1;
+                read(STDIN, $n, 4) == 4 or die;
+                read(STDIN, $h, unpack('N', $n)) or die;
+                ($id) = $h =~ /"id":"([A-Fa-f0-9-]+)"/ or die;
+                while (read(STDIN, $data, 8192)) {}
+                $m = '{"version":1,"id":"' . $id . '","status":"success","milliseconds":0}';
+                print pack('N',length($m)), $m, pack('N',3), 'a';
+                if (\#(complete ? 1 : 0)) { print 'bc', pack('N',3), 'abc', pack('N',0); }
+                kill 'STOP', $$;
+                """#
+            let process = try fixtureProcess(script)
+            let task = Task { try await OCRWorker.run(image, attempt: attempt, process: process) }
+            var info = proc_bsdinfo()
+            let end = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < end {
+                if process.isRunning, proc_pidinfo(process.processIdentifier, PROC_PIDTBSDINFO, 0, &info,
+                                                   Int32(MemoryLayout<proc_bsdinfo>.size)) > 0, info.pbi_status == SSTOP { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            task.cancel()
+            do { _ = try await task.value; XCTFail("Revoked response") } catch is CancellationError {}
+            XCTAssertEqual(Int32(info.pbi_status), SSTOP)
+            XCTAssertFalse(process.isRunning)
+        }
+    }
+
     func testRealChildCannotPublishBeforeExitEvenAfterAValidFrame() async throws {
         let image = try fixture()
         let profile = OCRProfile(language: "en-US", detectBarcodes: true)
