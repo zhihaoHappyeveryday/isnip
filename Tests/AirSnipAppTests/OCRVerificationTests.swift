@@ -9,7 +9,8 @@ final class OCRVerificationTests: XCTestCase {
         let profile = OCRProfile(language: "auto", detectBarcodes: true)
         var calls = 0
         var response: Result<OCRProbeResult, Error> = .success(.missingAnchors)
-        let verification = OCRVerification { requested in
+        let unknown = OCRVolume(available: nil, important: nil)
+        let verification = OCRVerification(capacity: { unknown }) { requested in
             XCTAssertEqual(requested, profile)
             calls += 1
             return try response.get()
@@ -29,7 +30,7 @@ final class OCRVerificationTests: XCTestCase {
         try await check(.success(.init(rawText: "", paragraphText: "", barcodes: ["QR"])), .present, retry: true)
         try await check(.success(blank), .present, retry: true)
         XCTAssertEqual(calls, 0)
-        try await check(.success(blank), .rescue, retry: true)
+        try await check(.success(blank), .rescue(unknown), retry: true)
         XCTAssertEqual(calls, 1)
 
         let image = NSError(domain: VNErrorDomain, code: 13)
@@ -44,7 +45,7 @@ final class OCRVerificationTests: XCTestCase {
         response = .failure(image)
         try await check(.failure(engine), .present)
         response = .failure(engine)
-        try await check(.failure(engine), .rescue)
+        try await check(.failure(engine), .rescue(unknown))
         XCTAssertEqual(calls, 5)
         do {
             try await check(.failure(CancellationError()), .present)

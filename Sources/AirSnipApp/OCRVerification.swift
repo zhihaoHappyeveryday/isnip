@@ -10,12 +10,15 @@ struct OCRAttempt {
 
 @MainActor
 final class OCRVerification {
-    enum Decision { case present, rescue }
+    enum Decision: Equatable { case present, rescue(OCRVolume), outOfSpace(OCRVolume) }
 
     private var lastEmpty: OCRAttempt?
+    let capacity: () async -> OCRVolume
     private let probe: (OCRProfile) async throws -> OCRProbeResult
 
-    init(probe: @escaping (OCRProfile) async throws -> OCRProbeResult = LocalVisionOCR.probe) {
+    init(capacity: @escaping () async -> OCRVolume = OCRVolume.current,
+         probe: @escaping (OCRProfile) async throws -> OCRProbeResult = LocalVisionOCR.probe) {
+        self.capacity = capacity
         self.probe = probe
     }
 
@@ -33,18 +36,22 @@ final class OCRVerification {
         case .failure(let error):
             let kind = OCRIssue.classify(error)
             if kind == .cancelled { throw CancellationError() }
+            if OCRVolume.writeFailed(error) { return .outOfSpace(await capacity()) }
             guard kind == .suspected else { return .present }
         }
 
         do {
             let answer = try await probe(attempt.profile)
             try Task.checkCancellation()
-            return answer == .missingAnchors ? .rescue : .present
+            guard answer == .missingAnchors else { return .present }
         } catch {
             try Task.checkCancellation()
             let kind = OCRIssue.classify(error)
             if kind == .cancelled { throw CancellationError() }
-            return kind == .suspected ? .rescue : .present
+            if OCRVolume.writeFailed(error) { return .outOfSpace(await capacity()) }
+            guard kind == .suspected else { return .present }
         }
+        lastEmpty = nil
+        return .rescue(await capacity())
     }
 }
