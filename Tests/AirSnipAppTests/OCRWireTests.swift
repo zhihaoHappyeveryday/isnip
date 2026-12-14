@@ -56,6 +56,7 @@ final class OCRWireTests: XCTestCase {
 
     func testHeaderBudgetsAndLayoutAreCheckedBeforeReadingPixels() throws {
         let header = try OCRWire.Header(id: id, profile: profile, width: 2048, height: 8000)
+        XCTAssertEqual(header.stride, 8192)
         XCTAssertEqual(header.byteCount, 65_536_000)
         XCTAssertNoThrow(try OCRWire.Header(id: id, profile: profile, width: 2048, height: 100_000))
         XCTAssertNoThrow(try OCRWire.Header(id: id, profile: profile, width: 8192, height: 65_536))
@@ -63,7 +64,7 @@ final class OCRWireTests: XCTestCase {
             XCTAssertThrowsError(try OCRWire.Header(id: id, profile: profile, width: width, height: height))
         }
         let edits: [(inout OCRWire.Header) -> Void] = [
-            { $0.version += 1 }, { $0.width = Int.max }, { $0.height = 0 }, { $0.stride += 1 }, { $0.byteCount -= 1 },
+            { $0.version += 1 }, { $0.width = Int.max }, { $0.height = 0 }, { $0.stride += 1 }, { $0.stride -= 1 }, { $0.stride = Int.max }, { $0.byteCount -= 1 },
             { $0.format = "BGRA8" }, { $0.alpha = "straight" }, { $0.orientation = 6 }, { $0.colorSpace = "unknown" },
             { $0.language = "other" }, { $0.revision += 1 }, { $0.strategy = "fast" }
         ]

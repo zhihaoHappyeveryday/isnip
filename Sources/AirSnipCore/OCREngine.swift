@@ -621,24 +621,32 @@ public enum LocalVisionOCR {
         var issues: [OCRIssue] = []
     }
 
-    static func serialTiles(count: Int, preceding issues: [OCRIssue], recognize: (Int) throws -> TileResult) throws -> [TileResult] {
-        var results: [TileResult] = []
-        results.reserveCapacity(count)
+    static func serialTiles(count: Int, preceding issues: [OCRIssue], retryFirst: Int? = nil,
+                            recognize: (Int) throws -> TileResult) throws -> [TileResult] {
+        var history = issues
+        func read(_ index: Int) throws -> TileResult {
+            let result = try recognize(index)
+            history.append(contentsOf: result.issues)
+            return result
+        }
         do {
-            for index in 0..<count { results.append(try recognize(index)) }
-            return results
+            // Confirm failure on that tile, not the first tile of a potentially very long image.
+            let verified = try retryFirst.map(read)
+            return try (0..<count).map { index in
+                if index == retryFirst, let verified { return verified }
+                return try read(index)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            let history = issues + results.flatMap(\.issues) + OCRIssue.history(of: error)
-            throw OCRIssue.attaching(history, to: error)
+            throw OCRIssue.attaching(history + OCRIssue.history(of: error), to: error)
         }
     }
 
     private final class TileFeeder: @unchecked Sendable {
         private let lock = NSLock()
         private var nextIndex = 0
-        private(set) var firstFailure: Error?
+        private(set) var firstFailure: (index: Int, error: Error)?
         private var results: [TileResult?]
 
         init(count: Int) { results = Array(repeating: nil, count: count) }
@@ -655,7 +663,7 @@ public enum LocalVisionOCR {
             lock.withLock {
                 switch result {
                 case .success(let value): results[index] = value
-                case .failure(let error): if firstFailure == nil { firstFailure = error }
+                case .failure(let error): if firstFailure == nil { firstFailure = (index, error) }
                 }
             }
         }
@@ -727,6 +735,7 @@ public enum LocalVisionOCR {
 
         var issues: [OCRIssue] = []
         var parallel: [TileResult]?
+        var retryFirst: Int?
         let concurrent = workers > 1 && tiles.count > 1
         if concurrent {
             let feeder = TileFeeder(count: tiles.count)
@@ -736,16 +745,15 @@ public enum LocalVisionOCR {
                 }
             }
             try work.check()
-            if let error = feeder.firstFailure {
+            if let (index, error) = feeder.firstFailure {
+                retryFirst = index
                 if error is CancellationError { throw error }
                 issues = OCRIssue.history(of: error)
             }
             parallel = feeder.orderedResults()
         }
-        // If simultaneous Vision calls fail, retry in old traversal order. Don't
-        // degrade to fast recognition (or silently lose barcodes) under contention.
-        let results = try parallel ?? serialTiles(count: tiles.count, preceding: issues) {
-            try recognizeTile($0, serial: true, skipPure: skipPure && !concurrent)
+        let results = try parallel ?? serialTiles(count: tiles.count, preceding: issues, retryFirst: retryFirst) {
+            try recognizeTile($0, serial: true, skipPure: skipPure && $0 != retryFirst)
         }
         var lines: [RecognizedLine] = []
         var barcodes: [String] = []
@@ -836,7 +844,8 @@ public enum LocalVisionOCR {
             try work.check()
             let interval = timing.beginInterval("OCR barcodes", id: timing.makeSignpostID())
             defer { timing.endInterval("OCR barcodes", interval) }
-            let barcodes = try performBarcodeRecognition(allowFallback: serial, record: { result.issues.append($0) }) {
+            // Optional barcode failures must never trigger another pass over the text tiles.
+            let barcodes = try performBarcodeRecognition(record: { result.issues.append($0) }) {
                 try work.perform($0, using: handler)
             }
             try work.check()

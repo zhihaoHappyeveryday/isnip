@@ -156,6 +156,44 @@ extension OCRWorkerTests {
         XCTAssertEqual(invalid.terminationStatus, 1)
     }
 
+    @MainActor
+    func testLongPaddedDisplayP3TransferIsTightAndDoesNotBlockTheUI() async throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 2048, height: 8000, bitsPerComponent: 8, bytesPerRow: 8256,
+            space: XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3)), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 2048, height: 8000))
+        let image = try XCTUnwrap(context.makeImage())
+        let process = try fixtureProcess(#"""
+            read(STDIN, $n, 4) == 4 or die;
+            read(STDIN, $h, unpack('N', $n)) or die;
+            ($id) = $h =~ /"id":"([A-Fa-f0-9-]+)"/ or die;
+            $h =~ /"stride":8192/ && $h =~ /"byteCount":65536000/ or die;
+            while ($n = read(STDIN, $data, 32768)) {
+                $size += $n;
+                select undef, undef, undef, 0.002 if $size % 524288 == 0;
+            }
+            $size == 65536000 or die;
+            $m = '{"version":1,"id":"' . $id . '","status":"success","milliseconds":0}';
+            print pack('N',length($m)), $m, pack('N',3), 'abc', pack('N',3), 'abc', pack('N',0);
+            """#)
+        let heartbeat = Task {
+            var count = 0
+            while !Task.isCancelled {
+                if process.isRunning { count += 1 }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return count
+        }
+        defer { heartbeat.cancel() }
+        let attempt = OCRAttempt(resultID: UUID(), profile: .init(language: "auto", detectBarcodes: true), manual: false)
+        let result = try await OCRWorker.run(image, attempt: attempt, process: process)
+        heartbeat.cancel()
+        let beats = await heartbeat.value
+        XCTAssertGreaterThan(beats, 10)
+        XCTAssertEqual(result.rawText, "abc")
+        XCTAssertFalse(process.isRunning)
+    }
+
     func testCancelStopsAStalledWriterEvenWhenTheChildIgnoresTerm() async throws {
         let process = try fixtureProcess("$SIG{TERM} = 'IGNORE'; read STDIN, $s, 500000; sleep 30")
         let profile = OCRProfile(language: "auto", detectBarcodes: false)

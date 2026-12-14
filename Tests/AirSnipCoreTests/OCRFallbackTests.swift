@@ -73,7 +73,7 @@ extension OCRFallbackTests {
         let engine = NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
         let query = NSError(domain: "Capabilities", code: 9)
         var issues: [OCRIssue] = []
-        let result = try LocalVisionOCR.performBarcodeRecognition(allowFallback: true, capabilities: .init(devices: { _ in throw query }),
+        let result = try LocalVisionOCR.performBarcodeRecognition(capabilities: .init(devices: { _ in throw query }),
             record: { issues.append($0) }) { _ in throw engine }
         XCTAssertTrue(result.isEmpty)
         XCTAssertEqual(issues.map(\.stage), [.execution, .deviceQuery])
@@ -144,6 +144,28 @@ extension OCRFallbackTests {
         XCTAssertEqual(recovered, reference)
         recovered.barcodes = []
         XCTAssertNotEqual(recovered, reference)
+    }
+
+    func testFirstFailingTileIsVerifiedBeforeAnySerialRestart() throws {
+        let cr = NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
+        let prior = OCRIssue(.concurrent, .execution, cr)
+        var order: [Int] = []
+        XCTAssertThrowsError(try LocalVisionOCR.serialTiles(count: 44, preceding: [prior], retryFirst: 22) { index in
+            order.append(index)
+            if index == 22 { throw cr }
+            return .init(barcodes: ["partial"])
+        }) { error in
+            XCTAssertEqual(OCRIssue.history(of: error), [prior, OCRIssue(.accurate, .execution, cr)])
+        }
+        XCTAssertEqual(order, [22])
+
+        order.removeAll()
+        let tiles = try LocalVisionOCR.serialTiles(count: 4, preceding: [prior], retryFirst: 2) { index in
+            order.append(index)
+            return .init(barcodes: [String(index)])
+        }
+        XCTAssertEqual(order, [2, 0, 1, 3])
+        XCTAssertEqual(tiles.flatMap(\.barcodes), ["0", "1", "2", "3"])
     }
 
     func testFailureOnALaterTileKeepsEarlierWriteFailuresAndConcurrentOrigin() {

@@ -135,7 +135,7 @@ struct OCRCapabilities {
 
 extension LocalVisionOCR {
     static func performBarcodeRecognition(
-        allowFallback: Bool, capabilities: OCRCapabilities = .init(), record: (OCRIssue) -> Void,
+        capabilities: OCRCapabilities = .init(), record: (OCRIssue) -> Void,
         perform: (VNDetectBarcodesRequest) throws -> Void
     ) throws -> [VNBarcodeObservation] {
         for tier in [OCRIssue.Tier.barcode, .cpuBarcode] {
@@ -152,7 +152,6 @@ extension LocalVisionOCR {
                 let issue = OCRIssue(tier, stage, error)
                 if issue.cancelled { throw CancellationError() }
                 record(issue)
-                if !allowFallback { throw OCRIssue.attaching([issue], to: error) }
             }
         }
         return []
