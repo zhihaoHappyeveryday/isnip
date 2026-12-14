@@ -213,6 +213,33 @@ public enum OCRLinesJoiner {
     }
 }
 
+package enum OCRProbeResult: Sendable { case healthy, missingAnchors, inconclusive }
+
+struct OCRProbeFixture {
+    let anchor: String
+    let font: String
+
+    init?(language: String) {
+        switch language {
+        case "auto", "zh-Hans": (anchor, font) = ("截图识字", "PingFangSC-Regular")
+        case "zh-Hant": (anchor, font) = ("截圖識字", "PingFangTC-Regular")
+        case "en-US": (anchor, font) = ("Screen Text", "Helvetica")
+        case "ja-JP": (anchor, font) = ("日本語の文字", "HiraginoSans-W4")
+        case "ko-KR": (anchor, font) = ("한국어 문자", "AppleSDGothicNeo-Regular")
+        default: return nil
+        }
+    }
+
+    func matches(_ text: String) -> Bool {
+        func normalized(_ value: String) -> String {
+            value.lowercased().filter { !$0.isWhitespace }
+                .replacingOccurrences(of: "圖", with: "图").replacingOccurrences(of: "識", with: "识")
+        }
+        let value = normalized(text)
+        return value.contains(normalized(anchor)) && value.contains("isnipocr")
+    }
+}
+
 public enum LocalVisionOCR {
     private static let timing = OSSignposter(subsystem: "io.zzusec.airsnip", category: "OCR")
 
@@ -495,8 +522,22 @@ public enum LocalVisionOCR {
         request.recognitionLanguages = OCRProfile(language: languagePreference, detectBarcodes: false).languages
     }
 
-    private static func makeWarmupImage() -> CGImage? {
-        let width = 480, height = 96
+    package static func probe(_ profile: OCRProfile) async throws -> OCRProbeResult {
+        try await runInBackground(priority: .userInitiated) { work in
+            guard let fixture = OCRProbeFixture(language: profile.language),
+                  let image = makeWarmupImage(fixture) else { return .inconclusive }
+            let request = VNRecognizeTextRequest()
+            configure(request, languagePreference: profile.language)
+            guard let supported = try? request.supportedRecognitionLanguages(),
+                  profile.languages.allSatisfy(supported.contains) else { return .inconclusive }
+            try work.perform(request, using: VNImageRequestHandler(cgImage: image, options: [:]))
+            let words = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+            return fixture.matches(words.joined()) ? .healthy : .missingAnchors
+        }
+    }
+
+    private static func makeWarmupImage(_ fixture: OCRProbeFixture) -> CGImage? {
+        let width = 720, height = 120
         guard let ctx = CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceRGB(),
@@ -505,14 +546,14 @@ public enum LocalVisionOCR {
         ctx.setFillColor(CGColor(gray: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let attributed = NSAttributedString(
-            string: "截图识字 iSnip OCR 123",
+            string: fixture.anchor + "   iSnip OCR",
             attributes: [
-                .font: CTFontCreateWithName("PingFangSC-Regular" as CFString, 40, nil),
+                .font: CTFontCreateWithName(fixture.font as CFString, 48, nil),
                 .foregroundColor: CGColor(gray: 0, alpha: 1)
             ]
         )
         let line = CTLineCreateWithAttributedString(attributed)
-        ctx.textPosition = CGPoint(x: 16, y: 32)
+        ctx.textPosition = CGPoint(x: 24, y: 42)
         CTLineDraw(line, ctx)
         return ctx.makeImage()
     }
