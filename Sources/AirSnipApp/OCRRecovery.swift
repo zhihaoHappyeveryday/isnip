@@ -47,7 +47,8 @@ final class OCRRecovery {
 
     func recognize(
         _ image: CGImage, attempt: OCRAttempt, main: MainRecognition,
-        current: @escaping () -> Bool = { true }, progress: @escaping (Phase) -> Void = { _ in }
+        current: @escaping () -> Bool = { true }, lowStorage: () -> Void = {},
+        progress: @escaping (Phase) -> Void = { _ in }
     ) async throws -> OCRRecognitionResult {
         func check() throws {
             try Task.checkCancellation()
@@ -137,6 +138,7 @@ final class OCRRecovery {
         try check()
         var seen = Set(result.barcodes)
         result.barcodes.append(contentsOf: additional.filter { seen.insert($0).inserted })
+        if volume?.isLow == true { lowStorage(); try check() }
         try report(.healthy)
         if result.hasText { failures[profile] = nil }
         if route != .direct {

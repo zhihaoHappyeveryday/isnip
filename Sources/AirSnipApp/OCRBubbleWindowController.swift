@@ -112,6 +112,19 @@ public final class OCRBubbleManager: ObservableObject {
     @Published public var errorMessage: String?
     @Published private(set) var recognitionPhase: OCRRecovery.Phase = .healthy
     @Published private(set) var storageAdvice: OCRStorageAdvice?
+    @Published private(set) var feedbackID: UUID?
+    private var confirmingRestart = false
+    var restart: () -> Void = { ScreenCaptureService.relaunchApplication(extraArguments: []) }
+    var confirmRestart: (AppLanguage) -> Bool = { language in
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.tr("重新启动 iSnip？", "Restart iSnip?", in: language)
+        alert.informativeText = L10n.tr("未保存的截图可能丢失。请先保存，再重新启动。",
+                                        "Unsaved screenshots may be lost. Save them before restarting.", in: language)
+        alert.addButton(withTitle: L10n.tr("取消", "Cancel", in: language))
+        alert.addButton(withTitle: L10n.tr("重新启动 iSnip", "Restart iSnip", in: language))
+        return alert.runModal() == .alertSecondButtonReturn
+    }
     @Published public var sourceImage: CGImage?
     @Published public var isPinnedOnTop: Bool = true {
         didSet {
@@ -282,6 +295,32 @@ public final class OCRBubbleManager: ObservableObject {
         startRecognition(on: img)
     }
 
+    var lowStorageNotice: String? {
+        guard storageAdvice == .low, !isRecognizing, errorMessage == nil else { return nil }
+        return L10n.tr("存储空间偏低，建议释放空间，避免影响后续文字识别。",
+                       "Storage is low. Free up space to keep text recognition working.", in: appLanguage)
+    }
+
+    var canRestartOCR: Bool {
+        if isRecognizing { return recognitionPhase == .rescuing(slow: true) }
+        return recognitionPhase == .unavailable && storageAdvice == nil && errorMessage != nil
+    }
+
+    func restartOCR(for action: UUID) {
+        guard !confirmingRestart, feedbackID == action, canRestartOCR else { return }
+        confirmingRestart = true
+        defer { confirmingRestart = false }
+        guard confirmRestart(appLanguage), feedbackID == action, canRestartOCR else { return }
+        let pending = recognitionTask
+        dismiss()
+        let revoked = resultID
+        Task { [weak self] in
+            await pending?.value
+            guard let self, resultID == revoked else { return }
+            restart()
+        }
+    }
+
     func retryRecognition() {
         guard let sourceImage, !isRecognizing else { return }
         startRecognition(on: sourceImage, manual: true)
@@ -303,6 +342,7 @@ public final class OCRBubbleManager: ObservableObject {
         let recovery = recovery
         let attempt = OCRAttempt(resultID: resultID, profile: profile, manual: manual)
         attemptID = attempt.id
+        feedbackID = attempt.id
         let current = { [weak self] in
             !Task.isCancelled && self?.resultID == attempt.resultID && self?.attemptID == attempt.id
         }
@@ -324,7 +364,8 @@ public final class OCRBubbleManager: ObservableObject {
             defer { Self.timing.endInterval("OCR request to result", interval) }
             let recognition: Result<OCRRecognitionResult, Error>
             do {
-                let result = try await recovery.recognize(image, attempt: attempt, main: recognizeImage, current: current) { [weak self] phase in
+                let result = try await recovery.recognize(image, attempt: attempt, main: recognizeImage, current: current,
+                    lowStorage: { [weak self] in if current() { self?.storageAdvice = .low } }) { [weak self] phase in
                     guard current(), let self else { return }
                     self.recognitionPhase = phase
                     guard current() else { return }
@@ -343,6 +384,7 @@ public final class OCRBubbleManager: ObservableObject {
                 }
             }
             self.stopRecognitionProgress()
+            self.feedbackID = UUID()
             self.isRecognizing = false
             // Published changes and pasteboard callbacks can synchronously replace the result.
             guard current() else { return }
@@ -415,6 +457,7 @@ public final class OCRBubbleManager: ObservableObject {
 
     private func cancelRecognition() {
         attemptID = nil
+        feedbackID = nil
         recognitionPhase = .healthy
         storageAdvice = nil
         recognitionTask?.cancel()
@@ -476,9 +519,13 @@ public final class OCRBubbleManager: ObservableObject {
             return false
         }
         if closePanel {
+            let notice = lowStorageNotice
             dismiss()
             if showCompletionToast {
-                ToastHUD.show(L10n.tr("已复制", "Copied", in: appLanguage), kind: .success, sourceDisplayID: source)
+                ToastHUD.show(L10n.tr("已复制", "Copied", in: appLanguage), kind: .success,
+                              detail: notice, sourceDisplayID: source)
+            } else if let notice {
+                ToastHUD.show(notice, kind: .information, sourceDisplayID: source)
             }
         } else {
             triggerCopiedFeedback()
@@ -891,34 +938,43 @@ private struct OCRBubbleCardView: View {
                 .accessibilityLabel(L10n.tr("关闭", "Close", in: lang))
             }
 
+            if let notice = manager.lowStorageNotice {
+                Text(notice)
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.inkSecondary)
+            }
+
             // Detected QR / Barcodes Card
             if !manager.barcodes.isEmpty {
                 MagpieCard(cornerRadius: 9) {
-                    ForEach(Array(manager.barcodes.enumerated()), id: \.offset) { idx, code in
-                        if idx > 0 {
-                            MagpieRowDivider()
-                        }
-                        HStack(spacing: 8) {
-                            Image(systemName: "qrcode")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(p.inkPrimary)
-                            Text(code)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(p.inkMono)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 4)
-                            MagpieCopyButton(value: code, write: manager.copyBarcode)
-                                .accessibilityIdentifier("barcode.copy.\(idx)")
-                            if let url = webURL(from: code) {
-                                MagpieTextAction(L10n.tr("打开", "Open", in: lang)) {
-                                    NSWorkspace.shared.open(url)
+                    ScrollView {
+                        ForEach(Array(manager.barcodes.enumerated()), id: \.offset) { idx, code in
+                            if idx > 0 {
+                                MagpieRowDivider()
+                            }
+                            HStack(spacing: 8) {
+                                Image(systemName: "qrcode")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(p.inkPrimary)
+                                Text(code)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(p.inkMono)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                MagpieCopyButton(value: code, write: manager.copyBarcode)
+                                    .accessibilityIdentifier("barcode.copy.\(idx)")
+                                if let url = webURL(from: code) {
+                                    MagpieTextAction(L10n.tr("打开", "Open", in: lang)) {
+                                        NSWorkspace.shared.open(url)
+                                    }
                                 }
                             }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
                     }
+                    .frame(height: min(96, CGFloat(manager.barcodes.count) * 34))
                 }
             }
 
@@ -1043,45 +1099,61 @@ private struct OCRBubbleCardView: View {
         .padding(.bottom, 4)
     }
 
+    private func restartButton(_ action: UUID, lang: AppLanguage) -> some View {
+        MagpieTextAction(L10n.tr("重新启动 iSnip", "Restart iSnip", in: lang)) {
+            manager.restartOCR(for: action)
+        }
+    }
+
     @ViewBuilder
     private func sourceEditorArea(palette p: MagpiePalette, lang: AppLanguage) -> some View {
         ZStack {
             if manager.isRecognizing {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    if case .rescuing(let slow) = manager.recognitionPhase {
-                        Text(L10n.tr("正在恢复文字识别服务…", "Restoring text recognition…", in: lang))
-                            .font(.system(size: 12.5))
-                        if slow {
-                            MagpieTextAction(L10n.tr("取消", "Cancel", in: lang)) { manager.dismiss() }
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        if case .rescuing = manager.recognitionPhase {
+                            Text(L10n.tr("正在恢复文字识别服务…", "Restoring text recognition…", in: lang))
+                        } else {
+                            Text(L10n.tr("识别中…", "Recognizing…", in: lang))
+                                .foregroundStyle(p.inkSecondary)
                         }
-                    } else {
-                        Text(L10n.tr("识别中…", "Recognizing…", in: lang))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(p.inkSecondary)
+                    }
+                    .font(.system(size: 12.5))
+                    if case .rescuing = manager.recognitionPhase, let action = manager.feedbackID {
+                        HStack(spacing: 16) {
+                            MagpieTextAction(L10n.tr("取消", "Cancel", in: lang)) {
+                                if manager.feedbackID == action { manager.dismiss() }
+                            }
+                            if manager.canRestartOCR { restartButton(action, lang: lang) }
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let err = manager.errorMessage {
+            } else if let err = manager.errorMessage, let action = manager.feedbackID {
                 ScrollView {
-                    HStack(alignment: .center, spacing: 8) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .font(.system(size: 15))
-                            .foregroundStyle(p.inkSecondary)
+                    VStack(alignment: .leading, spacing: 10) {
                         Text(err)
                             .font(.system(size: 13))
                             .foregroundStyle(p.inkPrimary)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if manager.storageAdvice != nil {
-                            MagpieTextAction(L10n.tr("查看存储空间", "View Storage", in: lang)) {
-                                if let path = OCRStorageAdvice.openSettings(in: lang, open: NSWorkspace.shared.open) {
-                                    ToastHUD.show(path, kind: .information)
-                                }
-                            }
+                        if !manager.barcodes.isEmpty, let advice = manager.storageAdvice {
+                            Text(advice.message(in: lang)).font(.system(size: 12))
                         }
-                        MagpieTextAction(L10n.tr("重试", "Retry", in: lang), prominent: true) {
-                            manager.retryRecognition()
+                        HStack(spacing: 14) {
+                            MagpieTextAction(L10n.tr("重试", "Retry", in: lang), prominent: true) {
+                                if manager.feedbackID == action { manager.retryRecognition() }
+                            }
+                            if manager.storageAdvice != nil {
+                                MagpieTextAction(L10n.tr("查看存储空间", "View Storage", in: lang)) {
+                                    guard manager.feedbackID == action else { return }
+                                    if let path = OCRStorageAdvice.openSettings(in: lang, open: NSWorkspace.shared.open) {
+                                        ToastHUD.show(path, kind: .information)
+                                    }
+                                }
+                            } else if manager.canRestartOCR {
+                                restartButton(action, lang: lang)
+                            }
                         }
                     }
                     .padding(12)

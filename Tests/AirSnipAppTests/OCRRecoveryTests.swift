@@ -405,6 +405,8 @@ extension OCRRecoveryTests {
             manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
             try await waitForEditRecognition(manager)
             XCTAssertEqual(manager.barcodes, ["QR", "other"])
+            XCTAssertEqual(manager.storageAdvice, .low)
+            XCTAssertFalse(manager.canRestartOCR)
             XCTAssertNil(manager.errorMessage)
         }
         config.ocr.closeAfterCopy = true
@@ -462,5 +464,81 @@ extension OCRRecoveryTests {
         XCTAssertEqual(writes, [rescue.rawText])
         XCTAssertEqual([attempts, scans], [3, 2])
         XCTAssertTrue(manager.barcodes.isEmpty)
+    }
+}
+
+extension OCRRecoveryTests {
+    func testOnlyCurrentConfirmedSlowActionCanRestartAfterReaping() async throws {
+        _ = NSApplication.shared
+        let clock = FeedbackTestClock()
+        var held: CheckedContinuation<Void, Never>?
+        var reaped = false, confirmations = 0, restarts = 0
+        let recovery = OCRRecovery(verification: OCRVerification(capacity: { .init(available: nil, important: nil) },
+            probe: { _ in .missingAnchors }), scan: { _ in [] }) { _, _ in
+                await withCheckedContinuation { held = $0 }
+                reaped = true
+                try Task.checkCancellation()
+                return self.rescue
+            }
+        recovery.schedule = clock.schedule
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            throw NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
+        }, writeText: { _ in XCTFail(); return false }, recovery: recovery)
+        defer { manager.dismiss() }
+        manager.confirmRestart = { _ in confirmations += 1; return confirmations > 1 }
+        manager.restart = {
+            XCTAssertTrue(reaped)
+            restarts += 1
+        }
+        var config = AirSnipConfig()
+        config.ocr.autoCopy = true
+        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        while held == nil { await Task.yield() }
+        clock.advance(to: 9.9)
+        XCTAssertFalse(manager.canRestartOCR)
+        clock.advance(to: 10.1)
+        XCTAssertTrue(manager.canRestartOCR)
+        let action = try XCTUnwrap(manager.feedbackID)
+        manager.restartOCR(for: UUID())
+        manager.restartOCR(for: action)
+        XCTAssertEqual(confirmations, 1)
+        XCTAssertTrue(manager.isRecognizing)
+        manager.restartOCR(for: action)
+        manager.restartOCR(for: action)
+        XCTAssertNil(manager.sourceImage)
+        XCTAssertEqual(confirmations, 2)
+        XCTAssertEqual(restarts, 0)
+        held?.resume()
+        let end = ContinuousClock.now + .seconds(2)
+        while restarts == 0, ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(restarts, 1)
+        XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+    }
+}
+
+extension OCRRecoveryTests {
+    func testReplacingAnUnavailableResultInsideTheConfirmationRevokesRestart() async throws {
+        _ = NSApplication.shared
+        let recovery = OCRRecovery(verification: OCRVerification(capacity: { .init(available: nil, important: nil) },
+            probe: { _ in .missingAnchors })) { _, _ in throw OCRWorkerError.exit }
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
+        }, writeText: { _ in XCTFail(); return false }, recovery: recovery)
+        defer { manager.dismiss() }
+        var config = AirSnipConfig(language: .en)
+        config.ocr.autoCopy = true
+        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        try await waitForEditRecognition(manager)
+        XCTAssertTrue(manager.canRestartOCR)
+        let old = try XCTUnwrap(manager.feedbackID)
+        manager.restart = { XCTFail("Replaced result") }
+        manager.confirmRestart = { [weak manager] _ in
+            manager?.presentSelectedText("replacement", anchorScreenPoint: nil, config: config)
+            return true
+        }
+        manager.restartOCR(for: old)
+        manager.restartOCR(for: old)
+        await Task.yield()
+        XCTAssertEqual(manager.text, "replacement")
     }
 }
