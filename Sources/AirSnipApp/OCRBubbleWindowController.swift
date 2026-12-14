@@ -286,8 +286,7 @@ public final class OCRBubbleManager: ObservableObject {
         self.rawRecognizedText = ""
         self.paragraphRecognizedText = ""
 
-        let lang = selectedLanguage
-        let wantBarcodes = detectBarcodesEnabled
+        let profile = OCRProfile(language: selectedLanguage, detectBarcodes: detectBarcodesEnabled)
         let recognizeImage = recognizeImage
         let request = resultID
 
@@ -305,7 +304,7 @@ public final class OCRBubbleManager: ObservableObject {
         recognitionTask = Task { [weak self] in
             defer { Self.timing.endInterval("OCR request to result", interval) }
             let recognition: Result<OCRRecognitionResult, Error>
-            do { recognition = .success(try await recognizeImage(image, lang, wantBarcodes)) }
+            do { recognition = .success(try await recognizeImage(image, profile.language, profile.detectBarcodes)) }
             catch { recognition = .failure(error) }
             guard !Task.isCancelled, let self, self.resultID == request else { return }
             self.stopRecognitionProgress()

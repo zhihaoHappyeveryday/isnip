@@ -1,6 +1,5 @@
 import Foundation
 import CoreGraphics
-import CoreML
 import CoreText
 import Vision
 import os
@@ -26,6 +25,7 @@ public struct OCRRecognitionResult: Equatable, Sendable {
     public var rawText: String
     public var paragraphText: String
     public var barcodes: [String]
+    package var issues: [OCRIssue] = []
 
     public init(rawText: String, paragraphText: String, barcodes: [String] = []) {
         self.rawText = rawText
@@ -492,70 +492,7 @@ public enum LocalVisionOCR {
         // priority-ordered list instead. zh-Hans first covers Simplified/Traditional Chinese, Japanese and English;
         // Korean text needs the explicit 한국어 option (a Hangul-first list would drop Chinese lines).
         request.automaticallyDetectsLanguage = false
-        if languagePreference == "auto" || languagePreference.isEmpty {
-            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
-        } else {
-            request.recognitionLanguages = [languagePreference, "en-US"]
-        }
-    }
-
-    private static func pinToCPU(_ request: VNRequest) {
-        guard let cpuDevice = MLComputeDevice.allComputeDevices.first(where: {
-            if case .cpu = $0 { return true }
-            return false
-        }), let stages = try? request.supportedComputeStageDevices.keys else {
-            return
-        }
-        for stage in stages {
-            request.setComputeDevice(cpuDevice, for: stage)
-        }
-    }
-
-    static func performTextRecognition(
-        languagePreference: String, allowFallback: Bool = true, checkpoint: () throws -> Void = Task.checkCancellation,
-        perform: (VNRecognizeTextRequest) throws -> Void
-    ) throws -> [VNRecognizedTextObservation] {
-        func accurateRequest() -> VNRecognizeTextRequest {
-            let request = VNRecognizeTextRequest()
-            configure(request, languagePreference: languagePreference)
-            return request
-        }
-
-        func recognize(_ request: VNRecognizeTextRequest) throws -> [VNRecognizedTextObservation] {
-            try perform(request)
-            return request.results ?? []
-        }
-
-        // A fresh request for each tier: hardware accurate, CPU accurate, then CPU fast.
-        let primary = accurateRequest()
-        do { return try recognize(primary) }
-        catch is CancellationError { throw CancellationError() }
-        catch { if !allowFallback { throw error } }
-
-        try checkpoint()
-        let cpuAccurate = accurateRequest()
-        pinToCPU(cpuAccurate)
-        do { return try recognize(cpuAccurate) }
-        catch is CancellationError { throw CancellationError() }
-        catch {
-            try checkpoint()
-            let fastFallback = VNRecognizeTextRequest()
-            fastFallback.recognitionLevel = .fast
-            fastFallback.usesLanguageCorrection = true
-            guard let supported = try? fastFallback.supportedRecognitionLanguages(),
-                  primary.recognitionLanguages.allSatisfy({ supported.contains($0) }) else {
-                throw NSError(domain: "iSnip.OCR", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: L10n.tr(
-                        "高精度文字识别暂时不可用，备用识别引擎不支持当前语言。请重试；如仍失败，请重新启动 iSnip。",
-                        "Accurate text recognition is unavailable, and the fallback engine does not support the selected languages. Please retry, or restart iSnip if the problem persists."
-                    ),
-                    NSUnderlyingErrorKey: error
-                ])
-            }
-            fastFallback.recognitionLanguages = primary.recognitionLanguages
-            pinToCPU(fastFallback)
-            return try recognize(fastFallback)
-        }
+        request.recognitionLanguages = OCRProfile(language: languagePreference, detectBarcodes: false).languages
     }
 
     private static func makeWarmupImage() -> CGImage? {
@@ -627,33 +564,36 @@ public enum LocalVisionOCR {
     private struct TileResult {
         var lines: [RecognizedLine] = []
         var barcodes: [String] = []
+        var issues: [OCRIssue] = []
     }
 
     private final class TileFeeder: @unchecked Sendable {
         private let lock = NSLock()
         private var nextIndex = 0
-        private var failed = false
+        private(set) var firstFailure: Error?
         private var results: [TileResult?]
 
         init(count: Int) { results = Array(repeating: nil, count: count) }
 
         func take() -> Int? {
             lock.withLock {
-                guard !failed, nextIndex < results.count else { return nil }
+                guard firstFailure == nil, nextIndex < results.count else { return nil }
                 defer { nextIndex += 1 }
                 return nextIndex
             }
         }
 
-        func finish(_ index: Int, with result: TileResult?) {
+        func finish(_ index: Int, with result: Result<TileResult, Error>) {
             lock.withLock {
-                results[index] = result
-                failed = failed || result == nil
+                switch result {
+                case .success(let value): results[index] = value
+                case .failure(let error): if firstFailure == nil { firstFailure = error }
+                }
             }
         }
 
         func orderedResults() -> [TileResult]? {
-            lock.withLock { failed ? nil : results.compactMap { $0 } }
+            lock.withLock { firstFailure == nil ? results.compactMap { $0 } : nil }
         }
     }
 
@@ -717,26 +657,39 @@ public enum LocalVisionOCR {
             }
         }
 
+        var issues: [OCRIssue] = []
         var parallel: [TileResult]?
         let concurrent = workers > 1 && tiles.count > 1
         if concurrent {
             let feeder = TileFeeder(count: tiles.count)
             DispatchQueue.concurrentPerform(iterations: min(workers, tiles.count)) { _ in
                 while (try? work.check()) != nil, let index = feeder.take() {
-                    feeder.finish(index, with: try? recognizeTile(index, serial: false, skipPure: skipPure))
+                    feeder.finish(index, with: Result { try recognizeTile(index, serial: false, skipPure: skipPure) })
                 }
             }
             try work.check()
+            if let error = feeder.firstFailure {
+                if error is CancellationError { throw error }
+                issues = OCRIssue.history(of: error)
+            }
             parallel = feeder.orderedResults()
         }
         // If simultaneous Vision calls fail, retry in old traversal order. Don't
         // degrade to fast recognition (or silently lose barcodes) under contention.
-        let results = try parallel ?? tiles.indices.map { try recognizeTile($0, serial: true, skipPure: skipPure && !concurrent) }
+        let results: [TileResult]
+        do {
+            results = try parallel ?? tiles.indices.map { try recognizeTile($0, serial: true, skipPure: skipPure && !concurrent) }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw OCRIssue.attaching(issues + OCRIssue.history(of: error), to: error)
+        }
         var lines: [RecognizedLine] = []
         var barcodes: [String] = []
         var seen = Set<String>()
         for tile in results {
             try work.check()
+            issues.append(contentsOf: tile.issues)
             lines.append(contentsOf: tile.lines)
             for payload in tile.barcodes where seen.insert(payload).inserted { barcodes.append(payload) }
         }
@@ -745,7 +698,9 @@ public enum LocalVisionOCR {
         let raw = try OCRLinesJoiner.joinSegments(segments, checkpoint: work.check)
         let paragraphs = try OCRLinesJoiner.mergeWrappedParagraphs(raw, checkpoint: work.check)
         try work.check()
-        return OCRRecognitionResult(rawText: raw, paragraphText: paragraphs, barcodes: barcodes)
+        var result = OCRRecognitionResult(rawText: raw, paragraphText: paragraphs, barcodes: barcodes)
+        result.issues = issues
+        return result
     }
 
     /// Only prove equality on an exact 8-bit sRGB crop in native-size opaque RGBA.
@@ -793,7 +748,8 @@ public enum LocalVisionOCR {
             let interval = timing.beginInterval("OCR text", id: timing.makeSignpostID())
             defer { timing.endInterval("OCR text", interval) }
             observations = try performTextRecognition(languagePreference: languagePreference,
-                                                      allowFallback: serial, checkpoint: work.check) {
+                                                      allowFallback: serial, checkpoint: work.check,
+                                                      record: { result.issues.append($0) }) {
                 try work.perform($0, using: handler)
             }
         }
@@ -817,23 +773,10 @@ public enum LocalVisionOCR {
             try work.check()
             let interval = timing.beginInterval("OCR barcodes", id: timing.makeSignpostID())
             defer { timing.endInterval("OCR barcodes", interval) }
-            let request = VNDetectBarcodesRequest()
-            let barcodes: [VNBarcodeObservation]
-            do {
-                try work.perform(request, using: handler)
-                barcodes = request.results ?? []
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                guard serial else { throw error }
-                try work.check()
-                // Barcode detection remains optional on the original serial path.
-                let cpuRequest = VNDetectBarcodesRequest()
-                pinToCPU(cpuRequest)
-                _ = try? work.perform(cpuRequest, using: handler)
-                try work.check()
-                barcodes = cpuRequest.results ?? []
+            let barcodes = try performBarcodeRecognition(allowFallback: serial, record: { result.issues.append($0) }) {
+                try work.perform($0, using: handler)
             }
+            try work.check()
             for item in barcodes {
                 try work.check()
                 if let hit = barcode(item.payloadStringValue, normalizedBox: item.boundingBox, in: tile) {
