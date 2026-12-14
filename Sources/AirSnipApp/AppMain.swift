@@ -1287,6 +1287,9 @@ public enum AirSnipMain {
         if CommandLine.arguments.dropFirst().first == RestartWaiter.argument {
             exit(RestartWaiter.runChild(Array(CommandLine.arguments.dropFirst(2))) ? 0 : 1)
         }
+        if CommandLine.arguments.dropFirst().first == OCRWorker.argument {
+            _exit(CommandLine.arguments.count == 2 ? OCRWorker.runChild() : 1)
+        }
         AirSnipAppController.notifyExistingInstanceAndExitIfDuplicate()
 
         let app = NSApplication.shared
