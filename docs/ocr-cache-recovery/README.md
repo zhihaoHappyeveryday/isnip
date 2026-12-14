@@ -1,6 +1,6 @@
 # 方案 Y+ · OCR 故障救援任务清单
 
-**已确定方案，尚未实施。** 基线 `fix/ocr-cache-recovery@a2e67f2`。先读[规格与一手数据](../ocr-cache-recovery-spec.md)和 [ADR 0006](../adr/0006-lazy-ocr-rescue-worker.md)。以下是本地资料，`ready-for-agent` 表示拆解就绪，不代表已获编码授权、依赖已完成或测试已通过。
+**01–12 已实施，进入 1.0.17-beta-1 验收。** 设计基线 `fix/ocr-cache-recovery@a2e67f2`。票面保留原始检查清单，实际覆盖、注入方式、实测数据与未验证项以[本轮 A–O 记录](../ocr-cache-recovery-spec.md#release-117)和 [ADR 0006](../adr/0006-lazy-ocr-rescue-worker.md) 为准。下列 1.0.16 原型数据不是本版性能承诺。
 
 ## 交付规则
 

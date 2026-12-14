@@ -7,7 +7,10 @@ import XCTest
 
 final class OCRWorkerTests: XCTestCase {
     private var executable: URL {
-        Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("iSnip")
+        if let path = ProcessInfo.processInfo.environment["ISNIP_PACKAGED_APP"], !path.isEmpty {
+            return URL(fileURLWithPath: path).appendingPathComponent("Contents/MacOS/iSnip")
+        }
+        return Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("iSnip")
     }
 
     private func isolated(_ process: Process) throws -> Process {
@@ -77,10 +80,15 @@ final class OCRWorkerTests: XCTestCase {
             return try await OCRWorker.run(image, attempt: request, process: process)
         }
         var mainCalls = 0
-        let result = try await recovery.recognize(image, attempt: attempt, main: { _, _, _ in
-            mainCalls += 1
-            throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
-        })
+        let result: OCRRecognitionResult
+        do {
+            result = try await recovery.recognize(image, attempt: attempt, main: { _, _, _ in
+                mainCalls += 1
+                throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
+            })
+        } catch {
+            return XCTFail(attempt.diagnostics.summary ?? "No diagnostic summary")
+        }
         XCTAssertEqual(mainCalls, 1)
         watcher.cancel()
         let samples = await watcher.value
@@ -258,8 +266,10 @@ extension OCRWorkerTests {
         try process.run()
         defer {
             try? input.fileHandleForWriting.close()
-            if process.isRunning { process.terminate() }
-            process.waitUntilExit()
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+            }
         }
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertTrue(process.isRunning)

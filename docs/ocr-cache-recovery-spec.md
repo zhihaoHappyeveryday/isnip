@@ -1,6 +1,6 @@
 # 方案 Y+：主进程按需识别，故障时由一次性 Worker 直接交付
 
-**状态：决策已确认；规格与任务待审阅，尚未实施。** 2026-12-14 · `fix/ocr-cache-recovery@a2e67f2` · iSnip 1.0.16（Build 42）。[ADR 0006](adr/0006-lazy-ocr-rescue-worker.md) · [任务与依赖](ocr-cache-recovery/README.md) · [术语](../GLOSSARY.md)
+**状态：已实施，进入 1.0.17-beta-1（Build 43）验收。** 2026-12-14 · 设计基线 `fix/ocr-cache-recovery@a2e67f2` · iSnip 1.0.16（Build 42）。[ADR 0006](adr/0006-lazy-ocr-rescue-worker.md) · [任务与依赖](ocr-cache-recovery/README.md) · [术语](../GLOSSARY.md)
 
 ## Problem Statement · 为什么只修缓存不够
 
@@ -173,7 +173,7 @@ Worker 只接收一个请求，在自己的进程内调用 `LocalVisionOCR` 整�
 
 ## Testing Decisions · 行为验收矩阵
 
-从 `OCRBubbleManager` 注入的整图识别、翻译、写板和退出等待器观察外部行为。对恢复协调器注入可控时钟、容量、探测与 Worker 运行器；真实管道、签名进程和回收另做集成测试。保留现有 `LocalVisionOCRTests`、`OCRCopyCloseTests`、`OCRFileTests`、`LongshotLifecycleTests`、`ReversiblePinAnnotationTests`、`PermissionResetTests`、`PackagedSmokeTests` 的行为覆盖。不能只断言内部状态或日志。下表均为**实施后待验收**。
+从 `OCRBubbleManager` 注入的整图识别、翻译、写板和退出等待器观察外部行为。对恢复协调器注入可控时钟、容量、探测与 Worker 运行器；真实管道、签名进程和回收另做集成测试。保留现有 `LocalVisionOCRTests`、`OCRCopyCloseTests`、`OCRFileTests`、`LongshotLifecycleTests`、`ReversiblePinAnnotationTests`、`PermissionResetTests`、`PackagedSmokeTests` 的行为覆盖。不能只断言内部状态或日志。下表为设计验收条件，执行结果见下方的 [1.0.17 验收记录](#release-117)。
 
 | 组 | 操作 / 注入 | 外部通过条件 | Ticket |
 |---|---|---|---|
@@ -194,6 +194,79 @@ Worker 只接收一个请求，在自己的进程内调用 `LocalVisionOCR` 整�
 | O | 两种架构、隔离正式包、稳定缓存与自然冷环境 | 记录真实三字段、PID、响应性、峰值及回收、首用前后 footprint 和延迟分布，发布策略与嵌套签名不变 | 12 |
 
 **测试边界**：用故障脚本复演证据序列，配合独立测试环境真实 Vision 与签名进程。只用合成测试图，不动真实 iSnip 或 Apple 私有缓存，不对用户卷施压。记录注入、原型与正式包各自的覆盖；进程内 smoke 不能替代外部观察。A–O 的每项均须有可复核结果或明确列为未验证。
+
+<a id="release-117"></a>
+### 1.0.17-beta-1 · 隔离 Release 验收（2026-12-14）
+
+**口径。** M1 / arm64，macOS 27.0.1 (26A434)，Swift 6.4.2，Build 43，Release，逐层 ad-hoc 签名，不是 Developer ID 公证。以下是本轮样本，不是后文 1.0.16 原型。独立 `/tmp` 根设置 HOME、CFFIXED_USER_HOME、TMPDIR，额外拒绝对两个真实缓存根的读写。只用合成图，不定位、清空或预置模型缓存，不用填充文件制造低空间。
+
+- **正式子进程**：运行 `ISNIP_VERSION=1.0.17-beta-1 sh scripts/build-app.sh` 生成的原版签名 `iSnip.app/Contents/MacOS/iSnip --ocr-rescue-worker`，通过父侧 OCRWire 收发与回收。另以 `ISNIP_PACKAGED_APP=<绝对路径> swift test --filter OCRWorkerTests` 对实际包复测启动、关闭与父死亡。无效帧、反压和晚分派用独立受控进程，不改发布入口。
+- **对照父进程**：单独签名的临时 Release 测试宿主（独立包 ID），同源 `bootstrap`、LocalVisionOCR 和 OCRRecovery。只在临时副本用测试入口跳过单实例通知，关闭更新及系统快捷键注册，使用私有剪贴板。ON 组就绪时额外执行一次同配置已知文字探测，OFF 不做预热；交付物没有预热开关。主路、探测和容量只在故障点用闭包注入，健康对照和 Worker 均跑真实 Vision。未破坏缓存复现故障，主进程数值也不是直接操作用户菜单取得的。
+- **外部测量**：父、子取 `proc_pid_rusage(RUSAGE_INFO_V4).ri_phys_footprint` 和 `PROC_PIDLISTFDS`，约每 10 ms 请求采样。闲置取检查点前 200 ms 中位数，峰值为该次传输窗口内采样最大值。父峰含输入、健康参照和已加载的语言模型，不能把父子各自峰值相加当作同时峰值。发送、子内总时长与终帧至回收有重叠。测量期间有其他构建和测试负载，不据此推断性能上限。
+
+#### 冷、热和使用后（O）
+
+1120 × 260 中英混排 + 合成 QR，自动语言、开启条码。每行一个新 PID，稳定组 OFF/ON 交错，5 秒闲置 → 连续 5 张 → 3 秒闲置。每次检查三字段等于本 PID 首张，均无子进程。冷样本用全新实验 HOME，独列不并入中位数。
+
+| 组 / PID | 首用前 MiB | 首张 ms | 其余四张 ms | 用后 MiB |
+|---|---:|---:|---|---:|
+| 冷 OFF 76408 | 13.09 | 33638.25 | 99.66 / 62.43 / 62.68 / 63.51 | 65.14 |
+| OFF 77186 | 13.34 | 237.51 | 149.56 / 76.93 / 91.07 / 88.14 | 51.36 |
+| ON 77235 | 43.81 | 182.27 | 66.45 / 67.20 / 66.08 / 65.54 | 51.06 |
+| OFF 77423 | 13.08 | 269.36 | 72.01 / 69.92 / 68.43 / 68.56 | 51.44 |
+| ON 77479 | 44.06 | 135.71 | 65.78 / 65.40 / 65.26 / 65.94 | 51.22 |
+| OFF 77542 | 13.06 | 313.21 | 92.89 / 82.23 / 81.36 / 95.66 | 54.78 |
+| ON 77611 | 44.59 | 134.16 | 64.24 / 67.09 / 65.53 / 72.10 | 57.42 |
+| OFF 77731 | 13.20 | 354.48 | 110.27 / 89.17 / 109.59 / 87.63 | 58.22 |
+| ON 77814 | 44.58 | 153.40 | 75.76 / 73.54 / 82.59 / 104.93 | 55.70 |
+
+ON → OFF：首用前中位 **44.32 → 13.14 MiB**，少 31.18 MiB；首张中位 **144.56 → 291.29 ms**（最大 182.27 → 354.48）；后续每组 16 张中位 **66.27 → 87.89 ms**，最近秩 P95 **104.93 → 149.56 ms**；用后闲置 **53.46 → 53.11 MiB**。这是推迟首用成本，不是进程或整机内存归零。
+
+#### 正式 Worker 与受控故障（E、F、G、H、I、L）
+
+外部监测的父 PID **77713**。主路热身拿到真实参照；仅在指定请求抛 CR 1 或 CR 9，探测返回缺锚点，容量按表注入。每份请求独立 resultID；子进程不得复用。逐份断言 `rawText`、`paragraphText`、`barcodes` 三字段相等。耗时为进程创建前至校验完成，含退出。样本来自评审前正式包（arm64 主程序 SHA-256 `a05d8c4b168981151ba9f4f4189b29273096014225db7d5e7de0580216f011c1`，与首轮 ZIP、DMG 内一致）。
+
+| 注入 / 路由 | 子 PID | 总 ms | 发送 / 子内 / 末帧至回收 ms | 父 / 子峰 MiB | 观察 |
+|---|---:|---:|---|---|---|
+| CR 1，50 MiB | 77718 | 435.48 | 14 / 315 / 105 | 54.94 / 49.20 | 本图主 1 次、子 1 次，后 44/44 原 PID 一致 |
+| CR 1，500 MiB | 77737 | 524.14 | 19 / 400 / 105 | 58.39 / 50.14 | 再次主 1 次、子 1 次，后 44/44；累计主 90 次 |
+| CR 9，200 MiB | 77764 | 534.42 | 30 / 398 / 105 | 63.08 / 52.61 | 文字和 QR；累计主 91、探测 3 |
+| CR 9，模拟释放至 12000 MiB | 77766 | 695.84 | 21 / 569 / 105 | 62.03 / 49.56 | 原 PID 仍抛错，文字和 QR；累计主 92、探测 4 |
+| 同配置直达 | 77775 | 632.44 | 32 / 499 / 106 | 55.20 / 51.33 | 主 92、探测 4、查盘 4，均无新增 |
+| 2048 × 8000，五个异处同文及不同 QR | 78677 | 1338.20 | 92 / 1215 / 104 | 271.08 / 192.78 | 9 行（含分隔）、5 码，三字段均等于主路 |
+| 两次取消后的正常请求 | 78691 | 424.96 | 19 / 299 / 105 | 201.36 / 49.53 | 回收后可继续，三字段一致 |
+
+- 切条码、切英语以及重新创建协调器分别回到主路（累计主 95、子 5），不以原 PID 恢复作为当次成功条件。模拟首次加载错误的证据序列，未制造真实卷写满。注入 ENOSPC 不再拉起，独立扫码仍有结果。另一次父 76685 首次启动签名子 76688 耗时 **34246.31 ms**（子内 33767）；该轮在 ENOSPC 的测试断言漏接仅码降级后停止，修正测试宿主后按上表全程重跑，不混入稳定组。
+- 自动、简中、繁中、英语、日语、韩语逐一对比同一混排样本，6/6 三字段相等，不代表六种语言各自字准率；英语单次子 77813 用时 33090.12 ms。另测空白、文字盖黑、纯 QR、条码关闭，依次得到「无文字/0、无文字/1、无文字/1、有文字/0」。17 份成功交付合计 3425 次主线程存活检查，未采到 regular 子应用或重复设置通知；采样不是逐帧录像。
+- 大图为 8192 B/行、65,536,000 B。主线程 105 次心跳，最大间隔 **27.38 ms**；外部子采样 91 次，父/子 FD 峰 26/21，后续小图回收后父末次非零 23。另在启动后约 10 / 750 ms 取消（子 78683 / 78684），至回收 **75.09 / 84.04 ms**，均无交付。第一例短于外部子采样间隔，未捏造峰值；第二例子峰 198.25 MiB。取消点是计时触发，不声称观测到 Vision 内部指令。
+- V1 请求头 ≤16 KiB、RGBA8 紧排片 ≤512 KiB、边长 ≤100000、总像素字节 ≤2 GiB；父共享读缓冲 64 KiB。响应 ≤12 MiB、白名单元数据 ≤1 KiB、两段文本各 ≤4 MiB、码 ≤4096 个且每个 ≤16 KiB。只用管道，不创建图片文件。并发量和上限由 OCRWire 与单名额控制，不能用常驻内存峰值代替协议预算。
+
+#### A–O 复核索引及边界
+
+| 组 | 证据 |
+|---|---|
+| A | OCRStartupTests、OCRCopyCloseTests，首用前无 OCR 调用；上述 9 PID 无健康子进程。未进行真实整机睡眠。 |
+| B | OCRFallbackTests：阶段缺 CPU、查询/赋值失败、语言不全和取消；同配置六种语言另有正式包对照。 |
+| C | OCRFallbackTests、OCRVerificationTests、OCRDiagnosticsTests：CR 包装、同码异域、权限、VN/13、循环和多底因。 |
+| D | OCRVerificationTests、OCRRecoveryTests：首空不探测、同会话手动二空才核实，换图或配置失效。 |
+| E | OCRStorageTests、OCRRecoveryTests 加上表；注入容量冲突、不可知、POSIX/Cocoa 写满。没有实盘施压。 |
+| F | OCRWorkerTests、OCRWireTests：提前分派；反例用私有通知名触发重复检测并 exit(0)，拒绝无帧、错 ID/版本、截断、尾随帧、非零退出。 |
+| G | 上表大图；OCRFileTests 全 EXIF、OCRWireTests 哨兵和预算、OCRWorkerTests 慢读 Display P3 / 双流并发塞满。 |
+| H | 上表两轮 CR 1 与 CR 9；OCRRecoveryTests 另验同图重试不晋级、配置和运行隔离。 |
+| I | OCRRecoveryTests 可控时钟覆盖 9.9/10.1、154.42/161.27、180/181 秒和 59.9/60 秒，非墙钟实等。OCRWorkerTests 独立持有 stdin 后杀测试父进程、关闭读端、忽略 TERM、PID 复用。 |
+| J | OCRCopyCloseTests、OCRFileTests、ReversiblePinAnnotationTests、OCRWorkerTests：替换、打码、读半帧/完整帧仍未退出、自动写板前撤权及关闭后清理。 |
+| K | OCRFallbackTests：44 块第 22 索引持续错只串行复核该块，争用解除才续跑。另一个 **44 次请求** 的冷却对照（OCRRecoveryTests）主/探/查/子累计各 1，后 43 次均不增加。LocalVisionOCRTests 覆盖跨缝、超宽、稀疏、密集。 |
+| L | OCRRecoveryTests：关闭、空白、命中、失败、直达、并行扫码撤权；独立真码检测见 OCRWorkerTests。 |
+| M | OCRRecoveryTests、OCRStorageTests、PermissionResetTests、PinHistoryPerformanceTests：等待、重启授权/过期、定位失败、原件保存、等待器失败和退出否决；未重启用户应用。 |
+| N | OCRDiagnosticsTests 及 OCRWorkerTests 的业务正文/错误流哨兵；白名单日志注入点与手动导出一致，不另查盘。 |
+| O | 以上采样与以下发布核验；没有 Intel 真机或 macOS 14/15 的运行结果。 |
+
+#### 双架构及发布校验
+
+- 评审前 `swift test` 138 + 458 项，0 失败，8 + 14 跳过（显式性能/物理设备测试及包内冒烟）。另开 `ISNIP_RUN_3C_BENCH=1` 跑分块并发数和文件/长图生命周期两项，均过；650 × 5400 文件与长图 827.25/415.40 ms，文字/段落/码相等，取消代次空。签名 arm64 Worker 专项 12/12。
+- `sh scripts/build-app.sh`、`sh scripts/test-app-smoke.sh`、`python3 scripts/test-release-policy.py`、`sh scripts/release-app.sh 1.0.17-beta-1` 顺序通过。仓库数字版本 1.0.17 / 43；冒烟应用及翻译通过，窗口捕获因缺少录屏权限跳过。仅打包时覆盖短版本。
+- ZIP 解包、DMG 只读挂载，逐一核对 SHA-256、版本 1.0.17-beta-1 / 43、`lipo -archs`、`otool -L`、包及嵌套代码 `codesign --verify --deep --strict`。同架构两种容器主程序哈希一致，arm64 也与 dist 应用一致。对比 1.0.16 的两份 ZIP：均仍只有 iSnip、pngquant、oxipng，arm64 另有 libpng16.16、liblcms2.2；各自主程序 52 / 51 项链接，没有新增 Worker 二进制。单实例正常路径保留，未向已安装应用发送通知。
+- **额外兼容性试验未通过**：在 M1 用 Rosetta 启动 amd64 正式 Worker，父死亡、读端关闭用例首轮通过，但混排图未得到三字段；复跑时签名子 81148 明确返回 CR 9（准确及 CPU 准确均失败，快速档缺语言），父独立扫码命中。另用隔离 HOME 对同一 amd64 主程序直接传入 1120 × 260 中英文本，自动/简中均报 CR 9，英语在快速档读出 Hello；没有把改用英语当作原配置成功。该次子错误未注入，非真实 Intel 测试，不推断 Intel 真机行为。复跑读端关闭后子已退出，XCTest 清理仍在重复等待；改为仅在进程仍运行时终止并等待，保留原退出断言。
 
 ## Out of Scope · 明确不做
 
