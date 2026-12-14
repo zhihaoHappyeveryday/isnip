@@ -483,7 +483,6 @@ public enum LocalVisionOCR {
         }
     }
 
-    /// Shared request configuration so the real OCR path and the warm-up path load the exact same Vision models.
     static func configure(_ request: VNRecognizeTextRequest, languagePreference: String) {
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
@@ -556,24 +555,6 @@ public enum LocalVisionOCR {
             fastFallback.recognitionLanguages = primary.recognitionLanguages
             pinToCPU(fastFallback)
             return try recognize(fastFallback)
-        }
-    }
-
-    /// Vision loads / compiles its recognition models on the first request after boot or cache eviction,
-    /// which was measured at 16–25 s. Running one tiny request in the background at launch moves that cost
-    /// off the user's critical path so the first real screenshot OCR is fast.
-    public static func prewarm(languagePreference: String = "auto") -> Task<Void, Never> {
-        Task(priority: .utility) {
-            _ = try? await runInBackground(priority: .utility) { work in
-                try Task.checkCancellation()
-                let interval = timing.beginInterval("OCR prewarm", id: timing.makeSignpostID())
-                defer { timing.endInterval("OCR prewarm", interval) }
-                guard let image = makeWarmupImage() else { return }
-                let handler = VNImageRequestHandler(cgImage: image, options: [:])
-                _ = try performTextRecognition(languagePreference: languagePreference) {
-                    try work.perform($0, using: handler)
-                }
-            }
         }
     }
 

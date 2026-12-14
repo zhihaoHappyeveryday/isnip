@@ -1367,9 +1367,9 @@ extension LongshotLifecycleTests {
         let app = AirSnipAppController(configURL: configURL, pinPasteboard: board)
         let bubble = app.ocrBubbleManager
         defer { bubble.dismiss(); app.settingsController = nil }
-        bubble.prewarm(languagePreference: config.ocr.language)
-
         let image = try makeOCRPage()
+        _ = try await LocalVisionOCR.recognizeInBackground(cgImage: image, languagePreference: config.ocr.language,
+                                                           detectBarcodes: config.ocr.detectBarcodes)
         let file = root.appendingPathComponent("long.png")
         try ImageEncoder.writeOriginalPNG(image, scale: 2, to: file)
         let initial = try XCTUnwrap(PixelBufferRGBA(cgImage: image))

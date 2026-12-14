@@ -395,13 +395,10 @@ extension LocalVisionOCRTests {
         let env = ProcessInfo.processInfo.environment
         try XCTSkipUnless(env["ISNIP_RUN_3C_BENCH"] == "1", "Opt-in paired Vision benchmark")
         let shift = Int(env["ISNIP_3C_BENCH_ORDER"] ?? "") ?? 0
-        let warmupStart = DispatchTime.now().uptimeNanoseconds
-        let warmup = LocalVisionOCR.prewarm(languagePreference: "zh-Hans")
-        await warmup.value
-        print("[3C-06] startup prewarm=\(Double(DispatchTime.now().uptimeNanoseconds - warmupStart) / 1e6) ms")
         let small = try makeContext(width: 800, height: 200)
         draw("截图识字 Hello 123", at: CGPoint(x: 20, y: 60), in: small)
         let smallImage = try XCTUnwrap(small.makeImage())
+        _ = try await LocalVisionOCR.recognizeInBackground(cgImage: smallImage, languagePreference: "zh-Hans", detectBarcodes: false)
         var smallTimes: [Double] = []
         var smallReferenceTimes: [Double] = []
         for i in 0..<40 {
@@ -414,7 +411,7 @@ extension LocalVisionOCRTests {
                 if reference { smallReferenceTimes.append(elapsed) } else { smallTimes.append(elapsed) }
             }
         }
-        print("[3C-06] first small after prewarm=\(smallReferenceTimes[0]) ms")
+        print("[3C-06] first timed hot sample=\(smallReferenceTimes[0]) ms")
         reportOCR("small reference", smallReferenceTimes)
         reportOCR("small candidate", smallTimes)
         var memory = rusage_info_v4()

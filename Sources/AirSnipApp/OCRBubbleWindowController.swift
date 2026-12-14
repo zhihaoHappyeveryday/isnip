@@ -173,7 +173,6 @@ public final class OCRBubbleManager: ObservableObject {
     }
     private var panel: KeyableBubblePanel?
     private static let timing = OSSignposter(subsystem: "io.zzusec.airsnip", category: "OCR")
-    private var prewarmTask: Task<Void, Never>?
     private var recognitionTask: Task<Void, Never>?
     private var recognitionProgressTask: Task<Void, Never>?
     private var recognitionProgressToast: ToastHUD.Presentation?
@@ -198,11 +197,6 @@ public final class OCRBubbleManager: ObservableObject {
         self.usesSystemTranslation = usesSystemTranslation
         self.recognizeImage = recognizeImage
         self.writeText = writeText
-    }
-
-    func prewarm(languagePreference: String) {
-        Self.timing.emitEvent("OCR startup")
-        prewarmTask = LocalVisionOCR.prewarm(languagePreference: languagePreference)
     }
 
     public func recognizeAndPresent(
@@ -284,8 +278,6 @@ public final class OCRBubbleManager: ObservableObject {
     private func startRecognition(on image: CGImage, showFallbackPanel: (() -> Void)? = nil) {
         panel?.retireSelectionCopyToast()
         let interval = Self.timing.beginInterval("OCR request to result", id: Self.timing.makeSignpostID())
-        prewarmTask?.cancel()
-        prewarmTask = nil
         cancelRecognition()
         self.isRecognizing = true
         self.errorMessage = nil

@@ -213,7 +213,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         if #available(macOS 15.0, *) {
             selectionTranslation.setEnabled(config.translation.showSelectionButton)
         }
-        ocrBubbleManager.prewarm(languagePreference: config.ocr.language)
 
         DistributedNotificationCenter.default().addObserver(
             self,
