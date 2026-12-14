@@ -22,9 +22,16 @@ final class OCRVerification {
         self.probe = probe
     }
 
+    private func stopDecision(for error: Error) async throws -> Decision? {
+        let kind = OCRIssue.classify(error)
+        if kind == .cancelled { throw CancellationError() }
+        if OCRVolume.writeFailed(error) { return .outOfSpace(await capacity()) }
+        return kind == .suspected ? nil : .present
+    }
+
     /// A retry belongs to a result session, never to a pixel hash or a file name.
     func assess(_ outcome: Result<OCRRecognitionResult, Error>, attempt: OCRAttempt,
-                suspected: () -> Void = {}) async throws -> Decision {
+                suspected: () throws -> Void = {}) async throws -> Decision {
         try Task.checkCancellation()
         let previous = lastEmpty
         lastEmpty = nil
@@ -35,23 +42,17 @@ final class OCRVerification {
             guard attempt.manual, previous?.resultID == attempt.resultID,
                   previous?.profile == attempt.profile else { return .present }
         case .failure(let error):
-            let kind = OCRIssue.classify(error)
-            if kind == .cancelled { throw CancellationError() }
-            if OCRVolume.writeFailed(error) { return .outOfSpace(await capacity()) }
-            guard kind == .suspected else { return .present }
+            if let decision = try await stopDecision(for: error) { return decision }
         }
 
-        suspected()
+        try suspected()
         do {
             let answer = try await probe(attempt.profile)
             try Task.checkCancellation()
             guard answer == .missingAnchors else { return .present }
         } catch {
             try Task.checkCancellation()
-            let kind = OCRIssue.classify(error)
-            if kind == .cancelled { throw CancellationError() }
-            if OCRVolume.writeFailed(error) { return .outOfSpace(await capacity()) }
-            guard kind == .suspected else { return .present }
+            if let decision = try await stopDecision(for: error) { return decision }
         }
         lastEmpty = nil
         return .rescue(await capacity())

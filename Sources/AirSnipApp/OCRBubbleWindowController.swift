@@ -311,7 +311,9 @@ public final class OCRBubbleManager: ObservableObject {
                 guard !Task.isCancelled, current(), let self else { return }
                 self.recognitionProgressToast = ToastHUD.show(
                     L10n.tr("正在识别", "Recognizing Text", in: self.appLanguage),
-                    kind: .information, duration: .infinity
+                    kind: .information, detail: L10n.tr("点击取消", "Click to cancel", in: self.appLanguage),
+                    duration: .infinity, sourceDisplayID: self.recognitionDisplayID,
+                    onClick: { [weak self] in if current() { self?.dismiss() } }
                 )
             }
         }
@@ -347,7 +349,7 @@ public final class OCRBubbleManager: ObservableObject {
                 }
 
                 let chosen: String
-                if result.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !result.hasText {
                     chosen = result.barcodes.joined(separator: "\n")
                     self.rawRecognizedText = chosen
                     self.paragraphRecognizedText = chosen

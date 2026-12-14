@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 
 enum OCRWorker {
+    typealias Identify = (pid_t) -> ResourceWorkspace.ProcessOwner?
     static let timeout: TimeInterval = 180
     static let argument = "--ocr-rescue-worker"
 
@@ -14,13 +15,14 @@ enum OCRWorker {
         return process
     }
 
-    static func run(_ image: CGImage, attempt: OCRAttempt, process: Process = process()) async throws -> OCRRecognitionResult {
+    static func run(_ image: CGImage, attempt: OCRAttempt, process: Process = process(),
+                    identify: @escaping Identify = ResourceWorkspace.ProcessOwner.identify) async throws -> OCRRecognitionResult {
         try Task.checkCancellation()
         let connection = OCRWorkerConnection(process: process)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try connection.exchange(image, attempt: attempt) })
+                    continuation.resume(with: Result { try connection.exchange(image, attempt: attempt, identify: identify) })
                 }
             }
         } onCancel: {
@@ -28,13 +30,43 @@ enum OCRWorker {
         }
     }
 
-    static func terminate(_ process: Process, owner: ResourceWorkspace.ProcessOwner) {
-        let pid = process.processIdentifier
-        guard process.isRunning, ResourceWorkspace.ProcessOwner.identify(pid) == owner else { return }
+    static func identity(of process: Process, identify: Identify) -> ResourceWorkspace.ProcessOwner? {
+        for _ in 0..<3 {
+            guard process.isRunning else { return nil }
+            if let identity = identify(process.processIdentifier) { return identity }
+            usleep(10_000)
+        }
+        return nil
+    }
+
+    static func terminate(_ process: Process, owner: ResourceWorkspace.ProcessOwner,
+                          identify: Identify = ResourceWorkspace.ProcessOwner.identify) {
+        guard identity(of: process, identify: identify) == owner else { return }
         process.terminate()
         let until = ContinuousClock.now + .milliseconds(250)
         while process.isRunning, ContinuousClock.now < until { usleep(10_000) }
-        if process.isRunning, ResourceWorkspace.ProcessOwner.identify(pid) == owner { kill(pid, SIGKILL) }
+        if identity(of: process, identify: identify) == owner { kill(process.processIdentifier, SIGKILL) }
+    }
+
+    // stdin EOF ends the image. Parent exit or closure of its response reader ends the worker,
+    // even while Vision blocks and the parent cannot prove our identity to send a signal.
+    private static func monitorParent(_ pid: pid_t) -> Bool {
+        let queue = kqueue()
+        guard queue >= 0 else { return false }
+        var changes = [
+            kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD), fflags: NOTE_EXIT, data: 0, udata: nil),
+            kevent(ident: UInt(STDOUT_FILENO), filter: Int16(EVFILT_WRITE), flags: UInt16(EV_ADD | EV_CLEAR), fflags: 0, data: 0, udata: nil)
+        ]
+        guard kevent(queue, &changes, 2, nil, 0, nil) == 0 else { close(queue); return false }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var event = kevent()
+            while true {
+                let count = kevent(queue, nil, 0, &event, 1, nil)
+                if count < 0, errno == EINTR { continue }
+                if count < 0 || event.filter == EVFILT_PROC || event.flags & UInt16(EV_EOF | EV_ERROR) != 0 { _exit(1) }
+            }
+        }
+        return true
     }
 
     /// No application, preferences, pasteboard or recovery coordinator in this role.
@@ -42,12 +74,7 @@ enum OCRWorker {
         let pid = getppid()
         guard pid > 1, let parent = ResourceWorkspace.ProcessOwner.identify(pid),
               fcntl(STDOUT_FILENO, F_SETNOSIGPIPE, 1) == 0 else { return 1 }
-        // stdin EOF ends the image, not the parent's lifetime. Watch exit even while Vision blocks.
-        let death = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global(qos: .userInitiated))
-        death.setEventHandler { _exit(1) }
-        death.activate()
-        defer { death.cancel() }
-        guard getppid() == pid, !parent.isGone else { return 1 }
+        guard monitorParent(pid), getppid() == pid, !parent.isGone else { return 1 }
 
         let start = DispatchTime.now().uptimeNanoseconds
         var id: UUID?
@@ -119,7 +146,7 @@ private final class OCRWorkerConnection: @unchecked Sendable {
         if ContinuousClock.now >= deadline { throw OCRWorkerError.timeout }
     }
 
-    func exchange(_ image: CGImage, attempt: OCRAttempt) throws -> OCRRecognitionResult {
+    func exchange(_ image: CGImage, attempt: OCRAttempt, identify: OCRWorker.Identify) throws -> OCRRecognitionResult {
         try check()
         process.standardInput = input
         process.standardOutput = output
@@ -141,7 +168,12 @@ private final class OCRWorkerConnection: @unchecked Sendable {
             throw OCRWorkerError.transport
         }
         try process.run()
-        let owner = ResourceWorkspace.ProcessOwner.identify(process.processIdentifier)
+        // Do not release any input until we can identify this child again at cancellation.
+        guard let owner = OCRWorker.identity(of: process, identify: identify) else {
+            closePipes()
+            process.waitUntilExit()
+            throw OCRWorkerError.transport
+        }
         do {
             try OCRWire.write(image, id: attempt.id, profile: attempt.profile) { try pump($0) }
             try writer.close()
@@ -152,7 +184,7 @@ private final class OCRWorkerConnection: @unchecked Sendable {
             return try OCRWire.deliver(response, id: attempt.id, exitStatus: status)
         } catch {
             closePipes()
-            if let owner { OCRWorker.terminate(process, owner: owner) }
+            OCRWorker.terminate(process, owner: owner, identify: identify)
             process.waitUntilExit()
             throw error
         }

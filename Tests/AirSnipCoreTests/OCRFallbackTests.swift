@@ -137,6 +137,41 @@ extension OCRFallbackTests {
 }
 
 extension OCRFallbackTests {
+    func testFallbackHistoryDoesNotChangeTheDeliveredResult() {
+        let reference = OCRRecognitionResult(rawText: "a\nb", paragraphText: "a b", barcodes: ["QR"])
+        var recovered = reference
+        recovered.issues = [OCRIssue(.accurate, .execution, POSIXError(.EIO))]
+        XCTAssertEqual(recovered, reference)
+        recovered.barcodes = []
+        XCTAssertNotEqual(recovered, reference)
+    }
+
+    func testFailureOnALaterTileKeepsEarlierWriteFailuresAndConcurrentOrigin() {
+        let cr = NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
+        let prior = OCRIssue(.concurrent, .execution, cr)
+        let full = OCRIssue(.accurate, .execution, POSIXError(.ENOSPC))
+        XCTAssertThrowsError(try LocalVisionOCR.serialTiles(count: 2, preceding: [prior]) { index in
+            if index == 0 { return .init(issues: [full]) }
+            throw cr
+        }) { error in
+            XCTAssertEqual(OCRIssue.history(of: error), [prior, full, OCRIssue(.accurate, .execution, cr)])
+        }
+    }
+
+    func testConcurrentFirstAttemptUsesTheDefaultAccurateDevice() throws {
+        let capabilities = OCRCapabilities(devices: { _ in
+            XCTFail("The first parallel pass must not require CPU support")
+            return [:]
+        })
+        var executions = 0
+        _ = try LocalVisionOCR.performTextRecognition(languagePreference: "auto", allowFallback: false,
+            capabilities: capabilities) { request in
+            XCTAssertEqual(request.recognitionLevel, .accurate)
+            executions += 1
+        }
+        XCTAssertEqual(executions, 1)
+    }
+
     func testConcurrentFailureDoesNotLoseItsOriginOrSelectAnOlderRevision() {
         // The four recorded Revision 2 failures have the same CR cause, not a reason to try Revision 2.
         for _ in 0..<4 {

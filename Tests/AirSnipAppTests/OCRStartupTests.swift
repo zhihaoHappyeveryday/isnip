@@ -18,7 +18,7 @@ final class OCRStartupTests: XCTestCase {
             process.arguments = ["xctest", "-XCTest", "AirSnipAppTests.OCRStartupTests/testVisionStartsOnlyOnAcceptedImages",
                                  Bundle(for: Self.self).bundlePath]
             var environment = ProcessInfo.processInfo.environment
-            environment[key] = "1"
+            environment[key] = root.lastPathComponent
             environment["HOME"] = root.path
             environment["CFFIXED_USER_HOME"] = root.path
             process.environment = environment
@@ -32,6 +32,9 @@ final class OCRStartupTests: XCTestCase {
             return
         }
 
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        guard let token = ProcessInfo.processInfo.environment[key], UUID(uuidString: token) != nil,
+              token == home.lastPathComponent else { return XCTFail("Startup test requires an isolated home") }
         _ = NSApplication.shared
         let lock = NSLock()
         var pids: [pid_t] = []
@@ -47,7 +50,7 @@ final class OCRStartupTests: XCTestCase {
         var config = AirSnipConfig()
         config.autoCheckUpdate = false
         config.ocr.detectBarcodes = false
-        let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("config.json")
+        let url = home.appendingPathComponent("config.json")
         try config.save(to: url)
         let board = NSPasteboard.withUniqueName()
         let manager = OCRBubbleManager(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: { _ in XCTFail(); return false })

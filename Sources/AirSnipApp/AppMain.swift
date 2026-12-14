@@ -254,17 +254,18 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     public static func notifyExistingInstanceAndExitIfDuplicate() {
         guard let bundleID = Bundle.main.bundleIdentifier else { return }
+        let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { !$0.isTerminated }.map(\.processIdentifier)
+        exitIfDuplicate(candidates, notification: singleInstanceActivateNotification)
+    }
+
+    static func exitIfDuplicate(_ candidates: [pid_t], notification: Notification.Name) {
         let currentPID = ProcessInfo.processInfo.processIdentifier
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .filter { app in
-                let pid = app.processIdentifier
-                guard pid > 0, pid != currentPID, !app.isTerminated else { return false }
-                // LaunchServices can still report the previous process just after it exits.
-                return kill(pid, 0) == 0 || errno != ESRCH
-            }
-        if !others.isEmpty {
+        // LaunchServices can still report the previous process just after it exits.
+        for pid in candidates where pid > 0 && pid != currentPID {
+            guard kill(pid, 0) == 0 || errno != ESRCH else { continue }
             DistributedNotificationCenter.default().postNotificationName(
-                singleInstanceActivateNotification,
+                notification,
                 object: nil,
                 userInfo: nil,
                 deliverImmediately: true

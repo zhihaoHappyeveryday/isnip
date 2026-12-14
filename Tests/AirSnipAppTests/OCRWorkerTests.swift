@@ -60,6 +60,7 @@ final class OCRWorkerTests: XCTestCase {
                     samples += 1
                     let child = NSRunningApplication(processIdentifier: process.processIdentifier)
                     XCTAssertNotEqual(child?.activationPolicy, .regular)
+                    XCTAssertNotEqual(child?.isActive, true)
                 }
                 try? await Task.sleep(for: .milliseconds(25))
             }
@@ -67,7 +68,18 @@ final class OCRWorkerTests: XCTestCase {
         }
         defer { watcher.cancel() }
         let attempt = OCRAttempt(resultID: UUID(), profile: profile, manual: false)
-        let result = try await OCRWorker.run(image, attempt: attempt, process: process)
+        let verification = OCRVerification(capacity: { .init(available: 1536 * 1_048_576, important: nil) },
+                                           probe: { _ in .missingAnchors })
+        let recovery = OCRRecovery(verification: verification) { image, request in
+            XCTAssertEqual(request.id, attempt.id)
+            return try await OCRWorker.run(image, attempt: request, process: process)
+        }
+        var mainCalls = 0
+        let result = try await recovery.recognize(image, attempt: attempt, main: { _, _, _ in
+            mainCalls += 1
+            throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
+        })
+        XCTAssertEqual(mainCalls, 1)
         watcher.cancel()
         let samples = await watcher.value
         XCTAssertGreaterThan(samples, 0)
@@ -88,11 +100,42 @@ extension OCRWorkerTests {
         return try isolated(process)
     }
 
+    @MainActor
+    func testLateDispatchNotifiesTheOtherInstanceAndExitsZeroWithoutAResult() async throws {
+        // The negative control uses a private notification name, never the installed app's.
+        let key = "ISNIP_TEST_LATE_WORKER"
+        if let token = ProcessInfo.processInfo.environment[key], let id = UUID(uuidString: token) {
+            AirSnipAppController.exitIfDuplicate([getppid()], notification: .init("iSnip.tests.\(id)"))
+            _exit(OCRWorker.runChild())
+        }
+        let child = try isolated(Process())
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        child.arguments = ["xctest", "-XCTest", "AirSnipAppTests.OCRWorkerTests/testLateDispatchNotifiesTheOtherInstanceAndExitsZeroWithoutAResult",
+                           Bundle(for: Self.self).bundlePath]
+        let id = UUID()
+        child.environment?[key] = id.uuidString
+        let activated = expectation(description: "Late dispatch took the duplicate-instance path")
+        let center = DistributedNotificationCenter.default()
+        let observer = center.addObserver(forName: .init("iSnip.tests.\(id)"), object: nil, queue: .main) { _ in activated.fulfill() }
+        defer { center.removeObserver(observer) }
+
+        let image = try XCTUnwrap(PixelBufferRGBA(width: 4, height: 4, rgba: Array(repeating: 255, count: 64)).makeCGImage())
+        let profile = OCRProfile(language: "auto", detectBarcodes: false)
+        let attempt = OCRAttempt(resultID: UUID(), profile: profile, manual: false)
+        do {
+            _ = try await OCRWorker.run(image, attempt: attempt, process: child)
+            XCTFail("Duplicate-instance exit is not a successful response")
+        } catch { XCTAssertTrue(error is OCRWorkerError) }
+        await fulfillment(of: [activated], timeout: 3)
+        XCTAssertEqual(child.terminationStatus, 0)
+        XCTAssertFalse(child.isRunning)
+    }
+
     func testBrokenStreamsFakeExitAndBackpressureCannotDeliverPartialResults() async throws {
         let image = try fixture()
         let profile = OCRProfile(language: "en-US", detectBarcodes: false)
         for script in [
-            "exit 0", // Late single-instance dispatch: nominal success without a frame.
+            "exit 0",
             "kill 9, $$",
             "print STDERR 'e' x 500000; print STDOUT 'x' x 14000000; sleep 30",
             "print STDERR 'e' x 500000; while (read STDIN, $s, 3) {} print pack('N', 200), '{}';"
@@ -132,6 +175,31 @@ extension OCRWorkerTests {
         XCTAssertLessThan(start.duration(to: .now), .seconds(4))
     }
 
+    func testAnUnidentifiedChildGetsNoImageAndTransientIdentityLossCannotBlockReaping() async throws {
+        let image = try fixture()
+        let profile = OCRProfile(language: "auto", detectBarcodes: false)
+        let attempt = OCRAttempt(resultID: UUID(), profile: profile, manual: false)
+        let unverified = try fixtureProcess("exit(read(STDIN, $s, 1) ? 2 : 0)")
+        do {
+            _ = try await OCRWorker.run(image, attempt: attempt, process: unverified, identify: { _ in nil })
+            XCTFail("An unidentified child is not trusted")
+        } catch { XCTAssertEqual(error as? OCRWorkerError, .transport) }
+        XCTAssertFalse(unverified.isRunning)
+        XCTAssertEqual(unverified.terminationStatus, 0)
+
+        let stalled = try fixtureProcess("sleep 5")
+        try stalled.run()
+        defer { if stalled.isRunning { stalled.terminate() }; stalled.waitUntilExit() }
+        let owner = try XCTUnwrap(ResourceWorkspace.ProcessOwner.identify(stalled.processIdentifier))
+        var calls = 0
+        OCRWorker.terminate(stalled, owner: owner) { pid in
+            calls += 1
+            return calls == 1 ? nil : ResourceWorkspace.ProcessOwner.identify(pid)
+        }
+        XCTAssertFalse(stalled.isRunning)
+        XCTAssertGreaterThanOrEqual(calls, 2)
+    }
+
     func testReusedPIDCannotReceiveASignalForAnEarlierWorker() throws {
         let child = try fixtureProcess("sleep 3")
         try child.run()
@@ -140,6 +208,25 @@ extension OCRWorkerTests {
             "{\"pid\":\(child.processIdentifier),\"seconds\":1,\"microseconds\":0}".utf8))
         OCRWorker.terminate(child, owner: old)
         XCTAssertTrue(child.isRunning)
+    }
+
+    func testWorkerExitsWhenResponseReaderClosesEvenIfParentCannotSignal() async throws {
+        let process = try isolated(OCRWorker.process(executable: executable))
+        let input = Pipe(), output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        defer {
+            try? input.fileHandleForWriting.close()
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(process.isRunning)
+        try output.fileHandleForReading.close()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while process.isRunning, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(process.isRunning)
     }
 
     func testWorkerExitsWhenParentDiesEvenWithStdinHeldOpen() async throws {

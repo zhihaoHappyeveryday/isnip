@@ -41,6 +41,7 @@ enum ToastHUD {
         weak var window: NSWindow?
         let sourceDisplayID: CGDirectDisplayID?
         let isConfirmation: Bool
+        let onClick: (() -> Void)?
         let onEnd: ((Presentation) -> Void)?
         let presentation = Presentation()
 
@@ -50,7 +51,7 @@ enum ToastHUD {
     private struct ActiveToast {
         var request: Request
         let style: SurfaceStyle
-        let panel: NSPanel
+        let panel: ToastPanel
         let card: CardView
         var isFadingOut = false
     }
@@ -86,13 +87,14 @@ enum ToastHUD {
         duration: TimeInterval? = nil,
         above window: NSWindow? = nil,
         sourceDisplayID: CGDirectDisplayID? = nil,
+        onClick: (() -> Void)? = nil,
         isConfirmation: Bool = false,
         onEnd: ((Presentation) -> Void)? = nil
     ) -> Presentation {
         let content = Content(title: title, kind: kind, detail: detail == "" ? nil : detail,
                               countText: countText, symbol: symbol ?? kind.symbol)
         let request = Request(content: content, lifetime: duration ?? content.defaultDuration, window: window,
-                              sourceDisplayID: sourceDisplayID, isConfirmation: isConfirmation, onEnd: onEnd)
+                              sourceDisplayID: sourceDisplayID, isConfirmation: isConfirmation, onClick: onClick, onEnd: onEnd)
         if active?.request.isConfirmation == true, !isConfirmation {
             let superseded = deferred
             deferred = request
@@ -130,6 +132,7 @@ enum ToastHUD {
            current.panel.frame.width == min(maxWidth, current.card.preferredWidth) {
             let wasFadingOut = current.isFadingOut
             current.request = request
+            current.panel.onClick = request.onClick
             current.isFadingOut = false
             active = current // Retire the previous presentation before stopping its animation.
             current.card.updateBackingScale(backingScale)
@@ -161,7 +164,7 @@ enum ToastHUD {
             panel.backgroundColor = .clear
             panel.hasShadow = true
             panel.level = level
-            panel.ignoresMouseEvents = true
+            panel.onClick = request.onClick
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             panel.contentView = card
             position(panel, on: screenFrame)
@@ -433,6 +436,15 @@ enum ToastHUD {
 }
 
 private final class ToastPanel: NSPanel {
+    var onClick: (() -> Void)? {
+        didSet { ignoresMouseEvents = onClick == nil }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, let onClick { onClick(); return }
+        super.sendEvent(event)
+    }
+
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }

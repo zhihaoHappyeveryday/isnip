@@ -379,6 +379,37 @@ final class OCRCopyCloseTests: XCTestCase {
     }
 
     @MainActor
+    func testClickOnSlowBackgroundProgressCancelsWithoutOpeningAResultOrCopying() async throws {
+        _ = NSApplication.shared
+        let recognition = AsyncStream<Void>.makeStream()
+        var cancelled = false
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            var waiting = recognition.stream.makeAsyncIterator()
+            _ = await waiting.next()
+            cancelled = Task.isCancelled
+            return OCRRecognitionResult(rawText: "Late text", paragraphText: "Late text")
+        }, writeText: { _ in XCTFail("Cancelled OCR must not copy"); return false })
+        defer { manager.dismiss(); recognition.continuation.finish() }
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        var config = AirSnipConfig(language: .en)
+        config.ocr.autoCopy = true
+        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        try await waitUntil { self.toast(titled: "Recognizing Text") != nil }
+        let progress = try XCTUnwrap(toast(titled: "Recognizing Text"))
+        XCTAssertFalse(progress.ignoresMouseEvents)
+        XCTAssertTrue(toastTextFields(in: progress.contentView).contains { $0.stringValue == "Click to cancel" })
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 40, y: 20), modifierFlags: [],
+            timestamp: 0, windowNumber: progress.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        progress.sendEvent(click)
+        XCTAssertFalse(manager.isRecognizing)
+        XCTAssertNil(manager.sourceImage)
+        XCTAssertNil(toast(titled: "Recognizing Text"))
+        XCTAssertNil(newPanel(since: existing))
+        try await waitUntil { cancelled }
+        XCTAssertTrue(cancelled)
+    }
+
+    @MainActor
     func testReplacingBackgroundOCRClearsItsProgressAndCopiesOnlyTheNewResult() async throws {
         _ = NSApplication.shared
         var firstRequest: CheckedContinuation<Void, Never>?

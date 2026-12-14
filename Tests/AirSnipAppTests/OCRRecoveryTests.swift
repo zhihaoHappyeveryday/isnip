@@ -144,6 +144,33 @@ extension OCRRecoveryTests {
         XCTAssertEqual(workers, 3)
     }
 
+    func testBlankAndCodesOnlyInterruptTheTwoDeliveryStreakEvenWhenStorageIsLow() async throws {
+        let raster = try image()
+        for codes in [[], ["QR"]] {
+            var calls = 0, workers = 0, reads = 0
+            var volumes = [50, 200, 500, 999].makeIterator()
+            let verification = OCRVerification(capacity: {
+                let available = volumes.next().map { Int64($0) * 1_048_576 }
+                reads += 1
+                return OCRVolume(available: available, important: nil)
+            }, probe: { _ in .missingAnchors })
+            let partial = OCRRecognitionResult(rawText: "", paragraphText: "", barcodes: codes)
+            let recovery = OCRRecovery(verification: verification) { _, _ in
+                workers += 1
+                return workers == 2 ? partial : self.rescue
+            }
+            for step in 1...5 {
+                let attempt = OCRAttempt(resultID: UUID(), profile: normal, manual: false)
+                let result = try await recovery.recognize(raster, attempt: attempt, main: { _, _, _ in
+                    calls += 1
+                    throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
+                })
+                XCTAssertEqual(result, step == 2 ? partial : rescue)
+            }
+            XCTAssertEqual([calls, workers, reads], [4, 5, 4])
+        }
+    }
+
     func testDirectFailureNeverFallsBackOrLosesTheRoute() async throws {
         let raster = try image()
         var calls = 0, workers = 0, reads = 0
@@ -209,6 +236,31 @@ extension OCRRecoveryTests {
             let finished = phases
             clock.advance(to: 200, deliveringCancelled: true)
             XCTAssertEqual(phases, finished)
+        }
+    }
+
+    func testRevocationDuringFeedbackCannotCommitRoutingOrCooldown() async throws {
+        let raster = try image()
+        for phase in [OCRRecovery.Phase.healthy, .unavailable] {
+            var calls = 0, workers = 0
+            let verification = OCRVerification(capacity: { .init(available: nil, important: nil) }, probe: { _ in .missingAnchors })
+            let recovery = OCRRecovery(verification: verification) { _, _ in
+                workers += 1
+                if workers == 1, phase == .unavailable { throw OCRWorkerError.exit }
+                return self.rescue
+            }
+            for index in 0..<3 {
+                var current = true
+                let attempt = OCRAttempt(resultID: UUID(), profile: normal, manual: false)
+                do {
+                    _ = try await recovery.recognize(raster, attempt: attempt, main: { _, _, _ in
+                        calls += 1
+                        throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
+                    }, current: { current }, progress: { if index == 0, $0 == phase { current = false } })
+                    XCTAssertGreaterThan(index, 0)
+                } catch is CancellationError { XCTAssertEqual(index, 0) }
+            }
+            XCTAssertEqual([calls, workers], [3, 3])
         }
     }
 

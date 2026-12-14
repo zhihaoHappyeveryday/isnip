@@ -1,4 +1,4 @@
-import AirSnipCore
+@testable import AirSnipCore
 import CoreGraphics
 import XCTest
 @testable import AirSnipApp
@@ -30,14 +30,28 @@ final class OCRWireTests: XCTestCase {
         XCTAssertThrowsError(try receive(wire + Data([0])))
     }
 
-    func receive(_ input: Data) throws -> (OCRWire.Header, CGImage) {
+    func receive(_ input: Data, maxRead: Int = 3) throws -> (OCRWire.Header, CGImage) {
         var remaining = input[...]
         return try OCRWire.read { buffer in
-            let count = min(remaining.count, buffer.count, 3)
+            let count = min(remaining.count, buffer.count, maxRead)
             _ = remaining.prefix(count).copyBytes(to: buffer.bindMemory(to: UInt8.self))
             remaining = remaining.dropFirst(count)
             return count
         }
+    }
+
+    func testDecodedOpaqueStripesStillQualifyForExactTileSkipping() throws {
+        let raster = PixelBufferRGBA(width: 512, height: 512, rgba: Array(repeating: 255, count: 512 * 512 * 4))
+        var wire = Data()
+        var chunks: [Int] = []
+        try OCRWire.write(XCTUnwrap(raster.makeCGImage()), id: id, profile: profile) {
+            chunks.append($0.count)
+            wire.append(contentsOf: $0)
+        }
+        XCTAssertEqual(chunks.suffix(2), [512 * 1024, 512 * 1024])
+        let (_, image) = try receive(wire, maxRead: 4096)
+        let crop = try XCTUnwrap(image.cropping(to: CGRect(x: 51, y: 240, width: 128, height: 130)))
+        XCTAssertTrue(LocalVisionOCR.isUniformOpaque(crop, checkpoint: {}))
     }
 
     func testHeaderBudgetsAndLayoutAreCheckedBeforeReadingPixels() throws {

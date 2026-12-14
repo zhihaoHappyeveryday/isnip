@@ -33,9 +33,13 @@ public struct OCRRecognitionResult: Equatable, Sendable {
         self.barcodes = barcodes
     }
 
-    public var isEmpty: Bool {
-        rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && barcodes.isEmpty
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawText == rhs.rawText && lhs.paragraphText == rhs.paragraphText && lhs.barcodes == rhs.barcodes
     }
+
+    package var hasText: Bool { !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    public var isEmpty: Bool { !hasText && barcodes.isEmpty }
 }
 
 public enum OCRLinesJoiner {
@@ -522,14 +526,23 @@ public enum LocalVisionOCR {
         request.recognitionLanguages = OCRProfile(language: languagePreference, detectBarcodes: false).languages
     }
 
+    static func probeRequest(_ profile: OCRProfile, capabilities: OCRCapabilities = .init()) throws -> VNRecognizeTextRequest? {
+        let request = VNRecognizeTextRequest()
+        configure(request, languagePreference: profile.language)
+        do {
+            return try capabilities.supportsAllLanguages(request) ? request : nil
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw OCRIssue.attaching([OCRIssue(.accurate, .languageQuery, error)], to: error)
+        }
+    }
+
     package static func probe(_ profile: OCRProfile) async throws -> OCRProbeResult {
         try await runInBackground(priority: .userInitiated) { work in
             guard let fixture = OCRProbeFixture(language: profile.language),
-                  let image = makeWarmupImage(fixture) else { return .inconclusive }
-            let request = VNRecognizeTextRequest()
-            configure(request, languagePreference: profile.language)
-            guard let supported = try? request.supportedRecognitionLanguages(),
-                  profile.languages.allSatisfy(supported.contains) else { return .inconclusive }
+                  let image = makeWarmupImage(fixture),
+                  let request = try probeRequest(profile) else { return .inconclusive }
             try work.perform(request, using: VNImageRequestHandler(cgImage: image, options: [:]))
             let words = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
             return fixture.matches(words.joined()) ? .healthy : .missingAnchors
@@ -602,10 +615,24 @@ public enum LocalVisionOCR {
         }
     }
 
-    private struct TileResult {
+    struct TileResult {
         var lines: [RecognizedLine] = []
         var barcodes: [String] = []
         var issues: [OCRIssue] = []
+    }
+
+    static func serialTiles(count: Int, preceding issues: [OCRIssue], recognize: (Int) throws -> TileResult) throws -> [TileResult] {
+        var results: [TileResult] = []
+        results.reserveCapacity(count)
+        do {
+            for index in 0..<count { results.append(try recognize(index)) }
+            return results
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let history = issues + results.flatMap(\.issues) + OCRIssue.history(of: error)
+            throw OCRIssue.attaching(history, to: error)
+        }
     }
 
     private final class TileFeeder: @unchecked Sendable {
@@ -717,13 +744,8 @@ public enum LocalVisionOCR {
         }
         // If simultaneous Vision calls fail, retry in old traversal order. Don't
         // degrade to fast recognition (or silently lose barcodes) under contention.
-        let results: [TileResult]
-        do {
-            results = try parallel ?? tiles.indices.map { try recognizeTile($0, serial: true, skipPure: skipPure && !concurrent) }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw OCRIssue.attaching(issues + OCRIssue.history(of: error), to: error)
+        let results = try parallel ?? serialTiles(count: tiles.count, preceding: issues) {
+            try recognizeTile($0, serial: true, skipPure: skipPure && !concurrent)
         }
         var lines: [RecognizedLine] = []
         var barcodes: [String] = []

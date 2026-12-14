@@ -95,7 +95,9 @@ private extension OCRIssue.Cause {
         if domain == "TextRecognition.CRImageReaderError" { return code == 1 || code == 9 }
         if domain == MLModelErrorDomain { return code == MLModelError.io.rawValue }
         guard domain == VNErrorDomain, let reason = VNErrorCode(rawValue: code) else { return false }
+        #if canImport(Vision, _version: 10)
         if #available(macOS 27, *), reason == .resourceUnavailable || reason == .resourceCorrupted { return true }
+        #endif
         switch reason {
         case .invalidModel, .internalError, .outOfMemory, .dataUnavailable, .timeout: return true
         default: return false
@@ -109,6 +111,11 @@ struct OCRCapabilities {
     var devices: (VNRequest) throws -> [VNComputeStage: [MLComputeDevice]] = { try $0.supportedComputeStageDevices }
     var assign: (VNRequest, MLComputeDevice, VNComputeStage) throws -> Void = { $0.setComputeDevice($1, for: $2) }
     var languages: (VNRecognizeTextRequest) throws -> [String] = { try $0.supportedRecognitionLanguages() }
+
+    func supportsAllLanguages(_ request: VNRecognizeTextRequest) throws -> Bool {
+        let supported = try languages(request)
+        return request.recognitionLanguages.allSatisfy(supported.contains)
+    }
 
     func pinToCPU(_ request: VNRequest, stage: inout OCRIssue.Stage) throws {
         stage = .deviceQuery
@@ -168,13 +175,12 @@ extension LocalVisionOCR {
                 if tier == .cpuFast {
                     request.recognitionLevel = .fast
                     stage = .languageQuery
-                    let supported = try capabilities.languages(request)
-                    guard request.recognitionLanguages.allSatisfy(supported.contains) else {
+                    guard try capabilities.supportsAllLanguages(request) else {
                         stage = .missingLanguage
                         throw OCRCapabilities.Skip.unavailable
                     }
                 }
-                if tier != .accurate { try capabilities.pinToCPU(request, stage: &stage) }
+                if tier == .cpuAccurate || tier == .cpuFast { try capabilities.pinToCPU(request, stage: &stage) }
                 try checkpoint()
                 stage = .execution
                 try perform(request)

@@ -12,6 +12,21 @@ final class OCRProbeTests: XCTestCase {
         XCTAssertEqual(unknown, .inconclusive)
     }
 
+    func testProbeLanguageErrorsKeepTheirStageWithoutBecomingExecutionEvidence() throws {
+        let profile = OCRProfile(language: "ja-JP", detectBarcodes: false)
+        let missing = OCRCapabilities(languages: { _ in ["en-US"] })
+        XCTAssertNil(try LocalVisionOCR.probeRequest(profile, capabilities: missing))
+        for error in [POSIXError(.ENOSPC) as NSError, NSError(domain: "TextRecognition.CRImageReaderError", code: 9)] {
+            let capabilities = OCRCapabilities(languages: { _ in throw error })
+            XCTAssertThrowsError(try LocalVisionOCR.probeRequest(profile, capabilities: capabilities)) { failure in
+                XCTAssertEqual(OCRIssue.history(of: failure), [OCRIssue(.accurate, .languageQuery, error)])
+                XCTAssertEqual(OCRIssue.classify(failure), .other)
+            }
+        }
+        let cancelled = OCRCapabilities(languages: { _ in throw CancellationError() })
+        XCTAssertThrowsError(try LocalVisionOCR.probeRequest(profile, capabilities: cancelled)) { XCTAssertTrue($0 is CancellationError) }
+    }
+
     func testNumbersOrOneMissingAnchorDoNotConfirmHealth() throws {
         let fixture = try XCTUnwrap(OCRProbeFixture(language: "auto"))
         XCTAssertTrue(fixture.matches("截圖 識字 ISNIP\nOCR"))

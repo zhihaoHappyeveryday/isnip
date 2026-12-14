@@ -44,10 +44,15 @@ final class OCRRecovery {
             try Task.checkCancellation()
             if !current() { throw CancellationError() }
         }
+        func report(_ phase: Phase) throws {
+            progress(phase)
+            // A published phase can synchronously close or replace the result.
+            try check()
+        }
         try check()
         let profile = attempt.profile
         if !attempt.manual, let failure = failures[profile], now() < failure.retryAfter {
-            progress(.unavailable)
+            try report(.unavailable)
             throw failure
         }
         let route = routes[profile] ?? .main
@@ -57,17 +62,17 @@ final class OCRRecovery {
             do { outcome = .success(try await main(image, profile.language, profile.detectBarcodes)) }
             catch { outcome = .failure(error) }
             try check()
-            let decision = try await verification.assess(outcome, attempt: attempt) { progress(.suspected) }
+            let decision = try await verification.assess(outcome, attempt: attempt) { try report(.suspected) }
             try check()
             switch decision {
             case .present:
-                progress(.healthy)
+                try report(.healthy)
                 routes[profile] = nil
                 let result = try outcome.get()
                 if result.hasText { failures[profile] = nil }
                 return result
             case .outOfSpace(let snapshot):
-                progress(.unavailable)
+                try report(.unavailable)
                 throw fail(profile, reason: .outOfSpace, volume: snapshot)
             case .rescue(let snapshot):
                 volume = snapshot
@@ -85,11 +90,11 @@ final class OCRRecovery {
             let snapshot: OCRVolume
             if let volume { snapshot = volume } else { snapshot = await verification.capacity() }
             try check()
-            progress(.unavailable)
+            try report(.unavailable)
             throw fail(profile, reason: reason, volume: snapshot)
         }
         try check()
-        progress(.healthy)
+        try report(.healthy)
         if result.hasText { failures[profile] = nil }
         if route != .direct {
             if !result.hasText {
@@ -143,8 +148,4 @@ final class OCRRecovery {
         failures[profile] = failure
         return failure
     }
-}
-
-private extension OCRRecognitionResult {
-    var hasText: Bool { !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
