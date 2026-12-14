@@ -1,4 +1,4 @@
-import AirSnipCore
+@testable import AirSnipCore
 import AppKit
 import Vision
 import XCTest
@@ -54,6 +54,36 @@ final class OCRDiagnosticsTests: XCTestCase {
 }
 
 extension OCRDiagnosticsTests {
+    func testDiagnosticBudgetsCannotHideAWriteFailureOrAnInvalidImageFromRecovery() throws {
+        let padding = (0..<300).map { NSError(domain: "other", code: $0) }
+        func wrapped(_ error: NSError) -> NSError {
+            NSError(domain: "TextRecognition.CRImageReaderError", code: 9,
+                    userInfo: [NSMultipleUnderlyingErrorsKey: padding + [error]])
+        }
+        XCTAssertTrue(OCRVolume.writeFailed(wrapped(POSIXError(.ENOSPC) as NSError)))
+        XCTAssertTrue(OCRVolume.writeFailed(wrapped(CocoaError(.fileWriteOutOfSpace) as NSError)))
+        XCTAssertEqual(OCRIssue.classify(wrapped(NSError(domain: VNErrorDomain, code: 13))), .image)
+        XCTAssertEqual(OCRIssue.classify(wrapped(CocoaError(.userCancelled) as NSError)), .cancelled)
+    }
+
+    func testComputeStageIsAllowlistedAndPreservedAcrossTheWire() throws {
+        let id = UUID()
+        let error = POSIXError(.EIO)
+        let issues = [
+            OCRIssue(.cpuAccurate, .unsupportedCPU(VNComputeStage.main.rawValue), error),
+            OCRIssue(.cpuFast, .assignment(VNComputeStage.postProcessing.rawValue), error),
+            OCRIssue(.cpuBarcode, .assignment("PRIVATE_STAGE"), error)
+        ]
+        let frame = try OCRWire.response(id: id, payload: .recognitionFailed, milliseconds: 2, issues: issues)
+        XCTAssertNil(frame.range(of: Data("PRIVATE_STAGE".utf8)))
+        var report = OCRWorkerReport()
+        XCTAssertThrowsError(try OCRWire.deliver(frame, id: id, exitStatus: 1, report: &report))
+        XCTAssertEqual(report.issues.map(\.label), [
+            "cpuAccurate.unsupportedCPU.main:POSIX/5", "cpuFast.assignment.postProcessing:POSIX/5",
+            "cpuBarcode.assignment.other:POSIX/5"
+        ])
+    }
+
     func testCyclicAndOversizedErrorsAreBoundedBeforeMetadataEncoding() throws {
         final class Cycle: NSError, @unchecked Sendable {
             override var userInfo: [String: Any] { [NSUnderlyingErrorKey: self] }
@@ -63,7 +93,7 @@ extension OCRDiagnosticsTests {
         let error = NSError(domain: VNErrorDomain, code: 13,
                             userInfo: [NSUnderlyingErrorKey: huge, NSMultipleUnderlyingErrorsKey: children])
         let history = OCRIssue.history(of: error)
-        XCTAssertLessThanOrEqual(try XCTUnwrap(history.first).causes.count, 64)
+        XCTAssertLessThanOrEqual(OCRDiagnosticIssue(try XCTUnwrap(history.first)).causes.count, 6)
         let id = UUID()
         let frame = try OCRWire.response(id: id, payload: .recognitionFailed, milliseconds: 1,
                                          issues: Array(repeating: history, count: 1000).flatMap { $0 })

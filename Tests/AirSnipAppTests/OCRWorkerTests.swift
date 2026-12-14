@@ -77,7 +77,9 @@ final class OCRWorkerTests: XCTestCase {
                                            probe: { _ in .missingAnchors })
         let recovery = OCRRecovery(verification: verification) { image, request in
             XCTAssertEqual(request.id, attempt.id)
-            return try await OCRWorker.run(image, attempt: request, process: process)
+            let value = try await OCRWorker.run(image, attempt: request, process: process)
+            XCTAssertEqual(value, expected)
+            return value
         }
         var mainCalls = 0
         let result: OCRRecognitionResult
@@ -103,6 +105,14 @@ final class OCRWorkerTests: XCTestCase {
 }
 
 extension OCRWorkerTests {
+    private var readHeader: String {
+        #"""
+        my $n; read(STDIN, $n, 4) == 4 or die;
+        my $h; read(STDIN, $h, unpack('N', $n)) or die;
+        my ($id) = $h =~ /"id":"([A-Fa-f0-9-]+)"/ or die;
+        """#
+    }
+
     private func fixtureProcess(_ script: String) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
@@ -174,9 +184,7 @@ extension OCRWorkerTests {
         context.fill(CGRect(x: 0, y: 0, width: 2048, height: 8000))
         let image = try XCTUnwrap(context.makeImage())
         let process = try fixtureProcess(#"""
-            read(STDIN, $n, 4) == 4 or die;
-            read(STDIN, $h, unpack('N', $n)) or die;
-            ($id) = $h =~ /"id":"([A-Fa-f0-9-]+)"/ or die;
+            \#(readHeader)
             $h =~ /"stride":8192/ && $h =~ /"byteCount":65536000/ or die;
             while ($n = read(STDIN, $data, 32768)) {
                 $size += $n;
@@ -321,9 +329,7 @@ extension OCRWorkerTests {
             let attempt = OCRAttempt(resultID: UUID(), profile: .init(language: "auto", detectBarcodes: false), manual: false)
             let script = #"""
                 $| = 1;
-                read(STDIN, $n, 4) == 4 or die;
-                read(STDIN, $h, unpack('N', $n)) or die;
-                ($id) = $h =~ /"id":"([A-Fa-f0-9-]+)"/ or die;
+                \#(readHeader)
                 while (read(STDIN, $data, 8192)) {}
                 $m = '{"version":1,"id":"' . $id . '","status":"success","milliseconds":0}';
                 print pack('N',length($m)), $m, pack('N',3), 'a';
@@ -354,9 +360,7 @@ extension OCRWorkerTests {
             use strict;
             $| = 1;
             print STDERR '!' x 400000;
-            my $n; read(STDIN, $n, 4) == 4 or die;
-            my $h; read(STDIN, $h, unpack('N', $n)) or die;
-            my ($id) = $h =~ /"id":"([A-Fa-f0-9-]+)"/ or die;
+            \#(readHeader)
             my $m = '{"version":1,"id":"' . $id . '","status":"success","milliseconds":0}';
             print pack('N',length($m)), $m, pack('N',100000), 'a' x 100000, pack('N',100000), 'b' x 100000, pack('N',0);
             my $part;
@@ -385,9 +389,7 @@ extension OCRWorkerTests {
         let image = try fixture()
         for mode in ["missing", "mismatch", "complete"] {
             let process = try fixtureProcess(#"""
-                read(STDIN, $n, 4) == 4 or die;
-                read(STDIN, $h, unpack('N', $n)) or die;
-                ($id) = $h =~ /"id":"([A-Fa-f0-9-]+)"/ or die;
+                \#(readHeader)
                 while (read(STDIN, $data, 8192)) {}
                 print STDERR 'SECRET_STDERR' x 12000;
                 exit 0 if '\#(mode)' eq 'missing';

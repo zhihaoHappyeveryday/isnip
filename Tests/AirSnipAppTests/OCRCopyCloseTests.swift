@@ -410,6 +410,44 @@ final class OCRCopyCloseTests: XCTestCase {
     }
 
     @MainActor
+    func testRevocationDuringPublicationCannotPromoteARouteOrPublishOldCodes() async throws {
+        _ = NSApplication.shared
+        var calls = 0
+        let verification = OCRVerification(capacity: { .init(available: 100, important: nil) }, probe: { _ in .missingAnchors })
+        let recovery = OCRRecovery(verification: verification, scan: { _ in [] }) { _, _ in
+            .init(rawText: "text", paragraphText: "text", barcodes: ["old"])
+        }
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            calls += 1
+            throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
+        }, writeText: { _ in XCTFail(); return false }, recovery: recovery)
+        defer { manager.dismiss() }
+        var config = AirSnipConfig()
+        config.ocr.autoCopy = false
+        var revoked = false
+        let observer = manager.$isRecognizing.dropFirst(2).sink { busy in
+            if !busy, !revoked { revoked = true; manager.dismiss() }
+        }
+        let raster = try image()
+        manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
+        try await waitUntil { revoked }
+        observer.cancel()
+        let storage = manager.$storageAdvice.sink { advice in
+            if advice == .low { manager.presentSelectedText("new", anchorScreenPoint: nil, config: config) }
+        }
+        manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
+        try await waitForRecognition(manager)
+        storage.cancel()
+        XCTAssertEqual(manager.text, "new")
+        XCTAssertTrue(manager.barcodes.isEmpty)
+        for _ in 0..<2 {
+            manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
+            try await waitForRecognition(manager)
+        }
+        XCTAssertEqual(calls, 4)
+    }
+
+    @MainActor
     func testRevocationAtDeliveryCannotCopyOrCloseTheNextResult() async throws {
         _ = NSApplication.shared
         var writes: [String] = []
@@ -442,6 +480,42 @@ final class OCRCopyCloseTests: XCTestCase {
         try await waitForRecognition(manager)
         XCTAssertEqual(writes, ["old"])
         XCTAssertEqual(manager.text, "new")
+    }
+
+    @MainActor
+    func testLowSpaceAutomaticCloseRetainsOnlyAnExplicitShortLivedDiagnosticAction() async throws {
+        _ = NSApplication.shared
+        var writes: [String] = [], logs: [String] = []
+        let verification = OCRVerification(capacity: { .init(available: 50, important: nil) }, probe: { _ in .missingAnchors })
+        let recovery = OCRRecovery(verification: verification, scan: { _ in [] }) { _, _ in
+            .init(rawText: "PRIVATE", paragraphText: "PRIVATE")
+        }
+        recovery.log = { logs.append($0) }
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            throw NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
+        }, writeText: { writes.append($0); return true }, recovery: recovery)
+        defer { manager.dismiss() }
+        var config = AirSnipConfig(language: .en)
+        config.ocr.autoCopy = true
+        config.ocr.closeAfterCopy = true
+        config.showCompletionToast = false
+        for replace in [false, true] {
+            manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+            try await waitForRecognition(manager)
+            XCTAssertNil(manager.sourceImage)
+            XCTAssertTrue(manager.text.isEmpty)
+            XCTAssertEqual(writes.last, "PRIVATE")
+            let toast = try XCTUnwrap(visibleToastWindow)
+            guard !toast.ignoresMouseEvents else { return XCTFail("Expected an actionable storage notice") }
+            XCTAssertTrue(toastTextFields(in: toast.contentView).contains { $0.stringValue.contains("Copy Diagnostics") })
+            if replace { manager.beginResult() }
+            let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 40, y: 20), modifierFlags: [],
+                timestamp: 0, windowNumber: toast.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            toast.sendEvent(click)
+            toast.sendEvent(click)
+            XCTAssertEqual(writes, replace ? ["PRIVATE", logs[0], "PRIVATE"] : ["PRIVATE", logs[0]])
+            XCTAssertFalse(logs[0].contains("PRIVATE"))
+        }
     }
 
     @MainActor

@@ -4,14 +4,12 @@ import ImageIO
 
 enum OCRFileImage {
     static func load(_ url: URL, beforeRasterizing: @escaping @Sendable () -> Void = {}) async throws -> CGImage {
-        try await load(FileHandle(forReadingFrom: url), beforeRasterizing: beforeRasterizing)
+        try await load(Data(contentsOf: url, options: .uncached), beforeRasterizing: beforeRasterizing)
     }
 
-    static func load(_ file: FileHandle, beforeRasterizing: @escaping @Sendable () -> Void = {}) async throws -> CGImage {
+    static func load(_ bytes: Data, beforeRasterizing: @escaping @Sendable () -> Void = {}) async throws -> CGImage {
         let worker = Task.detached(priority: .userInitiated) {
-            defer { try? file.close() }
             try Task.checkCancellation()
-            guard let bytes = try file.readToEnd() else { throw CocoaError(.fileReadCorruptFile) }
             let source = CGImageSourceCreateWithData(bytes as CFData, nil)
             let properties = source.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) } as? [CFString: Any]
             let orientation = properties?[kCGImagePropertyOrientation] as? Int32 ?? 1

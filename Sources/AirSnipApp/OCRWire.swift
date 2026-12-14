@@ -152,8 +152,20 @@ extension OCRWire {
     // Only the terminal metadata is JSON. The business strings have their own byte budgets.
     static func response(id: UUID, payload: Payload, milliseconds: UInt64, issues: [OCRIssue] = []) throws -> Data {
         let status: Terminal.Status
+        var remaining = responseLimit - 4
+        func reserve(_ value: String, limit: Int) throws {
+            let count = value.utf8.count
+            guard count <= limit, remaining >= 4 + count else { throw OCRWorkerError.limit }
+            remaining -= 4 + count
+        }
         switch payload {
-        case .success: status = .success
+        case .success(let result):
+            status = .success
+            guard result.barcodes.count <= maxBarcodes else { throw OCRWorkerError.limit }
+            remaining -= 4
+            try reserve(result.rawText, limit: textLimit)
+            try reserve(result.paragraphText, limit: textLimit)
+            for code in result.barcodes { try reserve(code, limit: barcodeLimit) }
         case .recognitionFailed: status = .recognitionFailed
         case .outOfSpace: status = .outOfSpace
         case .resultTooLarge: status = .resultTooLarge
@@ -162,31 +174,29 @@ extension OCRWire {
         var terminal = Terminal(version: version, id: id, status: status, milliseconds: milliseconds)
         var metadata = try JSONEncoder().encode(terminal)
         // Error history is optional. It must never crowd a successful result out of its budget.
+        let budget = min(remaining, diagnosticLimit)
         for issue in issues.prefix(8) {
             terminal.issues = (terminal.issues ?? []) + [OCRDiagnosticIssue(issue)]
             let next = try JSONEncoder().encode(terminal)
-            guard next.count <= diagnosticLimit else { break }
+            guard next.count <= budget else { break }
             metadata = next
         }
-        guard metadata.count <= diagnosticLimit else { throw OCRWorkerError.limit }
+        guard metadata.count <= budget else { throw OCRWorkerError.limit }
         var data = Data()
         func appendCount(_ count: Int) {
             withUnsafeBytes(of: UInt32(count).bigEndian) { data.append(contentsOf: $0) }
         }
-        func append(_ value: String, limit: Int) throws {
-            let count = value.utf8.count
-            guard count <= limit, data.count <= responseLimit - 4 - count else { throw OCRWorkerError.limit }
-            appendCount(count)
+        func append(_ value: String) {
+            appendCount(value.utf8.count)
             data.append(contentsOf: value.utf8)
         }
         appendCount(metadata.count)
         data.append(metadata)
         if case .success(let result) = payload {
-            guard result.barcodes.count <= maxBarcodes else { throw OCRWorkerError.limit }
-            try append(result.rawText, limit: textLimit)
-            try append(result.paragraphText, limit: textLimit)
+            append(result.rawText)
+            append(result.paragraphText)
             appendCount(result.barcodes.count)
-            for code in result.barcodes { try append(code, limit: barcodeLimit) }
+            for code in result.barcodes { append(code) }
         }
         return data
     }

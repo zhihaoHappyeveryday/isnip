@@ -39,11 +39,11 @@ package struct OCRIssue: Equatable, Sendable {
         var pending = error is OCRCapabilities.Skip ? [] : [error as NSError]
         var seen = Set<ObjectIdentifier>()
         var chain: [Cause] = []
-        while chain.count < 64, let failure = pending.popLast() {
+        while let failure = pending.popLast() {
             guard seen.insert(ObjectIdentifier(failure)).inserted else { continue }
             chain.append(Cause(domain: failure.domain, code: failure.code))
             let info = failure.userInfo
-            if let many = info[NSMultipleUnderlyingErrorsKey] as? [NSError] { pending.append(contentsOf: many.prefix(64).reversed()) }
+            if let many = info[NSMultipleUnderlyingErrorsKey] as? [NSError] { pending.append(contentsOf: many.reversed()) }
             if let one = info[NSUnderlyingErrorKey] as? NSError { pending.append(one) }
         }
         causes = chain
@@ -51,11 +51,15 @@ package struct OCRIssue: Equatable, Sendable {
 
     package enum Kind { case cancelled, image, suspected, other }
 
+    package var isTextExecution: Bool {
+        stage == .execution && tier != .barcode && tier != .cpuBarcode
+    }
+
     package static func classify(_ error: Error) -> Kind {
         if error is CancellationError { return .cancelled }
         let issues = history(of: error)
         if issues.contains(where: \.cancelled) { return .cancelled }
-        let text = issues.filter { $0.stage == .execution && $0.tier != .barcode && $0.tier != .cpuBarcode }.flatMap(\.causes)
+        let text = issues.filter(\.isTextExecution).flatMap(\.causes)
         if text.contains(where: { $0.domain == VNErrorDomain && $0.code == VNErrorCode.invalidImage.rawValue }) {
             return .image
         }

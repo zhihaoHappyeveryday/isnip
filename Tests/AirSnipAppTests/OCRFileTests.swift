@@ -25,15 +25,26 @@ final class OCRFileTests: XCTestCase {
         defer { manager.dismiss() }
         var config = AirSnipConfig()
         config.ocr.autoCopy = false
-        try write(13)
-        manager.recognizeFile(url, config: config)
-        try FileManager.default.removeItem(at: url)
         try write(29)
-        let end = ContinuousClock.now + .seconds(3)
-        while widths.isEmpty, ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
-        manager.retryRecognition()
-        try await waitForEditRecognition(manager)
-        XCTAssertEqual(widths, [13, 13])
+        let replacement = try Data(contentsOf: url)
+        for inPlace in [false, true] {
+            widths.removeAll()
+            try write(13)
+            manager.recognizeFile(url, config: config)
+            if inPlace {
+                let writer = try FileHandle(forWritingTo: url)
+                try writer.truncate(atOffset: 0)
+                try writer.write(contentsOf: replacement)
+                try writer.close()
+            } else {
+                try replacement.write(to: url, options: .atomic)
+            }
+            let end = ContinuousClock.now + .seconds(3)
+            while widths.isEmpty, ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
+            manager.retryRecognition()
+            try await waitForEditRecognition(manager)
+            XCTAssertEqual(widths, [13, 13])
+        }
     }
 
     func testFullResolutionOrientedPixelsBeforeRecognition() async throws {

@@ -106,6 +106,18 @@ extension OCRWireTests {
         XCTAssertThrowsError(try deliver(failure, status: 1)) { XCTAssertEqual($0 as? OCRWorkerError, .outOfSpace) }
     }
 
+    func testOptionalDiagnosticsCannotCrowdOutAnOtherwiseValidResponse() throws {
+        let text = String(repeating: "x", count: OCRWire.textLimit)
+        let code = String(repeating: "Q", count: OCRWire.barcodeLimit)
+        var result = OCRRecognitionResult(rawText: text, paragraphText: text, barcodes: Array(repeating: code, count: 255))
+        let base = try OCRWire.response(id: id, payload: .success(result), milliseconds: 0)
+        result.barcodes.append(String(repeating: "Q", count: OCRWire.responseLimit - base.count - 4))
+        let history = OCRIssue.history(of: POSIXError(.EIO))
+        let frame = try OCRWire.response(id: id, payload: .success(result), milliseconds: 0, issues: history)
+        XCTAssertEqual(frame.count, OCRWire.responseLimit)
+        XCTAssertEqual(try OCRWire.deliver(frame, id: id, exitStatus: 0), result)
+    }
+
     func testResultLengthsAndCountsAreBoundedOnBothSides() throws {
         func roundTrip(_ text: String, _ codes: [String]) throws {
             let result = OCRRecognitionResult(rawText: text, paragraphText: text, barcodes: codes)

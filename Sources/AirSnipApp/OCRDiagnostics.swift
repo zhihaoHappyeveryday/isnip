@@ -10,6 +10,18 @@ struct OCRDiagnosticIssue: Codable, Sendable {
         case execution, deviceQuery, noStages, unsupportedCPU, assignment, languageQuery, missingLanguage
     }
 
+    enum ComputeStage: String, Codable {
+        case main, postProcessing, other
+
+        init(_ value: String) {
+            switch VNComputeStage(rawValue: value) {
+            case .main: self = .main
+            case .postProcessing: self = .postProcessing
+            default: self = .other
+            }
+        }
+    }
+
     struct Cause: Codable, Sendable {
         enum Domain: String, Codable {
             case wrapper = "iSnip.OCR"
@@ -40,6 +52,7 @@ struct OCRDiagnosticIssue: Codable, Sendable {
 
     let tier: OCRIssue.Tier
     let stage: Stage
+    private var compute: ComputeStage?
     let causes: [Cause]
 
     init(_ issue: OCRIssue) {
@@ -48,8 +61,12 @@ struct OCRDiagnosticIssue: Codable, Sendable {
         case .execution: stage = .execution
         case .deviceQuery: stage = .deviceQuery
         case .noStages: stage = .noStages
-        case .unsupportedCPU: stage = .unsupportedCPU
-        case .assignment: stage = .assignment
+        case .unsupportedCPU(let value):
+            stage = .unsupportedCPU
+            compute = ComputeStage(value)
+        case .assignment(let value):
+            stage = .assignment
+            compute = ComputeStage(value)
         case .languageQuery: stage = .languageQuery
         case .missingLanguage: stage = .missingLanguage
         }
@@ -57,7 +74,8 @@ struct OCRDiagnosticIssue: Codable, Sendable {
     }
 
     var label: String {
-        "\(tier.rawValue).\(stage.rawValue):" + causes.map(\.label).joined(separator: ">")
+        let device = compute.map { "." + $0.rawValue } ?? ""
+        return "\(tier.rawValue).\(stage.rawValue)\(device):" + causes.map(\.label).joined(separator: ">")
     }
 }
 
@@ -77,7 +95,7 @@ struct OCRWorkerReport: Sendable {
 final class OCRDiagnostics {
     enum Route: String { case main, candidate, direct, cooldown }
     enum Action: String { case main, rescue, direct, cooldown, stopped, cancelled }
-    enum Scan: String { case skipped, hit, empty, failed }
+    enum Scan: String { case skipped, pending, hit, empty, failed }
     enum Probe: String { case skipped, passed, missing, inconclusive, failed }
 
     private static let logger = Logger(subsystem: "io.zzusec.airsnip", category: "OCR")
@@ -125,6 +143,12 @@ final class OCRDiagnostics {
 
     nonisolated static func elapsed(_ start: UInt64) -> UInt64 {
         (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+    }
+
+    func record(_ failure: OCRRecovery.Failure) {
+        reason = failure.reason
+        failures = failure.count
+        volume = failure.volume
     }
 
     func finish(log: (String) -> Void) {

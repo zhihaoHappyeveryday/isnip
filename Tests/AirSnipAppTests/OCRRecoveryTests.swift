@@ -468,6 +468,51 @@ extension OCRRecoveryTests {
 }
 
 extension OCRRecoveryTests {
+    func testAStalledScanCannotOutliveTheRescueDeadlineOrBlockConfirmedRestart() async throws {
+        _ = NSApplication.shared
+        for restart in [false, true] {
+            let clock = FeedbackTestClock()
+            let start = ContinuousClock.now
+            var scan: CheckedContinuation<[String], Never>?
+            var diagnostics: OCRDiagnostics?
+            var restarted = false
+            let verification = OCRVerification(capacity: { .init(available: nil, important: nil) }, probe: { _ in .missingAnchors })
+            let recovery = OCRRecovery(verification: verification, scan: { _ in
+                await withCheckedContinuation { scan = $0 }
+            }) { _, attempt in
+                diagnostics = attempt.diagnostics
+                return self.rescue
+            }
+            recovery.schedule = clock.schedule
+            recovery.now = { start + .seconds(clock.now) }
+            let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+                throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
+            }, writeText: { _ in XCTFail("Late delivery"); return false }, recovery: recovery)
+            defer { manager.dismiss(); scan?.resume(returning: ["late"]) }
+            manager.confirmRestart = { _ in true }
+            manager.restart = { restarted = true }
+            var config = AirSnipConfig()
+            config.ocr.autoCopy = true
+            manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+            while scan == nil || diagnostics?.workerMS == nil { await Task.yield() }
+            clock.advance(to: 10.1)
+            XCTAssertTrue(manager.canRestartOCR)
+            if restart {
+                manager.restartOCR(for: try XCTUnwrap(manager.feedbackID))
+            } else {
+                clock.advance(to: 180)
+            }
+            let end = ContinuousClock.now + .seconds(1)
+            while (restart ? !restarted : manager.isRecognizing), ContinuousClock.now < end {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(restarted, restart)
+            XCTAssertFalse(manager.isRecognizing)
+            if !restart { XCTAssertEqual(manager.recognitionPhase, .unavailable) }
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty)
+        }
+    }
+
     func testOnlyCurrentConfirmedSlowActionCanRestartAfterReaping() async throws {
         _ = NSApplication.shared
         let clock = FeedbackTestClock()
