@@ -102,6 +102,7 @@ final class EditMenuTests: XCTestCase {
             XCTAssertFalse(pin.window.isMainWindow)
             try withIsolatedTextPasteboard { board in
                 try sendEditKey(kVK_ANSI_C, "c", to: pin.window)
+                waitForClipboard(fixture.app)
                 XCTAssertNil(board.string(forType: .string), "The background selection must not be copied")
                 XCTAssertNotNil(fixture.board.data(forType: .png), "The foreground pin should copy its image")
                 try sendEditKey(kVK_ANSI_X, "x", to: pin.window)

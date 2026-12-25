@@ -1053,6 +1053,7 @@ final class CaptureCursorTests: XCTestCase {
         }
         let before = fixture.board.changeCount
         try overlay.key(kVK_Return)
+        waitForClipboard(fixture.controller)
         XCTAssertEqual(fixture.board.changeCount, before + 1)
     }
 
@@ -1243,6 +1244,7 @@ final class CaptureCursorTests: XCTestCase {
                     try overlay.stroke(from: CGPoint(x: selection.minX + 10, y: selection.minY + 12),
                                        to: CGPoint(x: selection.minX + 58, y: selection.minY + 41))
                     try overlay.key(kVK_Return)
+                    await app.waitForPendingClipboardPublication()
                     let publicImage = try XCTUnwrap(OutputService.readImageFromClipboard(from: fixture.board)).cgImage
                     await withCheckedContinuation { done in app.triggerPinOrRestore { done.resume() } }
                     let pin = try XCTUnwrap(app.pinManager.windows.last)
@@ -1313,6 +1315,7 @@ final class CaptureCursorTests: XCTestCase {
                     sources.removeAll()
                     try overlay.click(at: overlay.button(route.key).center)
                     waitForSave(app)
+                    await app.waitForPendingClipboardPublication()
                     let shadowWidth = image.width + Int(68 * sourceScale)
                     switch route {
                     case .copy:
@@ -1855,6 +1858,7 @@ final class CaptureCursorTests: XCTestCase {
                 let revision = fixture.board.changeCount
                 checkpoint = fixture.probe.writes.count
                 try overlay.key(kVK_Return, characters: "\r")
+                waitForClipboard(fixture.controller)
                 XCTAssertGreaterThan(fixture.board.changeCount, revision)
             } else {
                 XCTAssertEqual(handoffs, 1)

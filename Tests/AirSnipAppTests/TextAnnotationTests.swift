@@ -21,6 +21,7 @@ final class TextAnnotationTests: XCTestCase {
             try screenshot.button(.tool(.text)) // Commit the draft and return focus to the canvas.
             XCTAssertTrue(screenshot.window.firstResponder === screenshot.canvas)
             try sendEditKey(kVK_ANSI_C, "c", to: screenshot.window)
+            waitForClipboard(fixture.app)
             XCTAssertNotNil(fixture.board.data(forType: .png))
         }
 
