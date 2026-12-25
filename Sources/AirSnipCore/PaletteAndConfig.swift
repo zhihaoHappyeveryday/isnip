@@ -538,8 +538,6 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     public var windowCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.control])
     public var longshotCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_D, modifiers: [.control])
     public var ocrCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_F, modifiers: [.control])
-    public var translateSelection: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_D, modifiers: [.option])
-    public var translateCapture: HotkeyBinding = HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.option])
     public var pin: HotkeyBinding = HotkeyBinding(keyCode: kVK_F3, modifiers: [])
     public var togglePinsVisibility: HotkeyBinding = .unbound
     public var pinBorderToggle: HotkeyBinding = HotkeyBinding(keyCode: kVK_F3, modifiers: [.control])
@@ -550,7 +548,7 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case screenshot, windowCapture, longshotCapture, ocrCapture, translateSelection, translateCapture
+        case screenshot, windowCapture, longshotCapture, ocrCapture
         case pin, togglePinsVisibility, pinBorderToggle, recapture, longshot, ocr
     }
 
@@ -578,11 +576,6 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
         reserved.append(longshotCapture)
         windowCapture = try c.decodeIfPresent(HotkeyBinding.self, forKey: .windowCapture)
             ?? ifFree(windowCapture, among: reserved)
-        reserved.append(windowCapture)
-        let decodedCapture = try c.decodeIfPresent(HotkeyBinding.self, forKey: .translateCapture)
-        translateSelection = try c.decodeIfPresent(HotkeyBinding.self, forKey: .translateSelection)
-            ?? ifFree(translateSelection, among: reserved + [decodedCapture ?? .unbound])
-        translateCapture = decodedCapture ?? ifFree(translateCapture, among: reserved + [translateSelection])
         try c.decode(&recapture, forKey: .recapture)
         try c.decode(&longshot, forKey: .longshot)
         try c.decode(&ocr, forKey: .ocr)
@@ -621,8 +614,6 @@ package struct HotkeyDescriptor: @unchecked Sendable {
               conflictTitle: ("窗体截图", "Capture Window")),
         .init("global.longshotCapture", .global, \.longshotCapture, ("页面长截图", "Scrolling Capture")),
         .init("global.ocrCapture", .global, \.ocrCapture, ("截图识字", "Capture & OCR")),
-        .init("global.translateSelection", .global, \.translateSelection, ("划词翻译", "Translate Selection")),
-        .init("global.translateCapture", .global, \.translateCapture, ("截图翻译", "Capture & Translate")),
         .init("global.pin", .global, \.pin, ("贴图或恢复", "Pin or Restore")),
         pinVisibility,
         .init("global.pinBorder", .global, \.pinBorderToggle, ("切换贴图边框", "Toggle Pin Borders"),
@@ -847,31 +838,6 @@ public struct OcrConfig: Codable, Equatable, Sendable {
     }
 }
 
-public struct TranslationConfig: Codable, Equatable, Sendable {
-    public var targetLanguage: String
-    public var showSelectionButton: Bool
-
-    public static let languageOptions: [(tag: String, label: String)] = [
-        ("zh-Hans", "简体中文"), ("en", "English"), ("ja", "日本語"),
-        ("ko", "한국어"), ("fr", "Français"), ("de", "Deutsch"), ("es", "Español"),
-    ]
-
-    public init(targetLanguage: String = "zh-Hans", showSelectionButton: Bool = false) {
-        self.targetLanguage = Self.languageOptions.contains { $0.tag == targetLanguage } ? targetLanguage : "zh-Hans"
-        self.showSelectionButton = showSelectionButton
-    }
-
-    private enum CodingKeys: String, CodingKey { case targetLanguage, showSelectionButton }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            targetLanguage: try c.decodeIfPresent(String.self, forKey: .targetLanguage) ?? "zh-Hans",
-            showSelectionButton: try c.decodeIfPresent(Bool.self, forKey: .showSelectionButton) ?? false
-        )
-    }
-}
-
 public struct AirSnipConfig: Codable, Equatable, Sendable {
     public static let defaultPinHistoryLimit = 20
     public static let pinHistoryLimitRange = 0...50
@@ -921,7 +887,6 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
     public var autoCheckUpdate: Bool = true
     public var skippedVersion: String? = nil
     public var ocr: OcrConfig = OcrConfig()
-    public var translation: TranslationConfig = TranslationConfig()
 
     public init(language: AppLanguage = .system) {
         self.language = language
@@ -937,7 +902,7 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         case toolbar, nameStyle, lastSaveFormat, lastSaveDirectory, askBeforeSave
         case smartPngCompression, pngCompressionQuality, compressClipboardPng
         case longshotMaxHeight, longshotAutoScroll, longshotScrollSpeed
-        case autoCheckUpdate, skippedVersion, ocr, translation
+        case autoCheckUpdate, skippedVersion, ocr
     }
 
     public init(from decoder: Decoder) throws {
@@ -995,7 +960,6 @@ public struct AirSnipConfig: Codable, Equatable, Sendable {
         try c.decode(&autoCheckUpdate, forKey: .autoCheckUpdate)
         skippedVersion = try c.decodeIfPresent(String.self, forKey: .skippedVersion)
         try c.decode(&ocr, forKey: .ocr)
-        try c.decode(&translation, forKey: .translation)
     }
 
     package static func clampedPinHistoryLimit(_ limit: Int) -> Int {

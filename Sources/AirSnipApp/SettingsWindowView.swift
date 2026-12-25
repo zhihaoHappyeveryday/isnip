@@ -163,7 +163,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
         case .toolbar: return lang.isEnglish ? "Toolbar" : "工具栏"
         case .hotkeys: return lang.isEnglish ? "Shortcuts" : "快捷键"
         case .editor: return lang.isEnglish ? "Annotation" : "标注"
-        case .ocr: return lang.isEnglish ? "OCR & Translate" : "OCR 与翻译"
+        case .ocr: return lang.isEnglish ? "OCR" : "文字识别"
         case .about: return lang.isEnglish ? "About" : "关于"
         }
     }
@@ -1456,13 +1456,13 @@ private enum SettingsCatalog {
         .init("ocr.lang", ("识别语言", "Recognition Language"), .menu(.recognitionLanguage),
               infoTip: ("基于端侧 Apple Vision 离线文字识别，全程不上传网络",
                         "Runs 100% offline on-device via Apple Vision; images never leave your Mac"),
-              keywords: "OCR 与翻译 识别语言 中文 英文 日语 韩语 离线识字 recognition language"),
+              keywords: "文字识别 OCR 识别语言 中文 英文 日语 韩语 离线识字 recognition language"),
         .init("ocr.copy", ("自动复制识别结果", "Auto-Copy Result"), .toggle(\.ocr.autoCopy)),
         .init("ocr.copy-close", ("复制后关闭识别框", "Close OCR Window After Copying"), .toggle(\.ocr.closeAfterCopy),
-              keywords: "OCR 与翻译 复制后关闭识别框 复制原文 关闭识别框 close ocr window after copying"),
+              keywords: "文字识别 OCR 复制后关闭识别框 复制原文 关闭识别框 close ocr window after copying"),
         .init("ocr.breaks", ("合并段落换行", "Merge Line Breaks"), .toggle(\.ocr.mergeLineBreaks)),
         .init("ocr.qr", ("识别二维码与条码", "Detect QR & Barcodes"), .toggle(\.ocr.detectBarcodes),
-              keywords: "OCR 与翻译 二维码 条码 自动复制 合并换行 qr barcode"),
+              keywords: "文字识别 OCR 二维码 条码 自动复制 合并换行 qr barcode"),
         .init("ocr.quick", ("快捷文字识别", "Quick OCR"), .quickOCR),
     ]
 
@@ -1506,7 +1506,6 @@ private enum SettingsCatalog {
         \.windowCapture: ("hk.win", "s.global.window", "快捷键 shortcuts 热键 窗体截图 ^S ⌃S window hotkey"),
         \.longshotCapture: ("hk.ls", "s.global.ls", "快捷键 shortcuts 热键 页面长截图 ^D ⌃D longshot hotkey"),
         \.ocrCapture: ("hk.ocr", "s.global.ocr", "快捷键 shortcuts 热键 截图识字 ^F ⌃F ocr hotkey"),
-        \.translateSelection: ("hk.trans", "s.global.trans", "快捷键 shortcuts 热键 划词翻译 截图翻译 translate selection Option D S"),
         \.togglePinsVisibility: ("hk.pinVisibility", nil,
                                  "快捷键 shortcuts 热键 隐藏/显示全部贴图 隐藏全部贴图 显示全部贴图 Hide / Show All Pins Hide All Pins"),
     ]
@@ -1725,8 +1724,8 @@ private struct SettingsRenderer: View {
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(palette.inkPrimary)
             Text(L10n.tr(
-                "请尝试输入关键词，如：压缩、阴影、长截图、翻译、快捷键、配置目录",
-                "Try keywords like: compression, shadow, longshot, translate, shortcuts, config",
+                "请尝试输入关键词，如：压缩、阴影、长截图、文字识别、快捷键、配置目录",
+                "Try keywords like: compression, shadow, longshot, OCR, shortcuts, config",
                 in: lang
             ))
             .font(.system(size: 12))

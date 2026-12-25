@@ -224,40 +224,66 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertTrue(cfg.hotkeyConflicts().isEmpty)
     }
 
-    func testTranslationConfigMigrationAndRoundtrip() throws {
-        let legacy = try JSONDecoder().decode(AirSnipConfig.self, from: Data("{}".utf8))
-        XCTAssertEqual(legacy.translation.targetLanguage, "zh-Hans")
-        XCTAssertFalse(legacy.translation.showSelectionButton)
-        XCTAssertEqual(legacy.hotkeys.translateSelection, HotkeyBinding(keyCode: kVK_ANSI_D, modifiers: [.option]))
-        XCTAssertEqual(legacy.hotkeys.translateCapture, HotkeyBinding(keyCode: kVK_ANSI_S, modifiers: [.option]))
-        XCTAssertTrue(legacy.hotkeyConflicts().isEmpty)
+    func testLegacyConfigWithRemovedTranslationFieldsDecodesLosslessly() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("config.json")
 
-        var config = legacy
-        config.translation = TranslationConfig(targetLanguage: "ja", showSelectionButton: true)
-        config.hotkeys.translateSelection = .unbound
-        let decoded = try JSONDecoder().decode(AirSnipConfig.self, from: JSONEncoder().encode(config))
-        XCTAssertEqual(decoded, config)
-        let partial = try JSONDecoder().decode(TranslationConfig.self, from: Data(#"{"targetLanguage":"invalid"}"#.utf8))
-        XCTAssertEqual(partial, TranslationConfig())
-    }
-
-    func testNewTranslationHotkeysPreserveExistingBindings() throws {
-        for (slot, keyCode, addedSlot) in [
-            ("screenshot", kVK_ANSI_D, "translateSelection"),
-            ("ocrCapture", kVK_ANSI_S, "translateCapture"),
-            ("translateCapture", kVK_ANSI_D, "translateSelection"),
-            ("translateSelection", kVK_ANSI_S, "translateCapture"),
-        ] {
-            let data = try JSONSerialization.data(withJSONObject: [
-                "hotkeys": [slot: ["keyCode": keyCode, "modifiers": HotkeyModifiers.option.rawValue]],
-            ])
-            let config = try JSONDecoder().decode(AirSnipConfig.self, from: data)
-            XCTAssertTrue(config.hotkeyConflicts().isEmpty, slot)
-            XCTAssertTrue(addedSlot == "translateSelection" ? config.hotkeys.translateSelection.isUnbound : config.hotkeys.translateCapture.isUnbound)
+        let legacyJSON = """
+        {
+          "language": "en",
+          "pinHistoryLimit": 35,
+          "smartPngCompression": false,
+          "styleDefaultsMigratedV2": true,
+          "ocr": {
+            "autoCopy": true,
+            "closeAfterCopy": false,
+            "language": "ja-JP",
+            "mergeLineBreaks": true,
+            "detectBarcodes": false
+          },
+          "translation": {
+            "targetLanguage": "ja",
+            "showSelectionButton": true
+          },
+          "hotkeys": {
+            "screenshot": { "keyCode": \(kVK_F1), "modifiers": 0 },
+            "windowCapture": { "keyCode": \(kVK_F5), "modifiers": 0 },
+            "longshotCapture": { "keyCode": \(kVK_F4), "modifiers": 0 },
+            "ocrCapture": { "keyCode": \(kVK_F2), "modifiers": 0 },
+            "translateSelection": { "keyCode": \(kVK_ANSI_D), "modifiers": \(HotkeyModifiers.option.rawValue) },
+            "translateCapture": { "keyCode": \(kVK_ANSI_S), "modifiers": \(HotkeyModifiers.option.rawValue) },
+            "pin": { "keyCode": \(kVK_F6), "modifiers": 0 }
+          }
         }
-        var config = AirSnipConfig()
-        config.hotkeys.translateCapture = config.hotkeys.translateSelection
-        XCTAssertEqual(config.hotkeyConflicts().count, 1)
+        """
+        let data = Data(legacyJSON.utf8)
+        try data.write(to: url)
+
+        for decoded in [try JSONDecoder().decode(AirSnipConfig.self, from: data), AirSnipConfig.load(from: url)] {
+            XCTAssertEqual(decoded.language, .en)
+            XCTAssertEqual(decoded.pinHistoryLimit, 35)
+            XCTAssertFalse(decoded.smartPngCompression)
+            XCTAssertTrue(decoded.ocr.autoCopy)
+            XCTAssertFalse(decoded.ocr.closeAfterCopy)
+            XCTAssertEqual(decoded.ocr.language, "ja-JP")
+            XCTAssertTrue(decoded.ocr.mergeLineBreaks)
+            XCTAssertFalse(decoded.ocr.detectBarcodes)
+            XCTAssertEqual(decoded.hotkeys.screenshot, HotkeyBinding(keyCode: kVK_F1))
+            XCTAssertEqual(decoded.hotkeys.windowCapture, HotkeyBinding(keyCode: kVK_F5))
+            XCTAssertEqual(decoded.hotkeys.longshotCapture, HotkeyBinding(keyCode: kVK_F4))
+            XCTAssertEqual(decoded.hotkeys.ocrCapture, HotkeyBinding(keyCode: kVK_F2))
+            XCTAssertEqual(decoded.hotkeys.pin, HotkeyBinding(keyCode: kVK_F6))
+            XCTAssertTrue(decoded.hotkeyConflicts().isEmpty)
+        }
+
+        let resaved = try JSONEncoder().encode(try JSONDecoder().decode(AirSnipConfig.self, from: data))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: resaved) as? [String: Any])
+        XCTAssertNil(object["translation"])
+        let hotkeys = try XCTUnwrap(object["hotkeys"] as? [String: Any])
+        XCTAssertNil(hotkeys["translateSelection"])
+        XCTAssertNil(hotkeys["translateCapture"])
     }
 
     func testSpotlightUnionPreservesBaseAndOnlyDimsTheOutsideOnce() throws {
@@ -1809,8 +1835,8 @@ final class AirSnipCoreTests: XCTestCase {
 
     func testHotkeyDescriptorsCoverEachBindingInSettingsOrder() {
         let global: [WritableKeyPath<HotkeyConfig, HotkeyBinding>] = [
-            \.screenshot, \.windowCapture, \.longshotCapture, \.ocrCapture, \.translateSelection,
-            \.translateCapture, \.pin, \.togglePinsVisibility, \.pinBorderToggle,
+            \.screenshot, \.windowCapture, \.longshotCapture, \.ocrCapture,
+            \.pin, \.togglePinsVisibility, \.pinBorderToggle,
         ]
         let overlay: [WritableKeyPath<HotkeyConfig, HotkeyBinding>] = [\.recapture, \.longshot, \.ocr]
         let descriptors = HotkeyDescriptor.all

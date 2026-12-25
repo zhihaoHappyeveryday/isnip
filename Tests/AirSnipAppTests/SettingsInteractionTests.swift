@@ -151,26 +151,37 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
-    func testVersionGatesBothTranslationBindingsBeforeEitherRegistrationBackend() {
-        for available in [false, true] {
-            var config = HotkeyConfig()
-            for pass in 0..<3 {
-                if pass == 1 {
-                    config.translateSelection = HotkeyBinding(keyCode: nil, modifiers: [], mouseButton: .side1)
-                    config.translateCapture = HotkeyBinding(keyCode: nil, modifiers: [], mouseButton: .middle)
-                }
-                var keys: [GlobalHotkeyManager.Action] = [], mice: [GlobalHotkeyManager.Action] = []
-                let failures = GlobalHotkeyManager.registerBindings(config, lang: pass == 2 ? .en : .zhHans,
-                    supportsTranslation: available, keyboard: { action, _ in keys.append(action); return true },
-                    mouse: { action, _ in mice.append(action) })
-                XCTAssertTrue(failures.isEmpty)
-                XCTAssertTrue(keys.contains(.screenshot))
-                for action in [GlobalHotkeyManager.Action.translateSelection, .translateCapture] {
-                    XCTAssertEqual(keys.filter { $0 == action }.count, available && pass == 0 ? 1 : 0)
-                    XCTAssertEqual(mice.filter { $0 == action }.count, available && pass != 0 ? 1 : 0)
-                }
-            }
-        }
+    func testRegisterBindingsHandlesRemainingGlobalKeyboardMouseAndLocalizedConflicts() {
+        var config = HotkeyConfig()
+        config.longshotCapture = HotkeyBinding(keyCode: nil, modifiers: [], mouseButton: .side1)
+        config.ocrCapture = HotkeyBinding(keyCode: nil, modifiers: [], mouseButton: .middle)
+        config.togglePinsVisibility = HotkeyBinding(keyCode: kVK_ANSI_H, modifiers: [.control, .option])
+        config.pinBorderToggle = .unbound
+
+        var keys: [GlobalHotkeyManager.Action: HotkeyBinding] = [:]
+        var mice: [GlobalHotkeyManager.Action: MouseExtraButton] = [:]
+        let failures = GlobalHotkeyManager.registerBindings(
+            config, lang: .zhHans,
+            keyboard: { action, binding in keys[action] = binding; return true },
+            mouse: { action, button in mice[action] = button }
+        )
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertEqual(Set(keys.keys), [.screenshot, .windowCapture, .pin, .togglePinsVisibility])
+        XCTAssertEqual(mice, [.longshotCapture: .side1, .ocrCapture: .middle])
+
+        let zhConflicts = GlobalHotkeyManager.registerBindings(
+            config, lang: .zhHans,
+            keyboard: { action, _ in action != .screenshot && action != .togglePinsVisibility },
+            mouse: { _, _ in }
+        )
+        XCTAssertEqual(zhConflicts, ["截图（⌃A）已被占用", "隐藏/显示全部贴图（⌃⌥H）已被占用"])
+
+        let enConflicts = GlobalHotkeyManager.registerBindings(
+            config, lang: .en,
+            keyboard: { action, _ in action != .windowCapture && action != .pin },
+            mouse: { _, _ in }
+        )
+        XCTAssertEqual(enConflicts, ["Capture Window (⌃S) is already in use", "Pin or Restore (F3) is already in use"])
     }
 
     @MainActor
@@ -334,7 +345,14 @@ final class SettingsInteractionTests: XCTestCase {
                 case .copy: "Done"
                 default: slot.label(in: .en)
                 }
-                rows.append((slot, try settingFrame(await waitForSetting(name, in: window))))
+                // Top category tabs (e.g. "OCR") can share a name with a toolbar row; match below the order heading.
+                _ = try await waitForSetting(name, in: window)
+                let match = try XCTUnwrap(LocalAccessibility.matches(in: window) {
+                    LocalAccessibility.value("accessibilityLabel", on: $0) as? String == name
+                        || LocalAccessibility.value("accessibilityValue", on: $0) as? String == name
+                }.first { (try? settingFrame($0).midY) ?? .infinity < top.midY },
+                "Missing toolbar row below Drag to Reorder: \(name)")
+                rows.append((slot, try settingFrame(match)))
             }
             rows.sort { $0.frame.midY > $1.frame.midY }
             XCTAssertEqual(rows.filter { $0.frame.midY > bottom.midY }.map(\.slot),

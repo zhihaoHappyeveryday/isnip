@@ -176,8 +176,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 self.triggerDirectLongshotCapture()
             case .ocrCapture:
                 self.triggerDirectOCRCapture()
-            case .translateSelection, .translateCapture:
-                break
             case .pin:
                 self.triggerPinOrRestore()
             case .togglePinsVisibility:

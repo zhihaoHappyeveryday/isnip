@@ -992,8 +992,6 @@ public final class GlobalHotkeyManager {
         case ocrCapture = 4
         case longshotCapture = 5
         case windowCapture = 6
-        case translateSelection = 7
-        case translateCapture = 8
         case togglePinsVisibility = 9
     }
 
@@ -1100,10 +1098,8 @@ public final class GlobalHotkeyManager {
     @discardableResult
     public func apply(hotkeys: HotkeyConfig, lang: AppLanguage = L10n.current) -> [String] {
         unregisterAll()
-        let supportsTranslation: Bool
-        if #available(macOS 15, *) { supportsTranslation = true } else { supportsTranslation = false }
         let failures = Self.registerBindings(
-            hotkeys, lang: lang, supportsTranslation: supportsTranslation,
+            hotkeys, lang: lang,
             keyboard: keyboardRegistrationOverride ?? registerKeyboard,
             mouse: { action, button in self.boundMouseActions[button] = action }
         )
@@ -1130,7 +1126,7 @@ public final class GlobalHotkeyManager {
         return true
     }
 
-    static func registerBindings(_ hotkeys: HotkeyConfig, lang: AppLanguage, supportsTranslation: Bool,
+    static func registerBindings(_ hotkeys: HotkeyConfig, lang: AppLanguage,
                                  keyboard: (Action, HotkeyBinding) -> Bool, mouse: (Action, MouseExtraButton) -> Void) -> [String] {
         var failures: [String] = []
 
@@ -1139,15 +1135,12 @@ public final class GlobalHotkeyManager {
             (.windowCapture, L10n.tr("窗体截图", "Capture Window", in: lang), hotkeys.windowCapture),
             (.longshotCapture, L10n.tr("页面长截图", "Scrolling Capture", in: lang), hotkeys.longshotCapture),
             (.ocrCapture, L10n.tr("截图识字", "Capture & OCR", in: lang), hotkeys.ocrCapture),
-            (.translateSelection, L10n.tr("划词翻译", "Translate Selection", in: lang), hotkeys.translateSelection),
-            (.translateCapture, L10n.tr("截图翻译", "Capture & Translate", in: lang), hotkeys.translateCapture),
             (.pin, L10n.tr("贴图或恢复", "Pin or Restore", in: lang), hotkeys.pin),
             (.togglePinsVisibility, HotkeyConfig.pinVisibilityTitle(in: lang), hotkeys.togglePinsVisibility),
             (.pinBorderToggle, L10n.tr("贴图边框", "Pin Border", in: lang), hotkeys.pinBorderToggle),
         ]
 
         for (action, title, binding) in items {
-            if !supportsTranslation && (action == .translateSelection || action == .translateCapture) { continue }
             if binding.isUnbound { continue }
             if let button = binding.mouseButton {
                 mouse(action, button)
