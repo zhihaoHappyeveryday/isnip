@@ -108,99 +108,49 @@ final class OCRCopyCloseTests: XCTestCase {
     }
 
     @MainActor
-    func testManualSelectionAndFileShareAdmissionOrderEvenWhenBothReturnLate() async throws {
+    func testManualOCRAndFileShareAdmissionOrderEvenWhenBothReturnLate() async throws {
         _ = NSApplication.shared
         var copies: [String] = []
-        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in .init(rawText: "file", paragraphText: "file") },
-            writeText: { copies.append($0); return true })
+        var recognizeContinuations: [CheckedContinuation<OCRRecognitionResult, Error>] = []
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            try await withCheckedThrowingContinuation { recognizeContinuations.append($0) }
+        }, writeText: { copies.append($0); return true })
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        let board = NSPasteboard.withUniqueName()
-        let configURL = root.appendingPathComponent("config.json")
-        var initial = AirSnipConfig()
-        initial.translation.showSelectionButton = true
-        try initial.save(to: configURL) // Start enabled without touching the native monitor or TCC.
-        let app = AirSnipAppController(configURL: configURL, pinPasteboard: board,
-                                       pinHistoryCloseTime: Date.init, ocrManager: manager)
-        defer { manager.dismiss(); board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
-        let clock = FeedbackTestClock()
-        let lane = app.selectionTranslation.reads
-        lane.schedule = clock.schedule
-        lane.now = { clock.now }
-        app.selectionTranslation.frontPID = { 71 }
-        var ax: CheckedContinuation<String, Error>?
-        lane.read = { _, _ in try await withCheckedThrowingContinuation { ax = $0 } }
+        defer { manager.dismiss(); try? FileManager.default.removeItem(at: root) }
         var file: CheckedContinuation<CGImage, Error>?
         var config = AirSnipConfig()
         config.ocr.autoCopy = true
         config.showCompletionToast = false
+        let pixels = try image()
         let url = root.appendingPathComponent("fixture")
         func choose() {
             manager.recognizeFile(url, config: config) { _ in try await withCheckedThrowingContinuation { file = $0 } }
         }
-        app.translateSelection(pid: 71)
-        try await waitUntil { ax != nil }
+
+        // Case 1: direct OCR started first, then file OCR admitted before first returns.
+        manager.recognizeAndPresent(rawSelectionImage: pixels, anchorScreenPoint: nil, config: config)
+        try await waitUntil { recognizeContinuations.count == 1 }
         choose()
         try await waitUntil { file != nil }
-        ax?.resume(returning: "old"); ax = nil
-        let pixels = try image()
+        recognizeContinuations.removeFirst().resume(returning: .init(rawText: "old", paragraphText: "old"))
         file?.resume(returning: pixels); file = nil
+        try await waitUntil { recognizeContinuations.count == 1 }
+        recognizeContinuations.removeFirst().resume(returning: .init(rawText: "file", paragraphText: "file"))
         try await waitUntil { copies == ["file"] }
+
+        // Case 2: file decode started first, then a new OCR admitted before file decode finishes.
+        config.ocr.autoCopy = false
         choose()
         try await waitUntil { file != nil }
-        app.translateSelection(pid: 71)
-        try await waitUntil { ax != nil }
+        manager.recognizeAndPresent(rawSelectionImage: pixels, anchorScreenPoint: nil, config: config)
+        try await waitUntil { recognizeContinuations.count == 1 }
         file?.resume(returning: pixels); file = nil
-        ax?.resume(returning: "manual"); ax = nil
+        recognizeContinuations.removeFirst().resume(returning: .init(rawText: "manual", paragraphText: "manual"))
         try await waitUntil { manager.text == "manual" }
         manager.recognizeFile(nil, config: config)
         XCTAssertEqual(manager.text, "manual", "Cancelling the chooser is not a replacement")
         XCTAssertEqual(copies, ["file"])
-        if #available(macOS 15, *) {
-            app.updateConfig { $0.translation.showSelectionButton = false }
-            XCTAssertEqual(manager.text, "")
-            await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
-        }
-    }
-
-    @MainActor
-    func testPassiveButtonNeverClaimsIndependentOCRAndHandsOffBeforeClearing() async throws {
-        guard #available(macOS 15, *) else { throw XCTSkip("Selection translation requires macOS 15") }
-        let image = try image()
-        for click in [false, true] {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-            let url = root.appendingPathComponent("config.json")
-            var config = AirSnipConfig()
-            config.translation.showSelectionButton = true
-            config.ocr.autoCopy = false
-            try config.save(to: url)
-            let manager = OCRBubbleManager(recognizeImage: { _, _, _ in .init(rawText: "OCR", paragraphText: "OCR") },
-                                           writeText: { _ in XCTFail(); return false })
-            let board = NSPasteboard.withUniqueName()
-            let app = AirSnipAppController(configURL: url, pinPasteboard: board, pinHistoryCloseTime: Date.init, ocrManager: manager)
-            defer { manager.dismiss(); board.releaseGlobally(); try? FileManager.default.removeItem(at: root) }
-            let button = app.selectionTranslation
-            button.frontPID = { 17 }
-            button.reads.read = { _, _ in "Selected" }
-            manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config)
-            try await waitForRecognition(manager)
-            let id = manager.resultID
-            button.offerSelection(pid: 17, near: .zero)
-            try await waitUntil { button.selectedProcessID != nil }
-            XCTAssertEqual(button.selectedText, "Selected")
-            XCTAssertEqual(manager.resultID, id)
-            if click {
-                button.translateSelection()
-                XCTAssertEqual(manager.text, "Selected")
-                XCTAssertNotEqual(manager.resultID, id)
-            }
-            app.updateConfig { $0.translation.showSelectionButton = false }
-            XCTAssertEqual(manager.text, click ? "" : "OCR")
-            XCTAssertNil(button.selectedProcessID)
-            XCTAssertEqual(button.selectedText, "")
-            await withCheckedContinuation { done in app.flushPreferences { done.resume() } }
-        }
     }
 
     @MainActor

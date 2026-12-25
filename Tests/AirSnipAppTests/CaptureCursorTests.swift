@@ -1555,7 +1555,6 @@ final class CaptureCursorTests: XCTestCase {
                 XCTAssertTrue(completed)
                 app.startPinAnnotation(pin: pin)
                 app.startStandaloneAnnotateSession(image: fixture.snapshotImage, scale: 1, screen: fixture.screen)
-                app.triggerSelectionTranslation()
                 XCTAssertNil(app.activeCaptureSession)
                 XCTAssertTrue(pin.window.isVisible)
             }

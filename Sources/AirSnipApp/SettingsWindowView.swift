@@ -1404,8 +1404,8 @@ private enum SettingsCatalog {
                          "Required for area capture, window capture, and scrolling longshot"),
               keywords: "通用 general 权限 屏幕录制 录屏 授权 screen recording permission", search: openGeneral),
         .init("gen.perm.ax", ("辅助功能权限", "Accessibility"), .permission(.accessibility),
-              infoTip: ("仅用于页面长截图自动平滑滚轮与划词翻译读取公开选中文本",
-                        "Used only for automatic scrolling longshot and reading selected text for translation"),
+              infoTip: ("仅用于页面长截图自动平滑滚轮",
+                        "Used only for smooth auto-scrolling in Scrolling Capture"),
               keywords: "通用 general 权限 辅助功能 授权 accessibility permission", search: openGeneral),
     ]
 
@@ -1467,11 +1467,6 @@ private enum SettingsCatalog {
         .init("ocr.target", ("翻译目标语言", "Target Language"), .menu(.translationLanguage),
               subtitle: ("使用 macOS 15+ 系统 Translation 框架，无需配置 API Key",
                          "Uses built-in macOS 15+ Translation framework; no API key required")),
-        .init("ocr.selbtn", ("划词后显示翻译按钮", "Show Floating Translate Button"), .toggle(\.translation.showSelectionButton),
-              subtitle: ("仅读取应用公开选中文字，不模拟复制或改写剪贴板；无法取词处请用截图翻译",
-                         "Reads accessible selection without touching the clipboard; use Capture & Translate for unsupported apps"),
-              infoTip: ("需要辅助功能权限", "Requires Accessibility permission"),
-              keywords: "OCR 与翻译 划词后显示翻译按钮 目标语言 翻译 floating translate button"),
         .init("ocr.quick-translate", ("快捷翻译入口", "Translation Shortcuts"), .quickTranslation),
     ]
 

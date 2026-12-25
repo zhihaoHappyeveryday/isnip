@@ -73,8 +73,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     var reportCaptureFailure: () -> Void = {
         ToastHUD.show(L10n.tr("无法获取屏幕画面，请重试", "Could not capture the screen. Try again."), kind: .warning)
     }
-    let selectionTranslation = SelectionTranslationController()
-    private var selectionSourceApplication: NSRunningApplication?
     var saves: SaveOperations { pinManager.saves }
     let preferences = PreferenceWrites()
     private var requestedLimit: (value: Int, id: UUID)?
@@ -169,14 +167,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         ocrBubbleManager.onTranslationTargetChanged = { [weak self] language in
             self?.updateConfig { $0.translation.targetLanguage = language }
         }
-        selectionTranslation.canShowButton = { [weak self] in
-            guard let self else { return false }
-            return self.activeCaptureSession == nil && self.activeLongshotSession == nil && !self.isCapturingSnapshots
-        }
-        selectionTranslation.onTranslate = { [weak self] text, anchor in
-            guard let self else { return }
-            self.ocrBubbleManager.presentSelectedText(text, anchorScreenPoint: anchor, config: self.config)
-        }
 
         hotkeyManager.onTrigger = { [weak self] action in
             guard let self else { return }
@@ -190,7 +180,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             case .ocrCapture:
                 self.triggerDirectOCRCapture()
             case .translateSelection:
-                self.triggerSelectionTranslation()
+                break
             case .translateCapture:
                 self.triggerOCRTranslation()
             case .pin:
@@ -210,9 +200,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         pinManager.cleanMountedWorkspaces?()
         setupStatusBarItem()
         hotkeyRegistrationErrors = hotkeyManager.apply(hotkeys: config.hotkeys)
-        if #available(macOS 15.0, *) {
-            selectionTranslation.setEnabled(config.translation.showSelectionButton)
-        }
 
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -307,7 +294,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         guard next != config else { return }
         let oldHotkeys = config.hotkeys
         let oldLang = config.language
-        let oldSelectionButton = config.translation.showSelectionButton
         config = next
         activeCaptureSession?.refreshWindowedPinConfig(config)
         L10n.current = config.language
@@ -316,16 +302,10 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         preferences.modified(config, at: configURL)
         if config.language != oldLang {
             ocrBubbleManager.appLanguage = config.language
-            selectionTranslation.refreshLanguage()
             refreshStatusBarIcon()
         }
         if config.hotkeys != oldHotkeys || config.language != oldLang {
             hotkeyRegistrationErrors = hotkeyManager.apply(hotkeys: config.hotkeys, lang: config.language)
-        }
-        if config.translation.showSelectionButton != oldSelectionButton, #available(macOS 15.0, *) {
-            if config.translation.showSelectionButton { SelectedTextService.requestAccess() }
-            else { ocrBubbleManager.endSelectionResult() }
-            selectionTranslation.setEnabled(config.translation.showSelectionButton)
         }
     }
 
@@ -353,10 +333,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         populateStatusMenu(menu)
-    }
-
-    public func menuWillOpen(_ menu: NSMenu) {
-        selectionSourceApplication = NSWorkspace.shared.frontmostApplication
     }
 
     private func menuIcon(_ symbolName: String) -> NSImage? {
@@ -446,7 +422,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             ("窗体截图", "Capture Window", #selector(menuDirectWindowCapture), "macwindow", keys.windowCapture),
             ("页面长截图", "Scrolling Capture", #selector(menuDirectLongshotCapture), "arrow.up.and.down.text.horizontal", keys.longshotCapture),
             ("截图识字", "Capture & OCR", #selector(menuDirectOCRCapture), "text.viewfinder", keys.ocrCapture),
-            ("划词翻译", "Translate Selection", #selector(menuTranslateSelection), "character.bubble", keys.translateSelection),
             ("截图翻译", "Capture & Translate", #selector(menuTranslateCapture), "character.viewfinder", keys.translateCapture),
             ("贴图或恢复", "Pin or Restore", #selector(menuPinOrRestore), "pin", keys.pin)
         ]
@@ -511,9 +486,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
     @objc private func menuDirectOCRCapture() {
         startScreenCaptureOverlay(mode: .directOCRCapture, fromMenu: true)
-    }
-    @objc private func menuTranslateSelection() {
-        triggerSelectionTranslation(from: selectionSourceApplication)
     }
     @objc private func menuTranslateCapture() {
         triggerOCRTranslation(fromMenu: true)
@@ -660,8 +632,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         }
         activeLongshotSession?.stopAndCleanup()
         activeLongshotSession = nil
-        selectionTranslation.clearButton()
-        selectionTranslation.reads.cancel()
         ocrBubbleManager.dismiss()
     }
 
@@ -686,33 +656,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     public func triggerDirectOCRCapture() {
         startScreenCaptureOverlay(mode: .directOCRCapture)
-    }
-
-    public func triggerSelectionTranslation(from application: NSRunningApplication? = nil) {
-        guard !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil, translationAvailable() else { return }
-        translateSelection(pid: application?.processIdentifier ?? selectionTranslation.frontPID())
-    }
-
-    func translateSelection(pid: pid_t?) {
-        let request = ocrBubbleManager.beginResult(selection: true)
-        selectionTranslation.clearButton()
-        let anchor = NSEvent.mouseLocation
-        guard let pid else { showSelectionError(SelectedTextService.SelectionError.noSelection); return }
-        selectionTranslation.reads.submit(pid, passive: false) { [weak self] result in
-            guard let self, self.ocrBubbleManager.resultID == request,
-                  self.selectionTranslation.frontPID() == pid, !self.pinManager.isQuitting,
-                  !self.isCapturingSnapshots, self.activeCaptureSession == nil, self.activeLongshotSession == nil else { return }
-            switch result {
-            case .success(let text):
-                self.ocrBubbleManager.presentSelectedText(text, anchorScreenPoint: anchor, config: self.config, request: request)
-            case .failure(let error): self.showSelectionError(error)
-            }
-        }
-    }
-
-    private func showSelectionError(_ error: Error) {
-        if case SelectedTextService.SelectionError.permissionRequired = error { SelectedTextService.requestAccess() }
-        ToastHUD.show(error.localizedDescription, kind: .warning)
     }
 
     public func triggerOCRTranslation(fromMenu: Bool = false) {

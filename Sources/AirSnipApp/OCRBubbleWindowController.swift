@@ -254,7 +254,7 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     public func presentSelectedText(_ selectedText: String, anchorScreenPoint: NSPoint?, config: AirSnipConfig, request: UUID? = nil) {
-        guard adoptResult(request, selection: true) else { return }
+        guard adoptResult(request) else { return }
         recognitionDisplayID = nil
         cancelRecognition()
         applyConfig(config, forOCR: false)
@@ -270,9 +270,9 @@ public final class OCRBubbleManager: ObservableObject {
         requestTranslation()
     }
 
-    private func adoptResult(_ request: UUID?, selection: Bool = false) -> Bool {
+    private func adoptResult(_ request: UUID?) -> Bool {
         if let request { return request == resultID }
-        beginResult(selection: selection)
+        beginResult()
         return true
     }
 
@@ -712,13 +712,11 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     private(set) var resultID = UUID()
-    private var selectionResult = false
     private var fileTask: Task<Void, Never>?
 
     @discardableResult
-    func beginResult(selection: Bool = false) -> UUID {
+    func beginResult() -> UUID {
         dismiss()
-        selectionResult = selection
         return resultID
     }
 
@@ -748,15 +746,10 @@ public final class OCRBubbleManager: ObservableObject {
         }
     }
 
-    func endSelectionResult() {
-        if selectionResult { dismiss() }
-    }
-
     public func dismiss() {
         resultID = UUID()
         if let storageToast { ToastHUD.dismiss(storageToast) }
         panel?.retireSelectionCopyToast()
-        selectionResult = false
         fileTask?.cancel()
         fileTask = nil
         recognitionDisplayID = nil
