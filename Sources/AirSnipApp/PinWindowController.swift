@@ -1441,7 +1441,9 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
 
         imageLayer.actions = Self.disabledActions
         imageLayer.contentsGravity = .resize
-        imageLayer.minificationFilter = .trilinear
+        // Use .linear rather than .trilinear: on Apple Silicon macOS CoreAnimation, .trilinear
+        // forces CPU mipmap generation + GPU mipmap pyramids (+~490 MB in WindowServer for 6x4K pins).
+        imageLayer.minificationFilter = .linear
         imageLayer.magnificationFilter = .linear
 
         gripBackgroundLayer.actions = Self.disabledActions

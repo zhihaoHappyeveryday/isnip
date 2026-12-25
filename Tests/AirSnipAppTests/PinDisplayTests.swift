@@ -599,7 +599,7 @@ final class PinDisplayTests: XCTestCase {
 
         let layers = allLayers(under: rootLayer)
         let imageLayer = try XCTUnwrap(layers.first { ($0.contents as AnyObject?) === image })
-        XCTAssertEqual(imageLayer.minificationFilter, .trilinear)
+        XCTAssertEqual(imageLayer.minificationFilter, .linear)
 
         pin.setShowBorder(false)
         pin.window.display()
