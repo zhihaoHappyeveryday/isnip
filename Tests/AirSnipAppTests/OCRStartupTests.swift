@@ -62,7 +62,6 @@ final class OCRStartupTests: XCTestCase {
         manager.beginResult()
         manager.dismiss()
         manager.recognizeFile(nil, config: config)
-        manager.presentSelectedText("Selected", anchorScreenPoint: nil, config: config)
         try await Task.sleep(for: .milliseconds(250))
         XCTAssertTrue(lock.withLock { pids.isEmpty })
 

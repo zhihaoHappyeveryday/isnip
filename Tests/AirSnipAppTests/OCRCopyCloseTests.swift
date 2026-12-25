@@ -154,115 +154,67 @@ final class OCRCopyCloseTests: XCTestCase {
     }
 
     @MainActor
-    func testClosingResultOrEscClearsAllCopiesBeforeLateTranslationReturns() async throws {
-        guard #available(macOS 15, *) else { throw XCTSkip("Translation requires macOS 15") }
+    func testPanelFrameClampsAcrossMultiDisplayNegativeCoordinatesAndAvoidsAnchor() {
+        let screens = [
+            NSRect(x: 0, y: 0, width: 1440, height: 900),
+            NSRect(x: -1920, y: 180, width: 1920, height: 1080),
+            NSRect(x: 1440, y: -900, width: 1280, height: 800),
+        ]
+        for screen in screens {
+            for size in [NSSize(width: 480, height: 350), NSSize(width: 440, height: 560)] {
+                for anchor in [
+                    NSPoint(x: screen.minX, y: screen.minY),
+                    NSPoint(x: screen.maxX, y: screen.maxY),
+                    NSPoint(x: screen.midX, y: screen.midY),
+                ] {
+                    let frame = OCRBubbleManager.panelFrame(size: size, near: anchor, visibleFrame: screen)
+                    XCTAssertTrue(screen.insetBy(dx: 12, dy: 12).contains(frame),
+                                  "Panel escaped visible screen \(screen): \(frame)")
+                    XCTAssertFalse(frame.contains(anchor),
+                                   "Panel obscured anchor \(anchor): \(frame)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testClosingResultOrEscClearsAllCopiesAndIsolatesRetiredPanel() async throws {
         _ = NSApplication.shared
         for escape in [false, true] {
             let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
             var writes: [String] = []
-            let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
-                .init(rawText: "original text", paragraphText: "merged text", barcodes: ["fixture barcode"])
-            }, writeText: { writes.append($0); return true })
+            var reply = OCRRecognitionResult(rawText: "original text", paragraphText: "merged text", barcodes: ["fixture barcode"])
+            let manager = OCRBubbleManager(recognizeImage: { _, _, _ in reply },
+                                           writeText: { writes.append($0); return true })
             var config = AirSnipConfig()
             config.ocr.autoCopy = false
+            config.ocr.closeAfterCopy = false
             config.showCompletionToast = false
-            manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config,
-                                        translateOnCompletion: true)
+            let raster = try image()
+            manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
             try await waitForRecognition(manager)
             let panel = try XCTUnwrap(newPanel(since: existing))
-            let request = try XCTUnwrap(manager.translationRequest)
-            let pending = expectation(description: "local translator received text")
-            var reply: CheckedContinuation<String, Never>?
-            let translation = Task {
-                await manager.translate(request, available: { _, _ in true }, perform: { _ in
-                    await withCheckedContinuation { reply = $0; pending.fulfill() }
-                })
-            }
-            await fulfillment(of: [pending], timeout: 3)
             manager.copyCurrentText()
             XCTAssertTrue(manager.copiedFeedback)
             XCTAssertEqual(manager.barcodes, ["fixture barcode"])
             if escape { panel.cancelOperation(nil) } else { panel.close() }
-            reply?.resume(returning: "retired translation")
-            await translation.value
             XCTAssertFalse(panel.isVisible)
             XCTAssertNil(manager.sourceImage)
-            XCTAssertNil(manager.translationRequest)
             XCTAssertFalse(manager.copiedFeedback)
             XCTAssertTrue(manager.barcodes.isEmpty)
-            XCTAssertTrue(manager.translatedText.isEmpty)
             manager.mergeLineBreaks.toggle()
             XCTAssertTrue(manager.text.isEmpty)
             XCTAssertEqual(writes.count, 1)
             // Even if AppKit still holds the retired panel, its editor and actions must not
             // retain the old document or dismiss the next user's result.
             XCTAssertNil(panel.contentView)
-            manager.presentSelectedText("next result", anchorScreenPoint: nil, config: config)
+            reply = OCRRecognitionResult(rawText: "next result", paragraphText: "next result")
+            manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
+            try await waitForRecognition(manager)
             panel.cancelOperation(nil)
             XCTAssertEqual(manager.text, "next result")
             manager.dismiss()
         }
-    }
-
-    @MainActor
-    func testTranslationSourceAndPairPreserveScriptAndFullText() async throws {
-        guard #available(macOS 15, *) else { throw XCTSkip("Translation availability API needs macOS 15") }
-        let source = "這是一段繁體中文。" + String(repeating: "繁體", count: 4000) + "END"
-        let config = AirSnipConfig()
-        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in XCTFail(); throw CancellationError() },
-                                       writeText: { _ in XCTFail(); return false })
-        defer { manager.dismiss() }
-        _ = NSApplication.shared
-        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
-        manager.presentSelectedText(source, anchorScreenPoint: nil, config: config)
-        let panel = try XCTUnwrap(newPanel(since: existing))
-        func menus(in view: NSView) -> [NSPopUpButton] {
-            if let menu = view as? NSPopUpButton { return [menu] }
-            return view.subviews.flatMap(menus)
-        }
-        let content = try XCTUnwrap(panel.contentView)
-        try await waitUntil { menus(in: content).count >= 2 }
-        let options = menus(in: content)
-        let from = try XCTUnwrap(options.first { $0.itemTitles.contains("繁體中文") })
-        let to = try XCTUnwrap(options.first { $0 !== from && $0.itemTitles.contains("简体中文") })
-        XCTAssertFalse(to.itemTitles.contains("繁體中文"))
-        func choose(_ title: String, on menu: NSPopUpButton) throws {
-            XCTAssertNotNil(menu.item(withTitle: title))
-            menu.selectItem(withTitle: title)
-            XCTAssertTrue(menu.sendAction(try XCTUnwrap(menu.action), to: menu.target))
-        }
-        try choose("简体中文", on: to)
-        for language in ["auto", "zh", "zh-Hant", "zh-Hans"] {
-            switch language {
-            case "zh-Hant": try choose("繁體中文", on: from)
-            case "zh-Hans": try choose("简体中文", on: from)
-            case "zh": manager.translationSourceLanguage = language // Detector can return an unspecified script.
-            default: break
-            }
-            XCTAssertEqual(manager.translationSourceLanguage, language)
-            let request = try XCTUnwrap(manager.translationRequest)
-            XCTAssertEqual(request.sourceLanguage, language == "auto" ? "zh-Hant" : language)
-            var queried = false
-            await manager.translate(request, available: { from, to in
-                queried = true
-                XCTAssertEqual(from, request.sourceLanguage)
-                XCTAssertEqual(to, "zh-Hans")
-                return true
-            }, perform: { input in XCTAssertEqual(input, source); return "converted" })
-            XCTAssertEqual(queried, language != "zh-Hans")
-            XCTAssertEqual(manager.translatedText, queried ? "converted" : source)
-        }
-        manager.translationSourceLanguage = "zh-Hant"
-        let request = try XCTUnwrap(manager.translationRequest)
-        await manager.translate(request, available: { _, _ in false }, perform: { _ in XCTFail(); return "" })
-        XCTAssertNotNil(manager.translationError)
-        XCTAssertEqual(manager.text, source)
-        manager.requestTranslation()
-        let failed = try XCTUnwrap(manager.translationRequest)
-        await manager.translate(failed, available: { _, _ in true }, perform: { _ in throw CocoaError(.userCancelled) })
-        XCTAssertNotNil(manager.translationError)
-        XCTAssertTrue(manager.translatedText.isEmpty)
-        XCTAssertEqual(manager.text, source)
     }
 
     @MainActor
@@ -367,7 +319,9 @@ final class OCRCopyCloseTests: XCTestCase {
         let recovery = OCRRecovery(verification: verification, scan: { _ in [] }) { _, _ in
             .init(rawText: "text", paragraphText: "text", barcodes: ["old"])
         }
-        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+        let replacement = try XCTUnwrap(PixelBufferRGBA(width: 2, height: 2, rgba: Array(repeating: 255, count: 16)).makeCGImage())
+        let manager = OCRBubbleManager(recognizeImage: { img, _, _ in
+            if img.width == 2 { return .init(rawText: "new", paragraphText: "new") }
             calls += 1
             throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
         }, writeText: { _ in XCTFail(); return false }, recovery: recovery)
@@ -383,10 +337,10 @@ final class OCRCopyCloseTests: XCTestCase {
         try await waitUntil { revoked }
         observer.cancel()
         let storage = manager.$storageAdvice.sink { advice in
-            if advice == .low { manager.presentSelectedText("new", anchorScreenPoint: nil, config: config) }
+            if advice == .low { manager.recognizeAndPresent(rawSelectionImage: replacement, anchorScreenPoint: nil, config: config) }
         }
         manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
-        try await waitForRecognition(manager)
+        try await waitUntil { !manager.isRecognizing && manager.text == "new" }
         storage.cancel()
         XCTAssertEqual(manager.text, "new")
         XCTAssertTrue(manager.barcodes.isEmpty)
@@ -404,12 +358,16 @@ final class OCRCopyCloseTests: XCTestCase {
         var config = AirSnipConfig()
         config.ocr.autoCopy = true
         config.showCompletionToast = false
+        let replacement = try XCTUnwrap(PixelBufferRGBA(width: 2, height: 2, rgba: Array(repeating: 255, count: 16)).makeCGImage())
+        var nextConfig = config
+        nextConfig.ocr.autoCopy = false
         var manager: OCRBubbleManager!
-        manager = OCRBubbleManager(recognizeImage: { _, _, _ in
-            .init(rawText: "old", paragraphText: "old")
+        manager = OCRBubbleManager(recognizeImage: { img, _, _ in
+            if img.width == 2 { return .init(rawText: "new", paragraphText: "new") }
+            return .init(rawText: "old", paragraphText: "old")
         }, writeText: {
             writes.append($0)
-            manager.presentSelectedText("new", anchorScreenPoint: nil, config: config)
+            manager.recognizeAndPresent(rawSelectionImage: replacement, anchorScreenPoint: nil, config: nextConfig)
             return true
         })
         defer { manager.dismiss(); manager = nil }
@@ -427,7 +385,7 @@ final class OCRCopyCloseTests: XCTestCase {
         XCTAssertTrue(manager.text.isEmpty)
 
         manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
-        try await waitForRecognition(manager)
+        try await waitUntil { !manager.isRecognizing && manager.text == "new" }
         XCTAssertEqual(writes, ["old"])
         XCTAssertEqual(manager.text, "new")
     }
@@ -638,62 +596,6 @@ final class OCRCopyCloseTests: XCTestCase {
         manager.copyCurrentText()
         XCTAssertFalse(panel.isVisible)
         XCTAssertNotNil(toast(titled: "Copied"))
-    }
-
-    @MainActor
-    func testScreenshotTranslationStaysOpenWhenBothSettingsAreOn() async throws {
-        _ = NSApplication.shared
-        var copies: [String] = []
-        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
-            OCRRecognitionResult(rawText: "Hello world", paragraphText: "Hello world")
-        }, writeText: {
-            copies.append($0)
-            return true
-        })
-        defer { manager.dismiss() }
-        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
-        var config = AirSnipConfig()
-        config.ocr.autoCopy = true
-        config.translation.targetLanguage = "en"
-        manager.recognizeAndPresent(
-            rawSelectionImage: try image(), anchorScreenPoint: nil, config: config, translateOnCompletion: true
-        )
-
-        let panel = try XCTUnwrap(newPanel(since: existing))
-        try await waitForRecognition(manager)
-        XCTAssertEqual(copies, ["Hello world"])
-        XCTAssertTrue(panel.isVisible)
-        manager.copyCurrentText()
-        XCTAssertEqual(copies, ["Hello world", "Hello world"])
-        XCTAssertTrue(panel.isVisible)
-    }
-
-    @available(macOS 15, *)
-    @MainActor
-    func testTranslationCopyFailurePreservesResultForASecondAttempt() async throws {
-        _ = NSApplication.shared
-        var attempts: [String] = []
-        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in XCTFail(); throw CancellationError() },
-                                      writeText: { attempts.append($0); return attempts.count == 2 })
-        var config = AirSnipConfig()
-        config.language = .en
-        config.translation.targetLanguage = "en"
-        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
-        manager.presentSelectedText("Hello world", anchorScreenPoint: nil, config: config)
-        defer { manager.dismiss() }
-        try await waitUntil { manager.translatedText == "Hello world" }
-        let panel = try XCTUnwrap(newPanel(since: existing))
-        for success in [false, true] {
-            let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
-                modifierFlags: [.command, .shift], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: panel.windowNumber, context: nil, characters: "C", charactersIgnoringModifiers: "C",
-                isARepeat: false, keyCode: UInt16(kVK_ANSI_C)))
-            XCTAssertTrue(panel.performKeyEquivalent(with: key))
-            XCTAssertEqual(manager.copiedTranslationFeedback, success)
-            XCTAssertEqual(manager.translatedText, "Hello world")
-            XCTAssertTrue(panel.isVisible)
-        }
-        XCTAssertEqual(attempts, ["Hello world", "Hello world"])
     }
 
     @MainActor

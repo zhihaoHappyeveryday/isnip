@@ -26,11 +26,6 @@ final class PackagedSmokeTests: XCTestCase {
     }
 
     @MainActor
-    func testTranslation() {
-        XCTAssertTrue(SmokeTestRunner.runTranslationChecks())
-    }
-
-    @MainActor
     func testWindowCapture() throws {
         try XCTSkipUnless(CGPreflightScreenCaptureAccess(), "Real window capture requires Screen Recording permission")
         XCTAssertTrue(SmokeTestRunner.runWindowCaptureChecks())

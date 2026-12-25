@@ -164,9 +164,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 $0.ocr.mergeLineBreaks = mergeBreaks
             }
         }
-        ocrBubbleManager.onTranslationTargetChanged = { [weak self] language in
-            self?.updateConfig { $0.translation.targetLanguage = language }
-        }
 
         hotkeyManager.onTrigger = { [weak self] action in
             guard let self else { return }
@@ -179,10 +176,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 self.triggerDirectLongshotCapture()
             case .ocrCapture:
                 self.triggerDirectOCRCapture()
-            case .translateSelection:
+            case .translateSelection, .translateCapture:
                 break
-            case .translateCapture:
-                self.triggerOCRTranslation()
             case .pin:
                 self.triggerPinOrRestore()
             case .togglePinsVisibility:
@@ -422,7 +417,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             ("窗体截图", "Capture Window", #selector(menuDirectWindowCapture), "macwindow", keys.windowCapture),
             ("页面长截图", "Scrolling Capture", #selector(menuDirectLongshotCapture), "arrow.up.and.down.text.horizontal", keys.longshotCapture),
             ("截图识字", "Capture & OCR", #selector(menuDirectOCRCapture), "text.viewfinder", keys.ocrCapture),
-            ("截图翻译", "Capture & Translate", #selector(menuTranslateCapture), "character.viewfinder", keys.translateCapture),
             ("贴图或恢复", "Pin or Restore", #selector(menuPinOrRestore), "pin", keys.pin)
         ]
         for (zh, en, action, symbol, shortcut) in captureAndPin {
@@ -486,9 +480,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
     @objc private func menuDirectOCRCapture() {
         startScreenCaptureOverlay(mode: .directOCRCapture, fromMenu: true)
-    }
-    @objc private func menuTranslateCapture() {
-        triggerOCRTranslation(fromMenu: true)
     }
     @objc private func menuPinOrRestore() { triggerPinOrRestore() }
     @objc private func menuHideAllPins() { pinManager.changeVisibility(.hideAll) }
@@ -658,21 +649,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         startScreenCaptureOverlay(mode: .directOCRCapture)
     }
 
-    public func triggerOCRTranslation(fromMenu: Bool = false) {
-        guard !saves.blocksNewEditor, !isCapturingSnapshots, activeCaptureSession == nil || activeCaptureSession?.phase == .editing, translationAvailable() else { return }
-        startScreenCaptureOverlay(mode: .directOCRCapture, fromMenu: fromMenu, translateOCR: true)
-    }
-
-    private func translationAvailable() -> Bool {
-        if #available(macOS 15.0, *) { return true }
-        ToastHUD.show(
-            L10n.tr("系统翻译需要 macOS 15 或更新版本", "System Translation requires macOS 15 or later", in: config.language),
-            kind: .warning
-        )
-        return false
-    }
-
-    func startScreenCaptureOverlay(mode: CaptureSessionCoordinator.SessionMode, fromMenu: Bool = false, translateOCR: Bool = false) {
+    func startScreenCaptureOverlay(mode: CaptureSessionCoordinator.SessionMode, fromMenu: Bool = false) {
         guard !saves.blocksNewEditor, !pinManager.isQuitting, activeLongshotSession == nil, !isCapturingSnapshots else { return }
 
         if let existing = activeCaptureSession {
@@ -716,7 +693,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 }
                 guard isCurrent() else { return }
                 if !outcome.snapshots.isEmpty {
-                    let coordinator = self.makeSessionCoordinator(mode: mode, translateOCR: translateOCR, ocrRequest: result)
+                    let coordinator = self.makeSessionCoordinator(mode: mode, ocrRequest: result)
                     self.activeCaptureSession = coordinator
                     self.snapshotAttempt = nil
                     self.snapshotTask = nil
@@ -909,7 +886,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     func makeSessionCoordinator(
         mode: CaptureSessionCoordinator.SessionMode,
-        translateOCR: Bool = false,
         ocrRequest: UUID? = nil,
         chooseSaveDestination: OutputService.ChooseSaveDestination? = nil
     ) -> CaptureSessionCoordinator {
@@ -958,7 +934,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                 rawSelectionImage: rawImg,
                 anchorScreenPoint: anchor,
                 config: self.config,
-                translateOnCompletion: translateOCR, sourceDisplayID: coordinator?.outputDisplayID, request: ocrRequest
+                sourceDisplayID: coordinator?.outputDisplayID, request: ocrRequest
             )
         }
         coordinator.onStartLongshot = { [weak self] screen, vpRect, initBuf, targetWindow, forceAutoScroll in

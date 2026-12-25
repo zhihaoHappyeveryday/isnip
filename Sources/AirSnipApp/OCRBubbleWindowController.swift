@@ -1,32 +1,7 @@
 import AppKit
 import SwiftUI
-import NaturalLanguage
-import Translation
 import AirSnipCore
 import os
-
-struct TextTranslationRequest: Equatable {
-    let id = UUID()
-    let text: String
-    let sourceLanguage: String
-    let targetLanguage: String
-
-    var isIdentity: Bool { sourceLanguage == targetLanguage && sourceLanguage != "auto" && sourceLanguage != "zh" }
-
-    init(text: String, sourceLanguage: String, targetLanguage: String) {
-        self.text = text
-        self.targetLanguage = targetLanguage
-        if sourceLanguage == "auto" {
-            let prose = String(text.unicodeScalars.prefix(2048)).replacingOccurrences(
-                of: #"https?://[^\s<>()\[\]，。；！？、]+|(?:[A-Za-z0-9_.~:+-]*[/\\])+[A-Za-z0-9_.~:@%+?=&#!-]*"#,
-                with: " ", options: .regularExpression
-            ).trimmingCharacters(in: .whitespacesAndNewlines)
-            self.sourceLanguage = NLLanguageRecognizer.dominantLanguage(for: prose)?.rawValue ?? "auto"
-        } else {
-            self.sourceLanguage = sourceLanguage
-        }
-    }
-}
 
 final class KeyableBubblePanel: NSPanel {
     var onEscape: (() -> Void)?
@@ -45,9 +20,6 @@ final class KeyableBubblePanel: NSPanel {
                 if target == nil || (target as? NSTextView)?.selectedRange().length == 0 { return true }
             }
         }
-        // The read-only translation can otherwise fall through to the window's source-text history.
-        if key == "z", flags == .command || flags == [.command, .shift],
-           let editor = firstResponder as? NSTextView, !editor.isEditable { return true }
         return super.performKeyEquivalent(with: event)
     }
 
@@ -103,7 +75,6 @@ public final class OCRBubbleManager: ObservableObject {
         didSet {
             if oldValue != text {
                 copiedFeedback = false
-                clearTranslation()
             }
         }
     }
@@ -154,35 +125,14 @@ public final class OCRBubbleManager: ObservableObject {
     }
     @Published public var appLanguage: AppLanguage = .system
     @Published public var copiedFeedback: Bool = false
-    @Published public private(set) var copiedTranslationFeedback = false
-    @Published private(set) var translationRequest: TextTranslationRequest?
-    @Published public private(set) var isTranslationVisible = false
-    @Published public private(set) var isTranslating = false
-    @Published public private(set) var translatedText = ""
-    @Published public private(set) var translationError: String?
-    @Published public var translationSourceLanguage = "auto" {
-        didSet {
-            if !suppressCallback, oldValue != translationSourceLanguage, isTranslationVisible { requestTranslation() }
-        }
-    }
-    @Published public var translationTargetLanguage = "zh-Hans" {
-        didSet {
-            guard !suppressCallback, oldValue != translationTargetLanguage else { return }
-            onTranslationTargetChanged?(translationTargetLanguage)
-            if isTranslationVisible { requestTranslation() }
-        }
-    }
 
     private var rawRecognizedText: String = ""
     private var paragraphRecognizedText: String = ""
     private var detectBarcodesEnabled: Bool = true
     private var suppressCallback: Bool = false
-    private var translateAfterRecognition = false
     private let recognizeImage: OCRRecovery.MainRecognition
     private let recovery: OCRRecovery
     private var attemptID: UUID?
-    let usesSystemTranslation: Bool
-    static let sourceLanguages = TranslationConfig.languageOptions + [(tag: "zh-Hant", label: "繁體中文")]
     private let writeText: (String) -> Bool
 
     private var recognitionDisplayID: CGDirectDisplayID?
@@ -201,22 +151,20 @@ public final class OCRBubbleManager: ObservableObject {
     }
     var closeAfterCopy = true
     public var onConfigChanged: ((_ language: String, _ autoCopy: Bool, _ mergeLineBreaks: Bool) -> Void)?
-    public var onTranslationTargetChanged: ((String) -> Void)?
 
     public convenience init() {
         self.init(recognizeImage: LocalVisionOCR.recognizeInBackground, writeText: {
             OutputService.copyStringToClipboard($0)
-        }, usesSystemTranslation: true)
+        })
     }
 
     init(
         recognizeImage: @escaping OCRRecovery.MainRecognition,
-        writeText: @escaping (String) -> Bool, usesSystemTranslation: Bool = false, recovery: OCRRecovery? = nil
+        writeText: @escaping (String) -> Bool, recovery: OCRRecovery? = nil
     ) {
         self.recovery = recovery ?? OCRRecovery(verification: OCRVerification()) { image, attempt in
             try await OCRWorker.run(image, attempt: attempt)
         }
-        self.usesSystemTranslation = usesSystemTranslation
         self.recognizeImage = recognizeImage
         self.writeText = writeText
     }
@@ -225,7 +173,6 @@ public final class OCRBubbleManager: ObservableObject {
         rawSelectionImage: CGImage,
         anchorScreenPoint: NSPoint?,
         config: AirSnipConfig,
-        translateOnCompletion: Bool = false,
         sourceDisplayID: CGDirectDisplayID? = nil,
         request: UUID? = nil
     ) {
@@ -233,10 +180,7 @@ public final class OCRBubbleManager: ObservableObject {
         recognitionDisplayID = sourceDisplayID ?? anchorScreenPoint.flatMap { point in
             NSScreen.screens.first { $0.frame.contains(point) }?.captureID
         }
-        applyConfig(config, forOCR: true)
-        self.translateAfterRecognition = translateOnCompletion
-        self.isTranslationVisible = translateOnCompletion
-        clearTranslation()
+        applyConfig(config)
 
         self.sourceImage = rawSelectionImage
         self.text = ""
@@ -244,7 +188,7 @@ public final class OCRBubbleManager: ObservableObject {
         let showPanel: () -> Void = { [weak self, theme = config.theme] in
             self?.ensurePanel(near: anchorScreenPoint, theme: theme)
         }
-        if autoCopy && shouldCloseAfterCopy {
+        if autoCopy && closeAfterCopy {
             panel?.orderOut(nil)
             startRecognition(on: rawSelectionImage, showFallbackPanel: showPanel)
         } else {
@@ -253,42 +197,21 @@ public final class OCRBubbleManager: ObservableObject {
         }
     }
 
-    public func presentSelectedText(_ selectedText: String, anchorScreenPoint: NSPoint?, config: AirSnipConfig, request: UUID? = nil) {
-        guard adoptResult(request) else { return }
-        recognitionDisplayID = nil
-        cancelRecognition()
-        applyConfig(config, forOCR: false)
-        sourceImage = nil
-        isRecognizing = false
-        errorMessage = nil
-        barcodes = []
-        copiedFeedback = false
-        copiedTranslationFeedback = false
-        text = selectedText
-        isTranslationVisible = true
-        ensurePanel(near: anchorScreenPoint, theme: config.theme)
-        requestTranslation()
-    }
-
     private func adoptResult(_ request: UUID?) -> Bool {
         if let request { return request == resultID }
         beginResult()
         return true
     }
 
-    private func applyConfig(_ config: AirSnipConfig, forOCR: Bool) {
+    private func applyConfig(_ config: AirSnipConfig) {
         suppressCallback = true
         appLanguage = config.language
         showCompletionToast = config.showCompletionToast
-        if forOCR {
-            autoCopy = config.ocr.autoCopy
-            closeAfterCopy = config.ocr.closeAfterCopy
-            mergeLineBreaks = config.ocr.mergeLineBreaks
-            selectedLanguage = config.ocr.language
-            detectBarcodesEnabled = config.ocr.detectBarcodes
-        }
-        translationTargetLanguage = config.translation.targetLanguage
-        translationSourceLanguage = "auto"
+        autoCopy = config.ocr.autoCopy
+        closeAfterCopy = config.ocr.closeAfterCopy
+        mergeLineBreaks = config.ocr.mergeLineBreaks
+        selectedLanguage = config.ocr.language
+        detectBarcodesEnabled = config.ocr.detectBarcodes
         suppressCallback = false
     }
 
@@ -436,11 +359,10 @@ public final class OCRBubbleManager: ObservableObject {
                 guard current() else { return }
                 commit?()
                 commit = nil
-                let closePanel = showFallbackPanel != nil || self.shouldCloseAfterCopy
+                let closePanel = showFallbackPanel != nil || self.closeAfterCopy
                 let copied = self.autoCopy && self.copyOriginalText(chosen, closePanel: closePanel)
                 guard current(), !(copied && closePanel) else { return }
                 showFallbackPanel?()
-                if current(), result.hasText, self.translateAfterRecognition { self.requestTranslation() }
             case .failure(let error):
                 if error is CancellationError { return }
                 if let fallback = error as? OCRRecovery.CodesOnly {
@@ -513,26 +435,18 @@ public final class OCRBubbleManager: ObservableObject {
 
     public func copyCurrentText() {
         guard !text.isEmpty else { return }
-        copyOriginalText(text, closePanel: shouldCloseAfterCopy)
-    }
-
-    fileprivate var hasSourceText: Bool {
-        !isRecognizing && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        copyOriginalText(text, closePanel: closeAfterCopy)
     }
 
     fileprivate var canCopyFullResult: Bool {
-        isTranslationVisible ? !isTranslating && !translatedText.isEmpty : hasSourceText
+        !isRecognizing && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     @discardableResult
     fileprivate func copyFullResult() -> Bool {
         guard canCopyFullResult else { return false }
-        if isTranslationVisible { copyTranslation() } else { copyCurrentText() }
+        copyCurrentText()
         return true
-    }
-
-    private var shouldCloseAfterCopy: Bool {
-        closeAfterCopy && !isTranslationVisible
     }
 
     @discardableResult
@@ -594,120 +508,13 @@ public final class OCRBubbleManager: ObservableObject {
         return true
     }
 
-    private func clearTranslation() {
-        translationRequest = nil
-        translatedText = ""
-        copiedTranslationFeedback = false
-        translationError = nil
-        isTranslating = false
-    }
-
-    public func requestTranslation() {
-        panel?.retireSelectionCopyToast()
-        let wasVisible = isTranslationVisible
-        clearTranslation()
-        isTranslationVisible = true
-        if sourceImage != nil { translateAfterRecognition = true }
-        panel?.minSize = NSSize(width: 400, height: 350)
-        if !wasVisible, let panel {
-            var frame = panel.frame
-            let bounds = (panel.screen ?? NSScreen.main)?.visibleFrame ?? frame
-            frame.size.width = max(400, frame.width)
-            frame.size.height = min(max(frame.height, preferredPanelHeight), bounds.height - 24)
-            frame.origin.x = max(bounds.minX + 12, min(frame.origin.x, bounds.maxX - frame.width - 12))
-            frame.origin.y = max(bounds.minY + 12, min(panel.frame.maxY - frame.height, bounds.maxY - frame.height - 12))
-            panel.setFrame(frame, display: true)
-        }
-        guard #available(macOS 15.0, *) else {
-            translationError = L10n.tr("系统翻译需要 macOS 15 或更新版本。", "System Translation requires macOS 15 or later.", in: appLanguage)
-            return
-        }
-        let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !input.isEmpty, !isRecognizing else { return }
-        isTranslating = true
-        let request = TextTranslationRequest(
-            text: input,
-            sourceLanguage: translationSourceLanguage,
-            targetLanguage: translationTargetLanguage
-        )
-        translationRequest = request
-        if request.isIdentity {
-            translatedText = request.text
-            isTranslating = false
-        }
-    }
-
-    @available(macOS 15.0, *)
-    func translate(_ request: TextTranslationRequest, using session: TranslationSession) async {
-        await translate(request, available: { from, to in
-            let availability = LanguageAvailability()
-            return await availability.status(from: Locale.Language(identifier: from),
-                                             to: Locale.Language(identifier: to)) != .unsupported
-        }, perform: { try await session.translate($0).targetText })
-    }
-
-    @available(macOS 15.0, *)
-    func translate(_ request: TextTranslationRequest,
-                   available: (String, String) async -> Bool,
-                   perform: (String) async throws -> String) async {
-        guard !Task.isCancelled, translationRequest?.id == request.id else { return }
-        do {
-            let source = request.sourceLanguage
-            let target = request.targetLanguage
-            if request.isIdentity {
-                translatedText = request.text
-                isTranslating = false
-                return
-            }
-            if source != "auto", !(await available(source, target)) {
-                throw TranslationError.unsupportedLanguagePairing
-            }
-            guard !Task.isCancelled, translationRequest?.id == request.id else { return }
-            let response = try await perform(request.text)
-            guard !Task.isCancelled, translationRequest?.id == request.id else { return }
-            translatedText = response
-            isTranslating = false
-        } catch {
-            guard !Task.isCancelled, translationRequest?.id == request.id else { return }
-            isTranslating = false
-            switch error {
-            case TranslationError.unableToIdentifyLanguage:
-                translationError = L10n.tr(
-                    "无法判断原文语言，请手动选择后重试。",
-                    "Could not detect source language. Please select it manually and try again.",
-                    in: appLanguage
-                )
-            case TranslationError.unsupportedLanguagePairing, TranslationError.unsupportedSourceLanguage, TranslationError.unsupportedTargetLanguage:
-                translationError = L10n.tr(
-                    "系统不支持这组语言，请更换原文语言或目标语言。",
-                    "This language pair is not supported by macOS Translation.",
-                    in: appLanguage
-                )
-            default:
-                translationError = L10n.tr(
-                    "翻译失败：\(error.localizedDescription)\n请检查网络或语言包后重试。",
-                    "Translation failed: \(error.localizedDescription)\nPlease check your network or installed language packs.",
-                    in: appLanguage
-                )
-            }
-        }
-    }
-
-    public func copyTranslation() {
-        guard !translatedText.isEmpty else { return }
-        guard writeResult(translatedText) else { copiedTranslationFeedback = false; return }
-        triggerCopiedFeedback(translation: true)
-    }
-
-    private func triggerCopiedFeedback(translation: Bool = false) {
+    private func triggerCopiedFeedback() {
         copyFeedbackTask?.cancel()
-        copiedFeedback = !translation
-        copiedTranslationFeedback = translation
+        copiedFeedback = true
         copyFeedbackTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled else { return }
             self?.copiedFeedback = false
-            self?.copiedTranslationFeedback = false
         }
     }
 
@@ -758,15 +565,12 @@ public final class OCRBubbleManager: ObservableObject {
         text = ""
         barcodes = []
         errorMessage = nil
-        translateAfterRecognition = false
-        isTranslationVisible = false
         cancelRecognition()
         isRecognizing = false
         copyFeedbackTask?.cancel()
         copyFeedbackTask = nil
         copiedFeedback = false
-        clearTranslation()
-        // Hidden TextEditor / translation views can still own a document and a session.
+        // Hidden TextEditor views can still own a document.
         // Retire their actions too: a late close from this panel cannot close its successor.
         panel?.onEscape = nil
         panel?.copyFullResult = nil
@@ -775,16 +579,6 @@ public final class OCRBubbleManager: ObservableObject {
         panel?.contentView = nil
         panel = nil
         sourceImage = nil
-    }
-
-    var preferredPanelHeight: CGFloat {
-        guard isTranslationVisible else { return 350 }
-        let measured = (String(text.unicodeScalars.prefix(2048)) as NSString).boundingRect(
-            with: NSSize(width: 392, height: 139),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: NSFont.systemFont(ofSize: 15)]
-        ).height
-        return min(560, max(370, measured * 2 + 282))
     }
 
     // ponytail: 在鼠标旁放置并限制到可见屏幕；不引入独立的窗口布局系统。
@@ -808,11 +602,11 @@ public final class OCRBubbleManager: ObservableObject {
             ?? NSScreen.main ?? NSScreen.screens.first
         let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let frame = Self.panelFrame(
-            size: NSSize(width: isTranslationVisible ? 440 : 480, height: preferredPanelHeight),
+            size: NSSize(width: 480, height: 350),
             near: anchor, visibleFrame: vis
         )
 
-        let minimum = isTranslationVisible ? NSSize(width: 400, height: 350) : NSSize(width: 380, height: 250)
+        let minimum = NSSize(width: 380, height: 250)
         if let existing = panel {
             existing.minSize = minimum
             applyTheme(theme, to: existing)
@@ -862,7 +656,6 @@ public final class OCRBubbleManager: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
-        if isTranslationVisible { window.makeFirstResponder(nil) }
     }
 
     private func applyTheme(_ theme: ThemeSetting, to win: NSWindow) {
@@ -899,24 +692,15 @@ private struct OCRBubbleCardView: View {
     var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
         let lang = manager.appLanguage
-        let headerTitle: String = {
-            if manager.sourceImage == nil {
-                return L10n.tr("划词翻译", "Selection Translate", in: lang)
-            }
-            if manager.isTranslationVisible {
-                return L10n.tr("截图翻译", "Capture & Translate", in: lang)
-            }
-            return L10n.tr("文字识别", "Text Recognition", in: lang)
-        }()
 
         VStack(spacing: 10) {
             // Top Header Bar
             HStack(spacing: 8) {
-                Image(systemName: manager.sourceImage == nil ? "character.bubble" : "text.viewfinder")
+                Image(systemName: "text.viewfinder")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(p.inkPrimary)
 
-                Text(headerTitle)
+                Text(L10n.tr("文字识别", "Text Recognition", in: lang))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(p.inkPrimary)
                     .lineLimit(1)
@@ -1018,31 +802,14 @@ private struct OCRBubbleCardView: View {
                 }
             }
 
-            if manager.isTranslationVisible {
-                languageBar(palette: p, lang: lang)
-            }
-
-            // Main Unified Card (Source + Optional Divided Translation)
+            // Main Text Editor Card
             MagpieCard(cornerRadius: 10) {
-                if manager.isTranslationVisible {
-                    VSplitView {
-                        VStack(spacing: 0) {
-                            sourceHeader(palette: p, lang: lang)
-                            sourceEditorArea(palette: p, lang: lang)
-                                .frame(minHeight: 52, maxHeight: .infinity)
-                        }
-                        .frame(minHeight: 88, idealHeight: 148, maxHeight: .infinity)
-                        translationSection(palette: p, lang: lang)
-                            .frame(minHeight: 96, maxHeight: .infinity)
-                    }
-                } else {
-                    sourceEditorArea(palette: p, lang: lang)
-                        .frame(minHeight: 84, maxHeight: .infinity)
-                }
+                sourceEditorArea(palette: p, lang: lang)
+                    .frame(minHeight: 84, maxHeight: .infinity)
             }
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(editorFocused && !manager.isTranslationVisible ? p.focusBorder : Color.clear, lineWidth: 1)
+                    .strokeBorder(editorFocused ? p.focusBorder : Color.clear, lineWidth: 1)
                     .allowsHitTesting(false)
             )
 
@@ -1051,13 +818,10 @@ private struct OCRBubbleCardView: View {
                 Button {
                     manager.copyFullResult()
                 } label: {
-                    let copied = manager.isTranslationVisible ? manager.copiedTranslationFeedback : manager.copiedFeedback
-                    let labelStr: String = {
-                        if copied { return L10n.tr("已复制", "Copied", in: lang) }
-                        return manager.isTranslationVisible
-                            ? L10n.tr("复制译文", "Copy Translation", in: lang)
-                            : L10n.tr("复制原文", "Copy Text", in: lang)
-                    }()
+                    let copied = manager.copiedFeedback
+                    let labelStr = copied
+                        ? L10n.tr("已复制", "Copied", in: lang)
+                        : L10n.tr("复制原文", "Copy Text", in: lang)
                     HStack(spacing: 5) {
                         Image(systemName: copied ? "checkmark" : "square.on.square")
                             .font(.system(size: 11, weight: .semibold))
@@ -1067,15 +831,11 @@ private struct OCRBubbleCardView: View {
                 .buttonStyle(MagpiePillButtonStyle(role: .primary))
                 .fixedSize(horizontal: true, vertical: false)
                 .disabled(!manager.canCopyFullResult)
-                .help(
-                    manager.isTranslationVisible
-                        ? L10n.tr("复制完整译文 (⇧⌘C)", "Copy Translation (⇧⌘C)", in: lang)
-                        : L10n.tr("复制全部原文 (⇧⌘C)", "Copy All Text (⇧⌘C)", in: lang)
-                )
+                .help(L10n.tr("复制全部原文 (⇧⌘C)", "Copy All Text (⇧⌘C)", in: lang))
 
                 Spacer(minLength: 4)
 
-                if manager.sourceImage != nil && !manager.isTranslationVisible {
+                if manager.sourceImage != nil {
                     MagpieSegmentedPicker(
                         options: [
                             (false, L10n.tr("逐行", "Lines", in: lang)),
@@ -1085,58 +845,12 @@ private struct OCRBubbleCardView: View {
                         compact: true
                     )
                 }
-
-                Button(
-                    manager.translatedText.isEmpty
-                        ? L10n.tr("翻译", "Translate", in: lang)
-                        : L10n.tr("重新翻译", "Retranslate", in: lang)
-                ) {
-                    editorFocused = false
-                    manager.requestTranslation()
-                }
-                .buttonStyle(MagpiePillButtonStyle(role: .bordered))
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!manager.hasSourceText || manager.isTranslating)
-                .help(L10n.tr("翻译原文 (⌘Enter)", "Translate (⌘Enter)", in: lang))
             }
         }
         .environment(\.appLanguage, lang)
         .padding(14)
         .background(p.canvasBg)
         .ignoresSafeArea(.container, edges: .top)
-        .onChange(of: manager.isTranslationVisible) { _, visible in
-            if visible { editorFocused = false }
-        }
-    }
-
-    private func sourceHeader(palette p: MagpiePalette, lang: AppLanguage) -> some View {
-        HStack(spacing: 8) {
-            Text(L10n.tr("原文", "Source", in: lang))
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(p.inkSecondary)
-            Spacer()
-            if manager.sourceImage != nil {
-                MagpieSegmentedPicker(
-                    options: [
-                        (false, L10n.tr("逐行", "Lines", in: lang)),
-                        (true, L10n.tr("合并换行", "Merge", in: lang))
-                    ],
-                    selection: $manager.mergeLineBreaks,
-                    compact: true
-                )
-            }
-            MagpieTextAction(
-                manager.copiedFeedback
-                    ? L10n.tr("已复制", "Copied", in: lang)
-                    : L10n.tr("复制原文", "Copy Source", in: lang)
-            ) {
-                manager.copyCurrentText()
-            }
-            .disabled(manager.text.isEmpty || manager.isRecognizing)
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
     }
 
     private func diagnosticButton(_ action: UUID, lang: AppLanguage) -> some View {
@@ -1216,135 +930,12 @@ private struct OCRBubbleCardView: View {
                     .focused($editorFocused)
                     .scrollContentBackground(.hidden)
                     .scrollIndicators(needsScroller ? .automatic : .never)
-                    .help(L10n.tr("可以编辑原文，按 ⌘Enter 重新翻译", "Edit source text and press ⌘Enter to retranslate", in: lang))
                     .padding(.horizontal, 8)
-                    .padding(.vertical, manager.isTranslationVisible ? 4 : 8)
+                    .padding(.vertical, 8)
                     .onAppear {
-                        editorFocused = !manager.isTranslationVisible
+                        editorFocused = true
                     }
             }
         }
-    }
-
-    private func languageBar(palette p: MagpiePalette, lang: AppLanguage) -> some View {
-        func picker(_ title: String, options: [(String, String)], selection: Binding<String>) -> some View {
-            MagpieMenuPicker(title, options: options, selection: selection, minWidth: 112, compact: true)
-                .help(title)
-        }
-
-        return HStack(spacing: 8) {
-            picker(L10n.tr("原文语言", "Source Language", in: lang),
-                   options: [("auto", L10n.tr("自动检测", "Auto Detect", in: lang))] + OCRBubbleManager.sourceLanguages.map { ($0.tag, $0.label) },
-                   selection: $manager.translationSourceLanguage)
-
-            Image(systemName: "arrow.right")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(p.inkTertiary)
-                .accessibilityHidden(true)
-
-            picker(L10n.tr("目标语言", "Target Language", in: lang),
-                   options: TranslationConfig.languageOptions.map { ($0.tag, $0.label) },
-                   selection: $manager.translationTargetLanguage)
-
-            Spacer(minLength: 0)
-        }
-    }
-
-    private func translationSection(palette p: MagpiePalette, lang: AppLanguage) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(L10n.tr("译文", "Translation", in: lang))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(p.inkSecondary)
-                Spacer()
-                if manager.isTranslating {
-                    ProgressView().controlSize(.mini)
-                    Text(L10n.tr("翻译中…", "Translating…", in: lang))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(p.inkSecondary)
-                }
-            }
-
-            ZStack(alignment: .topLeading) {
-                ScrollView {
-                    if let error = manager.translationError {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(p.statusWarn)
-                                Text(L10n.tr("暂时无法翻译", "Unable to Translate", in: lang))
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(p.inkPrimary)
-                            }
-                            Text(error)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(p.inkSecondary)
-                                .textSelection(.enabled)
-                            MagpieTextAction(L10n.tr("重试", "Retry", in: lang), prominent: true) {
-                                manager.requestTranslation()
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    } else if !manager.translatedText.isEmpty {
-                        Text(manager.translatedText)
-                            .font(.system(size: 15.5))
-                            .foregroundStyle(p.inkPrimary)
-                            .lineSpacing(4)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        Text(translationHint(in: lang))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(p.inkSecondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .scrollIndicators(.automatic)
-
-                if #available(macOS 15.0, *), manager.usesSystemTranslation, let request = manager.translationRequest, !request.isIdentity {
-                    AppleTranslationTaskView(manager: manager, request: request).id(request.id)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .frame(minHeight: 54)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .layoutPriority(1)
-    }
-
-    private func translationHint(in lang: AppLanguage) -> String {
-        if manager.isTranslating {
-            return L10n.tr("首次使用可能需要按系统提示下载语言包。", "First-time translation may prompt to download a language pack.", in: lang)
-        }
-        if manager.isRecognizing {
-            return L10n.tr("识别完成后自动翻译", "Will translate automatically once OCR completes", in: lang)
-        }
-        if manager.errorMessage != nil {
-            return L10n.tr("请先重试文字识别，再翻译。", "Retry text recognition first, then translate.", in: lang)
-        }
-        if manager.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return L10n.tr("输入或粘贴原文后，点击「翻译」。", "Enter or paste source text, then click Translate.", in: lang)
-        }
-        return L10n.tr("原文已修改，点击「翻译」或按 ⌘Enter 更新译文。", "Source modified — click Retranslate or press ⌘Enter.", in: lang)
-    }
-}
-
-@available(macOS 15.0, *)
-private struct AppleTranslationTaskView: View {
-    let manager: OCRBubbleManager
-    let request: TextTranslationRequest
-
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .accessibilityHidden(true)
-            .translationTask(
-                source: request.sourceLanguage == "auto" ? nil : Locale.Language(identifier: request.sourceLanguage),
-                target: Locale.Language(identifier: request.targetLanguage)
-            ) { session in
-                await manager.translate(request, using: session)
-            }
     }
 }

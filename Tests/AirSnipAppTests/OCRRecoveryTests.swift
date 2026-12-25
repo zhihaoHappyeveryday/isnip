@@ -375,7 +375,7 @@ extension OCRRecoveryTests {
 }
 
 extension OCRRecoveryTests {
-    func testIndependentScanMergesOnceAndDirectFailureStillOffersCodesWithoutTranslation() async throws {
+    func testIndependentScanMergesOnceAndDirectFailureStillOffersCodes() async throws {
         _ = NSApplication.shared
         let raster = try image()
         var main = 0, scans = 0, workers = 0
@@ -410,13 +410,12 @@ extension OCRRecoveryTests {
             XCTAssertNil(manager.errorMessage)
         }
         config.ocr.closeAfterCopy = true
-        manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config, translateOnCompletion: true)
+        manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
         try await waitForEditRecognition(manager)
         XCTAssertEqual([main, workers, scans], [2, 3, 3])
         XCTAssertEqual(manager.barcodes, ["QR", "other"])
         XCTAssertTrue(manager.errorMessage?.contains("QR") == true)
         XCTAssertEqual(manager.storageAdvice, .low)
-        XCTAssertNil(manager.translationRequest)
         XCTAssertEqual(writes, [rescue.rawText, rescue.rawText, "QR\nother"])
         manager.retryRecognition()
         try await waitForEditRecognition(manager)
@@ -564,26 +563,36 @@ extension OCRRecoveryTests {
 extension OCRRecoveryTests {
     func testReplacingAnUnavailableResultInsideTheConfirmationRevokesRestart() async throws {
         _ = NSApplication.shared
+        var returnReplacement = false
         let recovery = OCRRecovery(verification: OCRVerification(capacity: { .init(available: nil, important: nil) },
-            probe: { _ in .missingAnchors })) { _, _ in throw OCRWorkerError.exit }
+            probe: { _ in .missingAnchors })) { _, _ in
+                if returnReplacement { return .init(rawText: "replacement", paragraphText: "replacement") }
+                throw OCRWorkerError.exit
+            }
         let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            if returnReplacement { return .init(rawText: "replacement", paragraphText: "replacement") }
             throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
         }, writeText: { _ in XCTFail(); return false }, recovery: recovery)
         defer { manager.dismiss() }
         var config = AirSnipConfig(language: .en)
         config.ocr.autoCopy = true
-        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        let raster = try image()
+        manager.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: config)
         try await waitForEditRecognition(manager)
         XCTAssertTrue(manager.canRestartOCR)
         let old = try XCTUnwrap(manager.feedbackID)
         manager.restart = { XCTFail("Replaced result") }
         manager.confirmRestart = { [weak manager] _ in
-            manager?.presentSelectedText("replacement", anchorScreenPoint: nil, config: config)
+            returnReplacement = true
+            var replacementConfig = config
+            replacementConfig.ocr.autoCopy = false
+            replacementConfig.ocr.language = "en-US"
+            manager?.recognizeAndPresent(rawSelectionImage: raster, anchorScreenPoint: nil, config: replacementConfig)
             return true
         }
         manager.restartOCR(for: old)
         manager.restartOCR(for: old)
-        await Task.yield()
+        try await waitForEditRecognition(manager)
         XCTAssertEqual(manager.text, "replacement")
     }
 }

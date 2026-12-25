@@ -6,7 +6,7 @@ import XCTest
 
 final class EditMenuTests: XCTestCase {
     @MainActor
-    func testStandardEditingInTheThreeResultSourcesAndSettingsSearch() async throws {
+    func testStandardEditingInOCRResultAndSettingsSearch() async throws {
         let restoreMenu = useStandardEditMenu()
         defer { restoreMenu() }
         let fixture = try PinAnnotationFixture()
@@ -18,18 +18,13 @@ final class EditMenuTests: XCTestCase {
         defer { manager.dismiss() }
         var config = fixture.config
         config.ocr.autoCopy = false
-        config.translation.targetLanguage = "en"
         let image = try fixture.whiteImage(width: 16, height: 16)
 
-        for entry in ["OCR", "Screenshot Translation", "Selection Translation", "Settings Search"] {
+        for entry in ["OCR", "Settings Search"] {
             let windows = Set(NSApp.windows.map(ObjectIdentifier.init))
-            switch entry {
-            case "OCR", "Screenshot Translation":
-                manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config,
-                                            translateOnCompletion: entry == "Screenshot Translation")
-            case "Selection Translation":
-                manager.presentSelectedText(original, anchorScreenPoint: nil, config: config)
-            default:
+            if entry == "OCR" {
+                manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config)
+            } else {
                 fixture.app.openSettings()
             }
             let window = try XCTUnwrap(NSApp.windows.first { $0.isVisible && !windows.contains(ObjectIdentifier($0)) })
@@ -76,14 +71,18 @@ final class EditMenuTests: XCTestCase {
         let fixture = try PinAnnotationFixture()
         defer { fixture.cleanUp() }
         let original = "  Original text 👋\n"
-        let manager = fixture.app.ocrBubbleManager
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            .init(rawText: "Selected in background", paragraphText: "Selected in background")
+        }, writeText: { _ in false })
         let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
         var config = fixture.config
-        config.translation.targetLanguage = "en"
-        manager.presentSelectedText("Selected in background", anchorScreenPoint: nil, config: config)
+        config.ocr.autoCopy = false
+        manager.recognizeAndPresent(rawSelectionImage: try fixture.whiteImage(width: 16, height: 16),
+                                    anchorScreenPoint: nil, config: config)
         defer { manager.dismiss() }
         let result = try XCTUnwrap(NSApp.windows.first { $0.isVisible && !existing.contains(ObjectIdentifier($0)) })
         try await waitForEditWindow(result)
+        try await waitForEditRecognition(manager)
         result.contentView?.layoutSubtreeIfNeeded()
         let source = try XCTUnwrap(editMenuViews(in: result.contentView, of: NSTextView.self).first { $0.isEditable })
         XCTAssertTrue(result.makeFirstResponder(source))
@@ -173,62 +172,26 @@ final class EditMenuTests: XCTestCase {
     }
 
     @MainActor
-    func testReadOnlyResultDoesNotUndoOrRedoSourceEdits() async throws {
-        let restoreMenu = useStandardEditMenu()
-        defer { restoreMenu() }
-        let window = KeyableBubblePanel(contentRect: NSRect(x: 0, y: 0, width: 120, height: 80),
-                                       styleMask: [.titled], backing: .buffered, defer: false)
-        defer { window.orderOut(nil) }
-        let source = NSTextView(frame: NSRect(x: 0, y: 40, width: 100, height: 30))
-        source.allowsUndo = true
-        source.string = "Original"
-        let readOnly = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 30))
-        readOnly.isEditable = false
-        readOnly.string = "Translation"
-        window.contentView?.addSubview(source)
-        window.contentView?.addSubview(readOnly)
-        window.makeKeyAndOrderFront(nil)
-        try await waitForEditWindow(window)
-
-        try withIsolatedTextPasteboard { board in
-            XCTAssertTrue(window.makeFirstResponder(source))
-            source.selectAll(nil)
-            XCTAssertTrue(board.setString("Edited", forType: .string))
-            try sendEditKey(kVK_ANSI_V, "v", to: window)
-            XCTAssertEqual(source.string, "Edited")
-            XCTAssertTrue(window.makeFirstResponder(readOnly))
-            try sendEditKey(kVK_ANSI_Z, "z", to: window)
-            XCTAssertEqual(source.string, "Edited")
-
-            XCTAssertTrue(window.makeFirstResponder(source))
-            try sendEditKey(kVK_ANSI_Z, "z", to: window)
-            XCTAssertEqual(source.string, "Original")
-            XCTAssertTrue(window.makeFirstResponder(readOnly))
-            try sendEditKey(kVK_ANSI_Z, "Z", to: window, modifiers: [.command, .shift])
-            XCTAssertEqual(source.string, "Original")
-            XCTAssertTrue(window.makeFirstResponder(source))
-            try sendEditKey(kVK_ANSI_Z, "Z", to: window, modifiers: [.command, .shift])
-            XCTAssertEqual(source.string, "Edited")
-        }
-    }
-
-    @MainActor
     func testLeavingAResultRetiresItsDeferredSelectionToast() async throws {
-        enum ResultChange: CaseIterable { case switchWindow, retranslate, replace }
+        enum ResultChange: CaseIterable { case switchWindow, replace }
         let restoreMenu = useStandardEditMenu()
         defer { restoreMenu() }
         let fixture = try PinAnnotationFixture()
         defer { fixture.cleanUp() }
         var config = fixture.config
         config.showCompletionToast = true
-        config.translation.targetLanguage = "en"
-        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in throw CancellationError() },
-                                      writeText: { _ in XCTFail("Selection copy must not republish"); return false })
+        config.ocr.autoCopy = false
+        var reply = "Hello world"
+        let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
+            .init(rawText: reply, paragraphText: reply)
+        }, writeText: { _ in XCTFail("Selection copy must not republish"); return false })
         defer { manager.dismiss() }
+        let image = try fixture.whiteImage(width: 16, height: 16)
         let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
-        manager.presentSelectedText("Hello world", anchorScreenPoint: nil, config: config)
+        manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config)
         let window = try XCTUnwrap(NSApp.windows.first { $0.isVisible && !existing.contains(ObjectIdentifier($0)) })
         try await waitForEditWindow(window)
+        try await waitForEditRecognition(manager)
         window.contentView?.layoutSubtreeIfNeeded()
         let editor = try XCTUnwrap(editMenuViews(in: window.contentView, of: NSTextView.self).first { $0.isEditable })
         XCTAssertTrue(window.makeFirstResponder(editor))
@@ -249,10 +212,10 @@ final class EditMenuTests: XCTestCase {
                 settings = key
                 try await waitForEditWindow(key)
                 XCTAssertTrue(window.isVisible)
-            case .retranslate:
-                manager.requestTranslation()
             case .replace:
-                manager.presentSelectedText("Replacement", anchorScreenPoint: nil, config: config)
+                reply = "Replacement"
+                manager.recognizeAndPresent(rawSelectionImage: image, anchorScreenPoint: nil, config: config)
+                try await waitForEditRecognition(manager)
             }
             ToastHUD.dismiss(confirmation)
             XCTAssertFalse(ToastHUD.isShowing, "The displaced result must not show its pending success after \(change)")

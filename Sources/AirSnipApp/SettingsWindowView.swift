@@ -1269,7 +1269,7 @@ private enum SettingSegments {
 }
 
 private enum SettingMenu {
-    case recognitionLanguage, translationLanguage
+    case recognitionLanguage
 }
 
 private enum SettingPermission {
@@ -1298,7 +1298,7 @@ private enum SettingControl {
     case hotkey(WritableKeyPath<AirSnipConfig, HotkeyBinding>, slotID: String, searchSlotID: String? = nil)
     case sectionLabel(BilingualText)
     case restoreHotkeys
-    case login, quickOCR, quickTranslation, version
+    case login, quickOCR, version
 }
 
 private struct SettingEntry: Identifiable {
@@ -1464,10 +1464,6 @@ private enum SettingsCatalog {
         .init("ocr.qr", ("识别二维码与条码", "Detect QR & Barcodes"), .toggle(\.ocr.detectBarcodes),
               keywords: "OCR 与翻译 二维码 条码 自动复制 合并换行 qr barcode"),
         .init("ocr.quick", ("快捷文字识别", "Quick OCR"), .quickOCR),
-        .init("ocr.target", ("翻译目标语言", "Target Language"), .menu(.translationLanguage),
-              subtitle: ("使用 macOS 15+ 系统 Translation 框架，无需配置 API Key",
-                         "Uses built-in macOS 15+ Translation framework; no API key required")),
-        .init("ocr.quick-translate", ("快捷翻译入口", "Translation Shortcuts"), .quickTranslation),
     ]
 
     private static let about: [SettingEntry] = [
@@ -1814,8 +1810,6 @@ private struct SettingsRenderer: View {
             LoginItemRow(title: text.title)
         case .quickOCR:
             text.row { quickOCR }
-        case .quickTranslation:
-            quickTranslation(text)
         case .version:
             UpdateVersionRow(title: text.title, updateState: updateState, idleSubtitle: text.subtitle)
         }
@@ -1854,12 +1848,6 @@ private struct SettingsRenderer: View {
             return MagpieMenuPicker(
                 title, options: OcrConfig.supportedOptions(in: lang).map { ($0.tag, $0.label) },
                 selection: app.settingBinding(\.ocr.language), minWidth: searching ? 104 : 132
-            )
-        case .translationLanguage:
-            return MagpieMenuPicker(
-                L10n.tr("目标语言", "Target Language", in: lang),
-                options: TranslationConfig.languageOptions.map { ($0.tag, $0.label) },
-                selection: app.settingBinding(\.translation.targetLanguage), minWidth: 132
             )
         }
     }
@@ -1955,24 +1943,6 @@ private struct SettingsRenderer: View {
             }
             quickButton(("剪贴板识字", "From Clipboard")) { app.triggerOCRFromClipboard() }
             quickButton(("选择图片…", "Choose Image…")) { app.triggerOCRFromFile() }
-        }
-    }
-
-    private func quickTranslation(_ label: SettingRowText) -> some View {
-        let selection = app.config.hotkeys.translateSelection.displayString(in: lang)
-        let capture = app.config.hotkeys.translateCapture.displayString(in: lang)
-        var text = label
-        text.subtitle = L10n.tr("划词翻译 \(selection)  ·  截图翻译 \(capture)", "Selection \(selection)  ·  Capture \(capture)", in: lang)
-        return text.row {
-            HStack(spacing: 10) {
-                Text("\(selection) / \(capture)")
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(palette.inkMono)
-
-                quickButton(("截图翻译", "Capture & Translate")) {
-                    afterHidingSettings { app.triggerOCRTranslation() }
-                }
-            }
         }
     }
 
