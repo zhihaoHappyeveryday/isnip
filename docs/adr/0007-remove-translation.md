@@ -1,6 +1,6 @@
 # 0007：彻底移除内置划词翻译与截图翻译
 
-**决策：从 `refactor/remove-translation` 分支彻底移除全部内置翻译能力。** 2026-12-25 · 基线 `42902c8`（iSnip 1.0.17 / Build 43），待实施与最终实测回填。不改变 [ADR 0001](0001-store-closed-pins-on-disk.md)–[ADR 0006](0006-lazy-ocr-rescue-worker.md) 确立的任何核心不变量。
+**决策：从 `refactor/remove-translation` 分支彻底移除全部内置翻译能力（已实施并完成全门禁实测复核）。** 2026-12-25 · 基线 `42902c8`（iSnip 1.0.17 / Build 43）。不改变 [ADR 0001](0001-store-closed-pins-on-disk.md)–[ADR 0006](0006-lazy-ocr-rescue-worker.md) 确立的任何核心不变量。
 
 ## Context · 产品收敛优先于微弱内存收益
 
@@ -38,6 +38,22 @@ iSnip 在先前版本基于 macOS 15+ 系统 `Translation` 框架、`NaturalLang
 
 ## 实施后实测复核
 
-> 待 Ticket 04 完成后回填改前（`42902c8`）vs 改后（`refactor/remove-translation`）的同口径实测数据表与全量门禁结果。
+以下对照均在同一台 Apple Silicon（`arm64`）开发机、相同 `sh scripts/build-app.sh` Release 构建（ad-hoc 签名）及相同隔离临时探针口径（修改 `CFBundleIdentifier` + 隔离 `HOME`/`CFFIXED_USER_HOME`/`TMPDIR` + 关闭自动更新检查 + 全部全局热键解绑 + 启动静置 5 秒）下实测：
+
+| 归因维度 | 改前基线（`42902c8` / `c516905`） | 改后产物（`refactor/remove-translation`） | 实测变化（Delta） |
+|---|---:|---:|---|
+| Release 主二进制字节数（`iSnip`） | `8,846,208 B` (`8.44 MiB`) | `8,414,064 B` (`8.02 MiB`) | **`-432,144 B` (`-422.0 KiB`, `-4.89%`)** |
+| 直接链接动态库总数（`otool -L`） | `52` | `48` | **`-4`（4 个翻译/自然语言库全断）** |
+| 目标 4 个框架直接链接 | `NaturalLanguage`, `Translation`(weak), `_Translation_SwiftUI`(weak), `libswiftNaturalLanguage`(weak) | **0** | **100% 断链** |
+| 主二进制符号总数（`nm -m`） | `29,835` | `28,857` | **`-978` (`-3.28%`)** |
+| 翻译/自然语言业务及框架符号（排除 `_CGAffineTransformMakeTranslation`） | `456` | **`0`** | **100% 清零** |
+| `Sources/` 源码规模 | `48` 文件 / `30,004` 行 | `47` 文件 / `29,095` 行 | **`-1` 文件 / `-909` 行 (`-3.03%`)** |
+| `Tests/` 测试规模 | `47` 文件 / `28,561` 行 | `46` 文件 / `28,027` 行 | **`-1` 文件 / `-534` 行 (`-1.87%`)** |
+| 隔离进程 5 秒 `vmmap`（目标框架） | 映射 `_Translation_SwiftUI`、`TranslationAPISupport`、`Translation`、`TranslationUIServices`、`NaturalLanguage`、`libswiftNaturalLanguage`（空闲 Dirty/Swapped 均为 `0K`） | `_Translation_SwiftUI` 与 `TranslationAPISupport` **彻底消失**；其余由 macOS AppKit/SwiftUI 共享缓存间接映射（空闲 Dirty/Swapped 均为 `0K`） | 主动拉起的 SwiftUI 翻译桥接与支持库消失；印证内存不是大头（`phys_footprint` `14.4M → 13.9M`，属冷启动正常波动） |
+| 隔离全量 `swift test` | `464` 执行，`14` 跳过，`0` 失败（`416.25s` XCTest / `513.64s` 总计） | `455` 执行，`13` 跳过，`0` 失败（`414.37s` XCTest / `512.68s` 总计） | **`0` 失败**（净减 9 条纯翻译单测与 1 条 `PackagedSmokeTests/testTranslation`） |
+| 发布策略门禁（`scripts/test-release-policy.py`） | `ok (iSnip v1.0.17, build 43)` | `ok (iSnip v1.0.17, build 43)` | **通过** |
+| 打包冒烟门禁（`scripts/test-app-smoke.sh`） | 含易受语言包波动影响的 `testTranslation` | `smoke-test: ok (iSnip v1.0.17)`（严格签名 + `pngquant`/`oxipng` + 端到端冒烟） | **通过（零语言包依赖）** |
+
+> 边界核验：全过程本机生产实例 `/Applications/iSnip.app`（`PID 1005`）零干扰；`Info.plist`、`CHANGELOG.md`、`GLOSSARY.md` 与 `/Applications/iSnip.app` 保持未改动。
 
 [设计规格](../remove-translation-spec.md) · [执行清单](../remove-translation/README.md)

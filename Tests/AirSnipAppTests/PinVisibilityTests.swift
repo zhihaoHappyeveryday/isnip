@@ -564,8 +564,8 @@ final class PinVisibilityTests: XCTestCase {
         let fixture = try makeFixture()
         let status = try XCTUnwrap(fixture.installStatusItem().menu)
         XCTAssertEqual(status.items.map { $0.isSeparatorItem ? "—" : $0.title }, [
-            "Capture Area", "Capture Window", "Scrolling Capture", "Capture & OCR", "Translate Selection",
-            "Capture & Translate", "Pin or Restore", "—", "OCR from Clipboard", "OCR from Image File…",
+            "Capture Area", "Capture Window", "Scrolling Capture", "Capture & OCR",
+            "Pin or Restore", "—", "OCR from Clipboard", "OCR from Image File…",
             "—", "Settings…", "Quit iSnip"
         ])
         XCTAssertEqual(status.item(withTitle: "Pin or Restore")?.keyEquivalent, String(UnicodeScalar(NSF3FunctionKey)!))

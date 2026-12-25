@@ -1,7 +1,7 @@
 <div align="center">
   <img src="Assets/icon.png" width="112" height="112" alt="iSnip Icon" />
   <h1>iSnip</h1>
-  <p><strong>Fast, lightweight native macOS screenshot, annotation, smart lossless compression, offline OCR &amp; translation utility</strong></p>
+  <p><strong>Fast, lightweight native macOS screenshot, annotation, smart lossless compression &amp; offline OCR utility</strong></p>
   <p>
     <a href="https://github.com/zhihaoHappyeveryday/isnip/releases/latest"><img src="https://img.shields.io/github/v/release/zhihaoHappyeveryday/isnip?label=Release&color=0A84FF" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-111827" alt="macOS 14.0+" />
@@ -16,7 +16,7 @@
 
 ---
 
-**iSnip** is built 100% in native Swift (`AppKit` · `ScreenCaptureKit` · `CoreGraphics` · `Vision` · `Translation`) with zero Electron or WebView runtime overhead and **0% idle CPU** in the menu bar. It ships out-of-the-box with a bundled `pngquant + oxipng` dual-engine lossless compression pipeline, on-device offline OCR, and native selection/screenshot translation—combining pixel-accurate annotation with an unobtrusive minimalist interface (`English` / `简体中文` live switching).
+**iSnip** is built 100% in native Swift (`AppKit` · `ScreenCaptureKit` · `CoreGraphics` · `Vision`) with zero Electron or WebView runtime overhead and **0% idle CPU** in the menu bar. It ships out-of-the-box with a bundled `pngquant + oxipng` dual-engine lossless compression pipeline and on-device offline OCR—combining pixel-accurate annotation with an unobtrusive minimalist interface (`English` / `简体中文` live switching).
 
 ## Key Features
 
@@ -43,10 +43,6 @@
 - **100% Offline On-Device Vision OCR & QR Code Detection (`⌃F` / `T`)**
   - Extract text directly from screen regions (`⌃F`), active captures (`T`), pinned images (`T`), tall scrolling captures, clipboard images, or local image files (`Recognize Image File…`).
   - Supports multi-language switching (`Auto` / `Simplified Chinese` / `Traditional Chinese` / `English` / `Japanese` / `Korean`), smart soft line-break merging, and one-click QR URL opening—**100% local inference, images never leave your Mac**.
-- **Selection Translation & Capture Translation (macOS 15+)**
-  - Select text in any app and press `⌥D` to open the source/translation floating panel (or enable the optional **Show Floating Translate Button** in `Settings → OCR & Translate`).
-  - Press `⌥S` to capture a screen region, run OCR, and translate automatically; any OCR result window can also switch into translation in one click.
-  - Powered by Apple's built-in `Translation` framework with **no API keys required**. Supports editable source text (`⌘Enter` to retranslate), target language switching, `⇧⌘C` to copy the translation, and `Esc` to dismiss. Reads accessible selection text only without simulating `⌘C` or touching your clipboard.
 
 ## Installation
 
@@ -82,7 +78,6 @@ sh scripts/install-local.sh --no-pull
 | **Global** | `⌃S` | Capture Window (`⌥`+Click toggles window shadow; `Tab` cycles stacked windows) |
 | **Global** | `⌃D` | Scrolling Capture (select region or window to auto-scroll & stitch) |
 | **Global** | `⌃F` | Capture & OCR |
-| **Global** | `⌥D` / `⌥S` | Translate Selection / Capture & Translate (macOS 15+) |
 | **Global** | `F3` / `⌃F3` | Pin or Restore / Toggle All Pin Borders |
 | **Capture selection** | Right-click / `Esc` | Right-click to withdraw an unfinished selection or clear an unannotated one and select again. Annotations and edit history are kept. With no selection, right-click exits. Esc requests cancellation. |
 | **Selection & Output** | `Enter` / Double-Click | Copy capture to clipboard and finish |
@@ -104,7 +99,7 @@ isnip/
 ├── Assets/                # App icons & bundled static resources
 ├── Sources/
 │   ├── AirSnipCore/       # Core engine: vector annotations, PNG/WebP codecs & compression, longshot stitcher, Vision OCR, L10n
-│   └── AirSnipApp/        # Native UI: zero-jitter capture overlay, minimalist design system, pin windows, OCR/translation panel, settings
+│   └── AirSnipApp/        # Native UI: zero-jitter capture overlay, minimalist design system, pin windows, OCR panel, settings
 ├── Tests/
 │   └── AirSnipCoreTests/  # Unit tests for annotations, compression, longshot stitching, OCR layout & config migrations
 ├── Vendor/                # Bundled standalone compression binaries (pngquant / oxipng & dylibs)
@@ -121,18 +116,14 @@ sh scripts/test-app-smoke.sh
 swift test
 python3 scripts/test-release-policy.py
 
-# 3. Rerun just the translation smoke test (uses installed language packs only)
-ISNIP_PACKAGED_APP="$PWD/dist/iSnip.app" swift test --filter PackagedSmokeTests/testTranslation
-
-# 4. Build and install into /Applications/iSnip.app
+# 3. Build and install into /Applications/iSnip.app
 sh scripts/install-local.sh --no-pull
 ```
 
 ## Privacy & License
 
 - **Zero Telemetry**: Screen capture, vector annotation, PNG/WebP compression, and Vision OCR / QR recognition run **100% offline on your Mac** (network access is only used when checking GitHub Releases for updates).
-- **System Translation**: Powered by macOS's native `Translation` framework; language pack downloads are managed by macOS. Floating selection button is off by default and only reads accessible selection text when enabled.
-- **Acknowledgements**: Inspired by [Easydict](https://github.com/tisfeng/Easydict)'s Accessibility text selection, Vision OCR, and Apple Translation integration, implemented directly on Apple system frameworks without external dependencies.
+- **Acknowledgements**: Inspired by [Easydict](https://github.com/tisfeng/Easydict)'s on-device Vision OCR workflow, implemented directly on Apple system frameworks without external dependencies.
 - **License**: Source code is licensed under [GPL-3.0-only](LICENSE); bundled helper binaries follow their respective open-source licenses (`pngquant` GPL-3.0, `oxipng` MIT).
 
 ---

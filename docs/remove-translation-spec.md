@@ -1,6 +1,6 @@
 # 移除截图翻译与划词翻译功能
 
-**状态：设计已对齐，待按执行清单实施。** 2026-12-25 · 设计基线 `refactor/remove-translation@42902c8`（iSnip 1.0.17 / Build 43）。[ADR 0007](adr/0007-remove-translation.md) · [执行清单与依赖](remove-translation/README.md) · [术语](../GLOSSARY.md)
+**状态：已实施并通过全门禁验收。** 2026-12-25 · 设计基线 `refactor/remove-translation@42902c8`（iSnip 1.0.17 / Build 43）。[ADR 0007](adr/0007-remove-translation.md) · [执行清单与依赖](remove-translation/README.md) · [术语](../GLOSSARY.md)
 
 ## Problem Statement
 

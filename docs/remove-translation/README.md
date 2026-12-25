@@ -1,6 +1,6 @@
 # 移除翻译功能 · 执行清单与依赖
 
-**状态：设计已落盘，待按序实施。** 分支：`refactor/remove-translation` · 基线：`42902c8`（iSnip 1.0.17 / Build 43）。[设计规格](../remove-translation-spec.md) · [ADR 0007](../adr/0007-remove-translation.md)
+**状态：全部 4 张 Ticket 已实施并通过全门禁验收。** 分支：`refactor/remove-translation` · 基线：`42902c8`（iSnip 1.0.17 / Build 43）。[设计规格](../remove-translation-spec.md) · [ADR 0007](../adr/0007-remove-translation.md)
 
 ## 交付规则
 

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="Assets/icon.png" width="112" height="112" alt="iSnip Icon" />
   <h1>iSnip</h1>
-  <p><strong>轻量、极速的原生 macOS 截图标注、智能无损压缩与离线 OCR 翻译工具</strong></p>
+  <p><strong>轻量、极速的原生 macOS 截图标注、智能无损压缩与离线 OCR 工具</strong></p>
   <p>
     <a href="https://github.com/zhihaoHappyeveryday/isnip/releases/latest"><img src="https://img.shields.io/github/v/release/zhihaoHappyeveryday/isnip?label=Release&color=0A84FF" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-111827" alt="macOS 14.0+" />
@@ -16,7 +16,7 @@
 
 ---
 
-**iSnip** 基于纯原生 Swift（`AppKit` · `ScreenCaptureKit` · `CoreGraphics` · `Vision` · `Translation`）构建，不依赖 Electron 或 WebView 运行时，常驻菜单栏待机 **0% CPU**。开箱内置 `pngquant + oxipng` 双引擎压缩管线、端侧离线文字识别与系统级划词/截图翻译，支持中英双语实时切换，兼顾像素级标注精度与零打扰操作体验。
+**iSnip** 基于纯原生 Swift（`AppKit` · `ScreenCaptureKit` · `CoreGraphics` · `Vision`）构建，不依赖 Electron 或 WebView 运行时，常驻菜单栏待机 **0% CPU**。开箱内置 `pngquant + oxipng` 双引擎压缩管线与端侧离线文字识别，支持中英双语实时切换，兼顾像素级标注精度与零打扰操作体验。
 
 ## 功能亮点
 
@@ -43,10 +43,6 @@
 - **端侧离线 Vision OCR 与二维码识别（`⌃F` / `T`）**
   - 支持直接框选识字、截图内识字、贴图按 `T` 识字、长截图整图提取及剪贴板 / 本地图片文件识别（「图片识字…」）。
   - 支持多语种实时切换（自动 / 简中 / 繁中 / English / 日本語 / 한국어）、段落软换行智能合并及二维码链接一键打开，**全程本地离线推理，绝不上传云端**。
-- **划词翻译与 OCR 翻译（macOS 15+）**
-  - 在其他应用中选中文字，按 `⌥D` 打开原文与译文浮窗；可在「设置 → OCR 与翻译」开启「划词后显示翻译按钮」，划选或双击取词后点击翻译。
-  - 按 `⌥S` 框选屏幕，识别完成后自动翻译；普通 OCR、贴图识字、长截图识字和图片识字结果也可点击「翻译」。
-  - 使用 Apple Translation，无需 API Key；支持编辑原文后按 `⌘Enter` 重译、按 `⇧⌘C` 复制译文、按 `Esc` 关闭。仅读取应用公开的选中文字，不模拟复制或改写剪贴板。
 
 ## 下载与安装
 
@@ -82,7 +78,6 @@ sh scripts/install-local.sh --no-pull
 | **全局** | `⌃S` | 独立窗体截图（`⌥`+点击切换阴影，`Tab` 切换叠放窗口） |
 | **全局** | `⌃D` | 页面长截图（框选或点选窗口后自动翻页拼接） |
 | **全局** | `⌃F` | 直接框选截图 OCR 识字 |
-| **全局** | `⌥D` / `⌥S` | 翻译选中文字 / 框选 OCR 后自动翻译（macOS 15+） |
 | **全局** | `F3` / `⌃F3` | 贴图或恢复 / 切换全部贴图边框 |
 | **截图选区** | 右键 / `Esc` | 右键撤回未完成的选择，或清除未标注的选区并重选；有标注或编辑历史时保留，没有选区时退出。按 Esc 可取消截图。 |
 | **选区与输出** | `Enter` / 双击选区 | 复制截图到剪贴板并完成 |
@@ -104,7 +99,7 @@ isnip/
 ├── Assets/                # 应用图标与内置静态资源
 ├── Sources/
 │   ├── AirSnipCore/       # 核心引擎：矢量标注模型与渲染、PNG/WebP 编解码与双引擎压缩、长截图拼接、离线 OCR、多语言
-│   └── AirSnipApp/        # 原生界面：零抖动冻结覆盖层、极简中性设计系统、置顶贴图、OCR/翻译浮窗、设置面板
+│   └── AirSnipApp/        # 原生界面：零抖动冻结覆盖层、极简中性设计系统、置顶贴图、OCR 浮窗、设置面板
 ├── Tests/
 │   └── AirSnipCoreTests/  # 标注撤销、压缩管线、长截图拼接、OCR 排版与配置兼容性单元测试
 ├── Vendor/                # 应用内嵌独立压缩工具（pngquant / oxipng 及依赖动态库）
@@ -121,18 +116,14 @@ sh scripts/test-app-smoke.sh
 swift test
 python3 scripts/test-release-policy.py
 
-# 3. 单独重跑翻译冒烟测试（仅使用已安装的语言包）
-ISNIP_PACKAGED_APP="$PWD/dist/iSnip.app" swift test --filter PackagedSmokeTests/testTranslation
-
-# 4. 打包并安装到本机 /Applications/iSnip.app
+# 3. 打包并安装到本机 /Applications/iSnip.app
 sh scripts/install-local.sh --no-pull
 ```
 
 ## 隐私与开源许可
 
 - **零联网采集**：截图、标注、图像压缩、OCR 文字与二维码识别均 100% 在本机离线完成（仅在启用「自动检查更新」时访问 GitHub Releases API 查询最新版本号）。
-- **系统翻译**：使用 macOS Translation 框架；首次下载语言包需要联网，语言支持由系统提供。划词按钮默认关闭，开启后只在用户选择文字时尝试读取选区。
-- **实现参考**：[Easydict](https://github.com/tisfeng/Easydict) 的辅助功能取词、Vision OCR 与 Apple Translation 方案；iSnip 直接使用系统框架，未引入 Easydict 的依赖或多服务架构。
+- **实现参考**：参考了 [Easydict](https://github.com/tisfeng/Easydict) 的端侧 Vision OCR 交互思路；iSnip 直接使用系统框架，未引入外部依赖。
 - **开源协议**：本项目源码遵循 [GPL-3.0-only](LICENSE) 许可证；应用包内嵌命令行工具遵循各自开源协议（`pngquant` GPL-3.0、`oxipng` MIT）。
 
 ---
