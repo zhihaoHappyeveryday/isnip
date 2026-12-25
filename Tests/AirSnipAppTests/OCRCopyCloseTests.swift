@@ -319,9 +319,9 @@ final class OCRCopyCloseTests: XCTestCase {
         let recovery = OCRRecovery(verification: verification, scan: { _ in [] }) { _, _ in
             .init(rawText: "text", paragraphText: "text", barcodes: ["old"])
         }
-        let replacement = try XCTUnwrap(PixelBufferRGBA(width: 2, height: 2, rgba: Array(repeating: 255, count: 16)).makeCGImage())
+        let replacement = try image()
         let manager = OCRBubbleManager(recognizeImage: { img, _, _ in
-            if img.width == 2 { return .init(rawText: "new", paragraphText: "new") }
+            if img === replacement { return .init(rawText: "new", paragraphText: "new") }
             calls += 1
             throw NSError(domain: "TextRecognition.CRImageReaderError", code: 9)
         }, writeText: { _ in XCTFail(); return false }, recovery: recovery)
@@ -358,12 +358,12 @@ final class OCRCopyCloseTests: XCTestCase {
         var config = AirSnipConfig()
         config.ocr.autoCopy = true
         config.showCompletionToast = false
-        let replacement = try XCTUnwrap(PixelBufferRGBA(width: 2, height: 2, rgba: Array(repeating: 255, count: 16)).makeCGImage())
+        let replacement = try image()
         var nextConfig = config
         nextConfig.ocr.autoCopy = false
         var manager: OCRBubbleManager!
         manager = OCRBubbleManager(recognizeImage: { img, _, _ in
-            if img.width == 2 { return .init(rawText: "new", paragraphText: "new") }
+            if img === replacement { return .init(rawText: "new", paragraphText: "new") }
             return .init(rawText: "old", paragraphText: "old")
         }, writeText: {
             writes.append($0)

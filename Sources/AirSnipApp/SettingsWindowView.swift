@@ -1268,10 +1268,6 @@ private enum SettingSegments {
     case language, theme, scale, compression, format, filename, longshotSpeed, pinPosition
 }
 
-private enum SettingMenu {
-    case recognitionLanguage
-}
-
 private enum SettingPermission {
     case screenRecording, accessibility
 }
@@ -1287,7 +1283,7 @@ private enum SettingColorControl {
 private enum SettingControl {
     case toggle(WritableKeyPath<AirSnipConfig, Bool>)
     case segmented(SettingSegments)
-    case menu(SettingMenu)
+    case recognitionLanguage
     case stepper(WritableKeyPath<AirSnipConfig, Int>, range: ClosedRange<Int>, step: Int, unit: BilingualText)
     case slider(WritableKeyPath<AirSnipConfig, Double>, range: ClosedRange<Double>, step: Double, unit: String)
     case colors(SettingColorControl)
@@ -1453,7 +1449,7 @@ private enum SettingsCatalog {
     ]
 
     private static let ocr: [SettingEntry] = [
-        .init("ocr.lang", ("识别语言", "Recognition Language"), .menu(.recognitionLanguage),
+        .init("ocr.lang", ("识别语言", "Recognition Language"), .recognitionLanguage,
               infoTip: ("基于端侧 Apple Vision 离线文字识别，全程不上传网络",
                         "Runs 100% offline on-device via Apple Vision; images never leave your Mac"),
               keywords: "文字识别 OCR 识别语言 中文 英文 日语 韩语 离线识字 recognition language"),
@@ -1767,8 +1763,13 @@ private struct SettingsRenderer: View {
             text.row { MagpieBooleanSwitch(isOn: app.settingBinding(key)).disabled(disabled) }
         case .segmented(let option):
             text.row { segmented(option).disabled(disabled) }
-        case .menu(let option):
-            text.row { menu(option, title: text.title, searching: searchTab != nil) }
+        case .recognitionLanguage:
+            text.row {
+                MagpieMenuPicker(
+                    text.title, options: OcrConfig.supportedOptions(in: lang).map { ($0.tag, $0.label) },
+                    selection: app.settingBinding(\.ocr.language), minWidth: searchTab != nil ? 104 : 132
+                )
+            }
         case .stepper(let key, let range, let step, let unit):
             text.row { stepper(key, range: range, step: step, unit: unit) }
         case .slider(let key, let range, let step, let unit):
@@ -1837,16 +1838,6 @@ private struct SettingsRenderer: View {
             MagpieSegmentedPicker(
                 options: ExportImageFormat.allCases.map { ($0, $0.displayName) },
                 selection: app.settingBinding(\.lastSaveFormat)
-            )
-        }
-    }
-
-    private func menu(_ option: SettingMenu, title: String, searching: Bool) -> MagpieMenuPicker<String> {
-        switch option {
-        case .recognitionLanguage:
-            return MagpieMenuPicker(
-                title, options: OcrConfig.supportedOptions(in: lang).map { ($0.tag, $0.label) },
-                selection: app.settingBinding(\.ocr.language), minWidth: searching ? 104 : 132
             )
         }
     }

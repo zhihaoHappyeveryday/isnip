@@ -42,13 +42,13 @@ iSnip 在先前版本基于 macOS 15+ 系统 `Translation` 框架、`NaturalLang
 
 | 归因维度 | 改前基线（`42902c8` / `c516905`） | 改后产物（`refactor/remove-translation`） | 实测变化（Delta） |
 |---|---:|---:|---|
-| Release 主二进制字节数（`iSnip`） | `8,846,208 B` (`8.44 MiB`) | `8,414,064 B` (`8.02 MiB`) | **`-432,144 B` (`-422.0 KiB`, `-4.89%`)** |
+| Release 主二进制字节数（`iSnip`） | `8,846,208 B` (`8.44 MiB`) | `8,409,840 B` (`8.02 MiB`) | **`-436,368 B` (`-426.1 KiB`, `-4.93%`)** |
 | 直接链接动态库总数（`otool -L`） | `52` | `48` | **`-4`（4 个翻译/自然语言库全断）** |
 | 目标 4 个框架直接链接 | `NaturalLanguage`, `Translation`(weak), `_Translation_SwiftUI`(weak), `libswiftNaturalLanguage`(weak) | **0** | **100% 断链** |
-| 主二进制符号总数（`nm -m`） | `29,835` | `28,857` | **`-978` (`-3.28%`)** |
+| 主二进制符号总数（`nm -m`） | `29,835` | `28,826` | **`-1,009` (`-3.38%`)** |
 | 翻译/自然语言业务及框架符号（排除 `_CGAffineTransformMakeTranslation`） | `456` | **`0`** | **100% 清零** |
-| `Sources/` 源码规模 | `48` 文件 / `30,004` 行 | `47` 文件 / `29,095` 行 | **`-1` 文件 / `-909` 行 (`-3.03%`)** |
-| `Tests/` 测试规模 | `47` 文件 / `28,561` 行 | `46` 文件 / `28,027` 行 | **`-1` 文件 / `-534` 行 (`-1.87%`)** |
+| `Sources/` 源码规模 | `48` 文件 / `30,004` 行 | `47` 文件 / `29,082` 行 | **`-1` 文件 / `-922` 行 (`-3.07%`)** |
+| `Tests/` 测试规模 | `47` 文件 / `28,561` 行 | `46` 文件 / `28,026` 行 | **`-1` 文件 / `-535` 行 (`-1.87%`)** |
 | 隔离进程 5 秒 `vmmap`（目标框架） | 映射 `_Translation_SwiftUI`、`TranslationAPISupport`、`Translation`、`TranslationUIServices`、`NaturalLanguage`、`libswiftNaturalLanguage`（空闲 Dirty/Swapped 均为 `0K`） | `_Translation_SwiftUI` 与 `TranslationAPISupport` **彻底消失**；其余由 macOS AppKit/SwiftUI 共享缓存间接映射（空闲 Dirty/Swapped 均为 `0K`） | 主动拉起的 SwiftUI 翻译桥接与支持库消失；印证内存不是大头（`phys_footprint` `14.4M → 13.9M`，属冷启动正常波动） |
 | 隔离全量 `swift test` | `464` 执行，`14` 跳过，`0` 失败（`416.25s` XCTest / `513.64s` 总计） | `455` 执行，`13` 跳过，`0` 失败（`414.37s` XCTest / `512.68s` 总计） | **`0` 失败**（净减 9 条纯翻译单测与 1 条 `PackagedSmokeTests/testTranslation`） |
 | 发布策略门禁（`scripts/test-release-policy.py`） | `ok (iSnip v1.0.17, build 43)` | `ok (iSnip v1.0.17, build 43)` | **通过** |

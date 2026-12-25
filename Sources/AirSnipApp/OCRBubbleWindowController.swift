@@ -708,16 +708,14 @@ private struct OCRBubbleCardView: View {
 
                 Spacer(minLength: 4)
 
-                if manager.sourceImage != nil {
-                    MagpieMenuPicker(
-                        L10n.tr("识别语言", "Recognition Language", in: lang),
-                        options: OcrConfig.compactOptions(in: lang).map { ($0.tag, $0.shortLabel) },
-                        selection: $manager.selectedLanguage,
-                        minWidth: 78,
-                        compact: true
-                    )
-                    .help(L10n.tr("识别语言", "Recognition Language", in: lang))
-                }
+                MagpieMenuPicker(
+                    L10n.tr("识别语言", "Recognition Language", in: lang),
+                    options: OcrConfig.compactOptions(in: lang).map { ($0.tag, $0.shortLabel) },
+                    selection: $manager.selectedLanguage,
+                    minWidth: 78,
+                    compact: true
+                )
+                .help(L10n.tr("识别语言", "Recognition Language", in: lang))
 
                 let pinLabel = manager.isPinnedOnTop
                     ? L10n.tr("取消置顶", "Unpin", in: lang)
@@ -835,16 +833,14 @@ private struct OCRBubbleCardView: View {
 
                 Spacer(minLength: 4)
 
-                if manager.sourceImage != nil {
-                    MagpieSegmentedPicker(
-                        options: [
-                            (false, L10n.tr("逐行", "Lines", in: lang)),
-                            (true, L10n.tr("合并换行", "Merge", in: lang))
-                        ],
-                        selection: $manager.mergeLineBreaks,
-                        compact: true
-                    )
-                }
+                MagpieSegmentedPicker(
+                    options: [
+                        (false, L10n.tr("逐行", "Lines", in: lang)),
+                        (true, L10n.tr("合并换行", "Merge", in: lang))
+                    ],
+                    selection: $manager.mergeLineBreaks,
+                    compact: true
+                )
             }
         }
         .environment(\.appLanguage, lang)

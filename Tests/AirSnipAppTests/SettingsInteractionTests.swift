@@ -346,12 +346,9 @@ final class SettingsInteractionTests: XCTestCase {
                 default: slot.label(in: .en)
                 }
                 // Top category tabs (e.g. "OCR") can share a name with a toolbar row; match below the order heading.
-                _ = try await waitForSetting(name, in: window)
-                let match = try XCTUnwrap(LocalAccessibility.matches(in: window) {
-                    LocalAccessibility.value("accessibilityLabel", on: $0) as? String == name
-                        || LocalAccessibility.value("accessibilityValue", on: $0) as? String == name
-                }.first { (try? settingFrame($0).midY) ?? .infinity < top.midY },
-                "Missing toolbar row below Drag to Reorder: \(name)")
+                let match = try await waitForSetting(name, in: window) {
+                    (try? self.settingFrame($0).midY) ?? .infinity < top.midY
+                }
                 rows.append((slot, try settingFrame(match)))
             }
             rows.sort { $0.frame.midY > $1.frame.midY }
@@ -946,23 +943,25 @@ final class SettingsInteractionTests: XCTestCase {
     }
 
     @MainActor
-    private func setting(_ text: String, in window: NSWindow) -> NSObject? {
+    private func setting(_ text: String, in window: NSWindow, where predicate: (NSObject) -> Bool = { _ in true }) -> NSObject? {
         LocalAccessibility.matches(in: window) {
-            LocalAccessibility.value("accessibilityLabel", on: $0) as? String == text
-                || LocalAccessibility.value("accessibilityValue", on: $0) as? String == text
+            (LocalAccessibility.value("accessibilityLabel", on: $0) as? String == text
+                || LocalAccessibility.value("accessibilityValue", on: $0) as? String == text)
+                && predicate($0)
         }.first
     }
 
     @MainActor
-    private func waitForSetting(_ text: String, in window: NSWindow) async throws -> NSObject {
+    private func waitForSetting(_ text: String, in window: NSWindow,
+                                where predicate: (NSObject) -> Bool = { _ in true }) async throws -> NSObject {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(2))
         while clock.now < deadline {
             window.contentView?.layoutSubtreeIfNeeded()
-            if let element = setting(text, in: window) { return element }
+            if let element = setting(text, in: window, where: predicate) { return element }
             try await Task.sleep(for: .milliseconds(15))
         }
-        return try XCTUnwrap(setting(text, in: window), "Missing setting: \(text)")
+        return try XCTUnwrap(setting(text, in: window, where: predicate), "Missing setting: \(text)")
     }
 
     @MainActor
