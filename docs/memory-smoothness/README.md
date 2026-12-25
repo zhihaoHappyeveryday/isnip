@@ -1,6 +1,6 @@
 # v1.0.18 内存与流畅度深度优化 · 执行清单与依赖
 
-**状态：设计已落盘，待确认开始实施。** 分支：`refactor/remove-translation` · 基线：`269ddbe`（对应已验收的 `v1.0.18-beta-1` 代码基线）。[设计规格](../memory-smoothness-spec.md) · [ADR 0008](../adr/0008-async-single-clipboard-publication.md)
+**状态：全部 5 张 Ticket 已完成并通过三门禁与同口径 Release 实测验收。** 分支：`refactor/remove-translation` · 改前基线：`269ddbe` · 最终代码提交：`e8d3be0`。[设计规格](../memory-smoothness-spec.md) · [ADR 0008](../adr/0008-async-single-clipboard-publication.md)
 
 ## 交付规则
 
