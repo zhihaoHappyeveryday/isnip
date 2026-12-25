@@ -569,6 +569,251 @@ final class PinDisplayTests: XCTestCase {
     }
 
     @MainActor
+    func testActivePinUsesLayerBackedGPUCompositingAndIsolatedBadgeSublayer() throws {
+        _ = NSApplication.shared
+        var config = AirSnipConfig()
+        config.pinHistoryLimit = 0
+        config.pinBorder = true
+        let manager = PinManager(pasteboard: .withUniqueName(), historyConfigURL: nil, historyLimit: 0) { _ in
+            FileManager.default.temporaryDirectory
+        }
+        manager.getConfig = { config }
+        defer {
+            manager.closeAll()
+            manager.pasteboard.releaseGlobally()
+        }
+
+        let image = try makeImage(width: 400, height: 300) { ctx in
+            ctx.setFillColor(CGColor(srgbRed: 0.1, green: 0.7, blue: 0.2, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+        }
+        XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 2, preferredScreenOriginAppKit: nil, config: config))
+        let pin = try XCTUnwrap(manager.windows.last)
+        let view = try XCTUnwrap(pin.window.contentView)
+        pin.window.display()
+
+        XCTAssertTrue(view.wantsUpdateLayer)
+        XCTAssertTrue(view.wantsLayer)
+        let rootLayer = try XCTUnwrap(view.layer)
+        XCTAssertNil(rootLayer.contents, "Root layer must not allocate a full-window CPU backing store")
+
+        let layers = allLayers(under: rootLayer)
+        let imageLayer = try XCTUnwrap(layers.first { ($0.contents as AnyObject?) === image })
+        XCTAssertEqual(imageLayer.minificationFilter, .trilinear)
+
+        pin.setShowBorder(false)
+        pin.window.display()
+        XCTAssertTrue((imageLayer.contents as AnyObject?) === image)
+
+        let center = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+        pin.adjustZoom(delta: 1, anchorInWindow: center)
+        pin.window.display()
+        let badgeLayers = allLayers(under: rootLayer).filter {
+            $0 !== imageLayer && !$0.isHidden && $0.contents != nil
+        }
+        XCTAssertEqual(badgeLayers.count, 1, "Zoom badge should render in its own tiny sublayer")
+        let badge = try XCTUnwrap(badgeLayers.first)
+        XCTAssertLessThan(badge.bounds.width, view.bounds.width)
+        XCTAssertLessThan(badge.bounds.height, view.bounds.height)
+    }
+
+    @MainActor
+    func testOversizedPinBeyondGPUTextureLimitDisplaysAndBrowsesTopToBottomWithoutInversion() throws {
+        _ = NSApplication.shared
+        var config = AirSnipConfig()
+        config.pinHistoryLimit = 0
+        let manager = PinManager(pasteboard: .withUniqueName(), historyConfigURL: nil, historyLimit: 0) { _ in
+            FileManager.default.temporaryDirectory
+        }
+        manager.getConfig = { config }
+        defer {
+            manager.closeAll()
+            manager.pasteboard.releaseGlobally()
+        }
+
+        let height = 20_000
+        let image = try makeImage(width: 120, height: height) { ctx in
+            // Bottom band (y=0..<3000 in CGContext) = BLUE
+            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 120, height: 3_000))
+            // Top band (y=17000..<20000 in CGContext) = RED
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: height - 3_000, width: 120, height: 3_000))
+        }
+        XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 2, preferredScreenOriginAppKit: nil, config: config))
+        let pin = try XCTUnwrap(manager.windows.last)
+        let view = try XCTUnwrap(pin.window.contentView)
+        pin.window.display()
+
+        func assertBoundTexturesWithinLimit() throws {
+            let root = try XCTUnwrap(view.layer)
+            let imageContents = allLayers(under: root).compactMap { layer -> CGImage? in
+                guard let contents = layer.contents, CFGetTypeID(contents as CFTypeRef) == CGImage.typeID else { return nil }
+                return (contents as! CGImage)
+            }
+            XCTAssertFalse(imageContents.isEmpty)
+            for tex in imageContents {
+                XCTAssertLessThanOrEqual(tex.width, 16_384)
+                XCTAssertLessThanOrEqual(tex.height, 16_384)
+            }
+        }
+
+        // 1. Fit-to-window (all 20,000 px visible): must stay within GPU texture limit and keep top=red, bottom=blue
+        try assertBoundTexturesWithinLimit()
+        let fittedBitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: fittedBitmap)
+        let topFitted = try XCTUnwrap(fittedBitmap.colorAt(x: fittedBitmap.pixelsWide / 2, y: max(1, fittedBitmap.pixelsHigh / 20))?.usingColorSpace(.deviceRGB))
+        let bottomFitted = try XCTUnwrap(fittedBitmap.colorAt(x: fittedBitmap.pixelsWide / 2, y: fittedBitmap.pixelsHigh - max(2, fittedBitmap.pixelsHigh / 20))?.usingColorSpace(.deviceRGB))
+        XCTAssertGreaterThan(topFitted.redComponent - topFitted.blueComponent, 0.5)
+        XCTAssertGreaterThan(bottomFitted.blueComponent - bottomFitted.redComponent, 0.5)
+
+        // 2. Zoom to 100% and scroll to top: top band must be RED and texture within limit
+        for _ in 0..<30 where pin.zoomScale < 1 {
+            let frame = pin.window.frame
+            pin.adjustZoom(delta: 1, anchorInWindow: NSPoint(x: frame.width / 2, y: frame.height))
+        }
+        XCTAssertEqual(pin.zoomScale, 1)
+        try scrollPin(pin, by: 30_000, modifiers: .maskShift)
+        pin.window.display()
+        try assertBoundTexturesWithinLimit()
+        let topZoomed = try centerColor(of: pin)
+        XCTAssertGreaterThan(topZoomed.redComponent - topZoomed.blueComponent, 0.5)
+
+        // 3. Scroll down to bottom: bottom band must be BLUE and texture within limit
+        try scrollPin(pin, by: -30_000, modifiers: .maskShift)
+        pin.window.display()
+        try assertBoundTexturesWithinLimit()
+        let bottomZoomed = try centerColor(of: pin)
+        XCTAssertGreaterThan(bottomZoomed.blueComponent - bottomZoomed.redComponent, 0.5)
+    }
+
+    @MainActor
+    func testHiddenColdPinSpillClearsSublayerContentsAndRestoresVisually() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-cold-layer-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var config = AirSnipConfig()
+        config.pinHistoryLimit = 0
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let manager = PinManager(pasteboard: board, historyConfigURL: root.appendingPathComponent("config.json"), historyLimit: 0) { _ in root }
+        manager.getConfig = { config }
+        defer { manager.closeAll() }
+
+        let image = try makeImage(width: 240, height: 180) { ctx in
+            ctx.setFillColor(CGColor(srgbRed: 0.0, green: 0.5, blue: 1.0, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 180))
+        }
+        XCTAssertTrue(manager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: config))
+        let pin = try XCTUnwrap(manager.windows.last)
+        let oldView = try XCTUnwrap(pin.window.contentView)
+        pin.adjustZoom(delta: 1, anchorInWindow: NSPoint(x: oldView.bounds.midX, y: oldView.bounds.midY))
+        pin.window.display()
+        let oldRoot = try XCTUnwrap(oldView.layer)
+        XCTAssertTrue(allLayers(under: oldRoot).contains { $0.contents != nil })
+
+        manager.changeVisibility(.hideAll)
+        await withCheckedContinuation { done in
+            manager.annotationCompressionQueue.async { DispatchQueue.main.async { done.resume() } }
+        }
+        // Drain main queue callback from coldStore.write
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(pin.window.contentView)
+        XCTAssertTrue(allLayers(under: oldRoot).allSatisfy { $0.contents == nil },
+                      "Detached pin sublayers must not retain image or badge contents during cold spill")
+
+        manager.changeVisibility(.showAll)
+        for _ in 0..<40 where !pin.window.isVisible {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(pin.window.isVisible)
+        let restoredColor = try centerColor(of: pin)
+        XCTAssertGreaterThan(restoredColor.blueComponent - restoredColor.redComponent, 0.5)
+    }
+
+    private func allLayers(under layer: CALayer) -> [CALayer] {
+        [layer] + (layer.sublayers ?? []).flatMap(allLayers(under:))
+    }
+
+    @MainActor
+    func testBenchmarkSixActive4KPinsMemoryFootprint() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ISNIP_RUN_MEMORY_BENCH"] == "1",
+                          "Opt-in Release 6x4K active pin memory benchmark")
+        _ = NSApplication.shared
+        func footprintMB() -> (fp: Double, peak: Double) {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+            let kr = withUnsafeMutablePointer(to: &info) { ptr in
+                ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            guard kr == KERN_SUCCESS else { return (-1, -1) }
+            return (Double(info.phys_footprint) / 1_048_576.0, Double(info.ledger_phys_footprint_peak) / 1_048_576.0)
+        }
+        func makeNoisy4K(seed: UInt64) throws -> CGImage {
+            let w = 3840, h = 2160
+            var bytes = [UInt8](repeating: 255, count: w * h * 4)
+            var s = seed &+ 0x9e3779b97f4a7c15
+            bytes.withUnsafeMutableBufferPointer { buf in
+                let p = buf.baseAddress!
+                for i in stride(from: 0, to: w * h * 4, by: 4) {
+                    s ^= s &<< 13; s ^= s &>> 7; s ^= s &<< 17
+                    p[i] = UInt8(truncatingIfNeeded: s)
+                    p[i + 1] = UInt8(truncatingIfNeeded: s >> 8)
+                    p[i + 2] = UInt8(truncatingIfNeeded: s >> 16)
+                    p[i + 3] = 255
+                }
+            }
+            let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
+            return try XCTUnwrap(CGImage(
+                width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+            ))
+        }
+        var config = AirSnipConfig()
+        config.pinHistoryLimit = 0
+        config.pinMaxCount = 12
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let manager = PinManager(pasteboard: board, historyConfigURL: nil, historyLimit: 0) { _ in
+            FileManager.default.temporaryDirectory
+        }
+        manager.getConfig = { config }
+        defer { manager.closeAll() }
+
+        let before = footprintMB()
+        for i in 0..<6 {
+            try autoreleasepool {
+                let img = try makeNoisy4K(seed: UInt64(900 + i))
+                XCTAssertTrue(manager.createPin(cgImage: img, backingScale: 2, preferredScreenOriginAppKit: nil, config: config))
+                let pin = try XCTUnwrap(manager.windows.last)
+                pin.window.display()
+                CATransaction.flush()
+                _ = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(pin.window.windowNumber))
+            }
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        let during = footprintMB()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/footprint")
+        proc.arguments = ["\(getpid())"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        try? proc.run(); proc.waitUntilExit()
+        let report = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        print(String(format: "[BENCH-PIN-6x4K] before=%.1f MB during=%.1f MB peak=%.1f MB delta=+%.1f MB",
+                     before.fp, during.fp, during.peak, during.fp - before.fp))
+        for line in report.split(separator: "\n") where line.contains("Malloc Large") || line.contains("CoreAnimation") || line.contains("IOSurface") || line.contains("CG Image") || line.contains("Owned physical") {
+            print("[BENCH-PIN-6x4K] " + line)
+        }
+        XCTAssertLessThan(during.fp, 240.0, "6x4K active pins should avoid duplicate CPU window backing buffers")
+    }
+
+    @MainActor
     private func dragPinImage(_ pin: PinWindowController, dx: CGFloat, dy: CGFloat) throws {
         let view = try XCTUnwrap(pin.window.contentView)
         let start = NSPoint(x: view.bounds.midX, y: view.bounds.midY)

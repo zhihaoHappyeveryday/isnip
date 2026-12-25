@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Combine
+import QuartzCore
 import AirSnipCore
 
 @MainActor
@@ -669,6 +670,84 @@ extension CGImage {
     }
 }
 
+private struct PinImageProjection {
+    static let maxGPUTextureDimension = 16_384
+
+    let image: CGImage
+    let frame: NSRect
+    let contentsRect: CGRect
+
+    static func resolve(
+        image: CGImage,
+        projectedTo imageRect: NSRect,
+        viewport: NSRect,
+        backingScale: CGFloat
+    ) -> PinImageProjection? {
+        let visible = viewport.intersection(imageRect)
+        guard !visible.isEmpty, imageRect.width > 0, imageRect.height > 0 else { return nil }
+        if image.width <= maxGPUTextureDimension, image.height <= maxGPUTextureDimension {
+            let rx = max(0, min(1, (visible.minX - imageRect.minX) / imageRect.width))
+            let ry = max(0, min(1, (visible.minY - imageRect.minY) / imageRect.height))
+            let rw = max(0, min(1 - rx, visible.width / imageRect.width))
+            let rh = max(0, min(1 - ry, visible.height / imageRect.height))
+            return PinImageProjection(
+                image: image,
+                frame: visible,
+                contentsRect: CGRect(x: rx, y: ry, width: rw, height: rh)
+            )
+        }
+        // Source exceeds the 16,384 px GPU texture limit: crop top-down visible pixels,
+        // or rasterize to backing resolution when the visible slice itself exceeds the limit.
+        let scaleX = CGFloat(image.width) / imageRect.width
+        let scaleY = CGFloat(image.height) / imageRect.height
+        let source = NSRect(
+            x: (visible.minX - imageRect.minX) * scaleX,
+            y: (imageRect.maxY - visible.maxY) * scaleY,
+            width: visible.width * scaleX,
+            height: visible.height * scaleY
+        ).integral.intersection(NSRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard !source.isEmpty else { return nil }
+        if Int(source.width) <= maxGPUTextureDimension, Int(source.height) <= maxGPUTextureDimension,
+           let crop = image.cropping(to: source) {
+            let destination = NSRect(
+                x: imageRect.minX + source.minX / scaleX,
+                y: imageRect.maxY - source.maxY / scaleY,
+                width: source.width / scaleX,
+                height: source.height / scaleY
+            )
+            return PinImageProjection(
+                image: crop,
+                frame: destination,
+                contentsRect: CGRect(x: 0, y: 0, width: 1, height: 1)
+            )
+        }
+        let scale = max(1, backingScale)
+        let pixelW = min(maxGPUTextureDimension, max(1, Int(ceil(visible.width * scale))))
+        let pixelH = min(maxGPUTextureDimension, max(1, Int(ceil(visible.height * scale))))
+        let colorSpace: CGColorSpace = if let cs = image.colorSpace, cs.model == .rgb {
+            cs
+        } else {
+            CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }
+        guard let ctx = CGContext(
+            data: nil, width: pixelW, height: pixelH,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.scaleBy(x: CGFloat(pixelW) / visible.width, y: CGFloat(pixelH) / visible.height)
+        ctx.translateBy(x: -visible.minX, y: -visible.minY)
+        image.drawVisibleRegion(in: ctx, projectedTo: imageRect, clippedTo: visible)
+        guard let raster = ctx.makeImage() else { return nil }
+        return PinImageProjection(
+            image: raster,
+            frame: visible,
+            contentsRect: CGRect(x: 0, y: 0, width: 1, height: 1)
+        )
+    }
+}
+
 @MainActor
 public final class PinWindowController: NSObject, NSWindowDelegate {
     fileprivate static let defaultVisibleFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -844,7 +923,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     private func setPinFrame(_ frame: NSRect) {
         window.setFrame(frame, display: false)
         contentView.frame = NSRect(origin: .zero, size: frame.size)
-        contentView.needsDisplay = true
+        contentView.syncLayers()
+        window.invalidateShadow()
     }
 
     private func applyZoom(_ scale: CGFloat, fitted: Bool, anchor: NSPoint, movingToScreen: Bool = false) {
@@ -878,7 +958,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     fileprivate func panImage(to origin: NSPoint) {
         let previousOrigin = viewport.imageRect.origin
         viewport.pan(to: origin)
-        if viewport.imageRect.origin != previousOrigin { contentView.needsDisplay = true }
+        if viewport.imageRect.origin != previousOrigin { contentView.syncLayers() }
     }
 
     fileprivate func browseVertically(by distance: CGFloat) {
@@ -940,7 +1020,6 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
     private func releaseHiddenBacking() {
         let canvas = contentView
         window.contentView = nil
-        canvas.layer?.contents = nil
         canvas.detach()
         contentView = PinCanvasView(frame: canvas.frame)
         contentView.owner = self
@@ -986,7 +1065,9 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
         }
         originalLease = nil
         acceptAnnotationState(output.state)
-        contentView.needsDisplay = true
+        contentView.invalidateImage()
+        contentView.syncLayers()
+        window.invalidateShadow()
     }
 
     fileprivate func restoreFrameAfterHiding(_ original: CGRect, on recoveryFrames: [CGRect]) {
@@ -1147,7 +1228,8 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     public func setShowBorder(_ on: Bool) {
         showBorder = on
-        contentView.needsDisplay = true
+        contentView.syncLayers()
+        window.invalidateShadow()
     }
 
     public func setClickThrough(_ on: Bool) {
@@ -1296,16 +1378,172 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         case image(mouse: NSPoint, origin: NSPoint)
     }
 
+    private struct ImageRenderKey: Equatable {
+        let imageRect: NSRect
+        let bounds: NSRect
+        let backingScale: CGFloat
+    }
+
+    private static let cornerRadius: CGFloat = 6.5
+    private static let disabledActions: [String: CAAction] = [
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "frame": NSNull(),
+        "contents": NSNull(),
+        "contentsRect": NSNull(),
+        "contentsScale": NSNull(),
+        "hidden": NSNull(),
+        "borderColor": NSNull(),
+        "borderWidth": NSNull(),
+        "backgroundColor": NSNull(),
+        "cornerRadius": NSNull(),
+        "masksToBounds": NSNull()
+    ]
+
     weak var owner: PinWindowController?
     private var drag: Drag?
     private var badgeText: String?
     private var badgeClearTask: Task<Void, Never>?
+    private var lastImageKey: ImageRenderKey?
+    private var imageInvalidated = true
+
+    private let contentClipLayer = CALayer()
+    private let imageLayer = CALayer()
+    private let gripBackgroundLayer = CALayer()
+    private let gripMarkLayer = CALayer()
+    private let outerBorderLayer = CALayer()
+    private let innerBorderLayer = CALayer()
+    private let badgeLayer = CALayer()
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        configureStaticLayerProperties()
+        if let root = layer { attachSublayers(to: root) }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func makeBackingLayer() -> CALayer {
+        let root = super.makeBackingLayer()
+        attachSublayers(to: root)
+        return root
+    }
+
+    private func configureStaticLayerProperties() {
+        contentClipLayer.actions = Self.disabledActions
+        contentClipLayer.cornerRadius = Self.cornerRadius
+        contentClipLayer.masksToBounds = true
+
+        imageLayer.actions = Self.disabledActions
+        imageLayer.contentsGravity = .resize
+        imageLayer.minificationFilter = .trilinear
+        imageLayer.magnificationFilter = .linear
+
+        gripBackgroundLayer.actions = Self.disabledActions
+        gripBackgroundLayer.backgroundColor = CGColor(gray: 0.1, alpha: 0.7)
+        gripBackgroundLayer.cornerRadius = 5
+        gripBackgroundLayer.isHidden = true
+
+        gripMarkLayer.actions = Self.disabledActions
+        gripMarkLayer.backgroundColor = CGColor(gray: 1, alpha: 0.9)
+        gripMarkLayer.isHidden = true
+
+        contentClipLayer.addSublayer(imageLayer)
+        contentClipLayer.addSublayer(gripBackgroundLayer)
+        contentClipLayer.addSublayer(gripMarkLayer)
+
+        outerBorderLayer.actions = Self.disabledActions
+
+        innerBorderLayer.actions = Self.disabledActions
+        innerBorderLayer.isHidden = true
+
+        badgeLayer.actions = Self.disabledActions
+        badgeLayer.contentsGravity = .resize
+        badgeLayer.isHidden = true
+    }
+
+    private func attachSublayers(to root: CALayer) {
+        root.actions = Self.disabledActions
+        if contentClipLayer.superlayer !== root { root.addSublayer(contentClipLayer) }
+        if outerBorderLayer.superlayer !== root { root.addSublayer(outerBorderLayer) }
+        if innerBorderLayer.superlayer !== root { root.addSublayer(innerBorderLayer) }
+        if badgeLayer.superlayer !== root { root.addSublayer(badgeLayer) }
+        syncBackingScale(on: root)
+    }
+
+    private var currentBackingScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
+    private func syncBackingScale(on root: CALayer? = nil) {
+        let targetRoot = root ?? layer
+        let scale = currentBackingScale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        targetRoot?.contentsScale = scale
+        contentClipLayer.contentsScale = scale
+        imageLayer.contentsScale = scale
+        gripBackgroundLayer.contentsScale = scale
+        gripMarkLayer.contentsScale = scale
+        outerBorderLayer.contentsScale = scale
+        innerBorderLayer.contentsScale = scale
+        badgeLayer.contentsScale = scale
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        if let root = layer { attachSublayers(to: root) }
+        syncLayers()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScale()
+        syncLayers()
+        if badgeText != nil { updateBadgeLayer() }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if badgeText != nil { updateBadgeLayer() }
+    }
+
+    func invalidateImage() {
+        imageInvalidated = true
+        lastImageKey = nil
+    }
+
+    func syncLayers() {
+        if let root = layer { attachSublayers(to: root) }
+        updateLayer()
+    }
 
     func detach() {
         owner = nil
         badgeClearTask?.cancel()
         badgeClearTask = nil
+        badgeText = nil
+        lastImageKey = nil
+        imageInvalidated = true
         endInteractions()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        layer?.contents = nil
+        imageLayer.contents = nil
+        badgeLayer.contents = nil
+        badgeLayer.isHidden = true
+        gripBackgroundLayer.isHidden = true
+        gripMarkLayer.isHidden = true
+        outerBorderLayer.isHidden = true
+        innerBorderLayer.isHidden = true
     }
 
     func endInteractions() {
@@ -1335,79 +1573,155 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
 
     func showBadgeTemporarily(_ text: String) {
         badgeText = text
-        needsDisplay = true
+        updateBadgeLayer()
         badgeClearTask?.cancel()
         badgeClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 850_000_000)
             guard !Task.isCancelled else { return }
             self?.badgeText = nil
-            self?.needsDisplay = true
+            self?.updateBadgeLayer()
         }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let owner, let image = owner.residentImage, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let r: CGFloat = 6.5
-        let clipPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+    override func updateLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
 
-        ctx.saveGState()
-        ctx.addPath(clipPath)
-        ctx.clip()
-        ctx.interpolationQuality = .high
-        image.drawVisibleRegion(in: ctx, projectedTo: owner.viewport.imageRect, clippedTo: bounds)
+        guard let owner, let image = owner.residentImage else {
+            imageLayer.contents = nil
+            imageLayer.isHidden = true
+            gripBackgroundLayer.isHidden = true
+            gripMarkLayer.isHidden = true
+            outerBorderLayer.isHidden = true
+            innerBorderLayer.isHidden = true
+            badgeLayer.contents = nil
+            badgeLayer.isHidden = true
+            lastImageKey = nil
+            return
+        }
+
+        let scale = currentBackingScale
+        contentClipLayer.frame = bounds
+
+        let imageKey = ImageRenderKey(imageRect: owner.viewport.imageRect, bounds: bounds, backingScale: scale)
+        if imageInvalidated || lastImageKey != imageKey {
+            if let projection = PinImageProjection.resolve(
+                image: image,
+                projectedTo: owner.viewport.imageRect,
+                viewport: bounds,
+                backingScale: scale
+            ) {
+                imageLayer.isHidden = false
+                imageLayer.frame = projection.frame
+                imageLayer.contentsRect = projection.contentsRect
+                if (imageLayer.contents as AnyObject?) !== projection.image {
+                    imageLayer.contents = projection.image
+                }
+            } else {
+                imageLayer.isHidden = true
+                imageLayer.contents = nil
+            }
+            lastImageKey = imageKey
+            imageInvalidated = false
+        }
+
         if owner.canDragImageHorizontally {
             let grip = moveGrip.insetBy(dx: min(4, moveGrip.width / 4), dy: min(4, moveGrip.height / 4))
-            ctx.setFillColor(CGColor(gray: 0.1, alpha: 0.7))
-            ctx.addPath(CGPath(roundedRect: grip, cornerWidth: 5, cornerHeight: 5, transform: nil))
-            ctx.fillPath()
+            gripBackgroundLayer.frame = grip
+            gripBackgroundLayer.isHidden = false
             let mark = NSRect(x: grip.midX - grip.width / 4, y: grip.midY - 1, width: grip.width / 2, height: 2)
-            ctx.setFillColor(CGColor(gray: 1, alpha: 0.9))
-            ctx.fill(mark)
+            gripMarkLayer.frame = mark
+            gripMarkLayer.isHidden = false
+        } else {
+            gripBackgroundLayer.isHidden = true
+            gripMarkLayer.isHidden = true
         }
-        ctx.restoreGState()
 
+        let r = Self.cornerRadius
+        outerBorderLayer.isHidden = false
         if owner.showBorder {
-            let outerRect = bounds.insetBy(dx: 0.65, dy: 0.65)
-            let outerPath = CGPath(roundedRect: outerRect, cornerWidth: max(1, r - 0.65), cornerHeight: max(1, r - 0.65), transform: nil)
-            ctx.addPath(outerPath)
-            ctx.setStrokeColor(CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.72))
-            ctx.setLineWidth(1.3)
-            ctx.strokePath()
+            outerBorderLayer.frame = bounds
+            outerBorderLayer.cornerRadius = r
+            outerBorderLayer.borderColor = CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.72)
+            outerBorderLayer.borderWidth = 1.3
 
-            let innerRect = bounds.insetBy(dx: 1.55, dy: 1.55)
-            let innerPath = CGPath(roundedRect: innerRect, cornerWidth: max(1, r - 1.55), cornerHeight: max(1, r - 1.55), transform: nil)
-            ctx.addPath(innerPath)
-            ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.85))
-            ctx.setLineWidth(0.8)
-            ctx.strokePath()
+            innerBorderLayer.frame = bounds.insetBy(dx: 1.15, dy: 1.15)
+            innerBorderLayer.cornerRadius = max(1, r - 1.15)
+            innerBorderLayer.borderColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.85)
+            innerBorderLayer.borderWidth = 0.8
+            innerBorderLayer.isHidden = false
         } else {
             // Subtle crisp hairline rim even when border is toggled off so light-on-light pins stay defined
-            let insetRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-            let borderPath = CGPath(roundedRect: insetRect, cornerWidth: max(1, r - 0.5), cornerHeight: max(1, r - 0.5), transform: nil)
-            ctx.addPath(borderPath)
-            ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14))
-            ctx.setLineWidth(0.8)
-            ctx.strokePath()
+            outerBorderLayer.frame = bounds.insetBy(dx: 0.1, dy: 0.1)
+            outerBorderLayer.cornerRadius = max(1, r - 0.1)
+            outerBorderLayer.borderColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14)
+            outerBorderLayer.borderWidth = 0.8
+            innerBorderLayer.isHidden = true
         }
 
-        if let badge = badgeText {
-            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-            let fg = isDark
-                ? NSColor(srgbRed: 0.957, green: 0.957, blue: 0.965, alpha: 1)
-                : NSColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1)
-            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
-            let sz = (badge as NSString).size(withAttributes: attrs)
-            let pill = NSRect(x: 9, y: bounds.height - sz.height - 15, width: sz.width + 16, height: sz.height + 7)
-            guard bounds.contains(pill) else { return }
-            let path = NSBezierPath(roundedRect: pill, xRadius: 6.0, yRadius: 6.0)
+        if badgeText != nil {
+            updateBadgeLayer()
+        }
+    }
+
+    private func updateBadgeLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard let badge = badgeText else {
+            badgeLayer.contents = nil
+            badgeLayer.isHidden = true
+            return
+        }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        let fg = isDark
+            ? NSColor(srgbRed: 0.957, green: 0.957, blue: 0.965, alpha: 1)
+            : NSColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
+        let sz = (badge as NSString).size(withAttributes: attrs)
+        let pill = NSRect(x: 9, y: bounds.height - sz.height - 15, width: sz.width + 16, height: sz.height + 7)
+        guard bounds.contains(pill) else {
+            badgeLayer.contents = nil
+            badgeLayer.isHidden = true
+            return
+        }
+        let pad: CGFloat = 1
+        let layerRect = pill.insetBy(dx: -pad, dy: -pad)
+        let scale = max(1, currentBackingScale)
+        let pixelW = max(1, Int(ceil(layerRect.width * scale)))
+        let pixelH = max(1, Int(ceil(layerRect.height * scale)))
+        guard let ctx = CGContext(
+            data: nil, width: pixelW, height: pixelH,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            badgeLayer.contents = nil
+            badgeLayer.isHidden = true
+            return
+        }
+        ctx.scaleBy(x: scale, y: scale)
+        let localPill = NSRect(origin: NSPoint(x: pad, y: pad), size: pill.size)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let path = NSBezierPath(roundedRect: localPill, xRadius: 6.0, yRadius: 6.0)
             (isDark ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.125, alpha: 0.96) : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)).setFill()
             path.fill()
             (isDark ? NSColor(srgbRed: 0.22, green: 0.22, blue: 0.26, alpha: 1) : NSColor(srgbRed: 0.86, green: 0.86, blue: 0.89, alpha: 1)).setStroke()
             path.lineWidth = 1.0
             path.stroke()
-            (badge as NSString).draw(at: NSPoint(x: pill.minX + 8, y: pill.minY + 3.5), withAttributes: attrs)
+            (badge as NSString).draw(at: NSPoint(x: localPill.minX + 8, y: localPill.minY + 3.5), withAttributes: attrs)
         }
+        NSGraphicsContext.restoreGraphicsState()
+
+        badgeLayer.frame = layerRect
+        badgeLayer.contentsScale = scale
+        badgeLayer.contents = ctx.makeImage()
+        badgeLayer.isHidden = false
     }
 
     override func mouseDown(with event: NSEvent) {
