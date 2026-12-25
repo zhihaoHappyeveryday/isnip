@@ -125,4 +125,94 @@ final class AnnotationPerformanceTests: XCTestCase {
         XCTAssertTrue(doc.undo())
         XCTAssertEqual(doc.objects, end)
     }
+
+    func testSpotlightEvenOddMatchesTransparencyLayerAndFallsBackOnOverlap() throws {
+        let clip = ASRect(x: 0, y: 0, width: 320, height: 220)
+        let style = AnnotationStyle(color: .init(r: 255, g: 255, b: 255))
+
+        let singleSharp = [
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(40, 30), b: ASPoint(180, 140), cornerRadius: 0))
+        ]
+        let singleRounded = [
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(40, 30), b: ASPoint(180, 140), cornerRadius: 14))
+        ]
+        let disjointRounded = [
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(20, 20), b: ASPoint(120, 110), cornerRadius: 12)),
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(160, 80), b: ASPoint(290, 190), cornerRadius: 12))
+        ]
+        let adjacentWithin1Pt = [
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(20, 20), b: ASPoint(120, 110), cornerRadius: 8)),
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(121, 20), b: ASPoint(220, 110), cornerRadius: 8))
+        ]
+        let overlapping = [
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(40, 30), b: ASPoint(190, 150), cornerRadius: 12)),
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(120, 80), b: ASPoint(260, 190), cornerRadius: 12))
+        ]
+        let offscreen = [
+            AnnotationObject(style: style, kind: .glow(a: ASPoint(500, 500), b: ASPoint(620, 620), cornerRadius: 10))
+        ]
+
+        XCTAssertTrue(AnnotationRenderer.spotlightUsesEvenOdd(singleSharp.compactMap(AnnotationRenderer.spotlightHole)))
+        XCTAssertTrue(AnnotationRenderer.spotlightUsesEvenOdd(singleRounded.compactMap(AnnotationRenderer.spotlightHole)))
+        XCTAssertTrue(AnnotationRenderer.spotlightUsesEvenOdd(disjointRounded.compactMap(AnnotationRenderer.spotlightHole)))
+        XCTAssertFalse(AnnotationRenderer.spotlightUsesEvenOdd(adjacentWithin1Pt.compactMap(AnnotationRenderer.spotlightHole)))
+        XCTAssertFalse(AnnotationRenderer.spotlightUsesEvenOdd(overlapping.compactMap(AnnotationRenderer.spotlightHole)))
+
+        func renderSpotlight(_ objects: [AnnotationObject], scale: Int, reference: Bool) throws -> PixelBufferRGBA {
+            let w = Int(clip.width) * scale, h = Int(clip.height) * scale
+            let ctx = try XCTUnwrap(CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+            ctx.setFillColor(CGColor(srgbRed: 0.9, green: 0.85, blue: 0.8, alpha: 1))
+            ctx.fill(clip.cgRect)
+            if reference {
+                ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.52))
+                ctx.fill(clip.cgRect)
+                ctx.setBlendMode(.clear)
+                for (box, radius) in objects.compactMap(AnnotationRenderer.spotlightHole) {
+                    let r = min(radius, min(box.width, box.height) * 0.5)
+                    ctx.addPath(CGPath(roundedRect: box.cgRect, cornerWidth: r, cornerHeight: r, transform: nil))
+                    ctx.fillPath()
+                }
+                ctx.setBlendMode(.normal)
+                ctx.endTransparencyLayer()
+            } else {
+                AnnotationRenderer.drawAnnotations(
+                    in: ctx, objects: objects, source: nil, rawOrigin: ASPoint(0, 0),
+                    pixelScale: Double(scale), clipBounds: clip
+                )
+            }
+            return try XCTUnwrap(ctx.makeImage().flatMap(PixelBufferRGBA.init(cgImage:)))
+        }
+
+        let cases: [(String, [AnnotationObject], Int)] = [
+            ("offscreen", offscreen, 0),
+            ("singleSharp", singleSharp, 0),
+            ("singleRounded", singleRounded, 1),
+            ("disjointRounded", disjointRounded, 1),
+            ("adjacentWithin1Pt", adjacentWithin1Pt, 0),
+            ("overlapping", overlapping, 0)
+        ]
+        for scale in [1, 2] {
+            for (label, objects, maxAllowedDiff) in cases {
+                let expected = try renderSpotlight(objects, scale: scale, reference: true)
+                let actual = try renderSpotlight(objects, scale: scale, reference: false)
+                var maxDiff = 0
+                for i in 0..<expected.rgba.count {
+                    let d = abs(Int(expected.rgba[i]) - Int(actual.rgba[i]))
+                    if d > maxDiff { maxDiff = d }
+                }
+                XCTAssertLessThanOrEqual(maxDiff, maxAllowedDiff, "\(label) @\(scale)x exceeded diff tolerance")
+                if label == "overlapping" {
+                    // Overlap intersection center (155, 115) must remain bright, not dimmed by even-odd parity.
+                    let center = actual.pixel(x: 155 * scale, y: 115 * scale)
+                    XCTAssertGreaterThan(center.r, 220, "Overlapping spotlight intersection must stay bright")
+                }
+            }
+        }
+    }
 }

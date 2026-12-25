@@ -38,6 +38,13 @@ final class BlurResourceTests: XCTestCase {
         XCTAssertFalse(BoxBlurEngine.fitsTile(PixelRect(x: 0, y: 0, width: 4096, height: 2048)))
     }
 
+    func testBlurAcceleratedMatchesScalarZeroDiffAtBackdropScale() {
+        let input = transparentPattern(width: 1280, height: 720)
+        let scalar = BoxBlurEngine.blur(input, radius: 10)
+        let accelerated = BoxBlurEngine.blurAccelerated(input, radius: 10)
+        XCTAssertEqual(accelerated, scalar, "Backdrop vImage blur must match scalar BoxBlurEngine.blur with 0/255 diff")
+    }
+
     func testStrictOutputMatchesScalarWithTransparentEdgesAndOverlappingObjects() throws {
         let input = try XCTUnwrap(transparentPattern(width: 547, height: 1029).makeCGImage())
         let black = AnnotationStyle(color: RGBAColor(hex: 0x060514))

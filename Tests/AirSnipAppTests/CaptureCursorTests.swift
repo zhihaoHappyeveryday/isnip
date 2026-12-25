@@ -2544,6 +2544,95 @@ final class CaptureCursorTests: XCTestCase {
         await fulfillment(of: [returned], timeout: 3)
     }
 
+    func testDisplayReadersRunsWindowListAndShareableContentConcurrently() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let display = CaptureDisplay(id: 77, screen: fixture.screen, frame: fixture.frame, scale: 2)
+        let shareableEntered = DispatchSemaphore(value: 0)
+        final class OverlapState: @unchecked Sendable {
+            let lock = NSLock()
+            var windowObservedShareable = false
+        }
+        let state = OverlapState()
+        do {
+            _ = try await ScreenCaptureService.displayReaders(
+                for: [display],
+                windowList: {
+                    if shareableEntered.wait(timeout: .now() + .milliseconds(400)) == .success {
+                        state.lock.withLock { state.windowObservedShareable = true }
+                    }
+                    return []
+                },
+                shareableContent: {
+                    shareableEntered.signal()
+                    throw CancellationError()
+                }
+            )
+        } catch is CancellationError {
+            // Expected synthetic termination after proving overlap.
+        }
+        XCTAssertTrue(state.lock.withLock { state.windowObservedShareable },
+                      "shareableContent must start while windowList is still running")
+    }
+
+    func testOverlayBackdropPrebuildsOffMainThreadMatchesScalarAndCancelsOnRelease() async throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let w = 640, h = 400
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let o = (y * w + x) * 4
+                rgba[o] = UInt8((x * 3 + y) & 0xFF)
+                rgba[o + 1] = UInt8((y * 5) & 0xFF)
+                rgba[o + 2] = UInt8(((x ^ y) * 7) & 0xFF)
+            }
+        }
+        let sourceImage = try XCTUnwrap(PixelBufferRGBA(width: w, height: h, rgba: rgba).makeCGImage())
+        let snapshot = CapturedScreenSnapshot(
+            screen: fixture.screen,
+            frameInGlobalAppKit: CGRect(x: 0, y: 0, width: 320, height: 200),
+            frameTopDown: ASRect(x: 0, y: 0, width: 320, height: 200),
+            cgImage: sourceImage,
+            backingScale: 2,
+            windowsLocalTopDown: []
+        )
+
+        // 1. Async prebuild completes off main thread and matches scalar BoxBlurEngine.blur (0/255 diff).
+        let session = fixture.controller.makeSessionCoordinator(mode: .normalCapture)
+        session.startWithSnapshots([snapshot])
+        defer { session.cancelSession() }
+        let canvas = try XCTUnwrap(session.screenControllers.first?.canvasView)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !canvas.hasPreparedBackdrop, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(canvas.hasPreparedBackdrop, "Backdrop should prebuild asynchronously upon snapshot arrival")
+        let actual = try XCTUnwrap(canvas.resolvedBackdrop().flatMap(PixelBufferRGBA.init(cgImage:)))
+
+        // Independent scalar oracle
+        let dsW = max(64, w / 4), dsH = max(64, h / 4)
+        var buf = [UInt8](repeating: 0, count: dsW * dsH * 4)
+        let ctx = try XCTUnwrap(CGContext(
+            data: &buf, width: dsW, height: dsH, bitsPerComponent: 8, bytesPerRow: dsW * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.interpolationQuality = .medium
+        ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: dsW, height: dsH))
+        let expected = try XCTUnwrap(BoxBlurEngine.blur(PixelBufferRGBA(width: dsW, height: dsH, rgba: buf), radius: 10).makeCGImage().flatMap(PixelBufferRGBA.init(cgImage:)))
+        XCTAssertEqual(actual, expected)
+
+        // 2. Immediate cancel/release before prebuild finishes must prevent stale writeback.
+        let session2 = fixture.controller.makeSessionCoordinator(mode: .normalCapture)
+        session2.startWithSnapshots([snapshot])
+        let canvas2 = try XCTUnwrap(session2.screenControllers.first?.canvasView)
+        session2.cancelSession()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(canvas2.hasPreparedBackdrop, "Released canvas must not receive stale prebuilt backdrop")
+        XCTAssertNil(canvas2.resolvedBackdrop())
+    }
+
     func testCaptureValidatesDisplayIdentityAndGeometryAtSealingNotOnlyOnArrival() async throws {
         let fixture = try CursorFixture()
         defer { fixture.cleanup() }

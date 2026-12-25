@@ -207,6 +207,11 @@ public enum BoxBlurEngine {
         accelerated(source, radius: radius, core: core) ?? blur(source, radius: radius).cropped(to: core)
     }
 
+    /// Six-pass vImage box blur on arm64 (0/255 diff vs `blur`), falling back to scalar `blur`.
+    package static func blurAccelerated(_ source: PixelBufferRGBA, radius: Int) -> PixelBufferRGBA {
+        accelerated(source, radius: radius) ?? blur(source, radius: radius)
+    }
+
     // vImage rounds each 1-D pass to the nearest byte, just like the scalar
     // passes. A single 2-D box would lose that intermediate rounding.
     static func accelerated(_ source: PixelBufferRGBA, radius: Int, core: PixelRect? = nil) -> PixelBufferRGBA? {

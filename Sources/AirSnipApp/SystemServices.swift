@@ -221,11 +221,20 @@ public enum ScreenCaptureService {
         }
     ) async throws -> [CGDirectDisplayID: FirstCapture.FrameRead] {
         guard let primaryHeight = displays.first?.frame.height else { return [:] }
-        // CoreGraphics performs a synchronous IPC to WindowServer. Keep the enumeration
-        // slot until it actually returns, without occupying the UI thread during that wait.
-        let globalWindows = await Task.detached(priority: .userInitiated, operation: windowList).value
+        // Run CoreGraphics window enumeration concurrently with ScreenCaptureKit discovery.
+        // Always await the detached window list before returning or throwing so the physical
+        // enumeration slot stays occupied until WindowServer actually answers.
+        let windowTask = Task.detached(priority: .userInitiated, operation: windowList)
+        async let globalWindowsTask = windowTask.value
+        let shareable: SCShareableContent
+        do {
+            shareable = try await shareableContent()
+        } catch {
+            _ = await globalWindowsTask
+            throw error
+        }
+        let globalWindows = await globalWindowsTask
         try Task.checkCancellation()
-        let shareable = try await shareableContent()
         let excluded = shareable.windows.filter { excludingWindowNumbers.contains(Int($0.windowID)) }
         var readers: [CGDirectDisplayID: FirstCapture.FrameRead] = [:]
         for display in displays {

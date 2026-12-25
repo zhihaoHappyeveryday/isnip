@@ -307,18 +307,33 @@ public enum AnnotationRenderer {
         // An offscreen spotlight still dims this tile. Only its hole can be culled.
         let holes = objects.compactMap(spotlightHole)
         if !holes.isEmpty {
+            let visibleHoles = holes.filter { $0.0.cgRect.insetBy(dx: -1, dy: -1).intersects(visible) }
             ctx.saveGState()
             ctx.setBlendMode(.normal)
-            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.52))
-            ctx.fill(clipBounds.cgRect)
-            ctx.setBlendMode(.clear)
-            for (box, radius) in holes where box.cgRect.insetBy(dx: -1, dy: -1).intersects(visible) {
-                ctx.addPath(roundedPath(box, radius: radius))
-                ctx.fillPath()
+            if visibleHoles.isEmpty {
+                ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.52))
+                ctx.fill(clipBounds.cgRect)
+            } else if spotlightUsesEvenOdd(visibleHoles) {
+                let mask = CGMutablePath()
+                mask.addRect(clipBounds.cgRect)
+                for (box, radius) in visibleHoles {
+                    mask.addPath(roundedPath(box, radius: radius))
+                }
+                ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.52))
+                ctx.addPath(mask)
+                ctx.fillPath(using: .evenOdd)
+            } else {
+                ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.52))
+                ctx.fill(clipBounds.cgRect)
+                ctx.setBlendMode(.clear)
+                for (box, radius) in visibleHoles {
+                    ctx.addPath(roundedPath(box, radius: radius))
+                    ctx.fillPath()
+                }
+                ctx.setBlendMode(.normal)
+                ctx.endTransparencyLayer()
             }
-            ctx.setBlendMode(.normal)
-            ctx.endTransparencyLayer()
             ctx.restoreGState()
         }
 
@@ -379,6 +394,17 @@ public enum AnnotationRenderer {
         guard case .glow(let a, let b, let radius) = object.kind else { return nil }
         let box = ASRect.between(a, b)
         return box.width > 0.5 && box.height > 0.5 ? (box, radius) : nil
+    }
+
+    package static func spotlightUsesEvenOdd(_ visibleHoles: [(ASRect, Double)]) -> Bool {
+        guard visibleHoles.count > 1 else { return true }
+        let expanded = visibleHoles.map { $0.0.cgRect.insetBy(dx: -1, dy: -1) }
+        for i in 0..<expanded.count {
+            for j in (i + 1)..<expanded.count where expanded[i].intersects(expanded[j]) {
+                return false
+            }
+        }
+        return true
     }
 
     private static func roundedPath(_ box: ASRect, radius: Double) -> CGPath {
