@@ -738,8 +738,11 @@ enum SmokeTestRunner {
         }
 
         func verifyCopies(of pin: PinWindowController, image: CGImage) -> Bool {
-            guard pressCopy(on: pin, modifiers: .command),
-                  let clip = OutputService.readImageFromClipboard(from: pasteboard),
+            guard pressCopy(on: pin, modifiers: .command) else {
+                return fail("Command-C should copy the current pin image")
+            }
+            waitForClipboard(app)
+            guard let clip = OutputService.readImageFromClipboard(from: pasteboard),
                   PixelBufferRGBA(cgImage: clip.cgImage) == PixelBufferRGBA(cgImage: image) else {
                 return fail("Command-C should copy the current pin image")
             }
@@ -793,8 +796,11 @@ enum SmokeTestRunner {
         guard let imagePin = pins.windows.last, let imageMenu = menu(for: imagePin),
               imageMenu.item(withTitle: originalTextTitle) == nil,
               let copyImage = imageMenu.item(withTitle: L10n.tr("复制", "Copy")), let copyAction = copyImage.action,
-              NSApp.sendAction(copyAction, to: copyImage.target, from: copyImage),
-              let clip = OutputService.readImageFromClipboard(from: pasteboard),
+              NSApp.sendAction(copyAction, to: copyImage.target, from: copyImage) else {
+            return fail("An ordinary image pin should still copy its image and omit Copy Original Text")
+        }
+        waitForClipboard(app)
+        guard let clip = OutputService.readImageFromClipboard(from: pasteboard),
               PixelBufferRGBA(cgImage: clip.cgImage) == PixelBufferRGBA(cgImage: image) else {
             return fail("An ordinary image pin should still copy its image and omit Copy Original Text")
         }
