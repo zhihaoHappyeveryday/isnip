@@ -770,37 +770,119 @@ public enum ImageEncoder {
 public enum VP8LLosslessEncoder {
     private static let clOrder = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
-    private struct BitWriter {
-        private(set) var bytes: [UInt8] = []
+    private final class BitWriter {
+        private var storage: UnsafeMutablePointer<UInt8>?
+        private var capacity: Int
+        private(set) var offset: Int
         private var buffer: UInt64 = 0
         private var bitCount: Int = 0
 
-        mutating func writeBits(_ value: Int, count: Int) {
+        init(initialCapacity: Int, headerBytes: Int) {
+            let cap = max(headerBytes + 64, initialCapacity)
+            let raw = malloc(cap)!.assumingMemoryBound(to: UInt8.self)
+            storage = raw
+            capacity = cap
+            offset = headerBytes
+        }
+
+        deinit {
+            if let storage { free(storage) }
+        }
+
+        @inline(never)
+        private func grow(for extra: Int) {
+            let required = offset + extra
+            var newCap = capacity
+            while newCap < required { newCap = max(newCap * 2, required) }
+            let next = realloc(storage, newCap)!.assumingMemoryBound(to: UInt8.self)
+            storage = next
+            capacity = newCap
+        }
+
+        @inline(__always)
+        func writeBits(_ value: Int, count: Int) {
             guard count > 0 else { return }
-            let mask: UInt64 = count == 64 ? ~0 : ((1 << count) - 1)
-            buffer |= (UInt64(bitPattern: Int64(value)) & mask) << bitCount
+            let mask: UInt64 = (UInt64(1) &<< count) &- 1
+            writeMaskedBits(UInt64(bitPattern: Int64(value)) & mask, count: count)
+        }
+
+        @inline(__always)
+        func writeMaskedBits(_ value: UInt64, count: Int) {
+            buffer |= value &<< bitCount
             bitCount += count
-            while bitCount >= 8 {
-                bytes.append(UInt8(truncatingIfNeeded: buffer))
-                buffer >>= 8
-                bitCount -= 8
+            if bitCount >= 32 {
+                if offset + 4 > capacity { grow(for: 4) }
+                UnsafeMutableRawPointer(storage!).storeBytes(
+                    of: UInt32(truncatingIfNeeded: buffer).littleEndian,
+                    toByteOffset: offset,
+                    as: UInt32.self
+                )
+                offset += 4
+                buffer >>= 32
+                bitCount -= 32
             }
         }
 
-        mutating func finish() -> [UInt8] {
-            if bitCount > 0 {
-                bytes.append(UInt8(truncatingIfNeeded: buffer))
-                buffer = 0
-                bitCount = 0
+        func flushBits() {
+            if offset + 8 > capacity { grow(for: 8) }
+            let dst = storage!
+            while bitCount > 0 {
+                dst[offset] = UInt8(truncatingIfNeeded: buffer)
+                offset += 1
+                buffer >>= 8
+                bitCount = max(0, bitCount - 8)
             }
-            return bytes
+        }
+
+        func appendByte(_ byte: UInt8) {
+            if offset + 1 > capacity { grow(for: 1) }
+            storage![offset] = byte
+            offset += 1
+        }
+
+        func appendBytes(_ bytes: [UInt8]) {
+            guard !bytes.isEmpty else { return }
+            if offset + bytes.count > capacity { grow(for: bytes.count) }
+            bytes.withUnsafeBufferPointer { src in
+                _ = memcpy(storage! + offset, src.baseAddress!, bytes.count)
+            }
+            offset += bytes.count
+        }
+
+        func appendU32LE(_ value: UInt32) {
+            if offset + 4 > capacity { grow(for: 4) }
+            UnsafeMutableRawPointer(storage!).storeBytes(of: value.littleEndian, toByteOffset: offset, as: UInt32.self)
+            offset += 4
+        }
+
+        func writeHeader(_ body: (UnsafeMutablePointer<UInt8>) -> Void) {
+            body(storage!)
+        }
+
+        func takeData() -> Data {
+            let ptr = storage!
+            let count = offset
+            storage = nil
+            return Data(bytesNoCopy: ptr, count: count, deallocator: .free)
         }
     }
 
     private struct PrefixCode {
         let lengths: [Int]
         let codes: [Int]
+        let packed: [UInt64] // (UInt64(length) << 32) | UInt64(code); length == 0 for single-symbol tree
         let singleSymbol: Int?
+
+        init(lengths: [Int], codes: [Int], singleSymbol: Int?) {
+            self.lengths = lengths
+            self.codes = codes
+            self.singleSymbol = singleSymbol
+            if singleSymbol != nil {
+                self.packed = Array(repeating: 0, count: lengths.count)
+            } else {
+                self.packed = (0..<lengths.count).map { (UInt64(lengths[$0]) << 32) | UInt64(codes[$0]) }
+            }
+        }
     }
 
     private static func reverseBits(_ code: Int, length: Int) -> Int {
@@ -849,26 +931,77 @@ public enum VP8LLosslessEncoder {
             return res
         }
 
+        struct Node {
+            let weight: Int
+            let symbol: Int
+            let left: Int
+            let right: Int
+        }
+
         var scale = 1
         while true {
-            struct Node {
-                let weight: Int
-                let symbol: Int
-                let left: Int
-                let right: Int
+            var nodes: [Node] = []
+            nodes.reserveCapacity(active.count * 2 - 1)
+            for entry in active {
+                nodes.append(Node(weight: max(1, (entry.element + scale - 1) / scale), symbol: entry.offset, left: -1, right: -1))
             }
-            var nodes: [Node] = active.map {
-                Node(weight: max(1, ($0.element + scale - 1) / scale), symbol: $0.offset, left: -1, right: -1)
+            var heap = Array(0..<nodes.count)
+
+            @inline(__always)
+            func less(_ lhs: Int, _ rhs: Int) -> Bool {
+                let lw = nodes[lhs].weight
+                let rw = nodes[rhs].weight
+                return lw != rw ? lw < rw : lhs < rhs
             }
-            var available = Array(0..<nodes.count)
-            while available.count > 1 {
-                available.sort { nodes[$0].weight < nodes[$1].weight }
-                let a = available.removeFirst()
-                let b = available.removeFirst()
-                let parent = Node(weight: nodes[a].weight + nodes[b].weight, symbol: -1, left: a, right: b)
-                nodes.append(parent)
-                available.append(nodes.count - 1)
+
+            func siftDown(_ start: Int) {
+                var idx = start
+                let count = heap.count
+                while true {
+                    let left = (idx << 1) + 1
+                    guard left < count else { break }
+                    let right = left + 1
+                    let smallest = (right < count && less(heap[right], heap[left])) ? right : left
+                    guard less(heap[smallest], heap[idx]) else { break }
+                    heap.swapAt(idx, smallest)
+                    idx = smallest
+                }
             }
+
+            func popMin() -> Int {
+                let minIdx = heap[0]
+                let last = heap.removeLast()
+                if !heap.isEmpty {
+                    heap[0] = last
+                    siftDown(0)
+                }
+                return minIdx
+            }
+
+            func push(_ nodeIndex: Int) {
+                var idx = heap.count
+                heap.append(nodeIndex)
+                while idx > 0 {
+                    let parent = (idx - 1) >> 1
+                    guard less(heap[idx], heap[parent]) else { break }
+                    heap.swapAt(idx, parent)
+                    idx = parent
+                }
+            }
+
+            if heap.count > 1 {
+                for i in stride(from: (heap.count >> 1) - 1, through: 0, by: -1) {
+                    siftDown(i)
+                }
+            }
+
+            while heap.count > 1 {
+                let a = popMin()
+                let b = popMin()
+                nodes.append(Node(weight: nodes[a].weight + nodes[b].weight, symbol: -1, left: a, right: b))
+                push(nodes.count - 1)
+            }
+
             var lengths = Array(repeating: 0, count: n)
             var maxDepth = 0
             func dfs(_ idx: Int, _ depth: Int) {
@@ -881,7 +1014,7 @@ public enum VP8LLosslessEncoder {
                     dfs(node.right, depth + 1)
                 }
             }
-            dfs(available[0], 0)
+            dfs(heap[0], 0)
             if maxDepth <= maxBits {
                 return lengths
             }
@@ -889,7 +1022,7 @@ public enum VP8LLosslessEncoder {
         }
     }
 
-    private static func writePrefixTree(_ freqs: [Int], bw: inout BitWriter) -> PrefixCode {
+    private static func writePrefixTree(_ freqs: [Int], bw: BitWriter) -> PrefixCode {
         let n = freqs.count
         var active = freqs.enumerated().filter { $0.element > 0 }.map { $0.offset }
         if active.isEmpty { active = [0] }
@@ -976,6 +1109,7 @@ public enum VP8LLosslessEncoder {
         return PrefixCode(lengths: lengths, codes: codes, singleSymbol: nil)
     }
 
+    @inline(__always)
     private static func prefixEncodeValue(_ val: Int) -> (sym: Int, extraBits: Int, extraVal: Int) {
         let v = val - 1
         if v < 4 {
@@ -1023,80 +1157,13 @@ public enum VP8LLosslessEncoder {
         let rgba = buffer.rgba
         let count = width * height
 
-        var argb = Array(repeating: UInt32(0), count: count)
-        var hasAlpha = false
-        rgba.withUnsafeBufferPointer { ptr in
-            guard let base = ptr.baseAddress else { return }
-            for idx in 0..<count {
-                let r = base[idx * 4]
-                let g = base[idx * 4 + 1]
-                let b = base[idx * 4 + 2]
-                let a = base[idx * 4 + 3]
-                if a != 255 { hasAlpha = true }
-                let rSub = r &- g
-                let bSub = b &- g
-                argb[idx] = (UInt32(a) << 24) | (UInt32(rSub) << 16) | (UInt32(g) << 8) | UInt32(bSub)
-            }
-        }
-
-        enum Op {
-            case literal(UInt32)
-            case copy(length: Int, distCode: Int)
-        }
-        var ops: [Op] = []
-        ops.reserveCapacity(count / 2)
-
-        let hashBits = 14
-        var hashTable = Array(repeating: -1, count: 1 << hashBits)
-        @inline(__always)
-        func hashPixel(_ p: UInt32) -> Int {
-            Int((p &* 0x1e35a7bd) >> (32 - hashBits))
-        }
-
-        var pos = 0
-        while pos < count {
-            let p = argb[pos]
-            var bestLen = 0
-            var bestDistCode = 0
-
-            if pos >= 1 && argb[pos - 1] == p {
-                var l = 1
-                let limit = min(4096, count - pos)
-                while l < limit && argb[pos + l] == argb[pos - 1 + l] { l += 1 }
-                if l > bestLen { bestLen = l; bestDistCode = 2 }
-            }
-            if pos >= width && argb[pos - width] == p {
-                var l = 1
-                let limit = min(4096, count - pos)
-                while l < limit && argb[pos + l] == argb[pos - width + l] { l += 1 }
-                if l > bestLen { bestLen = l; bestDistCode = 1 }
-            }
-
-            let h = hashPixel(p)
-            let prev = hashTable[h]
-            hashTable[h] = pos
-            if prev >= 0 && pos - prev <= 65536 && pos - prev != 1 && pos - prev != width && argb[prev] == p {
-                var l = 1
-                let limit = min(4096, count - pos)
-                while l < limit && argb[pos + l] == argb[prev + l] { l += 1 }
-                if l > bestLen && l >= 3 {
-                    bestLen = l
-                    bestDistCode = (pos - prev) + 120
-                }
-            }
-
-            if bestLen >= 2 {
-                ops.append(.copy(length: bestLen, distCode: bestDistCode))
-                let recordSteps = min(bestLen, 32)
-                for step in 1..<recordSteps {
-                    hashTable[hashPixel(argb[pos + step])] = pos + step
-                }
-                pos += bestLen
-            } else {
-                ops.append(.literal(p))
-                pos += 1
-            }
-        }
+        // Compact 4-byte packed token stream + 1-bit copy bitmap (4.125 B/token vs 24 B enum Op).
+        // Copy token bit layout (29 bits total): bits 17..28 = (length - 1) [0...4095], bits 0..16 = distCode [1...65656].
+        let initialCapacity = min(count, 262_144)
+        var tokens = ContiguousArray<UInt32>()
+        tokens.reserveCapacity(initialCapacity)
+        var copyBitmap = ContiguousArray<UInt64>()
+        copyBitmap.reserveCapacity((initialCapacity + 63) >> 6)
 
         var gFreq = Array(repeating: 0, count: 280)
         var rFreq = Array(repeating: 0, count: 256)
@@ -1104,20 +1171,127 @@ public enum VP8LLosslessEncoder {
         var aFreq = Array(repeating: 0, count: 256)
         var dFreq = Array(repeating: 0, count: 40)
 
-        for op in ops {
-            switch op {
-            case .literal(let px):
-                gFreq[Int((px >> 8) & 0xFF)] += 1
-                rFreq[Int((px >> 16) & 0xFF)] += 1
-                bFreq[Int(px & 0xFF)] += 1
-                aFreq[Int((px >> 24) & 0xFF)] += 1
-            case .copy(let length, let distCode):
-                gFreq[256 + prefixEncodeValue(length).sym] += 1
-                dFreq[prefixEncodeValue(distCode).sym] += 1
-            }
+        var hasAlpha = false
+        let hashBits = 14
+        var hashTable = ContiguousArray<Int32>(repeating: -1, count: 1 << hashBits)
+
+        @inline(__always)
+        func hashRawPixel(_ raw: UInt32) -> Int {
+            Int((raw &* 0x1e35a7bd) >> (32 - hashBits))
         }
 
-        var bw = BitWriter()
+        var bitWord: UInt64 = 0
+        var bitOffset = 0
+
+        @inline(__always)
+        func appendToken(_ value: UInt32, isCopy: Bool) {
+            if isCopy { bitWord |= (UInt64(1) &<< bitOffset) }
+            bitOffset += 1
+            if bitOffset == 64 {
+                copyBitmap.append(bitWord)
+                bitWord = 0
+                bitOffset = 0
+            }
+            tokens.append(value)
+        }
+
+        rgba.withUnsafeBytes { rawBuf in
+            guard let rawBase = rawBuf.baseAddress else { return }
+            let bytes = rawBase.assumingMemoryBound(to: UInt8.self)
+            hashTable.withUnsafeMutableBufferPointer { htBuf in
+                gFreq.withUnsafeMutableBufferPointer { gBuf in
+                    rFreq.withUnsafeMutableBufferPointer { rBuf in
+                        bFreq.withUnsafeMutableBufferPointer { bBuf in
+                            aFreq.withUnsafeMutableBufferPointer { aBuf in
+                                dFreq.withUnsafeMutableBufferPointer { dBuf in
+                                    let ht = htBuf.baseAddress!
+                                    let gf = gBuf.baseAddress!
+                                    let rf = rBuf.baseAddress!
+                                    let bf = bBuf.baseAddress!
+                                    let af = aBuf.baseAddress!
+                                    let df = dBuf.baseAddress!
+
+                                    // Subtract-Green is bijective on 32-bit pixels, so raw RGBA equality matches transformed equality.
+                                    @inline(__always)
+                                    func rawPixel(_ idx: Int) -> UInt32 {
+                                        rawBase.loadUnaligned(fromByteOffset: idx &<< 2, as: UInt32.self)
+                                    }
+
+                                    var pos = 0
+                                    while pos < count {
+                                        let p = rawPixel(pos)
+                                        var bestLen = 0
+                                        var bestDistCode = 0
+
+                                        if pos >= 1 && rawPixel(pos - 1) == p {
+                                            var l = 1
+                                            let limit = min(4096, count - pos)
+                                            while l < limit && rawPixel(pos + l) == rawPixel(pos - 1 + l) { l += 1 }
+                                            if l > bestLen { bestLen = l; bestDistCode = 2 }
+                                        }
+                                        if pos >= width && rawPixel(pos - width) == p {
+                                            var l = 1
+                                            let limit = min(4096, count - pos)
+                                            while l < limit && rawPixel(pos + l) == rawPixel(pos - width + l) { l += 1 }
+                                            if l > bestLen { bestLen = l; bestDistCode = 1 }
+                                        }
+
+                                        let h = hashRawPixel(p)
+                                        let prev = Int(ht[h])
+                                        ht[h] = Int32(pos)
+                                        if prev >= 0 && pos - prev <= 65536 && pos - prev != 1 && pos - prev != width && rawPixel(prev) == p {
+                                            var l = 1
+                                            let limit = min(4096, count - pos)
+                                            while l < limit && rawPixel(pos + l) == rawPixel(prev + l) { l += 1 }
+                                            if l > bestLen && l >= 3 {
+                                                bestLen = l
+                                                bestDistCode = (pos - prev) + 120
+                                            }
+                                        }
+
+                                        if bestLen >= 2 {
+                                            let packed = (UInt32(bestLen - 1) << 17) | UInt32(bestDistCode)
+                                            appendToken(packed, isCopy: true)
+                                            gf[256 + prefixEncodeValue(bestLen).sym] += 1
+                                            df[prefixEncodeValue(bestDistCode).sym] += 1
+                                            let recordSteps = min(bestLen, 32)
+                                            for step in 1..<recordSteps {
+                                                ht[hashRawPixel(rawPixel(pos + step))] = Int32(pos + step)
+                                            }
+                                            pos += bestLen
+                                        } else {
+                                            let off = pos &<< 2
+                                            let r = bytes[off]
+                                            let g = bytes[off + 1]
+                                            let b = bytes[off + 2]
+                                            let a = bytes[off + 3]
+                                            if a != 255 { hasAlpha = true }
+                                            let rSub = r &- g
+                                            let bSub = b &- g
+                                            let packed = (UInt32(a) << 24) | (UInt32(rSub) << 16) | (UInt32(g) << 8) | UInt32(bSub)
+                                            appendToken(packed, isCopy: false)
+                                            gf[Int(g)] += 1
+                                            rf[Int(rSub)] += 1
+                                            bf[Int(bSub)] += 1
+                                            af[Int(a)] += 1
+                                            pos += 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if bitOffset > 0 {
+            copyBitmap.append(bitWord)
+        }
+
+        let dpi = ImageEncoder.dpiForBackingScale(scale)
+        let hasExif = dpi > 72.05
+        let headerBytes = hasExif ? 38 : 20
+        let bw = BitWriter(initialCapacity: headerBytes + min(max(4096, tokens.count), 4 * 1024 * 1024), headerBytes: headerBytes)
         bw.writeBits(0x2F, count: 8)
         bw.writeBits(width - 1, count: 14)
         bw.writeBits(height - 1, count: 14)
@@ -1131,89 +1305,110 @@ public enum VP8LLosslessEncoder {
         bw.writeBits(0, count: 1)
         bw.writeBits(0, count: 1)
 
-        let gTree = writePrefixTree(gFreq, bw: &bw)
-        let rTree = writePrefixTree(rFreq, bw: &bw)
-        let bTree = writePrefixTree(bFreq, bw: &bw)
-        let aTree = writePrefixTree(aFreq, bw: &bw)
-        let dTree = writePrefixTree(dFreq, bw: &bw)
+        let gTree = writePrefixTree(gFreq, bw: bw)
+        let rTree = writePrefixTree(rFreq, bw: bw)
+        let bTree = writePrefixTree(bFreq, bw: bw)
+        let aTree = writePrefixTree(aFreq, bw: bw)
+        let dTree = writePrefixTree(dFreq, bw: bw)
 
-        @inline(__always)
-        func emit(_ sym: Int, _ tree: PrefixCode) {
-            if tree.singleSymbol != nil { return }
-            bw.writeBits(tree.codes[sym], count: tree.lengths[sym])
-        }
-
-        for op in ops {
-            switch op {
-            case .literal(let px):
-                emit(Int((px >> 8) & 0xFF), gTree)
-                emit(Int((px >> 16) & 0xFF), rTree)
-                emit(Int(px & 0xFF), bTree)
-                emit(Int((px >> 24) & 0xFF), aTree)
-            case .copy(let length, let distCode):
-                let lenEnc = prefixEncodeValue(length)
-                emit(256 + lenEnc.sym, gTree)
-                if lenEnc.extraBits > 0 { bw.writeBits(lenEnc.extraVal, count: lenEnc.extraBits) }
-                let distEnc = prefixEncodeValue(distCode)
-                emit(distEnc.sym, dTree)
-                if distEnc.extraBits > 0 { bw.writeBits(distEnc.extraVal, count: distEnc.extraBits) }
+        let tokenCount = tokens.count
+        tokens.withUnsafeBufferPointer { tokPtr in
+            copyBitmap.withUnsafeBufferPointer { bitPtr in
+                gTree.packed.withUnsafeBufferPointer { gPtr in
+                    rTree.packed.withUnsafeBufferPointer { rPtr in
+                        bTree.packed.withUnsafeBufferPointer { bPtr in
+                            aTree.packed.withUnsafeBufferPointer { aPtr in
+                                dTree.packed.withUnsafeBufferPointer { dPtr in
+                                    guard let tokBase = tokPtr.baseAddress, let bitBase = bitPtr.baseAddress,
+                                          let gp = gPtr.baseAddress, let rp = rPtr.baseAddress,
+                                          let bp = bPtr.baseAddress, let ap = aPtr.baseAddress,
+                                          let dp = dPtr.baseAddress else { return }
+                                    @inline(__always)
+                                    func emitPacked(_ entry: UInt64) {
+                                        let len = Int(entry >> 32)
+                                        if len > 0 {
+                                            bw.writeMaskedBits(entry & 0xFFFF_FFFF, count: len)
+                                        }
+                                    }
+                                    for i in 0..<tokenCount {
+                                        let tok = tokBase[i]
+                                        let isCopy = ((bitBase[i >> 6] >> (i & 63)) & 1) != 0
+                                        if isCopy {
+                                            let length = Int(tok >> 17) + 1
+                                            let distCode = Int(tok & 0x1FFFF)
+                                            let lenEnc = prefixEncodeValue(length)
+                                            emitPacked(gp[256 + lenEnc.sym])
+                                            if lenEnc.extraBits > 0 {
+                                                bw.writeMaskedBits(UInt64(lenEnc.extraVal), count: lenEnc.extraBits)
+                                            }
+                                            let distEnc = prefixEncodeValue(distCode)
+                                            emitPacked(dp[distEnc.sym])
+                                            if distEnc.extraBits > 0 {
+                                                bw.writeMaskedBits(UInt64(distEnc.extraVal), count: distEnc.extraBits)
+                                            }
+                                        } else {
+                                            emitPacked(gp[Int((tok >> 8) & 0xFF)])
+                                            emitPacked(rp[Int((tok >> 16) & 0xFF)])
+                                            emitPacked(bp[Int(tok & 0xFF)])
+                                            emitPacked(ap[Int((tok >> 24) & 0xFF)])
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        let vp8l = bw.finish()
-        let vp8lLen = UInt32(vp8l.count)
+        bw.flushBits()
+        let vp8lLen = UInt32(bw.offset - headerBytes)
         let paddedVp8lLen = vp8lLen + (vp8lLen & 1)
+        if (vp8lLen & 1) == 1 { bw.appendByte(0) }
 
-        let dpi = ImageEncoder.dpiForBackingScale(scale)
-        if dpi > 72.05 {
+        if hasExif {
             let exif = makeMinimalDPIExifPayload(dpi: dpi)
             let exifLen = UInt32(exif.count)
             let paddedExifLen = exifLen + (exifLen & 1)
-            let vp8xFlags: UInt32 = 0x08 | (hasAlpha ? 0x10 : 0x00) // EXIF metadata + optional Alpha
+            let vp8xFlags: UInt32 = 0x08 | (hasAlpha ? 0x10 : 0x00)
             let wMinus1 = UInt32(max(0, width - 1))
             let hMinus1 = UInt32(max(0, height - 1))
-            // "WEBP" (4) + ("VP8X" 8 + 10) + ("VP8L" 8 + paddedVp8lLen) + ("EXIF" 8 + paddedExifLen)
             let riffLen: UInt32 = 4 + 18 + (8 + paddedVp8lLen) + (8 + paddedExifLen)
 
-            var out = Data()
-            out.reserveCapacity(Int(8 + riffLen))
-            out.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // RIFF
-            withUnsafeBytes(of: riffLen.littleEndian) { out.append(contentsOf: $0) }
-            out.append(contentsOf: [0x57, 0x45, 0x42, 0x50]) // WEBP
+            bw.appendBytes([0x45, 0x58, 0x49, 0x46]) // EXIF
+            bw.appendU32LE(exifLen)
+            bw.appendBytes(exif)
+            if (exifLen & 1) == 1 { bw.appendByte(0) }
 
-            out.append(contentsOf: [0x56, 0x50, 0x38, 0x58]) // VP8X
-            let vp8xLen: UInt32 = 10
-            withUnsafeBytes(of: vp8xLen.littleEndian) { out.append(contentsOf: $0) }
-            withUnsafeBytes(of: vp8xFlags.littleEndian) { out.append(contentsOf: $0) }
-            out.append(UInt8(truncatingIfNeeded: wMinus1))
-            out.append(UInt8(truncatingIfNeeded: wMinus1 >> 8))
-            out.append(UInt8(truncatingIfNeeded: wMinus1 >> 16))
-            out.append(UInt8(truncatingIfNeeded: hMinus1))
-            out.append(UInt8(truncatingIfNeeded: hMinus1 >> 8))
-            out.append(UInt8(truncatingIfNeeded: hMinus1 >> 16))
-
-            out.append(contentsOf: [0x56, 0x50, 0x38, 0x4C]) // VP8L
-            withUnsafeBytes(of: vp8lLen.littleEndian) { out.append(contentsOf: $0) }
-            out.append(contentsOf: vp8l)
-            if (vp8lLen & 1) == 1 { out.append(0) }
-
-            out.append(contentsOf: [0x45, 0x58, 0x49, 0x46]) // EXIF
-            withUnsafeBytes(of: exifLen.littleEndian) { out.append(contentsOf: $0) }
-            out.append(contentsOf: exif)
-            if (exifLen & 1) == 1 { out.append(0) }
-            return out
+            bw.writeHeader { h in
+                let raw = UnsafeMutableRawPointer(h)
+                h[0] = 0x52; h[1] = 0x49; h[2] = 0x46; h[3] = 0x46 // RIFF
+                raw.storeBytes(of: riffLen.littleEndian, toByteOffset: 4, as: UInt32.self)
+                h[8] = 0x57; h[9] = 0x45; h[10] = 0x42; h[11] = 0x50 // WEBP
+                h[12] = 0x56; h[13] = 0x50; h[14] = 0x38; h[15] = 0x58 // VP8X
+                raw.storeBytes(of: UInt32(10).littleEndian, toByteOffset: 16, as: UInt32.self)
+                raw.storeBytes(of: vp8xFlags.littleEndian, toByteOffset: 20, as: UInt32.self)
+                h[24] = UInt8(truncatingIfNeeded: wMinus1)
+                h[25] = UInt8(truncatingIfNeeded: wMinus1 >> 8)
+                h[26] = UInt8(truncatingIfNeeded: wMinus1 >> 16)
+                h[27] = UInt8(truncatingIfNeeded: hMinus1)
+                h[28] = UInt8(truncatingIfNeeded: hMinus1 >> 8)
+                h[29] = UInt8(truncatingIfNeeded: hMinus1 >> 16)
+                h[30] = 0x56; h[31] = 0x50; h[32] = 0x38; h[33] = 0x4C // VP8L
+                raw.storeBytes(of: vp8lLen.littleEndian, toByteOffset: 34, as: UInt32.self)
+            }
+            return bw.takeData()
         }
 
         let riffLen = 4 + 8 + paddedVp8lLen
-        var out = Data()
-        out.reserveCapacity(Int(8 + riffLen))
-        out.append(contentsOf: [0x52, 0x49, 0x46, 0x46])
-        withUnsafeBytes(of: riffLen.littleEndian) { out.append(contentsOf: $0) }
-        out.append(contentsOf: [0x57, 0x45, 0x42, 0x50])
-        out.append(contentsOf: [0x56, 0x50, 0x38, 0x4C])
-        withUnsafeBytes(of: vp8lLen.littleEndian) { out.append(contentsOf: $0) }
-        out.append(contentsOf: vp8l)
-        if (vp8lLen & 1) == 1 { out.append(0) }
-        return out
+        bw.writeHeader { h in
+            let raw = UnsafeMutableRawPointer(h)
+            h[0] = 0x52; h[1] = 0x49; h[2] = 0x46; h[3] = 0x46 // RIFF
+            raw.storeBytes(of: riffLen.littleEndian, toByteOffset: 4, as: UInt32.self)
+            h[8] = 0x57; h[9] = 0x45; h[10] = 0x42; h[11] = 0x50 // WEBP
+            h[12] = 0x56; h[13] = 0x50; h[14] = 0x38; h[15] = 0x4C // VP8L
+            raw.storeBytes(of: vp8lLen.littleEndian, toByteOffset: 16, as: UInt32.self)
+        }
+        return bw.takeData()
     }
 }

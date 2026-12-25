@@ -432,6 +432,60 @@ final class AirSnipCoreTests: XCTestCase {
         try assertLosslessWebPRoundtrip(PixelBufferRGBA(width: w, height: h, rgba: rgba))
     }
 
+    func testVP8LCompactStreamBoundariesMaxCopyLengthMaxDistanceHighEntropyAndOddDimensions() throws {
+        // 1. Solid strip > 8192 pixels: exercises multiple max-length bestLen == 4096 copies (12-bit length-1 boundary).
+        let maxRunCount = 9_001
+        var solidRun = [UInt8](repeating: 0, count: maxRunCount * 4)
+        for i in 0..<maxRunCount {
+            solidRun[i * 4] = 17
+            solidRun[i * 4 + 1] = 203
+            solidRun[i * 4 + 2] = 94
+            solidRun[i * 4 + 3] = 255
+        }
+        try assertLosslessWebPRoundtrip(PixelBufferRGBA(width: maxRunCount, height: 1, rgba: solidRun))
+
+        // 2. Boundary distance code near max LZ77 window (65,536 -> distCode = 65,656, 17-bit boundary)
+        //    combined with odd dimensions (333 x 217 = 72,261 pixels), high-entropy noise, and semi-transparent alpha.
+        let w = 333, h = 217
+        let total = w * h
+        var rgba = [UInt8](repeating: 255, count: total * 4)
+        var rng: UInt64 = 0xD1B54A32D192ED03
+        for idx in 0..<total {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            rgba[idx * 4] = UInt8(truncatingIfNeeded: rng >> 32)
+            rgba[idx * 4 + 1] = UInt8(truncatingIfNeeded: rng >> 40)
+            rgba[idx * 4 + 2] = UInt8(truncatingIfNeeded: rng >> 48)
+            rgba[idx * 4 + 3] = (idx % 19 == 0) ? UInt8(180 + Int((rng >> 56) % 75)) : 255
+        }
+        // Plant exact 6-pixel sequence at idx 100 and repeat it at exact max LZ77 distance 100 + 65536 = 65636
+        // and at 100 + 65535 = 65635 to exercise distCode == 65656 and 65655.
+        for offset in 0..<6 {
+            let src = (100 + offset) * 4
+            for dstIdx in [100 + 65536 + offset, 200 + 65535 + offset] where dstIdx < total {
+                let dst = dstIdx * 4
+                rgba[dst] = rgba[src]
+                rgba[dst + 1] = rgba[src + 1]
+                rgba[dst + 2] = rgba[src + 2]
+                rgba[dst + 3] = 255
+            }
+            rgba[src + 3] = 255
+        }
+        // Plant an explicit 4096-pixel run in the middle of high-entropy data to force mixed literal + max-length copy Huffman trees.
+        for i in 1000..<(1000 + 4096) {
+            let o = i * 4
+            rgba[o] = 42; rgba[o + 1] = 128; rgba[o + 2] = 211; rgba[o + 3] = 255
+        }
+        let complex = PixelBufferRGBA(width: w, height: h, rgba: rgba)
+        try assertLosslessWebPRoundtrip(complex)
+
+        // 3. Verify Retina 2x EXIF DPI metadata is still written and decoded cleanly.
+        let webp2x = try VP8LLosslessEncoder.encode(complex, scale: 2.0)
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(webp2x as CFData, nil))
+        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(props[kCGImagePropertyDPIWidth] as? Double ?? 0, 144.0, accuracy: 0.5)
+        XCTAssertEqual(props[kCGImagePropertyDPIHeight] as? Double ?? 0, 144.0, accuracy: 0.5)
+    }
+
     func testVP8LEncodingRespectsImageIOEdgeLimitOnBothAxes() throws {
         for (width, height) in [(16_383, 32), (32, 16_383)] {
             try assertLosslessWebPRoundtrip(PixelBufferRGBA(width: width, height: height,
