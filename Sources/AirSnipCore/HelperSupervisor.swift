@@ -30,6 +30,7 @@ package final class HelperSupervisor: @unchecked Sendable {
     private let shutdown = DispatchGroup()
     private var quitting = false
     private var generation: UInt64 = 0
+    private var clipboardGeneration: UInt64 = 0
     private var activeClipboardTicket: ObjectIdentifier?
     private var liveClipboardTickets = 0
     private var clipboardWaiters: [() -> Void] = []
@@ -37,11 +38,18 @@ package final class HelperSupervisor: @unchecked Sendable {
     private var fileBytes = 0
     private var children: [ObjectIdentifier: Child] = [:]
 
-    func admit(_ channel: Channel, deadline: DispatchTime) -> Ticket? {
+    package func currentClipboardGeneration() -> UInt64 {
+        lock.withLock { clipboardGeneration }
+    }
+
+    func admit(_ channel: Channel, deadline: DispatchTime, expectedClipboardGeneration: UInt64? = nil) -> Ticket? {
         lock.withLock {
             guard !quitting else { return nil }
             switch channel {
             case .clipboard:
+                if let expectedClipboardGeneration, expectedClipboardGeneration != clipboardGeneration {
+                    return nil
+                }
                 guard activeClipboardTicket == nil else { return nil }
                 let ticket = Ticket(self, channel, deadline: deadline, generation: generation)
                 activeClipboardTicket = ObjectIdentifier(ticket)
@@ -82,6 +90,7 @@ package final class HelperSupervisor: @unchecked Sendable {
 
     package func cancelClipboard() {
         let active: [Child] = lock.withLock {
+            clipboardGeneration &+= 1
             guard let ticketID = activeClipboardTicket else { return [] }
             activeClipboardTicket = nil
             return children.values.filter { $0.ticketID == ticketID }
@@ -111,6 +120,8 @@ package final class HelperSupervisor: @unchecked Sendable {
         let active = lock.withLock {
             quitting = true
             generation &+= 1
+            clipboardGeneration &+= 1
+            activeClipboardTicket = nil
             return Array(children.values)
         }
         active.forEach { $0.cancel() }

@@ -643,13 +643,7 @@ extension CGImage {
         NSSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)
     }
 
-    func drawVisibleRegion(in context: CGContext, projectedTo imageRect: NSRect, clippedTo viewport: NSRect) {
-        let visible = viewport.intersection(imageRect)
-        guard !visible.isEmpty else { return }
-        guard visible != imageRect else {
-            context.draw(self, in: imageRect)
-            return
-        }
+    fileprivate func visibleCropGeometry(projectedTo imageRect: NSRect, clippedTo visible: NSRect) -> (source: NSRect, destination: NSRect)? {
         // Core Graphics crops in top-down pixels. The drawing rectangles use bottom-up points.
         let scaleX = CGFloat(width) / imageRect.width
         let scaleY = CGFloat(height) / imageRect.height
@@ -659,13 +653,25 @@ extension CGImage {
             width: visible.width * scaleX,
             height: visible.height * scaleY
         ).integral.intersection(NSRect(x: 0, y: 0, width: width, height: height))
-        guard let crop = cropping(to: source) else { return }
+        guard !source.isEmpty else { return nil }
         let destination = NSRect(
             x: imageRect.minX + source.minX / scaleX,
             y: imageRect.maxY - source.maxY / scaleY,
             width: source.width / scaleX,
             height: source.height / scaleY
         )
+        return (source, destination)
+    }
+
+    func drawVisibleRegion(in context: CGContext, projectedTo imageRect: NSRect, clippedTo viewport: NSRect) {
+        let visible = viewport.intersection(imageRect)
+        guard !visible.isEmpty else { return }
+        guard visible != imageRect else {
+            context.draw(self, in: imageRect)
+            return
+        }
+        guard let (source, destination) = visibleCropGeometry(projectedTo: imageRect, clippedTo: visible),
+              let crop = cropping(to: source) else { return }
         context.draw(crop, in: destination)
     }
 }
@@ -698,23 +704,11 @@ private struct PinImageProjection {
         }
         // Source exceeds the 16,384 px GPU texture limit: crop top-down visible pixels,
         // or rasterize to backing resolution when the visible slice itself exceeds the limit.
-        let scaleX = CGFloat(image.width) / imageRect.width
-        let scaleY = CGFloat(image.height) / imageRect.height
-        let source = NSRect(
-            x: (visible.minX - imageRect.minX) * scaleX,
-            y: (imageRect.maxY - visible.maxY) * scaleY,
-            width: visible.width * scaleX,
-            height: visible.height * scaleY
-        ).integral.intersection(NSRect(x: 0, y: 0, width: image.width, height: image.height))
-        guard !source.isEmpty else { return nil }
+        guard let (source, destination) = image.visibleCropGeometry(projectedTo: imageRect, clippedTo: visible) else {
+            return nil
+        }
         if Int(source.width) <= maxGPUTextureDimension, Int(source.height) <= maxGPUTextureDimension,
            let crop = image.cropping(to: source) {
-            let destination = NSRect(
-                x: imageRect.minX + source.minX / scaleX,
-                y: imageRect.maxY - source.maxY / scaleY,
-                width: source.width / scaleX,
-                height: source.height / scaleY
-            )
             return PinImageProjection(
                 image: crop,
                 frame: destination,
@@ -724,17 +718,23 @@ private struct PinImageProjection {
         let scale = max(1, backingScale)
         let pixelW = min(maxGPUTextureDimension, max(1, Int(ceil(visible.width * scale))))
         let pixelH = min(maxGPUTextureDimension, max(1, Int(ceil(visible.height * scale))))
-        let colorSpace: CGColorSpace = if let cs = image.colorSpace, cs.model == .rgb {
+        let fallbackSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let preferredSpace: CGColorSpace = if let cs = image.colorSpace, cs.model == .rgb, !CGColorSpaceUsesExtendedRange(cs) {
             cs
         } else {
-            CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            fallbackSpace
         }
-        guard let ctx = CGContext(
-            data: nil, width: pixelW, height: pixelH,
-            bitsPerComponent: 8, bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
+        func makeContext(space: CGColorSpace) -> CGContext? {
+            CGContext(
+                data: nil, width: pixelW, height: pixelH,
+                bitsPerComponent: 8, bytesPerRow: 0,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+        }
+        guard let ctx = makeContext(space: preferredSpace) ?? makeContext(space: fallbackSpace) else {
+            return nil
+        }
         ctx.interpolationQuality = .high
         ctx.scaleBy(x: CGFloat(pixelW) / visible.width, y: CGFloat(pixelH) / visible.height)
         ctx.translateBy(x: -visible.minX, y: -visible.minY)
@@ -1419,9 +1419,9 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        configureStaticLayerProperties()
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
-        configureStaticLayerProperties()
         if let root = layer { attachSublayers(to: root) }
     }
 
@@ -1507,7 +1507,6 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         super.viewDidChangeBackingProperties()
         syncBackingScale()
         syncLayers()
-        if badgeText != nil { updateBadgeLayer() }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -1522,7 +1521,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
 
     func syncLayers() {
         if let root = layer { attachSublayers(to: root) }
-        updateLayer()
+        layoutLayers()
     }
 
     func detach() {
@@ -1584,6 +1583,10 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
     }
 
     override func updateLayer() {
+        layoutLayers()
+    }
+
+    private func layoutLayers() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }

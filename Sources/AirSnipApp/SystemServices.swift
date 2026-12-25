@@ -225,15 +225,14 @@ public enum ScreenCaptureService {
         // Always await the detached window list before returning or throwing so the physical
         // enumeration slot stays occupied until WindowServer actually answers.
         let windowTask = Task.detached(priority: .userInitiated, operation: windowList)
-        async let globalWindowsTask = windowTask.value
         let shareable: SCShareableContent
         do {
             shareable = try await shareableContent()
         } catch {
-            _ = await globalWindowsTask
+            _ = await windowTask.value
             throw error
         }
-        let globalWindows = await globalWindowsTask
+        let globalWindows = await windowTask.value
         try Task.checkCancellation()
         let excluded = shareable.windows.filter { excludingWindowNumbers.contains(Int($0.windowID)) }
         var readers: [CGDirectDisplayID: FirstCapture.FrameRead] = [:]
@@ -547,6 +546,7 @@ public enum OutputService {
         _ image: CGImage,
         backingScale: Double,
         config: AirSnipConfig?,
+        expectedClipboardGeneration: UInt64? = nil,
         encodePNG: (CGImage, Double) throws -> Data = { try ImageEncoder.encode($0, format: .png, scale: $1) },
         resolveQuantizer: () -> URL? = { PngSmartCompressor.resolveHelperBinary(named: "pngquant") },
         clipboardWorkspace: () throws -> ResourceWorkspace = PngSmartCompressor.makeClipboardWorkspace,
@@ -557,7 +557,8 @@ public enum OutputService {
         if let raw = try? encodePNG(image, scale), !raw.isEmpty {
             let compress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
             let png: PngSmartCompressor.ClipboardPNG
-            if compress, allowsClipboardQuantization(width: image.width, height: image.height) {
+            if compress, allowsClipboardQuantization(width: image.width, height: image.height),
+               expectedClipboardGeneration == nil || HelperSupervisor.shared.currentClipboardGeneration() == expectedClipboardGeneration {
                 let expectedWidth = image.width
                 let expectedHeight = image.height
                 let expectedDPI = ImageEncoder.dpiForBackingScale(scale)
@@ -568,7 +569,8 @@ public enum OutputService {
                 }
                 png = PngSmartCompressor.clipboardPNG(
                     raw, quality: config?.pngCompressionQuality ?? .visuallyLossless, pngquant: resolveQuantizer(),
-                    workspace: clipboardWorkspace, readCandidate: readCandidate, validateCandidate: validator
+                    workspace: clipboardWorkspace, readCandidate: readCandidate, validateCandidate: validator,
+                    expectedClipboardGeneration: expectedClipboardGeneration
                 )
             } else {
                 png = .init(data: raw, source: .original)

@@ -796,11 +796,11 @@ extension ClipboardPublicationTests {
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
         let defaultPrepare = app.prepareClipboardImage
-        app.prepareClipboardImage = { image, scale, config in
+        app.prepareClipboardImage = { image, scale, config, clipGen in
             XCTAssertFalse(Thread.isMainThread)
             entered.fulfill()
             _ = release.wait(timeout: .now() + 5)
-            return defaultPrepare(image, scale, config)
+            return defaultPrepare(image, scale, config, clipGen)
         }
 
         let capture = try fixture.capture()
@@ -841,20 +841,20 @@ extension ClipboardPublicationTests {
         let imageA = try makeSolidImage(width: 24, height: 18, r: 1, g: 0, b: 0)
         let imageB = try makeSolidImage(width: 32, height: 20, r: 0, g: 0, b: 1)
         let defaultPrepare = app.prepareClipboardImage
-        app.prepareClipboardImage = { image, scale, config in
+        app.prepareClipboardImage = { image, scale, config, clipGen in
             let idx: Int = state.lock.withLock { state.callIndex += 1; return state.callIndex }
             if idx == 1 {
-                let ticketA = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture)
+                let ticketA = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture, expectedClipboardGeneration: clipGen)
                 XCTAssertNotNil(ticketA)
                 enteredA.fulfill()
                 _ = releaseA.wait(timeout: .now() + 5)
                 state.lock.withLock { state.ticketAValidAfterCancel = ticketA?.valid }
-                return defaultPrepare(image, scale, config)
+                return defaultPrepare(image, scale, config, clipGen)
             } else {
-                let ticketB = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture)
+                let ticketB = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture, expectedClipboardGeneration: clipGen)
                 let validB = ticketB?.valid == true
                 state.lock.withLock { state.ticketBAdmitted = validB }
-                return defaultPrepare(image, scale, config)
+                return defaultPrepare(image, scale, config, clipGen)
             }
         }
 
@@ -894,10 +894,10 @@ extension ClipboardPublicationTests {
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
         let defaultPrepare = app.prepareClipboardImage
-        app.prepareClipboardImage = { image, scale, config in
+        app.prepareClipboardImage = { image, scale, config, clipGen in
             entered.fulfill()
             _ = release.wait(timeout: .now() + 5)
-            return defaultPrepare(image, scale, config)
+            return defaultPrepare(image, scale, config, clipGen)
         }
 
         let session = app.makeSessionCoordinator(mode: .normalCapture)
@@ -949,10 +949,10 @@ extension ClipboardPublicationTests {
         let release1 = DispatchSemaphore(value: 0)
         defer { release1.signal() }
         let defaultPrepare = app.prepareClipboardImage
-        app.prepareClipboardImage = { image, scale, config in
+        app.prepareClipboardImage = { image, scale, config, clipGen in
             entered1.fulfill()
             _ = release1.wait(timeout: .now() + 5)
-            return defaultPrepare(image, scale, config)
+            return defaultPrepare(image, scale, config, clipGen)
         }
 
         // Start copy 1 with a reversible annotation state.
@@ -977,10 +977,10 @@ extension ClipboardPublicationTests {
         let entered2 = expectation(description: "Copy 2 started")
         let release2 = DispatchSemaphore(value: 0)
         defer { release2.signal() }
-        app.prepareClipboardImage = { image, scale, config in
+        app.prepareClipboardImage = { image, scale, config, clipGen in
             entered2.fulfill()
             _ = release2.wait(timeout: .now() + 5)
-            return defaultPrepare(image, scale, config)
+            return defaultPrepare(image, scale, config, clipGen)
         }
         let ocrImage = try makeSolidImage(width: 58, height: 34, r: 0.2, g: 0.8, b: 0.3)
         session.copyOutput?(PinAnnotationOutput(image: ocrImage, state: nil), 1)
@@ -1015,9 +1015,10 @@ extension ClipboardPublicationTests {
 
         let image = try whiteImage(width: 36, height: 24)
         let rawPNG = try ImageEncoder.encode(image, format: .png, scale: 2)
-        app.prepareClipboardImage = { img, scale, cfg in
+        app.prepareClipboardImage = { img, scale, cfg, clipGen in
             OutputService.prepareClipboardImage(
                 img, backingScale: scale, config: cfg,
+                expectedClipboardGeneration: clipGen,
                 resolveQuantizer: { slowHelper },
                 clipboardWorkspace: { try ResourceWorkspace(root: dir, prefix: "clip-quit-") }
             )
@@ -1051,6 +1052,173 @@ extension ClipboardPublicationTests {
         XCTAssertLessThan(elapsed, .seconds(2), "Quit must cancel slow quantizer instead of waiting for sleep 10")
         XCTAssertEqual(board.changeCount, before + 1)
         XCTAssertEqual(board.data(forType: .png), rawPNG)
+    }
+
+    @MainActor
+    func testSupersededEncodeCannotStealClipboardSlotFromImageBOrTextCopy() async throws {
+        let fixture = try PinAnnotationFixture {
+            $0.smartPngCompression = true
+            $0.compressClipboardPng = true
+            $0.pinHistoryLimit = 0
+        }
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let board = fixture.board
+        let dir = fixture.directory
+
+        let fakeHelper = dir.appendingPathComponent("quant-probe")
+        let callsFile = dir.appendingPathComponent("calls")
+        try Data().write(to: callsFile)
+        try """
+        #!/bin/sh
+        echo ran >> "\(callsFile.path)"
+        exit 99
+        """.write(to: fakeHelper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeHelper.path)
+
+        // Part 1: Copy A is still inside encodePNG when Copy B starts.
+        // Stale A finishes encodePNG BEFORE B and must NOT admit .clipboard or launch pngquant.
+        let enteredA = expectation(description: "A entered encodePNG")
+        let releaseA = DispatchSemaphore(value: 0)
+        let enteredB = expectation(description: "B entered encodePNG")
+        let releaseB = DispatchSemaphore(value: 0)
+        let aFinished = expectation(description: "Stale A finished prepareClipboardImage")
+        defer { releaseA.signal(); releaseB.signal() }
+        final class Counter: @unchecked Sendable { let lock = NSLock(); var n = 0 }
+        let counter = Counter()
+
+        app.prepareClipboardImage = { image, scale, config, clipGen in
+            let idx = counter.lock.withLock { counter.n += 1; return counter.n }
+            return OutputService.prepareClipboardImage(
+                image, backingScale: scale, config: config,
+                expectedClipboardGeneration: clipGen,
+                encodePNG: { img, s in
+                    if idx == 1 {
+                        enteredA.fulfill()
+                        _ = releaseA.wait(timeout: .now() + 5)
+                    } else if idx == 2 {
+                        enteredB.fulfill()
+                        _ = releaseB.wait(timeout: .now() + 5)
+                    }
+                    return try ImageEncoder.encode(img, format: .png, scale: s)
+                },
+                resolveQuantizer: { fakeHelper },
+                clipboardWorkspace: { try ResourceWorkspace(root: dir, prefix: "clip-preempt-") }
+            )
+        }
+        let defaultPrepare = app.prepareClipboardImage
+        app.prepareClipboardImage = { image, scale, config, clipGen in
+            let res = defaultPrepare(image, scale, config, clipGen)
+            if image.width == 24 { aFinished.fulfill() }
+            return res
+        }
+
+        let session = app.makeSessionCoordinator(mode: .normalCapture)
+        session.copyOutput?(PinAnnotationOutput(image: try whiteImage(width: 24, height: 18), state: nil), 1)
+        await fulfillment(of: [enteredA], timeout: 3)
+
+        // Start Copy B while A is still in encodePNG.
+        session.copyOutput?(PinAnnotationOutput(image: try whiteImage(width: 40, height: 26), state: nil), 1)
+        await fulfillment(of: [enteredB], timeout: 3)
+
+        // Let stale A finish encodePNG FIRST; it must not invoke pngquant.
+        releaseA.signal()
+        await fulfillment(of: [aFinished], timeout: 3)
+        XCTAssertEqual(try String(contentsOf: callsFile), "", "Superseded copy A must not invoke pngquant after encodePNG")
+
+        // Now let B finish encodePNG; B must run pngquant cleanly and publish B.
+        releaseB.signal()
+        await app.waitForPendingClipboardPublication()
+        XCTAssertEqual(try String(contentsOf: callsFile), "ran\n", "Current copy B must retain the clipboard quantizer slot")
+        XCTAssertEqual(OutputService.readImageFromClipboard(from: board)?.cgImage.width, 40)
+
+        // Part 2: Image copy A preempted by internal copyStringToClipboard("text T").
+        try Data().write(to: callsFile)
+        let enteredTextPreempt = expectation(description: "A2 entered encodePNG")
+        let releaseTextPreempt = DispatchSemaphore(value: 0)
+        let a2Finished = expectation(description: "Stale A2 finished")
+        defer { releaseTextPreempt.signal() }
+        app.prepareClipboardImage = { image, scale, config, clipGen in
+            defer { a2Finished.fulfill() }
+            return OutputService.prepareClipboardImage(
+                image, backingScale: scale, config: config,
+                expectedClipboardGeneration: clipGen,
+                encodePNG: { img, s in
+                    enteredTextPreempt.fulfill()
+                    _ = releaseTextPreempt.wait(timeout: .now() + 5)
+                    return try ImageEncoder.encode(img, format: .png, scale: s)
+                },
+                resolveQuantizer: { fakeHelper },
+                clipboardWorkspace: { try ResourceWorkspace(root: dir, prefix: "clip-text-") }
+            )
+        }
+        session.copyOutput?(PinAnnotationOutput(image: try whiteImage(width: 28, height: 20), state: nil), 1)
+        await fulfillment(of: [enteredTextPreempt], timeout: 3)
+        XCTAssertTrue(OutputService.copyStringToClipboard("text T", to: board))
+        let textRevision = board.changeCount
+        releaseTextPreempt.signal()
+        await fulfillment(of: [a2Finished], timeout: 3)
+        await app.waitForPendingClipboardPublication()
+        XCTAssertEqual(try String(contentsOf: callsFile), "", "Text preemption must prevent stale image copy from invoking pngquant")
+        XCTAssertEqual(board.changeCount, textRevision)
+        XCTAssertEqual(board.string(forType: .string), "text T")
+    }
+
+    @MainActor
+    func testQueuedClipboardOCRDoesNotLaunchDuringQuitDrain() async throws {
+        var ocrCalls = 0
+        let ocr = OCRBubbleManager(
+            recognizeImage: { _, _, _ in
+                ocrCalls += 1
+                return .init(rawText: "SHOULD-NOT-RUN", paragraphText: "SHOULD-NOT-RUN")
+            },
+            writeText: { _ in true }
+        )
+        defer { ocr.dismiss() }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-quit-ocr-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let configURL = dir.appendingPathComponent("config.json")
+        var cfg = AirSnipConfig()
+        cfg.pinHistoryLimit = 0
+        cfg.smartPngCompression = false
+        cfg.showCompletionToast = false
+        try cfg.save(to: configURL)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let app = AirSnipAppController(configURL: configURL, pinPasteboard: board, pinHistoryCloseTime: Date.init, ocrManager: ocr)
+        defer { app.pinManager.closeAll(); app.settingsController = nil }
+
+        let entered = expectation(description: "Copy entered background prepare")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let defaultPrepare = app.prepareClipboardImage
+        app.prepareClipboardImage = { image, scale, config, clipGen in
+            entered.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            return defaultPrepare(image, scale, config, clipGen)
+        }
+
+        let before = board.changeCount
+        let session = app.makeSessionCoordinator(mode: .normalCapture)
+        session.copyOutput?(PinAnnotationOutput(image: try whiteImage(width: 30, height: 20), state: nil), 1)
+        await fulfillment(of: [entered], timeout: 3)
+
+        // Queue Clipboard OCR while copy is in flight, then trigger Quit before copy finishes.
+        app.triggerOCRFromClipboard()
+        let delegate = AirSnipAppDelegate(controller: app, supervisor: .shared)
+        defer { HelperSupervisor.shared.cancelQuit() }
+        let quitDone = expectation(description: "Quit completed")
+        delegate.quitReply = { _, ok in
+            XCTAssertTrue(ok)
+            quitDone.fulfill()
+        }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        release.signal()
+        await fulfillment(of: [quitDone], timeout: 5)
+        XCTAssertEqual(ocrCalls, 0, "Queued Clipboard OCR must not launch during quit drain")
+        XCTAssertEqual(board.changeCount, before + 1)
     }
 
     private func makeSolidImage(width: Int, height: Int, r: CGFloat, g: CGFloat, b: CGFloat) throws -> CGImage {

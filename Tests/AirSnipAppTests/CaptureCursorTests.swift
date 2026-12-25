@@ -2602,7 +2602,34 @@ final class CaptureCursorTests: XCTestCase {
             windowsLocalTopDown: []
         )
 
-        // 1. Async prebuild completes off main thread and matches scalar BoxBlurEngine.blur (0/255 diff).
+        // Independent scalar oracle
+        let dsW = max(64, w / 4), dsH = max(64, h / 4)
+        var buf = [UInt8](repeating: 0, count: dsW * dsH * 4)
+        let drewOracle = buf.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base, width: dsW, height: dsH, bitsPerComponent: 8, bytesPerRow: dsW * 4,
+                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: dsW, height: dsH))
+            return true
+        }
+        XCTAssertTrue(drewOracle)
+        let expected = try XCTUnwrap(BoxBlurEngine.blur(PixelBufferRGBA(width: dsW, height: dsH, rgba: buf), radius: 10).makeCGImage().flatMap(PixelBufferRGBA.init(cgImage:)))
+
+        // 1. Immediate early first-frame backdrop() wait path (joins in-flight prebuild without duplicate blur).
+        let sessionEarly = fixture.controller.makeSessionCoordinator(mode: .normalCapture)
+        sessionEarly.startWithSnapshots([snapshot])
+        defer { sessionEarly.cancelSession() }
+        let earlyCanvas = try XCTUnwrap(sessionEarly.screenControllers.first?.canvasView)
+        let earlyActual = try XCTUnwrap(earlyCanvas.backdrop().flatMap(PixelBufferRGBA.init(cgImage:)))
+        XCTAssertEqual(earlyActual, expected)
+        XCTAssertTrue(earlyCanvas.hasPreparedBackdrop)
+        sessionEarly.cancelSession()
+
+        // 2. Async prebuild completes off main thread and matches scalar BoxBlurEngine.blur (0/255 diff).
         let session = fixture.controller.makeSessionCoordinator(mode: .normalCapture)
         session.startWithSnapshots([snapshot])
         defer { session.cancelSession() }
@@ -2612,29 +2639,17 @@ final class CaptureCursorTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertTrue(canvas.hasPreparedBackdrop, "Backdrop should prebuild asynchronously upon snapshot arrival")
-        let actual = try XCTUnwrap(canvas.resolvedBackdrop().flatMap(PixelBufferRGBA.init(cgImage:)))
-
-        // Independent scalar oracle
-        let dsW = max(64, w / 4), dsH = max(64, h / 4)
-        var buf = [UInt8](repeating: 0, count: dsW * dsH * 4)
-        let ctx = try XCTUnwrap(CGContext(
-            data: &buf, width: dsW, height: dsH, bitsPerComponent: 8, bytesPerRow: dsW * 4,
-            space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ))
-        ctx.interpolationQuality = .medium
-        ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: dsW, height: dsH))
-        let expected = try XCTUnwrap(BoxBlurEngine.blur(PixelBufferRGBA(width: dsW, height: dsH, rgba: buf), radius: 10).makeCGImage().flatMap(PixelBufferRGBA.init(cgImage:)))
+        let actual = try XCTUnwrap(canvas.backdrop().flatMap(PixelBufferRGBA.init(cgImage:)))
         XCTAssertEqual(actual, expected)
 
-        // 2. Immediate cancel/release before prebuild finishes must prevent stale writeback.
+        // 3. Immediate cancel/release before prebuild finishes must prevent stale writeback.
         let session2 = fixture.controller.makeSessionCoordinator(mode: .normalCapture)
         session2.startWithSnapshots([snapshot])
         let canvas2 = try XCTUnwrap(session2.screenControllers.first?.canvasView)
         session2.cancelSession()
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertFalse(canvas2.hasPreparedBackdrop, "Released canvas must not receive stale prebuilt backdrop")
-        XCTAssertNil(canvas2.resolvedBackdrop())
+        XCTAssertNil(canvas2.backdrop())
     }
 
     func testCaptureValidatesDisplayIdentityAndGeometryAtSealingNotOnlyOnArrival() async throws {

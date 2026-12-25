@@ -3487,8 +3487,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
     fileprivate var protectsSource: Bool { selectionLocked || hasDraft }
 
-    // Cached full-screen Gaussian-approximated backdrop for 120Hz Liquid Glass translucency
-    private static let backdropQueue = DispatchQueue(label: "io.zzusec.isnip.backdrop-blur", qos: .userInitiated)
+    // Cached full-screen Gaussian-approximated backdrop for 120Hz Liquid Glass translucency.
+    // Each overlay view owns its own serial queue so multi-display F1 prebuilds run in parallel
+    // without head-of-line blocking across screens or cancelled sessions.
+    private let backdropQueue = DispatchQueue(label: "io.zzusec.isnip.backdrop-blur", qos: .userInitiated)
     private final class BackdropPrebuildBox: @unchecked Sendable {
         private let lock = NSLock()
         private var image: CGImage?
@@ -3504,7 +3506,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     private var pendingBackdropBox: BackdropPrebuildBox?
 
     var hasPreparedBackdrop: Bool { blurredBackdropCGImage != nil }
-    func resolvedBackdrop() -> CGImage? { backdrop() }
 
     private nonisolated static func buildBlurredBackdrop(from sourceImage: CGImage, isCancelled: () -> Bool = { false }) -> CGImage? {
         guard !isCancelled() else { return nil }
@@ -3514,20 +3515,24 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         let dsH = max(64, srcH / 4)
         let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         var buf = [UInt8](repeating: 0, count: dsW * dsH * 4)
-        guard let ctx = CGContext(
-            data: &buf,
-            width: dsW,
-            height: dsH,
-            bitsPerComponent: 8,
-            bytesPerRow: dsW * 4,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
+        let drew = buf.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: dsW,
+                      height: dsH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: dsW * 4,
+                      space: cs,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .medium
+            ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: dsW, height: dsH))
+            return true
         }
-        ctx.interpolationQuality = .medium
-        ctx.draw(sourceImage, in: CGRect(x: 0, y: 0, width: dsW, height: dsH))
-        guard !isCancelled() else { return nil }
+        guard drew, !isCancelled() else { return nil }
         let downsampled = PixelBufferRGBA(width: dsW, height: dsH, rgba: buf)
         return BoxBlurEngine.blurAccelerated(downsampled, radius: 10).makeCGImage()
     }
@@ -3560,10 +3565,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         }
         pendingBackdropWork = item
         pendingBackdropBox = box
-        Self.backdropQueue.async(execute: item)
+        backdropQueue.async(execute: item)
     }
 
-    private func backdrop() -> CGImage? {
+    func backdrop() -> CGImage? {
         if let blurredBackdropCGImage { return blurredBackdropCGImage }
         guard let snapshot = screenSnapshot else { return nil }
         if let work = pendingBackdropWork, let box = pendingBackdropBox {
@@ -5808,7 +5813,6 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             return
         }
         let frame = frameInGlobalAppKit
-        cancelBackdropPrebuild()
         loupeCache.clearGlass()
         coordinator?.clearPixelCache()
         source = .screen(CapturedScreenSnapshot(

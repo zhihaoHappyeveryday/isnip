@@ -44,8 +44,8 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     private var pendingClipboardWaiters: [@MainActor () -> Void] = []
     private var isDrainingClipboardForQuit = false
     var readClipboardOffer = OutputService.clipboardOffer(from:version:excluding:)
-    var prepareClipboardImage: @Sendable (CGImage, Double, AirSnipConfig) -> OutputService.PreparedClipboardImage = {
-        OutputService.prepareClipboardImage($0, backingScale: $1, config: $2)
+    var prepareClipboardImage: @Sendable (CGImage, Double, AirSnipConfig, UInt64?) -> OutputService.PreparedClipboardImage = {
+        OutputService.prepareClipboardImage($0, backingScale: $1, config: $2, expectedClipboardGeneration: $3)
     }
     var commitClipboardImage: @MainActor (
         OutputService.PreparedClipboardImage, UUID, Int?, NSPasteboard, (() -> Void)?
@@ -682,7 +682,6 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
             HelperSupervisor.shared.cancelClipboard()
         }
         publicationToken = nil
-        drainClipboardWaitersIfIdle()
         pinManager.stopAdmission()
         cancelSnapshotAttempt()
         // Keep precisely the editor whose authorized original could still fail or be retried.
@@ -694,6 +693,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         activeLongshotSession?.stopAndCleanup()
         activeLongshotSession = nil
         ocrBubbleManager.dismiss()
+        drainClipboardWaitersIfIdle()
     }
 
     @objc func cancelSnapshotAttempt() {
@@ -788,12 +788,13 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     public func triggerOCRFromClipboard() {
+        guard !pinManager.isQuitting, !isDrainingClipboardForQuit else { return }
         let request = ocrBubbleManager.beginResult()
         runOCRFromClipboard(request: request)
     }
 
     private func runOCRFromClipboard(request: UUID) {
-        guard request == ocrBubbleManager.resultID else { return }
+        guard !pinManager.isQuitting, !isDrainingClipboardForQuit, request == ocrBubbleManager.resultID else { return }
         if hasPendingClipboardPublication(for: pinManager.pasteboard) {
             waitForPendingClipboardPublication { [weak self] in
                 self?.runOCRFromClipboard(request: request)
@@ -965,7 +966,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     func startPinAnnotation(pin: PinWindowController) {
-        guard !saves.blocksNewEditor, !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        guard !saves.blocksNewEditor, !pinManager.isQuitting, !isDrainingClipboardForQuit, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
         guard pin.canStartAnnotation else { return }
         pinManager.cancelShowingHiddenPins()
         let coordinator = makeSessionCoordinator(mode: .pinAnnotation(pin))
@@ -974,7 +975,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     func startStandaloneAnnotateSession(image: CGImage, scale: Double, screen: NSScreen) {
-        guard !saves.blocksNewEditor, !pinManager.isQuitting, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
+        guard !saves.blocksNewEditor, !pinManager.isQuitting, !isDrainingClipboardForQuit, !isCapturingSnapshots, activeCaptureSession == nil, activeLongshotSession == nil else { return }
         pinManager.cancelShowingHiddenPins()
         let coordinator = makeSessionCoordinator(mode: .standaloneImageEdit(image, scale, screen))
         activeCaptureSession = coordinator
@@ -1059,6 +1060,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let frozenConfig = config
         let initialChangeCount = board.changeCount
         let token = OutputService.beginClipboardPublication()
+        let clipboardGeneration = HelperSupervisor.shared.currentClipboardGeneration()
         let image = output.image
         let state = output.state?.matching(image)
         pendingClipboardPublication = PendingClipboardPublication(
@@ -1071,7 +1073,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         )
         let prepare = prepareClipboardImage
         Self.clipboardPrepareQueue.async { [weak self] in
-            let prepared = autoreleasepool { prepare(image, scale, frozenConfig) }
+            let prepared = autoreleasepool { prepare(image, scale, frozenConfig, clipboardGeneration) }
             RunLoop.main.perform(inModes: [.common]) { [weak self] in
                 MainActor.assumeIsolated {
                     self?.finishClipboardPublication(prepared, token: token)

@@ -618,6 +618,60 @@ final class PinDisplayTests: XCTestCase {
     }
 
     @MainActor
+    func testNormalSizedTallPinScrollsTopToBottomViaContentsRectAndOversizedExtendedRGBRendersVisible() throws {
+        _ = NSApplication.shared
+        var config = AirSnipConfig()
+        config.pinHistoryLimit = 0
+        let manager = PinManager(pasteboard: .withUniqueName(), historyConfigURL: nil, historyLimit: 0) { _ in
+            FileManager.default.temporaryDirectory
+        }
+        manager.getConfig = { config }
+        defer {
+            manager.closeAll()
+            manager.pasteboard.releaseGlobally()
+        }
+
+        // 1. Normal-sized tall image (<= 16,384 px): vertical browsing uses bottom-left CALayer.contentsRect directly.
+        let normalHeight = 4_000
+        let tallNormal = try makeImage(width: 200, height: normalHeight) { ctx in
+            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 1_200)) // Bottom = BLUE
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: normalHeight - 1_200, width: 200, height: 1_200)) // Top = RED
+        }
+        XCTAssertTrue(manager.createPin(cgImage: tallNormal, backingScale: 1, preferredScreenOriginAppKit: nil, config: config))
+        let normalPin = try XCTUnwrap(manager.windows.last)
+        for _ in 0..<30 where normalPin.zoomScale < 1 {
+            let f = normalPin.window.frame
+            normalPin.adjustZoom(delta: 1, anchorInWindow: NSPoint(x: f.width / 2, y: f.height))
+        }
+        XCTAssertEqual(normalPin.zoomScale, 1)
+        try scrollPin(normalPin, by: 10_000, modifiers: .maskShift)
+        let topColor = try centerColor(of: normalPin)
+        XCTAssertGreaterThan(topColor.redComponent - topColor.blueComponent, 0.5)
+        try scrollPin(normalPin, by: -10_000, modifiers: .maskShift)
+        let bottomColor = try centerColor(of: normalPin)
+        XCTAssertGreaterThan(bottomColor.blueComponent - bottomColor.redComponent, 0.5)
+        normalPin.closeSelf()
+
+        // 2. Oversized (> 16,384 px) extendedLinearSRGB pin must not render blank in fit-to-window fallback.
+        let extSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        let flags = CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let extCtx = try XCTUnwrap(CGContext(
+            data: nil, width: 64, height: 20_000, bitsPerComponent: 32, bytesPerRow: 0,
+            space: extSpace, bitmapInfo: flags
+        ))
+        extCtx.setFillColor(try XCTUnwrap(CGColor(colorSpace: extSpace, components: [0.0, 0.9, 0.1, 1.0])))
+        extCtx.fill(CGRect(x: 0, y: 0, width: 64, height: 20_000))
+        let extImage = try XCTUnwrap(extCtx.makeImage())
+        XCTAssertTrue(manager.createPin(cgImage: extImage, backingScale: 2, preferredScreenOriginAppKit: nil, config: config))
+        let extPin = try XCTUnwrap(manager.windows.last)
+        let extColor = try centerColor(of: extPin)
+        XCTAssertGreaterThan(extColor.alphaComponent, 0.9, "Extended-range oversized pin must not render blank")
+        XCTAssertGreaterThan(extColor.greenComponent - extColor.redComponent, 0.4)
+    }
+
+    @MainActor
     func testOversizedPinBeyondGPUTextureLimitDisplaysAndBrowsesTopToBottomWithoutInversion() throws {
         _ = NSApplication.shared
         var config = AirSnipConfig()

@@ -242,8 +242,9 @@ final class ClipboardHandoffTests: XCTestCase {
     func testOddNSImageFallbackKeepsPointSizeAndOnlyHandsOffMatchingDecodedPixels() async throws {
         let fixture = try PinAnnotationFixture()
         defer { fixture.cleanUp() }
-        fixture.app.prepareClipboardImage = { image, scale, config in
+        fixture.app.prepareClipboardImage = { image, scale, config, clipGen in
             OutputService.prepareClipboardImage(image, backingScale: scale, config: config,
+                expectedClipboardGeneration: clipGen,
                 encodePNG: { _, _ in throw CocoaError(.coderInvalidValue) })
         }
         for scale in [1.0, 1.5, 2.0] {
@@ -410,9 +411,9 @@ final class ClipboardHandoffTests: XCTestCase {
         for clearsBoard in [false, true] {
             let old = try await publishDraft(fixture)
             let revision = board.changeCount
-            fixture.app.prepareClipboardImage = { image, scale, config in
+            fixture.app.prepareClipboardImage = { image, scale, config, clipGen in
                 XCTAssertNil(old.base, "Must invalidate before encoding")
-                return defaultPrepare(image, scale, config)
+                return defaultPrepare(image, scale, config, clipGen)
             }
             fixture.app.commitClipboardImage = { prepared, token, expected, board, _ in
                 OutputService.commitPreparedClipboardImage(
