@@ -674,6 +674,7 @@ extension ClipboardPublicationTests {
                         missedKeys += 1
                         continue
                     }
+                    await app.waitForPendingClipboardPublication()
                     try send.fileHandleForWriting.write(contentsOf: Data([1]))
                     let reply = try await nextReply("READ-3C ").split(separator: " ")
                     samples["keyToRead", default: []].append(Double(DispatchTime.now().uptimeNanoseconds - copy.start) / 1e6)
@@ -770,5 +771,292 @@ extension ClipboardPublicationTests {
         let p50 = (sorted.count + 1) / 2 - 1
         let p95 = (sorted.count * 95 + 99) / 100 - 1
         return String(format: "%.3f/%.3f/%.3f", sorted[p50], sorted[p95], sorted[sorted.count - 1])
+    }
+}
+
+extension ClipboardPublicationTests {
+    func testGeometryForwardedClipboardValidationChecksDimensionsDensityAndIntegrity() throws {
+        let image = try whiteImage(width: 16, height: 12)
+        let png2x = try ImageEncoder.encode(image, format: .png, scale: 2)
+        XCTAssertTrue(PngSmartCompressor.isCompleteClipboardPNG(smallPNG, width: 16, height: 12, dpi: 144))
+        XCTAssertTrue(PngSmartCompressor.isCompleteClipboardPNG(png2x, width: 16, height: 12, dpi: 144))
+        XCTAssertFalse(PngSmartCompressor.isCompleteClipboardPNG(smallPNG, width: 17, height: 12, dpi: 144))
+        XCTAssertFalse(PngSmartCompressor.isCompleteClipboardPNG(smallPNG, width: 16, height: 12, dpi: 72))
+        XCTAssertFalse(PngSmartCompressor.isCompleteClipboardPNG(smallPNG.dropLast(6), width: 16, height: 12, dpi: 144))
+        XCTAssertFalse(PngSmartCompressor.isCompleteClipboardPNG(Data("corrupt".utf8), width: 16, height: 12, dpi: 144))
+    }
+
+    @MainActor
+    func testCaptureCopyDismissesOverlayBeforeBackgroundEncodingFinishes() async throws {
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let board = fixture.board
+        let entered = expectation(description: "Background clipboard encode started off main thread")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let defaultPrepare = app.prepareClipboardImage
+        app.prepareClipboardImage = { image, scale, config in
+            XCTAssertFalse(Thread.isMainThread)
+            entered.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            return defaultPrepare(image, scale, config)
+        }
+
+        let capture = try fixture.capture()
+        let before = board.changeCount
+        try capture.key(kVK_Return, "\r")
+        // Overlay must already be dismissed and session terminated before encoding finishes.
+        XCTAssertFalse(capture.window.isVisible)
+        XCTAssertEqual(capture.session.phase, .terminated)
+        XCTAssertTrue(app.hasPendingClipboardPublication)
+        XCTAssertEqual(board.changeCount, before)
+
+        await fulfillment(of: [entered], timeout: 3)
+        release.signal()
+        await app.waitForPendingClipboardPublication()
+        XCTAssertEqual(board.changeCount, before + 1)
+        let published = try XCTUnwrap(OutputService.readImageFromClipboard(from: board))
+        XCTAssertEqual(published.cgImage.width, 300)
+        XCTAssertEqual(published.cgImage.height, 225)
+    }
+
+    @MainActor
+    func testRapidCopyAPreemptsHelperSlotForBAndDyingATicketNeverCorruptsB() async throws {
+        let fixture = try PinAnnotationFixture()
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let board = fixture.board
+        let enteredA = expectation(description: "Copy A admitted clipboard slot")
+        let releaseA = DispatchSemaphore(value: 0)
+        defer { releaseA.signal() }
+        final class ProbeState: @unchecked Sendable {
+            let lock = NSLock()
+            var callIndex = 0
+            var ticketAValidAfterCancel: Bool?
+            var ticketBAdmitted = false
+        }
+        let state = ProbeState()
+
+        let imageA = try makeSolidImage(width: 24, height: 18, r: 1, g: 0, b: 0)
+        let imageB = try makeSolidImage(width: 32, height: 20, r: 0, g: 0, b: 1)
+        let defaultPrepare = app.prepareClipboardImage
+        app.prepareClipboardImage = { image, scale, config in
+            let idx: Int = state.lock.withLock { state.callIndex += 1; return state.callIndex }
+            if idx == 1 {
+                let ticketA = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture)
+                XCTAssertNotNil(ticketA)
+                enteredA.fulfill()
+                _ = releaseA.wait(timeout: .now() + 5)
+                state.lock.withLock { state.ticketAValidAfterCancel = ticketA?.valid }
+                return defaultPrepare(image, scale, config)
+            } else {
+                let ticketB = HelperSupervisor.shared.admit(.clipboard, deadline: .distantFuture)
+                let validB = ticketB?.valid == true
+                state.lock.withLock { state.ticketBAdmitted = validB }
+                return defaultPrepare(image, scale, config)
+            }
+        }
+
+        let before = board.changeCount
+        let sessionA = app.makeSessionCoordinator(mode: .normalCapture)
+        sessionA.copyOutput?(PinAnnotationOutput(image: imageA, state: nil), 1)
+        await fulfillment(of: [enteredA], timeout: 3)
+
+        // Start Copy B while A is still blocked: A's slot must be preempted so B admits cleanly.
+        let sessionB = app.makeSessionCoordinator(mode: .normalCapture)
+        sessionB.copyOutput?(PinAnnotationOutput(image: imageB, state: nil), 1)
+        await app.waitForPendingClipboardPublication()
+        XCTAssertTrue(state.lock.withLock { state.ticketBAdmitted })
+        XCTAssertEqual(board.changeCount, before + 1)
+        let committed = try XCTUnwrap(OutputService.readImageFromClipboard(from: board))
+        XCTAssertEqual(committed.cgImage.width, 32)
+        XCTAssertEqual(try XCTUnwrap(PixelBufferRGBA(cgImage: committed.cgImage)).pixel(x: 4, y: 4).b, 255)
+
+        // Release stale A; it must observe cancellation and never overwrite B.
+        releaseA.signal()
+        await withCheckedContinuation { done in HelperSupervisor.shared.whenClipboardIsIdle { done.resume() } }
+        await Task.yield()
+        XCTAssertEqual(state.lock.withLock { state.ticketAValidAfterCancel }, false)
+        XCTAssertEqual(board.changeCount, before + 1)
+        let afterStaleA = try XCTUnwrap(OutputService.readImageFromClipboard(from: board))
+        XCTAssertEqual(afterStaleA.cgImage.width, 32)
+    }
+
+    @MainActor
+    func testExternalWriteDuringAsyncEncodeAbortsStaleCommitAndSuppressesToast() async throws {
+        let fixture = try PinAnnotationFixture { $0.showCompletionToast = true; $0.language = .en }
+        defer { fixture.cleanUp() }
+        ToastHUD.dismiss(ToastHUD.show("Reset", kind: .information))
+        let app = fixture.app
+        let board = fixture.board
+        let entered = expectation(description: "Background encode started")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let defaultPrepare = app.prepareClipboardImage
+        app.prepareClipboardImage = { image, scale, config in
+            entered.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            return defaultPrepare(image, scale, config)
+        }
+
+        let session = app.makeSessionCoordinator(mode: .normalCapture)
+        session.copyOutput?(PinAnnotationOutput(image: try whiteImage(width: 40, height: 30), state: nil), 2)
+        await fulfillment(of: [entered], timeout: 3)
+
+        // External app writes to the pasteboard while background encoding is still running.
+        board.clearContents()
+        board.setString("external C", forType: .string)
+        let externalRevision = board.changeCount
+
+        release.signal()
+        await app.waitForPendingClipboardPublication()
+        XCTAssertEqual(board.changeCount, externalRevision)
+        XCTAssertEqual(board.string(forType: .string), "external C")
+        let visibleToasts = NSApp.windows.filter { $0.identifier?.rawValue == "iSnip.toast" && $0.isVisible }
+        XCTAssertTrue(visibleToasts.isEmpty, "Aborted stale copy must not display a Copied toast")
+    }
+
+    @MainActor
+    func testF3AndClipboardOCRWaitForInFlightCopyWithAnnotationHandoff() async throws {
+        let ocrEntered = expectation(description: "OCR received newly published clipboard image")
+        var ocrImageWidth = 0
+        let ocr = OCRBubbleManager(
+            recognizeImage: { image, _, _ in
+                ocrImageWidth = image.width
+                ocrEntered.fulfill()
+                return .init(rawText: "ASYNC-OCR", paragraphText: "ASYNC-OCR")
+            },
+            writeText: { _ in true }
+        )
+        defer { ocr.dismiss() }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-async-wait-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let configURL = dir.appendingPathComponent("config.json")
+        var cfg = AirSnipConfig()
+        cfg.pinHistoryLimit = 0
+        cfg.smartPngCompression = false
+        cfg.showCompletionToast = false
+        try cfg.save(to: configURL)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let app = AirSnipAppController(configURL: configURL, pinPasteboard: board, pinHistoryCloseTime: Date.init, ocrManager: ocr)
+        defer { app.pinManager.closeAll(); app.settingsController = nil }
+
+        let entered1 = expectation(description: "Copy 1 started")
+        let release1 = DispatchSemaphore(value: 0)
+        defer { release1.signal() }
+        let defaultPrepare = app.prepareClipboardImage
+        app.prepareClipboardImage = { image, scale, config in
+            entered1.fulfill()
+            _ = release1.wait(timeout: .now() + 5)
+            return defaultPrepare(image, scale, config)
+        }
+
+        // Start copy 1 with a reversible annotation state.
+        let base = try whiteImage(width: 44, height: 28)
+        let doc = AnnotationDocument()
+        doc.add(AnnotationObject(style: .init(color: .init(r: 255, g: 0, b: 0)), kind: .line(from: ASPoint(2, 2), to: ASPoint(10, 10))))
+        let state = PinAnnotationState(baseImage: base, pixelsPerPoint: CGSize(width: 1, height: 1), document: doc.snapshot)
+        let session = app.makeSessionCoordinator(mode: .normalCapture)
+        session.copyOutput?(PinAnnotationOutput(image: base, state: state), 1)
+        await fulfillment(of: [entered1], timeout: 3)
+
+        // Trigger F3 while copy 1 is still encoding.
+        let f3Done = expectation(description: "F3 completed after copy 1 committed")
+        app.triggerPinOrRestore { f3Done.fulfill() }
+        XCTAssertEqual(app.pinManager.count, 0)
+        release1.signal()
+        await fulfillment(of: [f3Done], timeout: 5)
+        XCTAssertEqual(app.pinManager.count, 1)
+        XCTAssertEqual(app.pinManager.windows.last?.pinAnnotationState?.assetID, state.assetID)
+
+        // Now start copy 2 and trigger Clipboard OCR while copy 2 is still encoding.
+        let entered2 = expectation(description: "Copy 2 started")
+        let release2 = DispatchSemaphore(value: 0)
+        defer { release2.signal() }
+        app.prepareClipboardImage = { image, scale, config in
+            entered2.fulfill()
+            _ = release2.wait(timeout: .now() + 5)
+            return defaultPrepare(image, scale, config)
+        }
+        let ocrImage = try makeSolidImage(width: 58, height: 34, r: 0.2, g: 0.8, b: 0.3)
+        session.copyOutput?(PinAnnotationOutput(image: ocrImage, state: nil), 1)
+        await fulfillment(of: [entered2], timeout: 3)
+
+        app.triggerOCRFromClipboard()
+        release2.signal()
+        await fulfillment(of: [ocrEntered], timeout: 5)
+        XCTAssertEqual(ocrImageWidth, 58)
+    }
+
+    @MainActor
+    func testQuitDuringInFlightCopyCancelsSlowQuantizerAndCommitsRawPNG() async throws {
+        let fixture = try PinAnnotationFixture {
+            $0.smartPngCompression = true
+            $0.compressClipboardPng = true
+            $0.pinHistoryLimit = 0
+        }
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let board = fixture.board
+        let dir = fixture.directory
+
+        let slowHelper = dir.appendingPathComponent("slow-pngquant")
+        let helperStarted = dir.appendingPathComponent("started")
+        try """
+        #!/bin/sh
+        echo started > "\(helperStarted.path)"
+        exec sleep 10
+        """.write(to: slowHelper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: slowHelper.path)
+
+        let image = try whiteImage(width: 36, height: 24)
+        let rawPNG = try ImageEncoder.encode(image, format: .png, scale: 2)
+        app.prepareClipboardImage = { img, scale, cfg in
+            OutputService.prepareClipboardImage(
+                img, backingScale: scale, config: cfg,
+                resolveQuantizer: { slowHelper },
+                clipboardWorkspace: { try ResourceWorkspace(root: dir, prefix: "clip-quit-") }
+            )
+        }
+
+        let before = board.changeCount
+        let session = app.makeSessionCoordinator(mode: .normalCapture)
+        session.copyOutput?(PinAnnotationOutput(image: image, state: nil), 2)
+
+        // Wait deterministically for the slow helper process to launch.
+        let launchDeadline = ContinuousClock.now + .seconds(3)
+        while !FileManager.default.fileExists(atPath: helperStarted.path), ContinuousClock.now < launchDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: helperStarted.path))
+        XCTAssertTrue(app.hasPendingClipboardPublication)
+
+        let delegate = AirSnipAppDelegate(controller: app, supervisor: .shared)
+        defer { HelperSupervisor.shared.cancelQuit() }
+        let quitFinished = expectation(description: "Quit finished after committing raw PNG")
+        var replyOK = false
+        delegate.quitReply = { _, ok in
+            replyOK = ok
+            quitFinished.fulfill()
+        }
+        let start = ContinuousClock.now
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        await fulfillment(of: [quitFinished], timeout: 5)
+        let elapsed = start.duration(to: .now)
+        XCTAssertTrue(replyOK)
+        XCTAssertLessThan(elapsed, .seconds(2), "Quit must cancel slow quantizer instead of waiting for sleep 10")
+        XCTAssertEqual(board.changeCount, before + 1)
+        XCTAssertEqual(board.data(forType: .png), rawPNG)
+    }
+
+    private func makeSolidImage(width: Int, height: Int, r: CGFloat, g: CGFloat, b: CGFloat) throws -> CGImage {
+        let ctx = try bitmap(width: width, height: height)
+        ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return try XCTUnwrap(ctx.makeImage())
     }
 }

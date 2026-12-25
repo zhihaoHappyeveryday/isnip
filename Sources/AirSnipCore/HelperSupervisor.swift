@@ -12,7 +12,7 @@ package final class HelperSupervisor: @unchecked Sendable {
         let generation: UInt64
         let supervisor: HelperSupervisor
         var workspace: ResourceWorkspace?
-        var valid: Bool { DispatchTime.now() < deadline && supervisor.current(generation) }
+        var valid: Bool { DispatchTime.now() < deadline && supervisor.isValid(self) }
 
         init(_ supervisor: HelperSupervisor, _ channel: Channel, deadline: DispatchTime, generation: UInt64) {
             self.supervisor = supervisor
@@ -22,7 +22,7 @@ package final class HelperSupervisor: @unchecked Sendable {
         }
         deinit {
             workspace = nil
-            supervisor.release(channel)
+            supervisor.release(channel, ticketID: ObjectIdentifier(self))
         }
     }
 
@@ -30,7 +30,8 @@ package final class HelperSupervisor: @unchecked Sendable {
     private let shutdown = DispatchGroup()
     private var quitting = false
     private var generation: UInt64 = 0
-    private var clipboard = false
+    private var activeClipboardTicket: ObjectIdentifier?
+    private var liveClipboardTickets = 0
     private var clipboardWaiters: [() -> Void] = []
     private var fileCount = 0
     private var fileBytes = 0
@@ -41,24 +42,32 @@ package final class HelperSupervisor: @unchecked Sendable {
             guard !quitting else { return nil }
             switch channel {
             case .clipboard:
-                guard !clipboard else { return nil }
-                clipboard = true
+                guard activeClipboardTicket == nil else { return nil }
+                let ticket = Ticket(self, channel, deadline: deadline, generation: generation)
+                activeClipboardTicket = ObjectIdentifier(ticket)
+                liveClipboardTickets += 1
+                shutdown.enter()
+                return ticket
             case .file(let weight):
                 guard weight > 0, fileCount < 2,
                       fileCount == 0 || weight <= PixelCost.budget - fileBytes else { return nil }
                 fileCount += 1
                 fileBytes += weight
+                shutdown.enter()
+                return Ticket(self, channel, deadline: deadline, generation: generation)
             }
-            shutdown.enter()
-            return Ticket(self, channel, deadline: deadline, generation: generation)
         }
     }
 
-    private func release(_ channel: Channel) {
+    private func release(_ channel: Channel, ticketID: ObjectIdentifier) {
         let waiters: [() -> Void] = lock.withLock {
             switch channel {
             case .clipboard:
-                clipboard = false
+                if activeClipboardTicket == ticketID {
+                    activeClipboardTicket = nil
+                }
+                liveClipboardTickets -= 1
+                guard liveClipboardTickets == 0 else { return [] }
                 defer { clipboardWaiters.removeAll() }
                 return clipboardWaiters
             case .file(let weight):
@@ -71,15 +80,32 @@ package final class HelperSupervisor: @unchecked Sendable {
         waiters.forEach { $0() }
     }
 
+    package func cancelClipboard() {
+        let active: [Child] = lock.withLock {
+            guard let ticketID = activeClipboardTicket else { return [] }
+            activeClipboardTicket = nil
+            return children.values.filter { $0.ticketID == ticketID }
+        }
+        active.forEach { $0.cancel() }
+    }
+
     package func whenClipboardIsIdle(_ completion: @escaping () -> Void) {
         let idle = lock.withLock {
-            if clipboard { clipboardWaiters.append(completion) }
-            return !clipboard
+            if liveClipboardTickets > 0 { clipboardWaiters.append(completion) }
+            return liveClipboardTickets == 0
         }
         if idle { completion() }
     }
 
-    fileprivate func current(_ id: UInt64) -> Bool { lock.withLock { !quitting && generation == id } }
+    private func isValid(_ ticket: Ticket) -> Bool {
+        lock.withLock {
+            guard !quitting && generation == ticket.generation else { return false }
+            if case .clipboard = ticket.channel {
+                return activeClipboardTicket == ObjectIdentifier(ticket)
+            }
+            return true
+        }
+    }
 
     package func beginQuit() {
         let active = lock.withLock {
@@ -103,8 +129,10 @@ package final class HelperSupervisor: @unchecked Sendable {
     /// Caller waits for an answer, never for signal escalation or waitpid. File callers use a dedicated GCD worker.
     func run(_ executable: URL, arguments: [String], ticket: Ticket, until deadline: DispatchTime) -> Bool {
         let child = Child(ticket: ticket, deadline: deadline)
+        let ticketID = ObjectIdentifier(ticket)
         guard lock.withLock({
             guard !quitting && generation == ticket.generation else { return false }
+            if case .clipboard = ticket.channel, activeClipboardTicket != ticketID { return false }
             children[ObjectIdentifier(child)] = child
             return true
         }) else { return false }
@@ -122,6 +150,7 @@ package final class HelperSupervisor: @unchecked Sendable {
         private var source: DispatchSourceProcess?
         private var timer: DispatchSourceTimer?
         private let ticket: Ticket
+        let ticketID: ObjectIdentifier
         private let deadline: DispatchTime
         private var pid: pid_t = 0
         private var stopping = false
@@ -129,7 +158,11 @@ package final class HelperSupervisor: @unchecked Sendable {
         let answer = DispatchSemaphore(value: 0)
         private(set) var succeeded = false
 
-        init(ticket: Ticket, deadline: DispatchTime) { self.ticket = ticket; self.deadline = deadline }
+        init(ticket: Ticket, deadline: DispatchTime) {
+            self.ticket = ticket
+            self.ticketID = ObjectIdentifier(ticket)
+            self.deadline = deadline
+        }
 
         func start(_ executable: URL, _ arguments: [String]) {
             queue.async { [self] in

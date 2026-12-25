@@ -962,6 +962,7 @@ public final class CaptureSessionCoordinator: NSObject {
         finishSession {
             if let edited { applyAnnotation(output, to: edited) }
             else {
+                CATransaction.flush()
                 observeCopyStep?(.overlayClosed)
                 copyOutput?(output, scale)
                 observeCopyStep?(.publicationReturned)

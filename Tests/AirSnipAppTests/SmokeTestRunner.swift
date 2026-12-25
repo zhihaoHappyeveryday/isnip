@@ -490,6 +490,10 @@ enum SmokeTestRunner {
         let session = app.makeSessionCoordinator(mode: .normalCapture)
         let before = pasteboard.changeCount
         session.copyOutput?(output, 2)
+        let copyDeadline = Date(timeIntervalSinceNow: 5)
+        while app.hasPendingClipboardPublication && Date() < copyDeadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.005))
+        }
         let revision = pasteboard.changeCount
         guard revision == before + 1, pasteboard.pasteboardItems?.map(\.types) == [[.png]],
               let originalPNG = pasteboard.data(forType: .png),

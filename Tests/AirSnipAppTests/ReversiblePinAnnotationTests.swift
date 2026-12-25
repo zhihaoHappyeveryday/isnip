@@ -375,6 +375,7 @@ final class ReversiblePinAnnotationTests: XCTestCase {
         let pin = try fixture.makeMarkedPin()
         let committed = try XCTUnwrap(PixelBufferRGBA(cgImage: pin.cgImage))
         pin.copyToClipboard()
+        await fixture.app.waitForPendingClipboardPublication()
         let published = try XCTUnwrap(OutputService.readImageFromClipboard(from: fixture.board))
         XCTAssertEqual(PixelBufferRGBA(cgImage: published.cgImage), committed)
         XCTAssertEqual(fixture.board.pasteboardItems?.first?.types, [.png])

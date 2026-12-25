@@ -28,8 +28,32 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     private var lastPinnedClipboardCopy: OutputService.ClipboardCopyID?
     private var pendingClipboardReaders = 0
     private var clipboardQuitGeneration = UUID()
+    private static let clipboardPrepareQueue = DispatchQueue(
+        label: "io.zzusec.isnip.clipboard-prepare", qos: .userInitiated, attributes: .concurrent
+    )
+    private struct PendingClipboardPublication {
+        let token: UUID
+        let board: NSPasteboard
+        let expectedChangeCount: Int
+        let showToast: Bool
+        let source: CGDirectDisplayID?
+        let state: PinAnnotationState?
+    }
+
+    private var pendingClipboardPublication: PendingClipboardPublication?
+    private var pendingClipboardWaiters: [@MainActor () -> Void] = []
+    private var isDrainingClipboardForQuit = false
     var readClipboardOffer = OutputService.clipboardOffer(from:version:excluding:)
-    var writeClipboardImage = OutputService.copyImageToClipboard(_:backingScale:config:to:onPublished:)
+    var prepareClipboardImage: @Sendable (CGImage, Double, AirSnipConfig) -> OutputService.PreparedClipboardImage = {
+        OutputService.prepareClipboardImage($0, backingScale: $1, config: $2)
+    }
+    var commitClipboardImage: @MainActor (
+        OutputService.PreparedClipboardImage, UUID, Int?, NSPasteboard, (() -> Void)?
+    ) -> OutputService.ClipboardPublication? = { prepared, token, expectedChangeCount, board, onPublished in
+        OutputService.commitPreparedClipboardImage(
+            prepared, token: token, expectedChangeCount: expectedChangeCount, to: board, onPublished: onPublished
+        )
+    }
     private var preparedClipboardPin: OutputService.ClipboardOffer?
     private struct ClipboardDraft {
         enum Backing {
@@ -587,9 +611,52 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         settingsController?.show()
     }
 
+    var hasPendingClipboardPublication: Bool { pendingClipboardPublication != nil }
+
+    private func hasPendingClipboardPublication(for board: NSPasteboard) -> Bool {
+        pendingClipboardPublication?.board === board
+    }
+
+    func waitForPendingClipboardPublication(_ completion: @escaping @MainActor () -> Void) {
+        guard pendingClipboardPublication != nil else { completion(); return }
+        pendingClipboardWaiters.append(completion)
+    }
+
+    func waitForPendingClipboardPublication() async {
+        guard pendingClipboardPublication != nil else { return }
+        await withCheckedContinuation { done in
+            waitForPendingClipboardPublication { done.resume() }
+        }
+    }
+
+    private func drainClipboardWaitersIfIdle() {
+        guard pendingClipboardPublication == nil, !pendingClipboardWaiters.isEmpty else { return }
+        let waiters = pendingClipboardWaiters
+        pendingClipboardWaiters.removeAll()
+        waiters.forEach { $0() }
+    }
+
+    func drainPendingClipboardPublicationForQuit(_ completion: @escaping @MainActor () -> Void) {
+        isDrainingClipboardForQuit = true
+        guard pendingClipboardPublication != nil else { completion(); return }
+        waitForPendingClipboardPublication(completion)
+    }
+
+    func cancelQuitClipboardDrain() {
+        isDrainingClipboardForQuit = false
+    }
+
     @objc private func clipboardPublicationBegan(_ notification: Notification) {
         clearClipboardDraft()
-        publicationToken = pinManager.isQuitting ? nil : notification.object as? UUID
+        let newToken = notification.object as? UUID
+        if let pending = pendingClipboardPublication, pending.token != newToken {
+            pendingClipboardPublication = nil
+            HelperSupervisor.shared.cancelClipboard()
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                MainActor.assumeIsolated { self?.drainClipboardWaitersIfIdle() }
+            }
+        }
+        publicationToken = pinManager.isQuitting ? nil : newToken
     }
 
     private func discardChangedClipboardDraft() {
@@ -610,7 +677,12 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     func beginQuit() {
         clipboardQuitGeneration = UUID()
         clearClipboardDraft()
+        if pendingClipboardPublication != nil {
+            pendingClipboardPublication = nil
+            HelperSupervisor.shared.cancelClipboard()
+        }
         publicationToken = nil
+        drainClipboardWaitersIfIdle()
         pinManager.stopAdmission()
         cancelSnapshotAttempt()
         // Keep precisely the editor whose authorized original could still fail or be retried.
@@ -648,7 +720,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     func startScreenCaptureOverlay(mode: CaptureSessionCoordinator.SessionMode, fromMenu: Bool = false) {
-        guard !saves.blocksNewEditor, !pinManager.isQuitting, activeLongshotSession == nil, !isCapturingSnapshots else { return }
+        guard !saves.blocksNewEditor, !pinManager.isQuitting, !isDrainingClipboardForQuit, activeLongshotSession == nil, !isCapturingSnapshots else { return }
 
         if let existing = activeCaptureSession {
             guard existing.phase == .editing else { return }
@@ -717,6 +789,17 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     public func triggerOCRFromClipboard() {
         let request = ocrBubbleManager.beginResult()
+        runOCRFromClipboard(request: request)
+    }
+
+    private func runOCRFromClipboard(request: UUID) {
+        guard request == ocrBubbleManager.resultID else { return }
+        if hasPendingClipboardPublication(for: pinManager.pasteboard) {
+            waitForPendingClipboardPublication { [weak self] in
+                self?.runOCRFromClipboard(request: request)
+            }
+            return
+        }
         let clip = OutputService.readImageFromClipboard(from: pinManager.pasteboard)
         discardChangedClipboardDraft()
         guard let clip else {
@@ -740,14 +823,30 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     private var canPinOrRestore: Bool {
-        !saves.blocksNewEditor && !isCapturingSnapshots && activeCaptureSession == nil && !pinManager.isQuitting
+        !saves.blocksNewEditor && !isCapturingSnapshots && activeCaptureSession == nil && !pinManager.isQuitting && !isDrainingClipboardForQuit
     }
 
     public func triggerPinOrRestore(from pasteboard: NSPasteboard? = nil, completion: @escaping () -> Void = {}) {
         guard canPinOrRestore else { completion(); return }
-        discardChangedClipboardDraft()
         let historyRequest = pinManager.makeHistoryRestoreRequest()
         let board = pasteboard ?? pinManager.pasteboard
+        continuePinOrRestore(from: board, historyRequest: historyRequest, completion: completion)
+    }
+
+    private func continuePinOrRestore(
+        from board: NSPasteboard,
+        historyRequest: PinManager.HistoryRestoreRequest,
+        completion: @escaping () -> Void
+    ) {
+        guard canPinOrRestore else { completion(); return }
+        if hasPendingClipboardPublication(for: board) {
+            waitForPendingClipboardPublication { [weak self] in
+                guard let self else { completion(); return }
+                self.continuePinOrRestore(from: board, historyRequest: historyRequest, completion: completion)
+            }
+            return
+        }
+        discardChangedClipboardDraft()
         let version = OutputService.ClipboardVersion(board)
         let requestedCopyID = OutputService.clipboardCopyID(version)
         var wantsClipboard = requestedCopyID != lastPinnedClipboardCopy
@@ -955,19 +1054,51 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     private func publishClipboardOutput(_ output: PinAnnotationOutput, scale: Double, source: CGDirectDisplayID?) {
+        guard !pinManager.isQuitting, !isDrainingClipboardForQuit else { return }
         let board = pinManager.pasteboard
-        func announceCopy() {
-            guard config.showCompletionToast else { return }
-            ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success, sourceDisplayID: source)
+        let frozenConfig = config
+        let initialChangeCount = board.changeCount
+        let token = OutputService.beginClipboardPublication()
+        let image = output.image
+        let state = output.state?.matching(image)
+        pendingClipboardPublication = PendingClipboardPublication(
+            token: token,
+            board: board,
+            expectedChangeCount: initialChangeCount,
+            showToast: frozenConfig.showCompletionToast,
+            source: source,
+            state: state
+        )
+        let prepare = prepareClipboardImage
+        Self.clipboardPrepareQueue.async { [weak self] in
+            let prepared = autoreleasepool { prepare(image, scale, frozenConfig) }
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.finishClipboardPublication(prepared, token: token)
+                }
+            }
         }
-        let publication = writeClipboardImage(output.image, scale, config, board, announceCopy)
-        guard let publication, publication.token == publicationToken, !pinManager.isQuitting,
-              publication.version == OutputService.ClipboardVersion(board), publication.allowsAnnotationHandoff,
-              let state = output.state?.matching(output.image) else { return }
-        let token = publication.token
+    }
+
+    private func finishClipboardPublication(_ prepared: OutputService.PreparedClipboardImage, token: UUID) {
+        guard let pending = pendingClipboardPublication, pending.token == token else { return }
+        pendingClipboardPublication = nil
+        defer { drainClipboardWaitersIfIdle() }
+        guard publicationToken == token, !pinManager.isQuitting else { return }
+        let drainingForQuit = isDrainingClipboardForQuit
+        let announceCopy: (() -> Void)? = drainingForQuit ? nil : {
+            guard pending.showToast else { return }
+            ToastHUD.show(L10n.tr("已复制", "Copied"), kind: .success, sourceDisplayID: pending.source)
+        }
+        let publication = commitClipboardImage(
+            prepared, token, pending.expectedChangeCount, pending.board, announceCopy
+        )
+        guard let publication, publication.token == publicationToken, !drainingForQuit, !pinManager.isQuitting,
+              publication.version == OutputService.ClipboardVersion(pending.board), publication.allowsAnnotationHandoff,
+              let state = pending.state else { return }
         let copyID = OutputService.clipboardCopyID(publication.version)
         let job = PinColdStore.Write(annotation: state)
-        clipboardDraft = ClipboardDraft(token: token, board: board, version: publication.version, copyID: copyID,
+        clipboardDraft = ClipboardDraft(token: token, board: pending.board, version: publication.version, copyID: copyID,
                                          backing: .hot(state), write: job)
         pinManager.coldStore.write(job, encodeBase: pinManager.encodeAnnotationBase) { [weak self] assets in
             guard let self, self.clipboardDraft?.token == token else { return }
@@ -1158,6 +1289,7 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
                 supervisor.settleQuit(by: helperDeadline) { [quitReply] in quitReply(sender, true) }
             } else {
                 waiter?.stop()
+                controller.cancelQuitClipboardDrain()
                 controller.saves.cancelQuit()
                 controller.pinManager.finishQuit(false)
                 supervisor.cancelQuit()
@@ -1167,21 +1299,24 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         cancelDeadline = quitClock(10) { finish(false) }
-        controller.beginQuit()
-        controller.flushPreferences()
-        controller.saves.beginQuit { success in
+        controller.drainPendingClipboardPublicationForQuit {
             guard attempt.active else { return }
-            guard success else { finish(false); return }
-            controller.pinManager.prepareQuit(attempt, ready: {
-                guard let arguments else { return true }
-                do { waiter = try self.startWaiter(arguments); return true } catch { return false }
-            }) { saved in
+            controller.beginQuit()
+            controller.flushPreferences()
+            controller.saves.beginQuit { success in
                 guard attempt.active else { return }
-                guard saved else { finish(false); return }
-                cancelDeadline?()
-                // A stuck preference copy cannot veto an already preserved original/history.
-                cancelDeadline = self.quitClock(0.25) { finish(true) }
-                controller.flushPreferences { finish(true) }
+                guard success else { finish(false); return }
+                controller.pinManager.prepareQuit(attempt, ready: {
+                    guard let arguments else { return true }
+                    do { waiter = try self.startWaiter(arguments); return true } catch { return false }
+                }) { saved in
+                    guard attempt.active else { return }
+                    guard saved else { finish(false); return }
+                    cancelDeadline?()
+                    // A stuck preference copy cannot veto an already preserved original/history.
+                    cancelDeadline = self.quitClock(0.25) { finish(true) }
+                    controller.flushPreferences { finish(true) }
+                }
             }
         }
         return .terminateLater

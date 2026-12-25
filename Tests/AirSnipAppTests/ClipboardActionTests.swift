@@ -37,6 +37,15 @@ func waitForSave(_ app: AirSnipAppController, file: StaticString = #filePath, li
 }
 
 @MainActor
+func waitForClipboard(_ app: AirSnipAppController, file: StaticString = #filePath, line: UInt = #line) {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+    while app.hasPendingClipboardPublication && ContinuousClock.now < deadline {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.005))
+    }
+    XCTAssertFalse(app.hasPendingClipboardPublication, file: file, line: line)
+}
+
+@MainActor
 func waitForSave(_ saves: SaveOperations, file: StaticString = #filePath, line: UInt = #line) {
     let deadline = ContinuousClock.now.advanced(by: .seconds(8))
     while saves.busy && ContinuousClock.now < deadline {
@@ -148,7 +157,6 @@ final class ClipboardActionTests: XCTestCase {
                     publish(image, scale)
                 }
                 session.onSessionEnded = {
-                    XCTAssertEqual(board.changeCount, baseline + 1)
                     trace.append("ended")
                 }
                 switch action {
@@ -166,6 +174,7 @@ final class ClipboardActionTests: XCTestCase {
                     }
                 }
                 XCTAssertEqual(trace, ["copy", "ended"], action)
+                waitForClipboard(app)
                 XCTAssertEqual(board.changeCount, baseline + 1, action)
                 XCTAssertEqual(NSImage(pasteboard: board)?.size, NSSize(width: 320, height: 180))
                 assertToast(show ? "Copied" : nil)
@@ -275,6 +284,7 @@ final class ClipboardActionTests: XCTestCase {
             XCTAssertEqual(board.changeCount, before)
             XCTAssertNil(app.activeCaptureSession)
             new.finishAndCopy()
+            waitForClipboard(app)
             XCTAssertEqual(board.changeCount, before + 1)
         }
     }
@@ -314,7 +324,7 @@ final class ClipboardActionTests: XCTestCase {
                         let session = app.makeLongshotSession(screen: screen, viewportTopDown: .init(x: 0, y: 0, width: 60, height: 90),
                             initialCrop: buffer, targetWindow: nil, forceAutoScroll: false, chooseSaveDestination: choose)
                         app.registerLongshotSession(session)
-                        if action == "copy" { session.finishAndCopy() } else { session.finishAndSave(forceDialog: true); finishPendingSave(app) }
+                        if action == "copy" { session.finishAndCopy(); waitForClipboard(app) } else { session.finishAndSave(forceDialog: true); finishPendingSave(app) }
                         let png = try XCTUnwrap(board.data(forType: .png))
                         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
                         XCTAssertEqual(bitmap.pixelsWide, 120)
@@ -732,6 +742,7 @@ final class ClipboardActionTests: XCTestCase {
             ToastHUD.resolveDisplay = { id in ids.append(id); return (screen, screen.visibleFrame) }
             let previous = board.changeCount
             pin.copyToClipboard()
+            waitForClipboard(app)
             XCTAssertEqual(board.changeCount, previous + 1)
             pin.savePin()
             waitForSave(app)
@@ -785,6 +796,7 @@ final class ClipboardActionTests: XCTestCase {
                     view.keyDown(with: event)
                 }
                 XCTAssertTrue(pin.window.isVisible)
+                waitForClipboard(app)
                 XCTAssertEqual(board.changeCount, baseline + 1)
                 let rep = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(board.data(forType: .png))))
                 XCTAssertEqual(rep.pixelsWide, 120)

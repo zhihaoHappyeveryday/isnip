@@ -789,6 +789,7 @@ final class PinHistoryPerformanceTests: XCTestCase {
             session.copyOutput?(PinAnnotationOutput(image: image, state: state), 2)
             return WeakRaster(base)
         }
+        await fixture.app.waitForPendingClipboardPublication()
         let pending = try pinFootprint()
         await fixture.drainPinWriter()
         try await waitForPinBench("Release copied base pixels") { asset.image == nil }

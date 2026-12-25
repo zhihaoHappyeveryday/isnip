@@ -510,6 +510,16 @@ public enum OutputService {
         return token
     }
 
+    struct PreparedClipboardImage: @unchecked Sendable {
+        enum Payload {
+            case png(Data)
+            case fallback(CGImage, NSSize)
+        }
+
+        let payload: Payload
+        let allowsAnnotationHandoff: Bool
+    }
+
     @discardableResult
     public static func copyImageToClipboard(
         _ image: CGImage, backingScale: Double = 2.0, config: AirSnipConfig? = nil,
@@ -520,8 +530,77 @@ public enum OutputService {
                              write: { $0.writeObjects([$1]) }, onPublished: onPublished)
     }
 
-    static func allowsClipboardQuantization(width: Int, height: Int) -> Bool {
+    nonisolated static func allowsClipboardQuantization(width: Int, height: Int) -> Bool {
         width > 0 && height > 0 && width <= 6_000_000 / height
+    }
+
+    nonisolated static func prepareClipboardImage(
+        _ image: CGImage,
+        backingScale: Double,
+        config: AirSnipConfig?,
+        encodePNG: (CGImage, Double) throws -> Data = { try ImageEncoder.encode($0, format: .png, scale: $1) },
+        resolveQuantizer: () -> URL? = { PngSmartCompressor.resolveHelperBinary(named: "pngquant") },
+        clipboardWorkspace: () throws -> ResourceWorkspace = PngSmartCompressor.makeClipboardWorkspace,
+        readCandidate: (URL) throws -> Data = { try Data(contentsOf: $0) },
+        validateCandidate: ((Data, Data) -> Bool)? = nil
+    ) -> PreparedClipboardImage {
+        let scale = ImageEncoder.effectiveScale(backingScale)
+        if let raw = try? encodePNG(image, scale), !raw.isEmpty {
+            let compress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
+            let png: PngSmartCompressor.ClipboardPNG
+            if compress, allowsClipboardQuantization(width: image.width, height: image.height) {
+                let expectedWidth = image.width
+                let expectedHeight = image.height
+                let expectedDPI = ImageEncoder.dpiForBackingScale(scale)
+                let validator: (Data, Data) -> Bool = validateCandidate ?? { candidate, _ in
+                    PngSmartCompressor.isCompleteClipboardPNG(
+                        candidate, width: expectedWidth, height: expectedHeight, dpi: expectedDPI
+                    )
+                }
+                png = PngSmartCompressor.clipboardPNG(
+                    raw, quality: config?.pngCompressionQuality ?? .visuallyLossless, pngquant: resolveQuantizer(),
+                    workspace: clipboardWorkspace, readCandidate: readCandidate, validateCandidate: validator
+                )
+            } else {
+                png = .init(data: raw, source: .original)
+            }
+            return PreparedClipboardImage(
+                payload: .png(png.data),
+                allowsAnnotationHandoff: png.source != .externalQuantizer
+            )
+        }
+        let size = NSSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
+        return PreparedClipboardImage(payload: .fallback(image, size), allowsAnnotationHandoff: true)
+    }
+
+    @discardableResult
+    static func commitPreparedClipboardImage(
+        _ prepared: PreparedClipboardImage,
+        token: UUID,
+        expectedChangeCount: Int?,
+        to pasteboard: NSPasteboard,
+        prepareItem: (NSPasteboardItem, Data) -> Bool = { $0.setData($1, forType: .png) },
+        write: (NSPasteboard, NSPasteboardWriting) -> Bool = { $0.writeObjects([$1]) },
+        onPublished: (() -> Void)? = nil
+    ) -> ClipboardPublication? {
+        guard isCurrentClipboardPublication(token) else { return nil }
+        if let expectedChangeCount, pasteboard.changeCount != expectedChangeCount { return nil }
+        let object: NSPasteboardWriting
+        switch prepared.payload {
+        case .png(let data):
+            let item = NSPasteboardItem()
+            guard prepareItem(item, data) else { return nil }
+            object = item
+        case .fallback(let image, let size):
+            object = NSImage(cgImage: image, size: size)
+        }
+        guard isCurrentClipboardPublication(token) else { return nil }
+        if let expectedChangeCount, pasteboard.changeCount != expectedChangeCount { return nil }
+        let version = ClipboardVersion(pasteboard, changeCount: pasteboard.clearContents())
+        guard write(pasteboard, object) else { return nil }
+        onPublished?()
+        guard pasteboard.changeCount == version.changeCount else { return nil }
+        return ClipboardPublication(version: version, token: token, allowsAnnotationHandoff: prepared.allowsAnnotationHandoff)
     }
 
     @discardableResult
@@ -531,40 +610,30 @@ public enum OutputService {
         resolveQuantizer: () -> URL? = { PngSmartCompressor.resolveHelperBinary(named: "pngquant") },
         clipboardWorkspace: () throws -> ResourceWorkspace = PngSmartCompressor.makeClipboardWorkspace,
         readCandidate: (URL) throws -> Data = { try Data(contentsOf: $0) },
-        validateCandidate: (Data, Data) -> Bool = PngSmartCompressor.isCompleteClipboardPNG,
+        validateCandidate: ((Data, Data) -> Bool)? = nil,
         prepareItem: (NSPasteboardItem, Data) -> Bool = { $0.setData($1, forType: .png) },
         write: (NSPasteboard, NSPasteboardWriting) -> Bool, onPublished: (() -> Void)?
     ) -> ClipboardPublication? {
         let token = beginClipboardPublication()
-        let allowsAnnotationHandoff: Bool
-        let scale = ImageEncoder.effectiveScale(backingScale)
-        let object: NSPasteboardWriting
-        if let raw = try? encodePNG(image, scale), !raw.isEmpty {
-            let compress = (config?.smartPngCompression ?? true) && (config?.compressClipboardPng ?? true)
-            let png: PngSmartCompressor.ClipboardPNG
-            if compress, allowsClipboardQuantization(width: image.width, height: image.height) {
-                png = PngSmartCompressor.clipboardPNG(
-                    raw, quality: config?.pngCompressionQuality ?? .visuallyLossless, pngquant: resolveQuantizer(),
-                    workspace: clipboardWorkspace, readCandidate: readCandidate, validateCandidate: validateCandidate
-                )
-            } else {
-                png = .init(data: raw, source: .original)
-            }
-            allowsAnnotationHandoff = png.source != .externalQuantizer
-            let item = NSPasteboardItem()
-            guard prepareItem(item, png.data) else { return nil }
-            object = item
-        } else {
-            let size = NSSize(width: Double(image.width) / scale, height: Double(image.height) / scale)
-            object = NSImage(cgImage: image, size: size)
-            allowsAnnotationHandoff = true
-        }
-        guard isCurrentClipboardPublication(token) else { return nil }
-        let version = ClipboardVersion(pasteboard, changeCount: pasteboard.clearContents())
-        guard write(pasteboard, object) else { return nil }
-        onPublished?()
-        guard pasteboard.changeCount == version.changeCount else { return nil }
-        return ClipboardPublication(version: version, token: token, allowsAnnotationHandoff: allowsAnnotationHandoff)
+        let prepared = prepareClipboardImage(
+            image,
+            backingScale: backingScale,
+            config: config,
+            encodePNG: encodePNG,
+            resolveQuantizer: resolveQuantizer,
+            clipboardWorkspace: clipboardWorkspace,
+            readCandidate: readCandidate,
+            validateCandidate: validateCandidate
+        )
+        return commitPreparedClipboardImage(
+            prepared,
+            token: token,
+            expectedChangeCount: nil,
+            to: pasteboard,
+            prepareItem: prepareItem,
+            write: write,
+            onPublished: onPublished
+        )
     }
 
     @discardableResult

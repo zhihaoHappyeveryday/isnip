@@ -24,6 +24,13 @@ struct PNGGeometry {
     let width: Int, height: Int
     let dpiX: Double, dpiY: Double
 
+    init(width: Int, height: Int, dpi: Double) {
+        self.width = width
+        self.height = height
+        self.dpiX = dpi
+        self.dpiY = dpi
+    }
+
     init?(_ url: URL) {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         self.init(source: source)

@@ -552,10 +552,19 @@ public enum PngSmartCompressor {
         }
     }
 
+    package static func isCompleteClipboardPNG(_ data: Data, width: Int, height: Int, dpi: Double) -> Bool {
+        isCompleteClipboardPNG(data, matching: PNGGeometry(width: width, height: height, dpi: dpi))
+    }
+
     package static func isCompleteClipboardPNG(_ data: Data, matching raw: Data) -> Bool {
+        guard let original = CGImageSourceCreateWithData(raw as CFData, nil),
+              let before = PNGGeometry(source: original) else { return false }
+        return isCompleteClipboardPNG(data, matching: before)
+    }
+
+    private static func isCompleteClipboardPNG(_ data: Data, matching before: PNGGeometry) -> Bool {
         guard isValidPNG(data), let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let original = CGImageSourceCreateWithData(raw as CFData, nil),
-              let before = PNGGeometry(source: original), let after = PNGGeometry(source: source),
+              let after = PNGGeometry(source: source),
               before.width == after.width, before.height == after.height, after.matchesDensity(of: before),
               PNGMemoryValidation.validateClipboardRaster(data, width: before.width, height: before.height) else { return false }
         return CGImageSourceCreateImageAtIndex(source, 0, nil) != nil && CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
