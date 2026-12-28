@@ -2245,6 +2245,11 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertEqual(sqTopLeft.y, 0, accuracy: 1e-9)
         XCTAssertEqual(abs(sqTopLeft.x - 25), abs(sqTopLeft.y - 15), accuracy: 1e-9)
 
+        // Wall-origin direct caller with out-of-bounds target flips inward rather than collapsing to zero size.
+        let sqFromRightWall = GeometrySnap.squareCorner(from: ASPoint(100, 50), to: ASPoint(120, 80), in: bounds)
+        XCTAssertEqual(sqFromRightWall.x, 70, accuracy: 1e-9)
+        XCTAssertEqual(sqFromRightWall.y, 80, accuracy: 1e-9)
+
         // Bounded snapDirection intersects the snapped 45-degree ray with bounds (true 45 degrees).
         let diagBR = GeometrySnap.snapDirection(from: ASPoint(80, 50), to: ASPoint(100, 80), in: bounds)
         XCTAssertEqual(diagBR.x, 100, accuracy: 1e-9)

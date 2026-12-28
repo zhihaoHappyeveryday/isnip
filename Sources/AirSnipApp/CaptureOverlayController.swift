@@ -3331,6 +3331,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private var documentProjection: AnnotationProjection { annotationImage?.pinProjection ?? .identity }
+    var documentSelection: ASRect? { selection.map(documentProjection.documentRect) }
 
     private var canvasBackingScale: Double {
         switch source {
@@ -3402,7 +3403,10 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         didSet { if showsColorCopyConfirmation != oldValue { repaint() } }
     }
 
-    let document: AnnotationDocument
+    private let document: AnnotationDocument
+    var documentObjects: [AnnotationObject] { document.objects }
+    var selectedAnnotationObject: AnnotationObject? { document.selectedObject }
+    var documentRevision: UInt64 { document.revision }
     private var entryState: PinAnnotationEntry?
     private var firstBlurFrame: CGImage?
     private var activeTool: AnnotationTool? = nil
@@ -4949,7 +4953,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                     ToastHUD.show(L10n.tr("没有可用的下一号", "No next marker number available"), kind: .warning, above: window)
                     return
                 }
-                let docSel = documentProjection.documentRect(sel)
+                guard let docSel = documentSelection else { return }
                 let radius = AnnotationKind.badgeRadius(fontSize: currentNumberFontSize, number: n)
                 let cx = docSel.width >= radius * 2
                     ? max(docSel.minX + radius, min(docSel.maxX - radius, pointInDocument.x))
@@ -5044,21 +5048,19 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 .clampedToBounds(width: Double(bounds.width), height: Double(bounds.height))
 
         case .movingObject(let id, let lastPoint):
-            guard let sel = selection, let obj = document.objects.first(where: { $0.id == id }) else { break }
+            guard let docSel = documentSelection, let obj = document.objects.first(where: { $0.id == id }) else { break }
             var dx = pointInDocument.x - lastPoint.x
             var dy = pointInDocument.y - lastPoint.y
             if shift {
                 if abs(dx) >= abs(dy) { dy = 0 } else { dx = 0 }
             }
-            let docSel = documentProjection.documentRect(sel)
             let clamped = docSel.clampedTranslation(for: obj.controlBounds, dx: dx, dy: dy)
             guard clamped.dx != 0 || clamped.dy != 0 else { break }
             document.updateObject(id: id, recordUndo: false) { $0.translate(dx: clamped.dx, dy: clamped.dy) }
             dragOp = .movingObject(id: id, lastPoint: ASPoint(lastPoint.x + clamped.dx, lastPoint.y + clamped.dy))
 
         case .resizingObject(let id, let handle, let initialBox, let initialObj):
-            guard let sel = selection else { break }
-            let docSel = documentProjection.documentRect(sel)
+            guard let docSel = documentSelection else { break }
             let newBox = computeResizedRect(initial: initialBox, handle: handle, to: pointInDocument, proportional: shift, within: docSel)
             guard newBox.width >= 4 && newBox.height >= 4 else { break }
             document.updateObject(id: id, recordUndo: false) { obj in
@@ -5076,29 +5078,26 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             }
 
         case .draggingEndpoint(let handle, let initial):
-            guard let sel = selection else { break }
-            let docSel = documentProjection.documentRect(sel)
+            guard let docSel = documentSelection else { break }
             let end = ToolDescriptor.Snap.direction.end(from: handle.anchor, to: pointInDocument, constrained: shift, in: docSel)
             document.updateObject(id: initial.id, recordUndo: false) { $0.kind = initial.movingEndpoint(handle, to: end, within: docSel) }
 
         case .adjustingCurveControl(let id, let idx):
-            guard let sel = selection else { break }
-            let docSel = documentProjection.documentRect(sel)
+            guard let docSel = documentSelection else { break }
             let clamped = pointInDocument.clamped(to: docSel)
             document.updateObject(id: id, recordUndo: false) { obj in
                 obj.setCurveControlPoint(index: idx, to: clamped)
             }
 
         case .drawingNewAnnotation(let origin, let id, _):
-            guard let sel = selection, let tool = activeTool else { return }
-            let docSel = documentProjection.documentRect(sel)
+            guard let sel = selection, let docSel = documentSelection, let tool = activeTool else { return }
             let point = clampedPt.clamped(to: sel)
             guard id != nil || documentProjection.canvasPoint(origin).distance(to: point) >= 3 else { return }
             let end = documentProjection.documentPoint(point).clamped(to: docSel)
             switch tool.descriptor.gesture {
             case .number:
                 guard let id else { return }
-                let tip = ToolDescriptor.Snap.direction.end(from: origin, to: end, constrained: shift, in: docSel)
+                let tip = ToolDescriptor.Snap.direction.end(from: origin, to: pointInDocument, constrained: shift, in: docSel)
                 document.updateObject(id: id, recordUndo: false) {
                     if case .number(let center, _, let n, let size) = $0.kind {
                         $0.kind = .number(center: center, tip: tip, number: n, fontSize: size)
@@ -5109,7 +5108,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 else { addDraft(.freehand(points: [origin, end]), origin: origin) }
             case .shape(let snap, let make):
                 let style = ToolDescriptor.DraftStyle(filled: fillEnabled, blurRadius: currentBlurRadius)
-                let kind = make(origin, snap.end(from: origin, to: end, constrained: shift, in: docSel), style)
+                let kind = make(origin, snap.end(from: origin, to: pointInDocument, constrained: shift, in: docSel), style)
                 if let id { document.updateObject(id: id, recordUndo: false) { $0.kind = kind } }
                 else { addDraft(kind, origin: origin) }
             case .text:
@@ -5441,8 +5440,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             let dx = kc == kVK_LeftArrow ? -step : (kc == kVK_RightArrow ? step : 0)
             let dy = kc == kVK_UpArrow ? -step : (kc == kVK_DownArrow ? step : 0)
             if let selected = document.selectedObject {
-                guard let sel = selection else { return }
-                let docSel = documentProjection.documentRect(sel)
+                guard let docSel = documentSelection else { return }
                 let clamped = docSel.clampedTranslation(for: selected.controlBounds, dx: dx, dy: dy)
                 guard clamped.dx != 0 || clamped.dy != 0 else {
                     needsRepaint = false
@@ -6168,14 +6166,16 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
                 let availW = max(0, signX > 0 ? bounds.maxX - anchorX : anchorX - bounds.minX)
                 let availH = max(0, signY > 0 ? bounds.maxY - anchorY : anchorY - bounds.minY)
                 let maxH = min(availH, availW / aspect)
-                let maxW = maxH * aspect
+                let maxW = min(availW, maxH * aspect)
                 if targetW > maxW || targetH > maxH {
                     targetW = maxW
                     targetH = maxH
                 }
             }
-            if movesLeft { x0 = anchorX + signX * targetW } else { x1 = anchorX + signX * targetW }
-            if movesTop { y0 = anchorY + signY * targetH } else { y1 = anchorY + signY * targetH }
+            let movedX = bounds.map { max($0.minX, min($0.maxX, anchorX + signX * targetW)) } ?? (anchorX + signX * targetW)
+            let movedY = bounds.map { max($0.minY, min($0.maxY, anchorY + signY * targetH)) } ?? (anchorY + signY * targetH)
+            if movesLeft { x0 = movedX } else { x1 = movedX }
+            if movesTop { y0 = movedY } else { y1 = movedY }
         }
         return ASRect.between(ASPoint(x0, y0), ASPoint(x1, y1))
     }

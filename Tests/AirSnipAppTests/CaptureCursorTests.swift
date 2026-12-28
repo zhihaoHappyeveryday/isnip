@@ -5308,32 +5308,44 @@ extension CaptureCursorTests {
         try overlay.down(at: CGPoint(x: 270, y: 140), flags: .shift)
         try overlay.drag(to: CGPoint(x: 295, y: 240), flags: .shift)
         try overlay.up(at: CGPoint(x: 295, y: 240), flags: .shift)
-        let sqBox = try XCTUnwrap(overlay.canvas.document.objects.last?.boundingBox)
+        let sqBox = try XCTUnwrap(overlay.canvas.documentObjects.last?.boundingBox)
         XCTAssertLessThanOrEqual(sqBox.maxX, 300.0 + 1e-6)
         XCTAssertLessThanOrEqual(sqBox.maxY, 250.0 + 1e-6)
         XCTAssertEqual(sqBox.width, sqBox.height, accuracy: 1e-6)
         XCTAssertEqual(sqBox.width, 30.0, accuracy: 1e-6)
 
-        // Shift-constrained 45-degree arrow near bottom-right corner must stay at 45 degrees inside selection.
+        // Shift-constrained 45-degree arrow dragged past right wall must preserve true 45 degrees (not skew to 90).
         try overlay.click(at: overlay.button("tool.arrow").center)
-        try overlay.down(at: CGPoint(x: 260, y: 170), flags: .shift)
-        try overlay.drag(to: CGPoint(x: 340, y: 240), flags: .shift)
-        try overlay.up(at: CGPoint(x: 340, y: 240), flags: .shift)
-        let arrow = try XCTUnwrap(overlay.canvas.document.objects.last)
-        guard case .arrow(let aFrom, let aC1, let aC2, let aTo) = arrow.kind else {
+        try overlay.down(at: CGPoint(x: 280, y: 170), flags: .shift)
+        try overlay.drag(to: CGPoint(x: 360, y: 250), flags: .shift)
+        try overlay.up(at: CGPoint(x: 360, y: 250), flags: .shift)
+        let diagArrow = try XCTUnwrap(overlay.canvas.documentObjects.last)
+        guard case .arrow(let aFrom, let aC1, let aC2, let aTo) = diagArrow.kind else {
             return XCTFail("Expected arrow")
         }
         for pt in [aFrom, aC1, aC2, aTo] {
             XCTAssertTrue(ASRect(x: 100, y: 100, width: 200, height: 150).contains(pt), "Arrow point \(pt) escaped selection")
         }
-        XCTAssertEqual(aTo.x - aFrom.x, aTo.y - aFrom.y, accuracy: 1e-6)
         XCTAssertEqual(aTo.x, 300.0, accuracy: 1e-6)
+        XCTAssertEqual(aTo.y, 190.0, accuracy: 1e-6)
+        XCTAssertEqual(aTo.x - aFrom.x, aTo.y - aFrom.y, accuracy: 1e-6)
+
+        // Shallow-angle (~11 deg) Shift arrow dragged past right wall must snap to 0-degree horizontal, not 45/90.
+        try overlay.down(at: CGPoint(x: 270, y: 175), flags: .shift)
+        try overlay.drag(to: CGPoint(x: 420, y: 205), flags: .shift)
+        try overlay.up(at: CGPoint(x: 420, y: 205), flags: .shift)
+        let horizArrow = try XCTUnwrap(overlay.canvas.documentObjects.last)
+        guard case .arrow(_, _, _, let hTo) = horizArrow.kind else {
+            return XCTFail("Expected horizontal arrow")
+        }
+        XCTAssertEqual(hTo.x, 300.0, accuracy: 1e-6)
+        XCTAssertEqual(hTo.y, 175.0, accuracy: 1e-6)
 
         // Edge-clicked number badge (just inside the selection border band, closer than badgeRadius to wall)
         // must inset its center by badgeRadius so the circle is never sliced.
         try overlay.click(at: overlay.button("tool.number").center)
         try overlay.click(at: CGPoint(x: 292, y: 130))
-        let numObj = try XCTUnwrap(overlay.canvas.document.objects.last)
+        let numObj = try XCTUnwrap(overlay.canvas.documentObjects.last)
         guard case .number(let center, _, let n, let fontSize) = numObj.kind else {
             return XCTFail("Expected number badge")
         }
@@ -5344,6 +5356,18 @@ extension CaptureCursorTests {
         XCTAssertGreaterThanOrEqual(center.y - r, 100.0 - 1e-6)
         XCTAssertLessThanOrEqual(numObj.boundingBox.maxX, 300.0 + 1e-6)
         XCTAssertGreaterThanOrEqual(numObj.boundingBox.minY, 100.0 - 1e-6)
+
+        // Narrow selection (width 24 < 2*r ~ 31.2) centers the number badge on the narrow axis.
+        let (narrowSession, narrowOverlay) = try fixture.start()
+        defer { narrowSession.cancelSession() }
+        try narrowOverlay.select(CGRect(x: 100, y: 100, width: 24, height: 140))
+        try narrowOverlay.click(at: narrowOverlay.button("tool.number").center)
+        try narrowOverlay.click(at: CGPoint(x: 114, y: 130))
+        let narrowNum = try XCTUnwrap(narrowOverlay.canvas.documentObjects.last)
+        guard case .number(let narrowCenter, _, _, _) = narrowNum.kind else {
+            return XCTFail("Expected number badge in narrow selection")
+        }
+        XCTAssertEqual(narrowCenter.x, 112.0, accuracy: 1e-6)
     }
 
     func testSecondaryEditsCurvedArrowHandlesAndArrowKeyWallNoOpStayInsideSelection() throws {
@@ -5357,14 +5381,14 @@ extension CaptureCursorTests {
         // 1. Draw an arrow and bend c1 upward (attempting to drag c1 way above selection).
         try overlay.click(at: overlay.button("tool.arrow").center)
         try overlay.stroke(from: CGPoint(x: 140, y: 190), to: CGPoint(x: 260, y: 190))
-        let arrowID = try XCTUnwrap(overlay.canvas.document.selectedID)
-        let initialC1 = try XCTUnwrap(overlay.canvas.document.selectedObject?.curveControlPoints?.c1)
+        let arrowID = try XCTUnwrap(overlay.canvas.selectedAnnotationObject?.id)
+        let initialC1 = try XCTUnwrap(overlay.canvas.selectedAnnotationObject?.curveControlPoints?.c1)
 
         // Drag c1 far above selection top edge (y = 20 < 100) -> must clamp to y = 100.
         try overlay.down(at: initialC1.cgPoint)
         try overlay.drag(to: CGPoint(x: initialC1.x, y: 20))
         try overlay.up(at: CGPoint(x: initialC1.x, y: 20))
-        let afterCurve = try XCTUnwrap(overlay.canvas.document.objects.first { $0.id == arrowID })
+        let afterCurve = try XCTUnwrap(overlay.canvas.documentObjects.first { $0.id == arrowID })
         let c1AfterCurve = try XCTUnwrap(afterCurve.curveControlPoints?.c1)
         XCTAssertEqual(c1AfterCurve.y, 100.0, accuracy: 1e-6)
         XCTAssertTrue(selRect.contains(c1AfterCurve))
@@ -5375,7 +5399,7 @@ extension CaptureCursorTests {
         try overlay.down(at: endPt.cgPoint)
         try overlay.drag(to: CGPoint(x: 450, y: 120))
         try overlay.up(at: CGPoint(x: 450, y: 120))
-        let afterEnd = try XCTUnwrap(overlay.canvas.document.objects.first { $0.id == arrowID })
+        let afterEnd = try XCTUnwrap(overlay.canvas.documentObjects.first { $0.id == arrowID })
         let ptsAfterEnd = try XCTUnwrap(afterEnd.curveControlPoints)
         for pt in [ptsAfterEnd.from, ptsAfterEnd.c1, ptsAfterEnd.c2, ptsAfterEnd.to] {
             XCTAssertTrue(selRect.contains(pt), "Point \(pt) escaped selection after endpoint drag")
@@ -5388,7 +5412,7 @@ extension CaptureCursorTests {
         try overlay.down(at: midCurve.cgPoint)
         try overlay.drag(to: CGPoint(x: midCurve.x + 200, y: midCurve.y - 200))
         try overlay.up(at: CGPoint(x: midCurve.x + 200, y: midCurve.y - 200))
-        let afterMove = try XCTUnwrap(overlay.canvas.document.objects.first { $0.id == arrowID })
+        let afterMove = try XCTUnwrap(overlay.canvas.documentObjects.first { $0.id == arrowID })
         let boxAfterMove = afterMove.controlBounds
         XCTAssertGreaterThanOrEqual(boxAfterMove.minX, selRect.minX - 1e-6)
         XCTAssertLessThanOrEqual(boxAfterMove.maxX, selRect.maxX + 1e-6)
@@ -5398,14 +5422,14 @@ extension CaptureCursorTests {
         // Arrow key nudge when already pinned against right/top wall must be a true no-op:
         // zero revision bump and zero layer redraw.
         overlay.canvas.displayPendingCanvasLayers()
-        let revBeforeWall = overlay.canvas.document.revision
+        let revBeforeWall = overlay.canvas.documentRevision
         var draws = 0
         overlay.canvas.observeLayerDraw = { _, _ in draws += 1 }
         defer { overlay.canvas.observeLayerDraw = nil }
         try overlay.key(kVK_RightArrow, flags: .shift)
         try overlay.key(kVK_UpArrow, flags: .shift)
         overlay.canvas.displayPendingCanvasLayers()
-        XCTAssertEqual(overlay.canvas.document.revision, revBeforeWall, "Wall-pinned arrow key must not bump document revision")
+        XCTAssertEqual(overlay.canvas.documentRevision, revBeforeWall, "Wall-pinned arrow key must not bump document revision")
         XCTAssertEqual(draws, 0, "Wall-pinned arrow key must not trigger layer redraw")
     }
 
@@ -5419,14 +5443,14 @@ extension CaptureCursorTests {
         // Draw a 2:1 rectangle inside selection.
         try overlay.click(at: overlay.button("tool.rect").center)
         try overlay.stroke(from: CGPoint(x: 120, y: 120), to: CGPoint(x: 220, y: 170))
-        let rectID = try XCTUnwrap(overlay.canvas.document.selectedID)
+        let rectID = try XCTUnwrap(overlay.canvas.selectedAnnotationObject?.id)
 
         // Drag bottom-right handle far outside selection with Shift -> stays inside selection AND keeps 2:1 ratio.
-        let br = ResizeHandle.bottomRight.position(in: try XCTUnwrap(overlay.canvas.document.selectedObject?.boundingBox))
+        let br = ResizeHandle.bottomRight.position(in: try XCTUnwrap(overlay.canvas.selectedAnnotationObject?.boundingBox))
         try overlay.down(at: br.cgPoint, flags: .shift)
         try overlay.drag(to: CGPoint(x: 380, y: 290), flags: .shift)
         try overlay.up(at: CGPoint(x: 380, y: 290), flags: .shift)
-        let resized = try XCTUnwrap(overlay.canvas.document.objects.first { $0.id == rectID }?.boundingBox)
+        let resized = try XCTUnwrap(overlay.canvas.documentObjects.first { $0.id == rectID }?.boundingBox)
         XCTAssertLessThanOrEqual(resized.maxX, 300.0 + 1e-6)
         XCTAssertLessThanOrEqual(resized.maxY, 220.0 + 1e-6)
         XCTAssertEqual(resized.width / resized.height, 2.0, accuracy: 1e-6)
@@ -5438,7 +5462,7 @@ extension CaptureCursorTests {
         try overlay.down(at: br2.cgPoint)
         try overlay.drag(to: CGPoint(x: 420, y: 350))
         try overlay.up(at: CGPoint(x: 420, y: 350))
-        let resizedFree = try XCTUnwrap(overlay.canvas.document.objects.first { $0.id == rectID }?.boundingBox)
+        let resizedFree = try XCTUnwrap(overlay.canvas.documentObjects.first { $0.id == rectID }?.boundingBox)
         XCTAssertEqual(resizedFree.maxX, 300.0, accuracy: 1e-6)
         XCTAssertEqual(resizedFree.maxY, 220.0, accuracy: 1e-6)
 
@@ -5452,7 +5476,7 @@ extension CaptureCursorTests {
         try overlay.up(at: CGPoint(x: 240, y: 160))
         let shrunkSel = try XCTUnwrap(overlay.canvas.selection)
         XCTAssertEqual(shrunkSel.maxX, 240.0, accuracy: 1e-6)
-        let rectAfterShrink = try XCTUnwrap(overlay.canvas.document.objects.first { $0.id == rectID }?.boundingBox)
+        let rectAfterShrink = try XCTUnwrap(overlay.canvas.documentObjects.first { $0.id == rectID }?.boundingBox)
         XCTAssertEqual(rectAfterShrink, resizedFree, "Shrinking selection must not move existing annotations")
 
         // Re-select the protruding rectangle (maxX = 300 > shrunkSel.maxX = 240):
@@ -5460,13 +5484,13 @@ extension CaptureCursorTests {
         try overlay.down(at: CGPoint(x: 120, y: 160))
         try overlay.drag(to: CGPoint(x: 150, y: 160))
         try overlay.up(at: CGPoint(x: 150, y: 160))
-        let afterPushOut = try XCTUnwrap(overlay.canvas.document.objects.first { $0.id == rectID }?.boundingBox)
+        let afterPushOut = try XCTUnwrap(overlay.canvas.documentObjects.first { $0.id == rectID }?.boundingBox)
         XCTAssertEqual(afterPushOut, resizedFree, "Pushing protruding object further outward must neither escape nor teleport")
 
         try overlay.down(at: CGPoint(x: 120, y: 160))
         try overlay.drag(to: CGPoint(x: 105, y: 160))
         try overlay.up(at: CGPoint(x: 105, y: 160))
-        let afterPullIn = try XCTUnwrap(overlay.canvas.document.objects.first { $0.id == rectID }?.boundingBox)
+        let afterPullIn = try XCTUnwrap(overlay.canvas.documentObjects.first { $0.id == rectID }?.boundingBox)
         XCTAssertEqual(afterPullIn.minX, resizedFree.minX - 15.0, accuracy: 1e-6)
         XCTAssertEqual(afterPullIn.maxX, resizedFree.maxX - 15.0, accuracy: 1e-6)
     }
@@ -5484,13 +5508,17 @@ extension CaptureCursorTests {
                                      config: fixture.controller.config))
         let pin = try XCTUnwrap(pins.windows.last)
         defer { pin.closeSelf() }
+        // Zoom the pin so pinProjection has non-identity scale (> 1.0).
+        pin.adjustZoom(delta: 1, anchorInWindow: NSPoint(x: 120, y: 80))
+        XCTAssertGreaterThan(pin.zoomScale, 1.0)
         let session = fixture.makeSession(.pinAnnotation(pin))
         defer { session.cancelSession() }
         session.startPinAnnotation()
         let overlay = try fixture.overlay(in: session)
         let sel = try XCTUnwrap(overlay.canvas.selection)
+        let docSel = try XCTUnwrap(overlay.canvas.documentSelection)
 
-        // Draw an arrow inside the locked pin, then drag its end endpoint (in canvas coords) outside the pin window.
+        // Draw an arrow inside the zoomed locked pin, then drag its end endpoint outside the pin window.
         try overlay.click(at: overlay.button("tool.arrow").center)
         let canvasStart = CGPoint(x: sel.minX + 40, y: sel.midY)
         let canvasEnd = CGPoint(x: sel.minX + 140, y: sel.midY)
@@ -5499,17 +5527,17 @@ extension CaptureCursorTests {
         try overlay.drag(to: CGPoint(x: sel.maxX + 80, y: sel.maxY + 80))
         try overlay.up(at: CGPoint(x: sel.maxX + 80, y: sel.maxY + 80))
 
-        let clamped = try XCTUnwrap(overlay.canvas.document.selectedObject)
+        let clamped = try XCTUnwrap(overlay.canvas.selectedAnnotationObject)
         guard case .arrow(_, _, _, let toPt) = clamped.kind else {
             return XCTFail("Expected arrow in locked pin mode")
         }
-        // Must have moved all the way to the bottom-right pin boundary (240, 160), not stayed at 140 and not escaped.
-        XCTAssertEqual(toPt.x, 240.0, accuracy: 1e-6)
-        XCTAssertEqual(toPt.y, 160.0, accuracy: 1e-6)
+        // Must clamp cleanly to the zoomed pin's documentSelection boundary without escaping.
+        XCTAssertEqual(toPt.x, docSel.maxX, accuracy: 1e-4)
+        XCTAssertEqual(toPt.y, docSel.maxY, accuracy: 1e-4)
         let box = clamped.controlBounds
-        XCTAssertGreaterThanOrEqual(box.minX, 0 - 1e-6)
-        XCTAssertGreaterThanOrEqual(box.minY, 0 - 1e-6)
-        XCTAssertLessThanOrEqual(box.maxX, 240.0 + 1e-6)
-        XCTAssertLessThanOrEqual(box.maxY, 160.0 + 1e-6)
+        XCTAssertGreaterThanOrEqual(box.minX, docSel.minX - 1e-4)
+        XCTAssertGreaterThanOrEqual(box.minY, docSel.minY - 1e-4)
+        XCTAssertLessThanOrEqual(box.maxX, docSel.maxX + 1e-4)
+        XCTAssertLessThanOrEqual(box.maxY, docSel.maxY + 1e-4)
     }
 }

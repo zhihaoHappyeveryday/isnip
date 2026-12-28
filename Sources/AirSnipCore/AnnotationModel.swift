@@ -232,8 +232,9 @@ public enum GeometrySnap {
     /// Constrains `to` relative to `from` to form an exact square that stays inside `bounds`.
     public static func squareCorner(from: ASPoint, to: ASPoint, in bounds: ASRect) -> ASPoint {
         let origin = from.clamped(to: bounds)
-        let dx = to.x - origin.x
-        let dy = to.y - origin.y
+        let target = to.clamped(to: bounds)
+        let dx = target.x - origin.x
+        let dy = target.y - origin.y
         let sx: Double = (dx == 0 && bounds.maxX - origin.x <= 0) ? -1.0 : (dx >= 0 ? 1.0 : -1.0)
         let sy: Double = (dy == 0 && bounds.maxY - origin.y <= 0) ? -1.0 : (dy >= 0 ? 1.0 : -1.0)
         let availX = sx > 0 ? bounds.maxX - origin.x : origin.x - bounds.minX
@@ -251,7 +252,7 @@ public enum GeometrySnap {
         guard len > 1e-5 else { return to.clamped(to: bounds) }
         let step = Double.pi / 4.0
         let octant = ((Int((atan2(dy, dx) / step).rounded()) % 8) + 8) % 8
-        let d = 0.7071067811865476 // sqrt(0.5)
+        let d = 0.5.squareRoot()
         let (ux, uy): (Double, Double) = switch octant {
         case 0: (1, 0)
         case 1: (d, d)
@@ -533,7 +534,8 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
 
     // Derive every drag sample from the geometry at mouse-down, not the previous sample.
     package func movingEndpoint(_ handle: EndpointHandle, to point: ASPoint, within bounds: ASRect? = nil) -> AnnotationKind {
-        let target = bounds.map { point.clamped(to: $0) } ?? point
+        func clamp(_ p: ASPoint) -> ASPoint { bounds.map { p.clamped(to: $0) } ?? p }
+        let target = clamp(point)
         let start = handle.end == .start ? target : handle.anchor
         let end = handle.end == .end ? target : handle.anchor
         switch kind {
@@ -547,11 +549,12 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
                 return .straightArrow(from: start, to: end)
             }
             let dx = target.x - handle.position.x, dy = target.y - handle.position.y
-            let nextC1 = handle.end == .start ? c1.offset(dx: dx, dy: dy) : c1
-            let nextC2 = handle.end == .end ? c2.offset(dx: dx, dy: dy) : c2
-            let clampedC1 = (handle.end == .start ? bounds.map { nextC1.clamped(to: $0) } : nil) ?? nextC1
-            let clampedC2 = (handle.end == .end ? bounds.map { nextC2.clamped(to: $0) } : nil) ?? nextC2
-            return .arrow(from: start, c1: clampedC1, c2: clampedC2, to: end)
+            return .arrow(
+                from: start,
+                c1: handle.end == .start ? clamp(c1.offset(dx: dx, dy: dy)) : c1,
+                c2: handle.end == .end ? clamp(c2.offset(dx: dx, dy: dy)) : c2,
+                to: end
+            )
         default: return kind
         }
     }
