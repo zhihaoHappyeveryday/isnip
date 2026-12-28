@@ -3135,6 +3135,7 @@ private final class CursorFixture {
 
     func makeSession(_ mode: CaptureSessionCoordinator.SessionMode) -> CaptureSessionCoordinator {
         let session = controller.makeSessionCoordinator(mode: mode)
+        session.hasWindowServerCursorAuthority = { _, _ in true }
         sessions.append(session)
         return session
     }
@@ -5539,5 +5540,282 @@ extension CaptureCursorTests {
         XCTAssertGreaterThanOrEqual(box.minY, docSel.minY - 1e-4)
         XCTAssertLessThanOrEqual(box.maxX, docSel.maxX + 1e-4)
         XCTAssertLessThanOrEqual(box.maxY, docSel.maxY + 1e-4)
+    }
+
+    func testColdStartUnauthorizedFirstFrameBreaksCursorCacheOnceWhenAuthorityArrives() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let startPoint = NSPoint(x: 115, y: 105)
+        let expectedScreenPoint = fixture.frame.screenPoint(startPoint)
+        fixture.probe.location = expectedScreenPoint
+
+        var authority = false
+        var checkedPoints: [NSPoint] = []
+        var checkedWindows: [Int] = []
+        let session = fixture.makeSession(.normalCapture)
+        defer { session.cancelSession() }
+        session.hasWindowServerCursorAuthority = { point, windowNumber in
+            checkedPoints.append(point)
+            checkedWindows.append(windowNumber)
+            return authority
+        }
+        session.scheduleCursorSync = { _, _ in {} }
+
+        let snapshot = try fixture.snapshot()
+        var samples = 0
+        session.pointerLocation = {
+            samples += 1
+            return fixture.probe.location
+        }
+
+        fixture.probe.withoutAutomaticPointerCallbacks {
+            NSCursor.arrow.set()
+            session.startWithSnapshots([snapshot])
+        }
+        let overlay = try fixture.overlay(in: session)
+        // Initial presentation lacked WindowServer authority: local cache is crosshair, authority checked with single sampled screenPoint.
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        XCTAssertEqual(checkedPoints.last, expectedScreenPoint)
+        XCTAssertEqual(checkedWindows.last, overlay.window.windowNumber)
+
+        // An early cursorUpdate while WindowServer still has not composited the panel must NOT bounce the cursor.
+        let earlyCheckpoint = fixture.probe.writes.count
+        let samplesBeforeEarly = samples
+        try overlay.cursorUpdate(at: startPoint)
+        XCTAssertEqual(Array(fixture.probe.writes.dropFirst(earlyCheckpoint)), [.crosshair])
+        XCTAssertEqual(samples, samplesBeforeEarly + 1, "Authority check must reuse the single pointerLocation() sample")
+
+        // WindowServer finishes compositing and delivers cursorUpdate while NSCursor.current is already .crosshair.
+        authority = true
+        let syncCheckpoint = fixture.probe.writes.count
+        try overlay.cursorUpdate(at: startPoint)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        XCTAssertEqual(
+            Array(fixture.probe.writes.dropFirst(syncCheckpoint)),
+            [.arrow, .crosshair],
+            "Must break AppKit same-cursor cache once when WindowServer authority arrives"
+        )
+        XCTAssertEqual(samples, samplesBeforeEarly + 2, "Authority check must reuse the single pointerLocation() sample")
+
+        // Subsequent moves while already synced must NOT bounce the cursor again.
+        let moveCheckpoint = fixture.probe.writes.count
+        try overlay.move(to: NSPoint(x: 125, y: 115))
+        XCTAssertEqual(Array(fixture.probe.writes.dropFirst(moveCheckpoint)), [.crosshair])
+    }
+
+    func testCrossSessionResignMenuAndSaveCancelRearmWindowServerCursorSync() throws {
+        let fixture = try CursorFixture { $0.askBeforeSave = true }
+        defer { fixture.cleanup() }
+        let point = NSPoint(x: 115, y: 105)
+
+        // 1. Cross-session stale .crosshair cache: Session 1 exits via Escape leaving NSCursor.current == .crosshair.
+        let (firstSession, firstOverlay) = try fixture.start(at: point)
+        try firstOverlay.key(kVK_Escape, characters: "\u{1b}")
+        XCTAssertFalse(firstSession.hasVisibleWindows)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+
+        // Session 2 starts with initial panel not yet composited (authority = false), then gains authority.
+        var authority = false
+        let session = fixture.makeSession(.normalCapture)
+        defer { session.cancelSession() }
+        session.hasWindowServerCursorAuthority = { _, _ in authority }
+        session.scheduleCursorSync = { _, _ in {} }
+        let snapshot = try fixture.snapshot()
+        fixture.probe.location = fixture.frame.screenPoint(point)
+        fixture.probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots([snapshot]) }
+        let overlay = try fixture.overlay(in: session)
+        authority = true
+        let session2Sync = fixture.probe.writes.count
+        try overlay.cursorUpdate(at: point)
+        XCTAssertEqual(Array(fixture.probe.writes.dropFirst(session2Sync)), [.arrow, .crosshair])
+
+        // 2. App resigns and becomes active again while NSCursor.current is still .crosshair.
+        let resignCheckpoint = fixture.probe.writes.count
+        fixture.probe.withoutAutomaticPointerCallbacks {
+            fixture.probe.appActive = false
+            NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+            fixture.probe.appActive = true
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        }
+        XCTAssertEqual(
+            Array(fixture.probe.writes.dropFirst(resignCheckpoint)),
+            [.arrow, .crosshair],
+            "Resign + becomeActive must re-arm one-shot WindowServer cache break"
+        )
+
+        // 3. Menu tracking begins and ends while NSCursor.current is still .crosshair.
+        let menu = NSMenu()
+        let menuCheckpoint = fixture.probe.writes.count
+        fixture.probe.withoutAutomaticPointerCallbacks {
+            NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+            NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
+        }
+        try overlay.cursorUpdate(at: point)
+        XCTAssertEqual(
+            Array(fixture.probe.writes.dropFirst(menuCheckpoint)),
+            [.arrow, .crosshair],
+            "Menu tracking end must re-arm one-shot WindowServer cache break"
+        )
+
+        // 4. Save panel cancelled while NSCursor.current stays .openHand: restoring overlay must break cache once.
+        let selection = CGRect(x: 95, y: 105, width: 240, height: 140)
+        try overlay.select(selection)
+        let center = selection.center
+        try overlay.move(to: center)
+        XCTAssertEqual(NSCursor.current, .openHand)
+        let saveButton = try overlay.button(ToolbarSlot.save.key).center
+        var saveRestoreCheckpoint = 0
+        session.onSaveImage = { _, _, _, _ in
+            overlay.placePointer(at: center)
+            NSCursor.openHand.set()
+            saveRestoreCheckpoint = fixture.probe.writes.count
+            return .cancelled
+        }
+        try fixture.probe.withoutAutomaticPointerCallbacks {
+            try overlay.click(at: saveButton)
+        }
+        let writesAfterRestore = Array(fixture.probe.writes.dropFirst(saveRestoreCheckpoint))
+        XCTAssertEqual(NSCursor.current, .openHand)
+        XCTAssertEqual(writesAfterRestore.first, .arrow, "Restoring overlay after cancelled save must break stale cursor cache once")
+        XCTAssertEqual(writesAfterRestore.filter { $0 === NSCursor.arrow }.count, 1)
+        XCTAssertEqual(writesAfterRestore.last, .openHand)
+    }
+
+    func testBoundedCursorSyncFallbackSyncsWithoutRescanningAndStopsAfterFourTicks() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let hit = NSPoint(x: 130, y: 120)
+        let candidate = pickerCandidate()
+
+        // Part A: Secondary / non-key panel receives 0 cursorUpdate events; authority arrives before tick 3 (160 ms).
+        do {
+            let clock = FeedbackTestClock()
+            var authority = false
+            var scans = 0
+            let session = fixture.makeSession(.directWindowCapture)
+            defer { session.cancelSession() }
+            session.hasWindowServerCursorAuthority = { _, _ in authority }
+            session.scheduleCursorSync = clock.schedule
+            session.didScanWindows = { scans += 1 }
+
+            let snapshot = try fixture.snapshot(candidates: [candidate])
+            fixture.probe.location = fixture.frame.screenPoint(hit)
+            fixture.probe.withoutAutomaticPointerCallbacks {
+                NSCursor.arrow.set()
+                session.startWithSnapshots([snapshot])
+            }
+            XCTAssertEqual(NSCursor.current, .pointingHand)
+            let scansAfterStart = scans
+            XCTAssertEqual(clock.pendingDeadlines.count, 1)
+            XCTAssertEqual(clock.pendingDeadlines[0], 0.03, accuracy: 1e-6)
+
+            clock.advance(to: 0.03)
+            XCTAssertEqual(scans, scansAfterStart, "Fallback tick must not rescan windows")
+            XCTAssertEqual(clock.pendingDeadlines.count, 1)
+            XCTAssertEqual(clock.pendingDeadlines[0], 0.08, accuracy: 1e-6)
+
+            clock.advance(to: 0.08)
+            XCTAssertEqual(scans, scansAfterStart, "Fallback tick must not rescan windows")
+            XCTAssertEqual(clock.pendingDeadlines.count, 1)
+            XCTAssertEqual(clock.pendingDeadlines[0], 0.16, accuracy: 1e-6)
+
+            // Authority arrives without any cursorUpdate or mouseMoved.
+            authority = true
+            let syncCheckpoint = fixture.probe.writes.count
+            clock.advance(to: 0.16)
+            XCTAssertEqual(scans, scansAfterStart, "Fallback sync must pass updateHover: false")
+            XCTAssertEqual(Array(fixture.probe.writes.dropFirst(syncCheckpoint)), [.arrow, .pointingHand])
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty, "Successful sync must stop scheduling fallback ticks")
+        }
+
+        // Part B: Authority stays false forever — fallback runs exactly 4 ticks (30, 80, 160, 300 ms) and stops.
+        do {
+            let clock = FeedbackTestClock()
+            var scans = 0
+            let session = fixture.makeSession(.normalCapture)
+            defer { session.cancelSession() }
+            session.hasWindowServerCursorAuthority = { _, _ in false }
+            session.scheduleCursorSync = clock.schedule
+            session.didScanWindows = { scans += 1 }
+
+            let snapshot = try fixture.snapshot(candidates: [candidate])
+            fixture.probe.location = fixture.frame.screenPoint(hit)
+            fixture.probe.withoutAutomaticPointerCallbacks {
+                NSCursor.arrow.set()
+                session.startWithSnapshots([snapshot])
+            }
+            let scansAfterStart = scans
+            var observedDeadlines: [TimeInterval] = []
+            for _ in 0..<4 {
+                XCTAssertEqual(clock.pendingDeadlines.count, 1)
+                let nextDeadline = clock.pendingDeadlines[0]
+                observedDeadlines.append(nextDeadline)
+                clock.advance(to: nextDeadline)
+            }
+            XCTAssertEqual(observedDeadlines.count, 4)
+            for (actual, expected) in zip(observedDeadlines, [0.03, 0.08, 0.16, 0.30]) {
+                XCTAssertEqual(actual, expected, accuracy: 1e-6)
+            }
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty, "Fallback must stop automatically after 4 ticks (300 ms)")
+            XCTAssertEqual(scans, scansAfterStart)
+
+            let writesAfterCap = fixture.probe.writes.count
+            clock.advance(to: 5.0)
+            XCTAssertEqual(fixture.probe.writes.count, writesAfterCap, "No polling may continue past 300 ms")
+        }
+    }
+
+    func testExitingSessionImmediatelyCancelsCursorSyncFallbackWithZeroDelayedWrites() throws {
+        let fixture = try CursorFixture()
+        defer { fixture.cleanup() }
+        let point = NSPoint(x: 115, y: 105)
+
+        // Exit via Escape.
+        do {
+            let clock = FeedbackTestClock()
+            let session = fixture.makeSession(.normalCapture)
+            defer { session.cancelSession() }
+            session.hasWindowServerCursorAuthority = { _, _ in false }
+            session.scheduleCursorSync = clock.schedule
+
+            let snapshot = try fixture.snapshot()
+            fixture.probe.location = fixture.frame.screenPoint(point)
+            fixture.probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots([snapshot]) }
+            let overlay = try fixture.overlay(in: session)
+            XCTAssertFalse(clock.pendingDeadlines.isEmpty)
+
+            try overlay.key(kVK_Escape, characters: "\u{1b}")
+            XCTAssertFalse(session.hasVisibleWindows)
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty, "Escape exit must cancel pending cursor sync immediately")
+
+            let checkpoint = fixture.probe.writes.count
+            clock.advance(to: 1.0, deliveringCancelled: true)
+            XCTAssertEqual(fixture.probe.writes.count, checkpoint, "No delayed cursor writes may occur after Escape exit")
+        }
+
+        // Exit via Return (commit selection).
+        do {
+            let clock = FeedbackTestClock()
+            let session = fixture.makeSession(.normalCapture)
+            defer { session.cancelSession() }
+            session.hasWindowServerCursorAuthority = { _, _ in false }
+            session.scheduleCursorSync = clock.schedule
+
+            let snapshot = try fixture.snapshot()
+            fixture.probe.location = fixture.frame.screenPoint(point)
+            fixture.probe.withoutAutomaticPointerCallbacks { session.startWithSnapshots([snapshot]) }
+            let overlay = try fixture.overlay(in: session)
+            try overlay.select(CGRect(x: 95, y: 105, width: 180, height: 120))
+            XCTAssertFalse(clock.pendingDeadlines.isEmpty)
+
+            try overlay.key(kVK_Return, characters: "\r")
+            waitForClipboard(fixture.controller)
+            XCTAssertFalse(session.hasVisibleWindows)
+            XCTAssertTrue(clock.pendingDeadlines.isEmpty, "Commit exit must cancel pending cursor sync immediately")
+
+            let checkpoint = fixture.probe.writes.count
+            clock.advance(to: 1.0, deliveringCancelled: true)
+            XCTAssertEqual(fixture.probe.writes.count, checkpoint, "No delayed cursor writes may occur after Return commit")
+        }
     }
 }

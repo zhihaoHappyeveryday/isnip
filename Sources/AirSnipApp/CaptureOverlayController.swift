@@ -540,6 +540,15 @@ public final class CaptureSessionCoordinator: NSObject {
     var captureIsolatedWindow = ScreenCaptureService.captureSingleWindow(windowID:fallbackScale:)
     var writeColorToClipboard: (String) -> Bool = { OutputService.copyStringToClipboard($0) }
     var scheduleColorCopyConfirmation: FeedbackScheduler = scheduleFeedback
+    private static let cursorSyncFallbackIntervals: [TimeInterval] = [0.03, 0.05, 0.08, 0.14] // 30, 80, 160, 300 ms
+    var hasWindowServerCursorAuthority: (NSPoint, Int) -> Bool = { point, windowNumber in
+        NSRunningApplication.current.isActive
+            || NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == windowNumber
+    }
+    var scheduleCursorSync: FeedbackScheduler = scheduleFeedback
+    private var cursorNeedsWindowServerSync = true
+    private var cursorSyncCancel: (@MainActor () -> Void)?
+    private var cursorSyncAttempt = 0
 
     fileprivate var showsCompletionToast: Bool {
         getShowCompletionToast?() ?? config.showCompletionToast
@@ -630,6 +639,7 @@ public final class CaptureSessionCoordinator: NSObject {
     @objc private func appDidResignActive(_ notification: Notification) {
         // The key-up may be delivered to a different application.
         spacePressed = false
+        markCursorNeedsSync()
     }
 
     @objc private func menuTrackingChanged(_ notification: Notification) {
@@ -638,8 +648,10 @@ public final class CaptureSessionCoordinator: NSObject {
         if notification.name == NSMenu.didBeginTrackingNotification {
             trackingMenus.insert(id)
             spacePressed = false
+            cancelCursorSync()
         } else {
             trackingMenus.remove(id)
+            if trackingMenus.isEmpty { markCursorNeedsSync() }
         }
     }
 
@@ -665,13 +677,15 @@ public final class CaptureSessionCoordinator: NSObject {
     private typealias PointerTarget = (controller: OverlayScreenController, point: ASPoint)
 
     private struct PointerSample {
+        let screenPoint: NSPoint
         let target: PointerTarget?
         let timestamp: TimeInterval
     }
 
     private func samplePointer() -> PointerSample {
         let timestamp = ProcessInfo.processInfo.systemUptime
-        return PointerSample(target: overlay(at: pointerLocation()), timestamp: timestamp)
+        let screenPoint = pointerLocation()
+        return PointerSample(screenPoint: screenPoint, target: overlay(at: screenPoint), timestamp: timestamp)
     }
 
     private func ownsPointer(_ target: PointerTarget) -> Bool {
@@ -684,6 +698,49 @@ public final class CaptureSessionCoordinator: NSObject {
         screenControllers.first { $0.panel.isVisible && $0.canvasView.dragCursor != nil }?.canvasView
     }
 
+    private func cancelCursorSync() {
+        cursorSyncCancel?()
+        cursorSyncCancel = nil
+        cursorSyncAttempt = 0
+    }
+
+    private func markCursorNeedsSync() {
+        cancelCursorSync()
+        cursorNeedsWindowServerSync = true
+    }
+
+    private func scheduleNextCursorSync() {
+        guard cursorSyncCancel == nil, cursorSyncAttempt < Self.cursorSyncFallbackIntervals.count else { return }
+        let delay = Self.cursorSyncFallbackIntervals[cursorSyncAttempt]
+        cursorSyncAttempt += 1
+        let attempt = cursorSyncAttempt
+        cursorSyncCancel = scheduleCursorSync(delay) { [weak self] in
+            self?.runCursorSyncFallback(attempt: attempt)
+        }
+    }
+
+    private func runCursorSyncFallback(attempt: Int) {
+        guard cursorSyncCancel != nil, cursorSyncAttempt == attempt else { return }
+        cursorSyncCancel = nil
+        guard phase == .editing, cursorNeedsWindowServerSync, NSApp.isActive else { return }
+        applyCursor(to: samplePointer(), flags: NSEvent.modifierFlags, updateHover: false)
+    }
+
+    private func commitCursor(_ cursor: NSCursor, at screenPoint: NSPoint, windowNumber: Int) {
+        if hasWindowServerCursorAuthority(screenPoint, windowNumber) {
+            cancelCursorSync()
+            if cursorNeedsWindowServerSync && cursor === NSCursor.current {
+                (cursor === NSCursor.arrow ? NSCursor.crosshair : NSCursor.arrow).set()
+            }
+            cursor.set()
+            cursorNeedsWindowServerSync = false
+        } else {
+            cursor.set()
+            cursorNeedsWindowServerSync = true
+            scheduleNextCursorSync()
+        }
+    }
+
     /// The event has already been routed. Never sample the pointer or traverse screens here.
     private func applyCursor(to sample: PointerSample, at eventPoint: ASPoint? = nil,
                              flags: NSEvent.ModifierFlags, updateHover: Bool = true) {
@@ -693,7 +750,10 @@ public final class CaptureSessionCoordinator: NSObject {
         let point = eventPoint ?? target.point
         let drag = draggingCanvas?.dragCursor
         if updateHover, drag == nil { canvas.trackPointer(at: point) }
-        if NSApp.isActive { (drag ?? canvas.hoverCursor(at: point, flags: flags)).set() }
+        if NSApp.isActive {
+            commitCursor(drag ?? canvas.hoverCursor(at: point, flags: flags),
+                         at: sample.screenPoint, windowNumber: target.controller.panel.windowNumber)
+        }
     }
 
     fileprivate func mouseMoved(from source: OverlayCanvasView, flags: NSEvent.ModifierFlags) {
@@ -983,6 +1043,7 @@ public final class CaptureSessionCoordinator: NSObject {
         pendingPinState = output.state
         let image = output.image
         invalidateSelection()
+        cancelCursorSync()
         spacePressed = false
         endDrags()
         setHoverTarget(nil)
@@ -1016,6 +1077,7 @@ public final class CaptureSessionCoordinator: NSObject {
         } else {
             reconcileDisplays()
             phase = .editing
+            markCursorNeedsSync()
             for controller in screenControllers where controller.available { controller.show() }
             refocus()
         }
@@ -1095,6 +1157,7 @@ public final class CaptureSessionCoordinator: NSObject {
         savePermit?.invalidate()
         savePermit = nil
         invalidateSelection()
+        cancelCursorSync()
         let closing = screenControllers
         screenControllers.removeAll()
         NotificationCenter.default.removeObserver(self)
