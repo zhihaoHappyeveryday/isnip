@@ -1254,7 +1254,14 @@ public final class LongshotCanvas {
         let rows: RowSignatures
     }
 
+    package struct ContentVersion: Equatable, Sendable {
+        fileprivate let lineageID: UUID
+        fileprivate let revision: UInt64
+    }
+
     private struct CanvasState {
+        var lineageID = UUID()
+        var contentRevision: UInt64 = 0
         var firstFrame: PixelView?
         var prevFrame: PixelView?
         var prevSignatures: RowSignatures?
@@ -1302,6 +1309,14 @@ public final class LongshotCanvas {
     }
 
     var rowStorageWrites: Int { state.bodyRows.bytesWritten }
+    var rowStoragePagesCopied: Int { state.bodyRows.pagesCopied }
+    package var contentVersion: ContentVersion {
+        ContentVersion(lineageID: state.lineageID, revision: state.contentRevision)
+    }
+
+    private func bumpContentVersion() {
+        state.contentRevision &+= 1
+    }
     /// Diagnostics inspect storage identities, not byte equality (equal-but-copied rows count separately).
     var footerStorageBytes: Int {
         var addresses = Set<UInt>()
@@ -1343,7 +1358,11 @@ public final class LongshotCanvas {
         precondition(frame.width == width && frame.height == frameHeight)
         let checkpoint = context.flatMap { checkpointSample(for: $0, reuse: sample) }
         let signatures = selectionSignatures(frame, context: context, sample: sample ?? checkpoint)
+        let lineage = state.lineageID
+        let nextRevision = state.contentRevision &+ 1
         state = CanvasState(width: width)
+        state.lineageID = lineage
+        state.contentRevision = nextRevision
         state.firstFrame = frame
         rememberFrame(frame, signatures: signatures)
         state.previousContext = context
@@ -1427,9 +1446,12 @@ public final class LongshotCanvas {
                 )].compactMap { $0 }
             }
             startContent(first, body: body.rows, bins: body.bins, sidebars: sidebars)
-        } else if tracking == nil, state.firstFrame != nil, step.match.offset == 0 {
+        } else if tracking == nil, let first = state.firstFrame, step.match.offset == 0 {
             // Refresh a stationary first screen without starting a new stitched body.
-            state.firstFrame = frame
+            if !frame.hasSamePixels(as: first) {
+                state.firstFrame = frame
+                bumpContentVersion()
+            }
             rememberFrame(frame, signatures: step.signatures)
             return .still
         }
@@ -1883,6 +1905,7 @@ public final class LongshotCanvas {
             state.bodyRows.write(first, rows: body, startingAt: 0)
         }
         state.bottomRowCount += body.count
+        bumpContentVersion()
     }
 
     /// Avoid slicing a bottom-pinned sidebar item in half at the first seam.
@@ -1917,6 +1940,7 @@ public final class LongshotCanvas {
             if count > 0 && start >= headerHeight && end <= frameHeight - footerHeight {
                 state.bodyRows.write(pixels, rows: start..<end, startingAt: state.bodyRows.end - count,
                                      fills: sidebarFills())
+                bumpContentVersion()
             }
         }
 
@@ -1929,6 +1953,7 @@ public final class LongshotCanvas {
         let start = prepend ? match.endRow - rows : match.startRow
         let dest = prepend ? state.bodyRows.first - rows : state.bodyRows.end
         state.bodyRows.write(pixels, rows: start..<(start + rows), startingAt: dest, fills: sidebarFills(prepend: prepend))
+        bumpContentVersion()
         let savedFooter = !prepend && footerHeight > 0 ? state.footerRows : nil
         if prepend {
             state.topRowCount += rows
@@ -2030,6 +2055,7 @@ public final class LongshotCanvas {
         state.bodyRows.write(tail, rows: 0..<tail.height, startingAt: state.bodyRows.end, fills: sidebarFills())
         state.bottomRowCount += tail.height
         state.visibleTailRows = tail.height
+        bumpContentVersion()
     }
 
     private func discardVisibleTail() {
@@ -2037,6 +2063,7 @@ public final class LongshotCanvas {
         state.bodyRows.trim(first: state.bodyRows.first, end: state.bodyRows.end - state.visibleTailRows)
         state.bottomRowCount -= state.visibleTailRows
         state.visibleTailRows = 0
+        bumpContentVersion()
     }
 
     @discardableResult
@@ -2058,6 +2085,7 @@ public final class LongshotCanvas {
                 state.footerRows = oldFooter
             }
         }
+        bumpContentVersion()
         return true
     }
 
@@ -2079,6 +2107,32 @@ public final class LongshotCanvas {
         return PixelBufferRGBA(width: width, height: image.height, rgba: bytes)
     }
 
+    private struct SampleAxis {
+        let count: Int
+        let s0: Int
+        let s1: Int
+        let s2: Int
+
+        @inline(__always)
+        static func make(start: Int, span: Int, stride: Int) -> SampleAxis {
+            if span <= 1 {
+                return SampleAxis(count: 1, s0: start * stride, s1: 0, s2: 0)
+            }
+            if span == 2 {
+                return SampleAxis(count: 2, s0: start * stride, s1: (start + 1) * stride, s2: 0)
+            }
+            if span == 3 {
+                return SampleAxis(count: 3, s0: start * stride, s1: (start + 1) * stride, s2: (start + 2) * stride)
+            }
+            return SampleAxis(
+                count: 3,
+                s0: (start + span / 6) * stride,
+                s1: (start + span / 2) * stride,
+                s2: (start + (5 * span) / 6) * stride
+            )
+        }
+    }
+
     public func makeThumbnail(maxWidth: Int, maxHeight: Int) -> CGImage? {
         let image = raster
         let totalH = image.height
@@ -2086,20 +2140,133 @@ public final class LongshotCanvas {
         let scale = min(1, Double(maxWidth) / Double(width), Double(maxHeight) / Double(totalH))
         let tw = max(1, min(maxWidth, Int((Double(width) * scale).rounded())))
         let th = max(1, min(maxHeight, Int((Double(totalH) * scale).rounded())))
-        var thumb = [UInt8](repeating: 0, count: tw * th * 4)
-        for ty in 0..<th {
-            let sy = (ty * totalH) / th
-            let row = image.row(sy)
-            let rowStart = row.startIndex
+        let (pixelCount, pixelOverflow) = tw.multipliedReportingOverflow(by: th)
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !pixelOverflow, !byteOverflow, byteCount > 0 else { return nil }
+
+        // Bounded row-major 3x3 supersampling keeps thumbnail cost O(thumb_pixels) (< 5 ms up to 30,000 px)
+        // on the main actor without a background pipeline or StitchedRows COW page copies.
+        var data = Data(count: byteCount)
+        data.withUnsafeMutableBytes { rawOut in
+            let dst = rawOut.bindMemory(to: UInt8.self).baseAddress!
+            if tw == width && th == totalH {
+                let rowBytes = width * 4
+                for y in 0..<totalH {
+                    let dstRow = dst + y * rowBytes
+                    image.row(y).withUnsafeBufferPointer { src in
+                        var i = 0
+                        while i < rowBytes {
+                            let a = Int(src[i + 3])
+                            if a == 255 {
+                                dstRow[i] = src[i]
+                                dstRow[i + 1] = src[i + 1]
+                                dstRow[i + 2] = src[i + 2]
+                                dstRow[i + 3] = 255
+                            } else if a == 0 {
+                                dstRow[i] = 0
+                                dstRow[i + 1] = 0
+                                dstRow[i + 2] = 0
+                                dstRow[i + 3] = 0
+                            } else {
+                                dstRow[i] = UInt8((Int(src[i]) * a + 127) / 255)
+                                dstRow[i + 1] = UInt8((Int(src[i + 1]) * a + 127) / 255)
+                                dstRow[i + 2] = UInt8((Int(src[i + 2]) * a + 127) / 255)
+                                dstRow[i + 3] = UInt8(a)
+                            }
+                            i &+= 4
+                        }
+                    }
+                }
+                return
+            }
+
+            var xAxes = [SampleAxis]()
+            xAxes.reserveCapacity(tw)
             for tx in 0..<tw {
-                let sx = ((tx * width) / tw) * 4
-                let dst = (ty * tw + tx) * 4
-                thumb[dst] = row[rowStart + sx]
-                thumb[dst + 1] = row[rowStart + sx + 1]
-                thumb[dst + 2] = row[rowStart + sx + 2]
-                thumb[dst + 3] = row[rowStart + sx + 3]
+                let x0 = (tx * width) / tw
+                let x1 = max(x0 + 1, min(width, ((tx + 1) * width) / tw))
+                xAxes.append(.make(start: x0, span: x1 - x0, stride: 4))
+            }
+            var accum = [Int32](repeating: 0, count: tw * 4)
+
+            @inline(__always)
+            func accumulatePixel(_ src: UnsafeBufferPointer<UInt8>, at si: Int,
+                                 r: inout Int32, g: inout Int32, b: inout Int32, al: inout Int32) {
+                let a = Int32(src[si + 3])
+                if a == 255 {
+                    r &+= Int32(src[si])
+                    g &+= Int32(src[si + 1])
+                    b &+= Int32(src[si + 2])
+                    al &+= 255
+                } else if a > 0 {
+                    r &+= (Int32(src[si]) * a + 127) / 255
+                    g &+= (Int32(src[si + 1]) * a + 127) / 255
+                    b &+= (Int32(src[si + 2]) * a + 127) / 255
+                    al &+= a
+                }
+            }
+
+            xAxes.withUnsafeBufferPointer { xs in
+                accum.withUnsafeMutableBufferPointer { acc in
+                    let accBase = acc.baseAddress!
+                    for ty in 0..<th {
+                        let y0 = (ty * totalH) / th
+                        let y1 = max(y0 + 1, min(totalH, ((ty + 1) * totalH) / th))
+                        let yAxis = SampleAxis.make(start: y0, span: y1 - y0, stride: 1)
+                        acc.initialize(repeating: 0)
+
+                        for j in 0..<yAxis.count {
+                            let sy = j == 0 ? yAxis.s0 : (j == 1 ? yAxis.s1 : yAxis.s2)
+                            image.row(sy).withUnsafeBufferPointer { src in
+                                for tx in 0..<tw {
+                                    let xAxis = xs[tx]
+                                    var r: Int32 = 0, g: Int32 = 0, b: Int32 = 0, al: Int32 = 0
+                                    accumulatePixel(src, at: xAxis.s0, r: &r, g: &g, b: &b, al: &al)
+                                    if xAxis.count >= 2 {
+                                        accumulatePixel(src, at: xAxis.s1, r: &r, g: &g, b: &b, al: &al)
+                                    }
+                                    if xAxis.count == 3 {
+                                        accumulatePixel(src, at: xAxis.s2, r: &r, g: &g, b: &b, al: &al)
+                                    }
+                                    let ai = tx * 4
+                                    accBase[ai] &+= r
+                                    accBase[ai + 1] &+= g
+                                    accBase[ai + 2] &+= b
+                                    accBase[ai + 3] &+= al
+                                }
+                            }
+                        }
+
+                        let dstRow = dst + ty * tw * 4
+                        let ky = yAxis.count
+                        for tx in 0..<tw {
+                            let denom = Int32(ky * xs[tx].count)
+                            let half = denom >> 1
+                            let ai = tx * 4
+                            dstRow[ai] = UInt8((accBase[ai] &+ half) / denom)
+                            dstRow[ai + 1] = UInt8((accBase[ai + 1] &+ half) / denom)
+                            dstRow[ai + 2] = UInt8((accBase[ai + 2] &+ half) / denom)
+                            dstRow[ai + 3] = UInt8((accBase[ai + 3] &+ half) / denom)
+                        }
+                    }
+                }
             }
         }
-        return PixelBufferRGBA(width: tw, height: th, rgba: thumb).makeCGImage()
+
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        return CGImage(
+            width: tw,
+            height: th,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: tw * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
     }
 }

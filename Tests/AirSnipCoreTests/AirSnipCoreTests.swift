@@ -1977,4 +1977,157 @@ final class AirSnipCoreTests: XCTestCase {
         )
         XCTAssertNil(ReleaseAssetSelector.selectDownloadURL(assets: armOnly, arch: "amd64"))
     }
+
+    private func premultipliedRGBA(of image: CGImage) throws -> [UInt8] {
+        let data = try XCTUnwrap(image.dataProvider?.data) as Data
+        XCTAssertEqual(data.count, image.width * image.height * 4)
+        return Array(data)
+    }
+
+    func testLongshotThumbnailAntialiasesThinLinesWithoutStripingOrDarkHalos() throws {
+        // 1. Thin horizontal dark lines placed on non-nearest-neighbor rows must still register contrast.
+        let lineW = 300, lineH = 300
+        var lineBytes = [UInt8](repeating: 255, count: lineW * lineH * 4)
+        // Downscale 300 -> 100 maps each output row ty to [3*ty, 3*ty + 3).
+        // Nearest-neighbor only samples 3*ty, completely dropping lines at 3*ty + 1.
+        for ty in 0..<100 {
+            let sy = ty * 3 + 1
+            for x in 0..<lineW {
+                let idx = (sy * lineW + x) * 4
+                lineBytes[idx] = 0
+                lineBytes[idx + 1] = 0
+                lineBytes[idx + 2] = 0
+            }
+        }
+        let lineCanvas = LongshotCanvas(width: lineW, frameHeight: lineH)
+        lineCanvas.seed(PixelBufferRGBA(width: lineW, height: lineH, rgba: lineBytes))
+        let lineThumb = try XCTUnwrap(lineCanvas.makeThumbnail(maxWidth: 100, maxHeight: 100))
+        XCTAssertEqual(lineThumb.width, 100)
+        XCTAssertEqual(lineThumb.height, 100)
+        let linePixels = try premultipliedRGBA(of: lineThumb)
+        // Average of (255, 0, 255) = 170; nearest-neighbor would give 255 (100% dropped line).
+        for y in 0..<100 {
+            let idx = (y * 100 + 50) * 4
+            XCTAssertEqual(linePixels[idx], 170, "Row \(y) lost thin horizontal line contrast")
+            XCTAssertEqual(linePixels[idx + 3], 255)
+        }
+
+        // 2. Non-integer ratio (700 -> 284 = 2.46x, alternating span 2 and 3) must stay uniform with zero striping.
+        let stripeW = 700, stripeH = 100
+        var uniform = [UInt8](repeating: 0, count: stripeW * stripeH * 4)
+        for i in stride(from: 0, to: uniform.count, by: 4) {
+            uniform[i] = 200; uniform[i + 1] = 160; uniform[i + 2] = 120; uniform[i + 3] = 255
+        }
+        let stripeCanvas = LongshotCanvas(width: stripeW, frameHeight: stripeH)
+        stripeCanvas.seed(PixelBufferRGBA(width: stripeW, height: stripeH, rgba: uniform))
+        let stripeThumb = try XCTUnwrap(stripeCanvas.makeThumbnail(maxWidth: 284, maxHeight: 284))
+        XCTAssertEqual(stripeThumb.width, 284)
+        let stripePixels = try premultipliedRGBA(of: stripeThumb)
+        for i in stride(from: 0, to: stripePixels.count, by: 4) {
+            XCTAssertEqual(stripePixels[i], 200)
+            XCTAssertEqual(stripePixels[i + 1], 160)
+            XCTAssertEqual(stripePixels[i + 2], 120)
+            XCTAssertEqual(stripePixels[i + 3], 255)
+        }
+
+        // 3. Premultiply-before-average: 2 opaque red + 2 transparent pixels -> premul (128, 0, 0, 128), never (64, 0, 0, 128).
+        let alphaBytes: [UInt8] = [
+            255, 0, 0, 255,   0, 0, 0, 0,
+            0, 0, 0, 0,       255, 0, 0, 255,
+        ]
+        let alphaCanvas = LongshotCanvas(width: 2, frameHeight: 2)
+        alphaCanvas.seed(PixelBufferRGBA(width: 2, height: 2, rgba: alphaBytes))
+        let alphaThumb = try XCTUnwrap(alphaCanvas.makeThumbnail(maxWidth: 1, maxHeight: 1))
+        let alphaPixels = try premultipliedRGBA(of: alphaThumb)
+        XCTAssertEqual(alphaPixels, [128, 0, 0, 128])
+        XCTAssertLessThanOrEqual(alphaPixels[0], alphaPixels[3])
+    }
+
+    func testLongshotThumbnail1To1CopySkinnyCanvasAndOverflowBoundaries() throws {
+        // 1:1 exact copy preserves single-pixel detail without blur.
+        var exact = [UInt8](repeating: 0, count: 6 * 4 * 4)
+        for y in 0..<4 {
+            for x in 0..<6 {
+                let idx = (y * 6 + x) * 4
+                let v: UInt8 = (x + y).isMultiple(of: 2) ? 10 : 240
+                exact[idx] = v; exact[idx + 1] = v; exact[idx + 2] = v; exact[idx + 3] = 255
+            }
+        }
+        let exactCanvas = LongshotCanvas(width: 6, frameHeight: 4)
+        exactCanvas.seed(PixelBufferRGBA(width: 6, height: 4, rgba: exact))
+        let exactThumb = try XCTUnwrap(exactCanvas.makeThumbnail(maxWidth: 284, maxHeight: 1600))
+        XCTAssertEqual(exactThumb.width, 6)
+        XCTAssertEqual(exactThumb.height, 4)
+        XCTAssertEqual(try premultipliedRGBA(of: exactThumb), exact)
+
+        // Extreme skinny aspect ratio (tw == 1) and seed + visibleTailRows seam.
+        var tailBytes = [UInt8](repeating: 180, count: 10 * 400 * 4)
+        for i in stride(from: 3, to: tailBytes.count, by: 4) { tailBytes[i] = 255 }
+        let tailImage = PixelBufferRGBA(width: 10, height: 400, rgba: tailBytes)
+        let tailCanvas = LongshotCanvas(width: 10, frameHeight: 200, maxHeight: 600)
+        tailCanvas.seed(context: LongshotContext(
+            image: tailImage,
+            selection: PixelRect(x: 0, y: 0, width: 10, height: 200),
+            scrollRegion: PixelRect(x: 0, y: 0, width: 10, height: 400)
+        ))
+        tailCanvas.includeVisibleTail(positionAtRegionEnd: true)
+        XCTAssertEqual(tailCanvas.totalHeight, 400)
+        let skinny = try XCTUnwrap(tailCanvas.makeThumbnail(maxWidth: 1, maxHeight: 200))
+        XCTAssertEqual(skinny.width, 1)
+        XCTAssertEqual(skinny.height, 40)
+        let skinnyPixels = try premultipliedRGBA(of: skinny)
+        XCTAssertEqual(Array(skinnyPixels.prefix(4)), [180, 180, 180, 255])
+
+        // Invalid / zero bounds safely return nil; huge max bounds clamp cleanly to source size.
+        XCTAssertNil(exactCanvas.makeThumbnail(maxWidth: 0, maxHeight: 100))
+        XCTAssertNil(exactCanvas.makeThumbnail(maxWidth: 100, maxHeight: -1))
+        let clamped = try XCTUnwrap(exactCanvas.makeThumbnail(maxWidth: Int.max, maxHeight: Int.max))
+        XCTAssertEqual(clamped.width, 6)
+        XCTAssertEqual(clamped.height, 4)
+    }
+
+    func testLongshotCanvasContentVersionTracksRealPixelMutationsAcrossSnapshotsAndReseeds() throws {
+        let frameAt = longshotFrameWithFixedBars(yOffset:)
+        let canvas = LongshotCanvas(width: 64, frameHeight: 60)
+        let emptyVersion = canvas.contentVersion
+
+        canvas.seed(frameAt(0))
+        let seededVersion = canvas.contentVersion
+        XCTAssertNotEqual(seededVersion, emptyVersion)
+
+        // Identical stationary frame through matchSnapshot() must NOT bump contentVersion.
+        let snap1 = canvas.matchSnapshot()
+        XCTAssertEqual(snap1.contentVersion, seededVersion)
+        XCTAssertEqual(snap1.push(frameAt(0)), .still)
+        XCTAssertEqual(snap1.contentVersion, seededVersion)
+
+        // Real append bumps contentVersion.
+        let snap2 = snap1.matchSnapshot()
+        XCTAssertEqual(snap2.push(frameAt(12)), .appended(offset: 12, rows: 12))
+        let appendedVersion = snap2.contentVersion
+        XCTAssertNotEqual(appendedVersion, seededVersion)
+
+        // Generating a thumbnail must never trigger StitchedRows COW page duplication on subsequent appends.
+        let copiesBefore = snap2.rowStoragePagesCopied
+        _ = snap2.makeThumbnail(maxWidth: 64, maxHeight: 120)
+        XCTAssertEqual(snap2.push(frameAt(24)), .appended(offset: 12, rows: 12))
+        XCTAssertEqual(snap2.rowStoragePagesCopied, copiesBefore)
+
+        // Undo bumps contentVersion.
+        let beforeUndo = snap2.contentVersion
+        XCTAssertTrue(snap2.undoLast())
+        let undoneVersion = snap2.contentVersion
+        XCTAssertNotEqual(undoneVersion, beforeUndo)
+        XCTAssertNotEqual(undoneVersion, seededVersion)
+
+        // Re-seeding the same instance bumps contentVersion (never resets back to seededVersion).
+        snap2.seed(frameAt(0))
+        XCTAssertNotEqual(snap2.contentVersion, undoneVersion)
+        XCTAssertNotEqual(snap2.contentVersion, seededVersion)
+
+        // A brand-new canvas instance (e.g. restartFromStart) has a distinct lineage token.
+        let freshCanvas = LongshotCanvas(width: 64, frameHeight: 60)
+        freshCanvas.seed(frameAt(0))
+        XCTAssertNotEqual(freshCanvas.contentVersion, seededVersion)
+    }
 }
