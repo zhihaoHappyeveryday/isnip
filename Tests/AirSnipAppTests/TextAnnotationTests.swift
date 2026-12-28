@@ -283,14 +283,15 @@ final class TextAnnotationTests: XCTestCase {
 
         try screenshot.click(at: NSPoint(x: start.x + 10, y: firstLineTop + 20))
         XCTAssertFalse(screenshot.window.firstResponder is NSTextView)
-        // Move toward the left edge, then move back. The two wrapped lines keep their spacing.
+        // Move toward the left edge (clamped at selection.minX = 96), then move back (+80 -> x = 176, net dx = -104).
+        // The two wrapped lines keep their spacing.
         let movedLineTop = firstLineTop + 8
         try screenshot.drag(from: NSPoint(x: start.x + 10, y: firstLineTop), to: NSPoint(x: 100, y: movedLineTop))
         try screenshot.drag(from: NSPoint(x: 110, y: movedLineTop), to: NSPoint(x: 190, y: movedLineTop))
         let moved = try screenshot.textRows(in: screenshot.preview())
-        XCTAssertEqual(moved, initial.map { $0.offsetBy(dx: -110 * screenshot.scale, dy: 8 * screenshot.scale) })
+        XCTAssertEqual(moved, initial.map { $0.offsetBy(dx: -104 * screenshot.scale, dy: 8 * screenshot.scale) })
 
-        let hit = NSPoint(x: 171, y: movedLineTop + 1)
+        let hit = NSPoint(x: 177, y: movedLineTop + 1)
         try screenshot.click(at: hit, count: 2)
         let editing = try screenshot.textView()
         XCTAssertEqual(editing.string, content)
@@ -309,7 +310,7 @@ final class TextAnnotationTests: XCTestCase {
         XCTAssertEqual(try screenshot.textRows(in: screenshot.preview()), moved)
 
         try screenshot.click(at: NSPoint(x: 182, y: movedLineTop + 19))
-        let corner = NSPoint(x: 170 + first.bounds.width, y: movedLineTop + first.bounds.height)
+        let corner = NSPoint(x: 176 + first.bounds.width, y: movedLineTop + first.bounds.height)
         try screenshot.drag(from: corner, to: NSPoint(x: corner.x + 30, y: corner.y + 22))
         let resized = try screenshot.textRows(in: screenshot.preview())
         XCTAssertGreaterThan(try XCTUnwrap(resized.first).height, try XCTUnwrap(moved.first).height)
