@@ -1,6 +1,6 @@
 # 标注选区边界统一约束 · 执行清单与依赖
 
-**状态：精简版设计与拆票已落盘，待确认后开工。** 分支：`refactor/remove-translation` · 基线：`3f5bed5`。[设计规格](../annotation-selection-bounds-spec.md)
+**状态：已完成全部两票实施、双轴复审与三道隔离门禁验收（623/623 全绿）。** 分支：`refactor/remove-translation` · 基线：`3f5bed5`。[设计规格](../annotation-selection-bounds-spec.md)
 
 ## 交付规则
 

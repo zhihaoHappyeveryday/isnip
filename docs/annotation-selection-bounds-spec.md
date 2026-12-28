@@ -1,6 +1,6 @@
 # 标注选区边界统一约束设计规格（Annotation Selection Bounds）
 
-**状态**：精简版设计与执行清单已落盘（待确认开工）
+**状态**：已完成实施、双轴复审与三道隔离门禁验收（623/623 全绿）
 **目标分支**：`refactor/remove-translation`（基于 `3f5bed5`）
 **执行清单**：[docs/annotation-selection-bounds/README.md](annotation-selection-bounds/README.md)
 
@@ -48,3 +48,18 @@
 - **DoD-1 收敛精简提交**：仅改核心几何与覆盖层控制器及对应单测（约 60 行生产代码），按 `01 → 02` 绿灯提交于 `refactor/remove-translation`，工作区干净。
 - **DoD-2 单测全覆盖**：`AirSnipCoreTests` 与 `AirSnipAppTests` 覆盖全部 AC 场景并通过。
 - **DoD-3 复审与三道隔离门禁全绿**：双轴 `code-review` 无阻塞问题；隔离环境下全量 `swift test`、`test-release-policy.py`、`test-app-smoke.sh` 全部通过。
+
+---
+
+## 4. 实证验收记录（`3f5bed5` → `4e1b944`）
+
+| 场景 | 改造前（`3f5bed5` RED 实测） | 改造后（`4e1b944` GREEN 实测） |
+|---|---|---|
+| `Shift` 正方形贴右边新建（`[100..300]`） | 越出到 `maxX = 370.0`（`width = 100`） | 截断在 `maxX = 300.0`，真方形 `30 × 30` |
+| `Shift` 45° / 11° 箭头跨右墙新建 | 越出到 `317.01` 或先夹后偏角 | `45°` 精确停在 `(300, 190)`，`11°` 精确停在水平 `(300, 175)` |
+| 弯箭头拖 `c1` / 拖端点 / 整体移出选区 | `c1.y = 20`、`to.x = 450`、`c2.x = 410`、移动后 `maxX = 650, minY = -71.25` | 4 点全部留在 `[100..340] × [100..280]` 内，弯箭头保持弯曲 |
+| 方向键顶墙继续按（`Shift + → / ↑`） | `revision` 从 `4 → 6`，触发 `1` 次图层重绘 | `revision` 保持不变，`observeLayerDraw` 回调 **`0` 次** |
+| 对象 `Shift` 等比缩放（`2:1`）& 自由缩放 | 冲出到 `460 × 290` / `420 × 350` | 严格锁在 `[100..300] × [100..220]`，`Shift` 精确保持 `180 × 90`（`2.0`） |
+| 贴边新建序号圆徽章 & 窄选区 | 圆心贴边半圆被裁 | 按 `badgeRadius` 内缩至 `300 - r`；窄选区（`width = 24 < 2r`）精确居中 `112.0` |
+| 缩框后再拖部分越界对象 | 自由外移逃逸 | 缩框零挪动既有标注；继续外推停原位不瞬移，回拉平滑入框 |
+| 三道隔离门禁 | — | `release-policy` ok；全量 `swift test` **623/623**（Core `146` + App `477`，0 失败）；`test-app-smoke.sh` ok |
