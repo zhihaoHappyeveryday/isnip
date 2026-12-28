@@ -25,6 +25,10 @@ public struct ASPoint: Equatable, Hashable, Codable, Sendable {
         ASPoint(x + dx, y + dy)
     }
 
+    public func clamped(to rect: ASRect) -> ASPoint {
+        ASPoint(max(rect.minX, min(rect.maxX, x)), max(rect.minY, min(rect.maxY, y)))
+    }
+
     public static func lerp(_ a: ASPoint, _ b: ASPoint, t: Double) -> ASPoint {
         ASPoint(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
     }
@@ -63,6 +67,16 @@ public struct ASRect: Equatable, Hashable, Codable, Sendable {
 
     public func contains(_ p: ASPoint) -> Bool {
         p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY
+    }
+
+    /// Clamps a translation delta for `box` so in-bounds boxes stay inside `self` and
+    /// already-protruding boxes cannot move further outward while pulling inward smoothly without teleporting.
+    public func clampedTranslation(for box: ASRect, dx: Double, dy: Double) -> (dx: Double, dy: Double) {
+        let minDx = min(0, minX - box.minX)
+        let maxDx = max(0, maxX - box.maxX)
+        let minDy = min(0, minY - box.minY)
+        let maxDy = max(0, maxY - box.maxY)
+        return (max(minDx, min(maxDx, dx)), max(minDy, min(maxDy, dy)))
     }
 }
 
@@ -213,6 +227,48 @@ public enum GeometrySnap {
         let step = Double.pi / 4.0
         let snapped = (angle / step).rounded() * step
         return ASPoint(from.x + cos(snapped) * len, from.y + sin(snapped) * len)
+    }
+
+    /// Constrains `to` relative to `from` to form an exact square that stays inside `bounds`.
+    public static func squareCorner(from: ASPoint, to: ASPoint, in bounds: ASRect) -> ASPoint {
+        let origin = from.clamped(to: bounds)
+        let dx = to.x - origin.x
+        let dy = to.y - origin.y
+        let sx: Double = (dx == 0 && bounds.maxX - origin.x <= 0) ? -1.0 : (dx >= 0 ? 1.0 : -1.0)
+        let sy: Double = (dy == 0 && bounds.maxY - origin.y <= 0) ? -1.0 : (dy >= 0 ? 1.0 : -1.0)
+        let availX = sx > 0 ? bounds.maxX - origin.x : origin.x - bounds.minX
+        let availY = sy > 0 ? bounds.maxY - origin.y : origin.y - bounds.minY
+        let side = min(max(abs(dx), abs(dy)), max(0, min(availX, availY)))
+        return ASPoint(origin.x + sx * side, origin.y + sy * side).clamped(to: bounds)
+    }
+
+    /// Snaps direction to nearest 45-degree multiple and truncates the ray at `bounds`.
+    public static func snapDirection(from: ASPoint, to: ASPoint, in bounds: ASRect) -> ASPoint {
+        let origin = from.clamped(to: bounds)
+        let dx = to.x - origin.x
+        let dy = to.y - origin.y
+        let len = hypot(dx, dy)
+        guard len > 1e-5 else { return to.clamped(to: bounds) }
+        let step = Double.pi / 4.0
+        let octant = ((Int((atan2(dy, dx) / step).rounded()) % 8) + 8) % 8
+        let d = 0.7071067811865476 // sqrt(0.5)
+        let (ux, uy): (Double, Double) = switch octant {
+        case 0: (1, 0)
+        case 1: (d, d)
+        case 2: (0, 1)
+        case 3: (-d, d)
+        case 4: (-1, 0)
+        case 5: (-d, -d)
+        case 6: (0, -1)
+        default: (d, -d)
+        }
+        var maxLen = len
+        if ux > 0 { maxLen = min(maxLen, (bounds.maxX - origin.x) / ux) }
+        else if ux < 0 { maxLen = min(maxLen, (bounds.minX - origin.x) / ux) }
+        if uy > 0 { maxLen = min(maxLen, (bounds.maxY - origin.y) / uy) }
+        else if uy < 0 { maxLen = min(maxLen, (bounds.minY - origin.y) / uy) }
+        let t = max(0, maxLen)
+        return ASPoint(origin.x + ux * t, origin.y + uy * t).clamped(to: bounds)
     }
 }
 
@@ -419,6 +475,18 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         }
     }
 
+    /// Control-point envelope enclosing interactive handles (all 4 Bezier control points for arrows; `boundingBox` otherwise).
+    public var controlBounds: ASRect {
+        if case .arrow(let from, let c1, let c2, let to) = kind {
+            let minX = min(min(from.x, to.x), min(c1.x, c2.x))
+            let maxX = max(max(from.x, to.x), max(c1.x, c2.x))
+            let minY = min(min(from.y, to.y), min(c1.y, c2.y))
+            let maxY = max(max(from.y, to.y), max(c1.y, c2.y))
+            return ASRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        }
+        return boundingBox
+    }
+
     public mutating func appendFreehandSample(_ point: ASPoint) {
         guard case .freehand(var stroke) = kind else { return }
         // Move the value out before writing: the enum must not keep an artificial
@@ -464,22 +532,26 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
     }
 
     // Derive every drag sample from the geometry at mouse-down, not the previous sample.
-    package func movingEndpoint(_ handle: EndpointHandle, to point: ASPoint) -> AnnotationKind {
-        let start = handle.end == .start ? point : handle.anchor
-        let end = handle.end == .end ? point : handle.anchor
+    package func movingEndpoint(_ handle: EndpointHandle, to point: ASPoint, within bounds: ASRect? = nil) -> AnnotationKind {
+        let target = bounds.map { point.clamped(to: $0) } ?? point
+        let start = handle.end == .start ? target : handle.anchor
+        let end = handle.end == .end ? target : handle.anchor
         switch kind {
         case .line: return .line(from: start, to: end)
         case .number(let center, _, let n, let size):
-            return .number(center: center, tip: point, number: n, fontSize: size)
+            return .number(center: center, tip: target, number: n, fontSize: size)
         case .arrow(let from, let c1, let c2, let to):
             // Translating a straight arrow can round its thirds differently from re-interpolating.
             if c1.distance(to: .lerp(from, to, t: 1.0 / 3)) < 1e-8,
                c2.distance(to: .lerp(from, to, t: 2.0 / 3)) < 1e-8 {
                 return .straightArrow(from: start, to: end)
             }
-            let dx = point.x - handle.position.x, dy = point.y - handle.position.y
-            return .arrow(from: start, c1: handle.end == .start ? c1.offset(dx: dx, dy: dy) : c1,
-                          c2: handle.end == .end ? c2.offset(dx: dx, dy: dy) : c2, to: end)
+            let dx = target.x - handle.position.x, dy = target.y - handle.position.y
+            let nextC1 = handle.end == .start ? c1.offset(dx: dx, dy: dy) : c1
+            let nextC2 = handle.end == .end ? c2.offset(dx: dx, dy: dy) : c2
+            let clampedC1 = (handle.end == .start ? bounds.map { nextC1.clamped(to: $0) } : nil) ?? nextC1
+            let clampedC2 = (handle.end == .end ? bounds.map { nextC2.clamped(to: $0) } : nil) ?? nextC2
+            return .arrow(from: start, c1: clampedC1, c2: clampedC2, to: end)
         default: return kind
         }
     }

@@ -2169,4 +2169,141 @@ final class AirSnipCoreTests: XCTestCase {
         freshCanvas.seed(frameAt(0))
         XCTAssertNotEqual(freshCanvas.contentVersion, seededVersion)
     }
+
+    func testAnnotationBoundsGeometryControlBoundsAndTranslationClamp() {
+        let style = AnnotationStyle(color: ColorPalette.defaultSwatches[1], lineWidth: 4)
+        let bounds = ASRect(x: 100, y: 100, width: 200, height: 150) // [100..300] x [100..250]
+
+        // ASPoint.clamped(to:)
+        XCTAssertEqual(ASPoint(50, 300).clamped(to: bounds), ASPoint(100, 250))
+        XCTAssertEqual(ASPoint(350, 40).clamped(to: bounds), ASPoint(300, 100))
+        XCTAssertEqual(ASPoint(150, 180).clamped(to: bounds), ASPoint(150, 180))
+
+        // Curved arrow controlBounds must enclose outer Bezier control points c1/c2,
+        // which extend beyond the flattened curve boundingBox.
+        let curvedArrow = AnnotationObject(
+            style: style,
+            kind: .arrow(
+                from: ASPoint(140, 175),
+                c1: ASPoint(180, 105),
+                c2: ASPoint(220, 245),
+                to: ASPoint(260, 175)
+            )
+        )
+        XCTAssertEqual(curvedArrow.controlBounds, ASRect(x: 140, y: 105, width: 120, height: 140))
+        XCTAssertGreaterThan(curvedArrow.controlBounds.height, curvedArrow.boundingBox.height)
+
+        // Non-arrow objects match boundingBox.
+        let rectObj = AnnotationObject(
+            style: style,
+            kind: .rect(a: ASPoint(120, 120), b: ASPoint(180, 160), cornerRadius: 0, filled: false)
+        )
+        XCTAssertEqual(rectObj.controlBounds, rectObj.boundingBox)
+
+        // Translation clamp: in-bounds object stops cleanly at all four walls.
+        let inBox = ASRect(x: 120, y: 120, width: 80, height: 60) // maxX=200, maxY=180
+        let rightWall = bounds.clampedTranslation(for: inBox, dx: 250, dy: 200)
+        XCTAssertEqual(rightWall.dx, 100, accuracy: 1e-9) // 300 - 200
+        XCTAssertEqual(rightWall.dy, 70, accuracy: 1e-9)  // 250 - 180
+        let leftWall = bounds.clampedTranslation(for: inBox, dx: -50, dy: -40)
+        XCTAssertEqual(leftWall.dx, -20, accuracy: 1e-9)  // 100 - 120
+        XCTAssertEqual(leftWall.dy, -20, accuracy: 1e-9)  // 100 - 120
+
+        // Non-teleporting clamp: partially out-of-bounds box (e.g. after shrinking selection)
+        // cannot move further out, does not teleport inward on outward push, and pulls back smoothly.
+        let protrudingRight = ASRect(x: 260, y: 120, width: 80, height: 60) // maxX = 340 > 300
+        let pushFurtherOut = bounds.clampedTranslation(for: protrudingRight, dx: 15, dy: 0)
+        XCTAssertEqual(pushFurtherOut.dx, 0, accuracy: 1e-9)
+        let pullInward = bounds.clampedTranslation(for: protrudingRight, dx: -25, dy: 0)
+        XCTAssertEqual(pullInward.dx, -25, accuracy: 1e-9)
+        let pullPastLeftWall = bounds.clampedTranslation(for: protrudingRight, dx: -200, dy: 0)
+        XCTAssertEqual(pullPastLeftWall.dx, -160, accuracy: 1e-9) // 100 - 260
+
+        // Oversized box spanning both walls locks to (0, 0) without teleporting.
+        let oversized = ASRect(x: 80, y: 80, width: 260, height: 200)
+        let lockedPos = bounds.clampedTranslation(for: oversized, dx: 10, dy: -10)
+        XCTAssertEqual(lockedPos.dx, 0, accuracy: 1e-9)
+        XCTAssertEqual(lockedPos.dy, 0, accuracy: 1e-9)
+    }
+
+    func testBoundedGeometrySnapPreservesTrueSquareAnd45DegreeRaysInsideBounds() {
+        let bounds = ASRect(x: 0, y: 0, width: 100, height: 100)
+
+        // Existing unbounded public APIs remain unchanged.
+        XCTAssertEqual(GeometrySnap.squareCorner(from: ASPoint(80, 50), to: ASPoint(95, 95)), ASPoint(125, 95))
+        let unboundedDiag = GeometrySnap.snapDirection(from: ASPoint(80, 50), to: ASPoint(100, 80))
+        XCTAssertGreaterThan(unboundedDiag.x, 100)
+
+        // Bounded squareCorner truncates side to available room while staying an exact square.
+        let sqBottomRight = GeometrySnap.squareCorner(from: ASPoint(80, 50), to: ASPoint(95, 95), in: bounds)
+        XCTAssertEqual(sqBottomRight.x, 100, accuracy: 1e-9)
+        XCTAssertEqual(sqBottomRight.y, 70, accuracy: 1e-9)
+        XCTAssertEqual(abs(sqBottomRight.x - 80), abs(sqBottomRight.y - 50), accuracy: 1e-9)
+
+        let sqTopLeft = GeometrySnap.squareCorner(from: ASPoint(25, 15), to: ASPoint(5, 5), in: bounds)
+        XCTAssertEqual(sqTopLeft.x, 10, accuracy: 1e-9)
+        XCTAssertEqual(sqTopLeft.y, 0, accuracy: 1e-9)
+        XCTAssertEqual(abs(sqTopLeft.x - 25), abs(sqTopLeft.y - 15), accuracy: 1e-9)
+
+        // Bounded snapDirection intersects the snapped 45-degree ray with bounds (true 45 degrees).
+        let diagBR = GeometrySnap.snapDirection(from: ASPoint(80, 50), to: ASPoint(100, 80), in: bounds)
+        XCTAssertEqual(diagBR.x, 100, accuracy: 1e-9)
+        XCTAssertEqual(diagBR.y, 70, accuracy: 1e-9)
+        XCTAssertEqual(diagBR.x - 80, diagBR.y - 50, accuracy: 1e-9)
+
+        // Horizontal and vertical rays clamp cleanly to edges with zero drift.
+        let horizRight = GeometrySnap.snapDirection(from: ASPoint(70, 40), to: ASPoint(130, 45), in: bounds)
+        XCTAssertEqual(horizRight.x, 100, accuracy: 1e-9)
+        XCTAssertEqual(horizRight.y, 40, accuracy: 1e-9)
+
+        let vertUp = GeometrySnap.snapDirection(from: ASPoint(50, 20), to: ASPoint(52, -30), in: bounds)
+        XCTAssertEqual(vertUp.x, 50, accuracy: 1e-9)
+        XCTAssertEqual(vertUp.y, 0, accuracy: 1e-9)
+    }
+
+    func testMovingEndpointWithinBoundsClampsCarriedControlPointWithoutStraighteningCurvedArrow() throws {
+        let style = AnnotationStyle(color: ColorPalette.defaultSwatches[1], lineWidth: 4)
+        let bounds = ASRect(x: 0, y: 0, width: 100, height: 100)
+
+        let curved = AnnotationObject(
+            style: style,
+            kind: .arrow(
+                from: ASPoint(20, 50),
+                c1: ASPoint(35, 10),
+                c2: ASPoint(75, 90),
+                to: ASPoint(80, 50)
+            )
+        )
+        let startHandle = try XCTUnwrap(curved.endpointHandles.first { $0.end == .start })
+        // Dragging start endpoint upward toward y = 0 carries c1 by dy = -45 (10 - 45 = -35),
+        // which must clamp back to y = 0 while preserving curvature.
+        let movedStart = curved.movingEndpoint(startHandle, to: ASPoint(15, 5), within: bounds)
+        guard case .arrow(let from1, let c1a, let c2a, let to1) = movedStart else {
+            return XCTFail("Expected curved arrow")
+        }
+        XCTAssertEqual(from1, ASPoint(15, 5))
+        XCTAssertEqual(c1a, ASPoint(30, 0))
+        XCTAssertEqual(c2a, ASPoint(75, 90))
+        XCTAssertEqual(to1, ASPoint(80, 50))
+        XCTAssertNotEqual(movedStart, AnnotationKind.straightArrow(from: from1, to: to1))
+
+        let endHandle = try XCTUnwrap(curved.endpointHandles.first { $0.end == .end })
+        // Dragging end endpoint beyond bounds clamps both `to` and carried `c2`.
+        let movedEnd = curved.movingEndpoint(endHandle, to: ASPoint(140, 80), within: bounds)
+        guard case .arrow(let from2, let c1b, let c2b, let to2) = movedEnd else {
+            return XCTFail("Expected curved arrow")
+        }
+        XCTAssertEqual(from2, ASPoint(20, 50))
+        XCTAssertEqual(c1b, ASPoint(35, 10))
+        XCTAssertEqual(to2, ASPoint(100, 80))
+        // dx = 100 - 80 = +20, dy = 80 - 50 = +30 -> raw c2 = (95, 120) -> clamped (95, 100)
+        XCTAssertEqual(c2b, ASPoint(95, 100))
+        XCTAssertNotEqual(movedEnd, AnnotationKind.straightArrow(from: from2, to: to2))
+
+        // Straight arrow stays straight when endpoint is dragged within bounds.
+        let straight = AnnotationObject(style: style, kind: .straightArrow(from: ASPoint(20, 20), to: ASPoint(80, 20)))
+        let straightEnd = try XCTUnwrap(straight.endpointHandles.first { $0.end == .end })
+        let movedStraight = straight.movingEndpoint(straightEnd, to: ASPoint(150, 90), within: bounds)
+        XCTAssertEqual(movedStraight, .straightArrow(from: ASPoint(20, 20), to: ASPoint(100, 90)))
+    }
 }
