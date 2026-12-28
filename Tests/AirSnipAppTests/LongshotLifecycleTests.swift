@@ -1438,4 +1438,153 @@ extension LongshotLifecycleTests {
         }
         return try XCTUnwrap(context.makeImage())
     }
+
+    func testPreviewSpecAlignsRetinaPixelsClampsCapsAndHandlesInvalidScale() throws {
+        // MacBook 1440x900 @ 2x with 600x860 viewport: previewH = min(860, 820) = 820, content = 142x806 -> 284x1612.
+        let macBook = try XCTUnwrap(LongshotSessionController.previewSpec(
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            viewportTopDown: ASRect(x: 40, y: 20, width: 600, height: 860),
+            backingScale: 2.0
+        ))
+        XCTAssertEqual(macBook.thumbnailMaxWidth, 284)
+        XCTAssertEqual(macBook.thumbnailMaxHeight, 1612)
+        XCTAssertEqual(macBook.frame.width, 156)
+        XCTAssertEqual(macBook.frame.height, 820)
+
+        // 5K Studio Display 2560x1440 @ 2x: contentH = 1346 -> 2692, clamped to 2400 safety ceiling.
+        let studio5K = try XCTUnwrap(LongshotSessionController.previewSpec(
+            screenFrame: NSRect(x: -2560, y: 0, width: 2560, height: 1440),
+            viewportTopDown: ASRect(x: 100, y: 20, width: 800, height: 1400),
+            backingScale: 2.0
+        ))
+        XCTAssertEqual(studio5K.thumbnailMaxWidth, 284)
+        XCTAssertEqual(studio5K.thumbnailMaxHeight, 2400)
+
+        // 3x scale hits width ceiling 426; invalid scale (0 / NaN) falls back safely to 1.0.
+        let scale3x = try XCTUnwrap(LongshotSessionController.previewSpec(
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            viewportTopDown: ASRect(x: 40, y: 20, width: 400, height: 300),
+            backingScale: 3.5
+        ))
+        XCTAssertEqual(scale3x.thumbnailMaxWidth, 426)
+
+        let zeroScale = try XCTUnwrap(LongshotSessionController.previewSpec(
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            viewportTopDown: ASRect(x: 40, y: 20, width: 400, height: 300),
+            backingScale: 0
+        ))
+        XCTAssertEqual(zeroScale.thumbnailMaxWidth, 142)
+        XCTAssertEqual(zeroScale.thumbnailMaxHeight, 286)
+
+        let nanScale = try XCTUnwrap(LongshotSessionController.previewSpec(
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            viewportTopDown: ASRect(x: 40, y: 20, width: 400, height: 300),
+            backingScale: .nan
+        ))
+        XCTAssertEqual(nanScale.thumbnailMaxWidth, 142)
+        XCTAssertEqual(nanScale.thumbnailMaxHeight, 286)
+
+        // Selection leaving < 176 pt on both sides returns nil (no preview panel).
+        XCTAssertNil(LongshotSessionController.previewSpec(
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            viewportTopDown: ASRect(x: 100, y: 40, width: 1240, height: 700),
+            backingScale: 2.0
+        ))
+    }
+
+    func testWideViewportWithoutPreviewWindowSkipsAllThumbnailWork() async throws {
+        let s = try screen()
+        let margin = min(100.0, Double(s.frame.width) * 0.1)
+        let wideViewport = ASRect(
+            x: margin, y: 40,
+            width: max(120, Double(s.frame.width) - margin * 2),
+            height: min(300, Double(s.frame.height) - 80)
+        )
+        let source = ScriptedSource([page(0), page(16), page(16)])
+        var config = AirSnipConfig()
+        config.language = .en
+        let session = LongshotSessionController(
+            screen: s, viewportTopDown: wideViewport, initialCrop: page(0).image,
+            targetWindow: nil, config: config, autoStartScroll: true, frameReader: nil
+        )
+        session.hasRecordingPermission = { true }
+        session.hasAccessibilityPermission = { true }
+        session.makeSource = { _, _, _, _, _ in source }
+        defer { session.stopAndCleanup(); source.deliver(.failure(CancellationError())) }
+
+        // Init already skipped thumbnail generation.
+        XCTAssertNil(session.thumbnailImage)
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        session.start(globalInput: false)
+        await fulfillment(of: [source.waiting], timeout: 4)
+
+        // Only border + control panels exist (no preview panel); thumbnail stayed nil across append + still.
+        let panels = visiblePanels(excluding: existing)
+        XCTAssertEqual(panels.count, 2)
+        XCTAssertEqual(session.segmentCount, 1)
+        XCTAssertNil(session.thumbnailImage)
+
+        var exportedHeight = 0
+        session.onFinishCopy = { image, _ in exportedHeight = image.height }
+        session.finishAndCopy()
+        XCTAssertEqual(exportedHeight, 112)
+    }
+
+    func testRetinaSessionAlignsThumbnailDeduplicatesUnchangedStillAndReleasesOnCleanup() async throws {
+        let s = try screen()
+        let scale = max(1.0, Double(s.backingScaleFactor))
+        let tallVP = ASRect(x: 24, y: 20, width: 320, height: min(700, Double(s.frame.height) - 80))
+        let spec = try XCTUnwrap(LongshotSessionController.previewSpec(
+            screenFrame: s.frame, viewportTopDown: tallVP, backingScale: scale
+        ))
+
+        let hiRes = PixelBufferRGBA(width: 800, height: 1800, rgba: [UInt8](repeating: 220, count: 800 * 1800 * 4))
+        let session = LongshotSessionController(
+            screen: s, viewportTopDown: tallVP, initialCrop: hiRes,
+            targetWindow: nil, config: AirSnipConfig(), autoStartScroll: false, frameReader: nil
+        )
+        weak let weakThumb = session.thumbnailImage
+        do {
+            let initialThumb = try XCTUnwrap(session.thumbnailImage)
+            let expectedScale = min(1.0, Double(spec.thumbnailMaxWidth) / 800.0, Double(spec.thumbnailMaxHeight) / 1800.0)
+            XCTAssertEqual(initialThumb.width, Int((800.0 * expectedScale).rounded()))
+            XCTAssertEqual(initialThumb.height, Int((1800.0 * expectedScale).rounded()))
+        }
+        session.stopAndCleanup()
+        XCTAssertNil(session.thumbnailImage)
+        XCTAssertNil(weakThumb)
+
+        // Unchanged stationary frame must keep the exact same CGImage instance (no redundant recompute).
+        let stillSource = ScriptedSource([page(0), page(0), page(0)])
+        let dedupSession = try automaticSession(stillSource)
+        defer { dedupSession.stopAndCleanup(); stillSource.deliver(.failure(CancellationError())) }
+        let accepted = expectation(description: "First live frame refreshed thumbnail")
+        let sub = dedupSession.$thumbnailImage.dropFirst().prefix(1).sink { _ in accepted.fulfill() }
+        dedupSession.start(globalInput: false)
+        await fulfillment(of: [accepted], timeout: 4)
+        sub.cancel()
+        let confirmedThumb = try XCTUnwrap(dedupSession.thumbnailImage)
+        await fulfillment(of: [stillSource.waiting], timeout: 4)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(dedupSession.thumbnailImage === confirmedThumb,
+                      "Unchanged stationary frames must not regenerate thumbnailImage")
+
+        // restartFromStart creates a fresh LongshotCanvas and must always refresh thumbnailImage.
+        let restartSource = ScriptedSource([page(0)])
+        restartSource.unavailableAfterSeed = 7
+        let restartSession = try automaticSession(restartSource)
+        defer { restartSession.stopAndCleanup(); restartSource.deliver(.failure(CancellationError())) }
+        restartSession.start(globalInput: false)
+        await fulfillment(of: [restartSource.waiting], timeout: 6)
+        let beforeRestartThumb = try XCTUnwrap(restartSession.thumbnailImage)
+        let restarted = expectation(description: "restartFromStart refreshed thumbnail")
+        let restartSub = restartSession.$thumbnailImage.dropFirst().prefix(1).sink { _ in restarted.fulfill() }
+        restartSource.waiting = XCTestExpectation(description: "Session resumed after restart")
+        restartSource.deliver(.success(page(0)))
+        await fulfillment(of: [restarted], timeout: 4)
+        restartSub.cancel()
+        XCTAssertTrue(restartSession.statusHint.contains("Restarting"))
+        XCTAssertFalse(restartSession.thumbnailImage === beforeRestartThumb,
+                       "restartFromStart must refresh thumbnailImage even when the new canvas starts at revision 1")
+    }
 }

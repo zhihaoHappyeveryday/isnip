@@ -146,8 +146,49 @@ public final class LongshotSessionController: ObservableObject {
             if statusHint != oldValue { updateStatusHint() }
         }
     }
+    struct PreviewSpec: Equatable {
+        let frame: NSRect
+        let thumbnailMaxWidth: Int
+        let thumbnailMaxHeight: Int
+    }
+
+    static func previewSpec(
+        screenFrame sFrame: NSRect, viewportTopDown: ASRect, backingScale: Double
+    ) -> PreviewSpec? {
+        let vpAppKit = NSRect(
+            x: sFrame.minX + CGFloat(viewportTopDown.minX),
+            y: sFrame.maxY - CGFloat(viewportTopDown.maxY),
+            width: CGFloat(viewportTopDown.width),
+            height: CGFloat(viewportTopDown.height)
+        )
+        let previewW: CGFloat = 156
+        let previewPadding: CGFloat = 7
+        let previewH = min(max(200, vpAppKit.height), sFrame.height - 80)
+        let previewX: CGFloat?
+        if sFrame.maxX - vpAppKit.maxX >= previewW + 20 {
+            previewX = vpAppKit.maxX + 12
+        } else if vpAppKit.minX - sFrame.minX >= previewW + 20 {
+            previewX = vpAppKit.minX - previewW - 12
+        } else {
+            previewX = nil
+        }
+        guard let previewX else { return nil }
+        let effectiveScale = backingScale.isFinite && backingScale > 0 ? backingScale : 1.0
+        let contentW = max(1, previewW - previewPadding * 2)
+        let contentH = max(1, previewH - previewPadding * 2)
+        let maxW = min(426, max(1, Int(ceil(Double(contentW) * effectiveScale))))
+        let maxH = min(2400, max(1, Int(ceil(Double(contentH) * effectiveScale))))
+        return PreviewSpec(
+            frame: NSRect(x: previewX, y: vpAppKit.minY, width: previewW, height: previewH),
+            thumbnailMaxWidth: maxW,
+            thumbnailMaxHeight: maxH
+        )
+    }
+
     @Published public private(set) var thumbnailImage: CGImage?
     private var pendingThumbnail: Task<Void, Never>?
+    private var lastThumbnailVersion: LongshotCanvas.ContentVersion?
+    private let previewSpec: PreviewSpec?
     @Published public private(set) var isAutoScrolling: Bool = false
     @Published public private(set) var needsAccessibilityAuth: Bool = false
     @Published public private(set) var reachedBottom: Bool = false
@@ -242,6 +283,11 @@ public final class LongshotSessionController: ObservableObject {
         self.screen = screen
         self.viewportTopDown = viewportTopDown
         self.backingScale = Double(screen.backingScaleFactor)
+        self.previewSpec = Self.previewSpec(
+            screenFrame: screen.frame,
+            viewportTopDown: viewportTopDown,
+            backingScale: Double(screen.backingScaleFactor)
+        )
         self.frameSize = CGSize(width: initialCrop.width, height: initialCrop.height)
         self.targetWindow = targetWindow
         self.config = config
@@ -259,7 +305,7 @@ public final class LongshotSessionController: ObservableObject {
         )
         stitchCanvas.seed(initialCrop)
         self.canvas = stitchCanvas
-        self.thumbnailImage = stitchCanvas.makeThumbnail(maxWidth: 160, maxHeight: 420)
+        self.updateThumbnailIfNeeded()
     }
 
     public func start() { start(globalInput: true) }
@@ -314,6 +360,7 @@ public final class LongshotSessionController: ObservableObject {
         frameReader = nil
         pendingThumbnail?.cancel()
         pendingThumbnail = nil
+        lastThumbnailVersion = nil
         thumbnailImage = nil
         let panels = sessionPanels
         borderWindow = nil
@@ -442,19 +489,8 @@ public final class LongshotSessionController: ObservableObject {
         borderWindow = border
 
         // Preview on the right if there is room, otherwise on the left.
-        let previewW: CGFloat = 156
-        let previewH = min(max(200, vpAppKit.height), sFrame.height - 80)
-        let previewX: CGFloat?
-        if sFrame.maxX - vpAppKit.maxX >= previewW + 20 {
-            previewX = vpAppKit.maxX + 12
-        } else if vpAppKit.minX - sFrame.minX >= previewW + 20 {
-            previewX = vpAppKit.minX - previewW - 12
-        } else {
-            previewX = nil
-        }
-        if let previewX {
-            let rect = NSRect(x: previewX, y: vpAppKit.minY, width: previewW, height: previewH)
-            let preview = LongshotOverlayPanel(.preview, frame: rect, appearance: appearance)
+        if let previewSpec {
+            let preview = LongshotOverlayPanel(.preview, frame: previewSpec.frame, appearance: appearance)
             preview.contentView = NSHostingView(rootView: LongshotPreviewCard(controller: self))
             preview.orderFrontRegardless()
             previewWindow = preview
@@ -1252,12 +1288,24 @@ public final class LongshotSessionController: ObservableObject {
         }
     }
 
+    private func updateThumbnailIfNeeded() {
+        guard let previewSpec, let canvas else { return }
+        let version = canvas.contentVersion
+        guard version != lastThumbnailVersion else { return }
+        lastThumbnailVersion = version
+        thumbnailImage = canvas.makeThumbnail(
+            maxWidth: previewSpec.thumbnailMaxWidth,
+            maxHeight: previewSpec.thumbnailMaxHeight
+        )
+    }
+
     private func invalidateThumbnail() {
+        guard previewSpec != nil, let canvas, canvas.contentVersion != lastThumbnailVersion else { return }
         guard pendingThumbnail == nil else { return }
         pendingThumbnail = Task { @MainActor [weak self] in
             guard !Task.isCancelled, let self else { return }
             self.pendingThumbnail = nil
-            self.thumbnailImage = self.canvas?.makeThumbnail(maxWidth: 160, maxHeight: 420)
+            self.updateThumbnailIfNeeded()
         }
     }
 
@@ -1268,7 +1316,7 @@ public final class LongshotSessionController: ObservableObject {
         canUndo = canvas.canUndo
         pendingThumbnail?.cancel()
         pendingThumbnail = nil
-        thumbnailImage = canvas.makeThumbnail(maxWidth: 160, maxHeight: 420)
+        updateThumbnailIfNeeded()
     }
 
     private func setHint(_ chinese: String, _ english: String) {
