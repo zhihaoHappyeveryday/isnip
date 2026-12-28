@@ -146,23 +146,28 @@ public final class LongshotSessionController: ObservableObject {
             if statusHint != oldValue { updateStatusHint() }
         }
     }
+    static let previewCardPadding: CGFloat = 7
+
     struct PreviewSpec: Equatable {
         let frame: NSRect
         let thumbnailMaxWidth: Int
         let thumbnailMaxHeight: Int
     }
 
-    static func previewSpec(
-        screenFrame sFrame: NSRect, viewportTopDown: ASRect, backingScale: Double
-    ) -> PreviewSpec? {
-        let vpAppKit = NSRect(
+    private static func appKitViewportRect(screenFrame sFrame: NSRect, viewportTopDown: ASRect) -> NSRect {
+        NSRect(
             x: sFrame.minX + CGFloat(viewportTopDown.minX),
             y: sFrame.maxY - CGFloat(viewportTopDown.maxY),
             width: CGFloat(viewportTopDown.width),
             height: CGFloat(viewportTopDown.height)
         )
+    }
+
+    static func previewSpec(
+        screenFrame sFrame: NSRect, viewportTopDown: ASRect, backingScale: Double
+    ) -> PreviewSpec? {
+        let vpAppKit = appKitViewportRect(screenFrame: sFrame, viewportTopDown: viewportTopDown)
         let previewW: CGFloat = 156
-        let previewPadding: CGFloat = 7
         let previewH = min(max(200, vpAppKit.height), sFrame.height - 80)
         let previewX: CGFloat?
         if sFrame.maxX - vpAppKit.maxX >= previewW + 20 {
@@ -174,10 +179,10 @@ public final class LongshotSessionController: ObservableObject {
         }
         guard let previewX else { return nil }
         let effectiveScale = backingScale.isFinite && backingScale > 0 ? backingScale : 1.0
-        let contentW = max(1, previewW - previewPadding * 2)
-        let contentH = max(1, previewH - previewPadding * 2)
-        let maxW = min(426, max(1, Int(ceil(Double(contentW) * effectiveScale))))
-        let maxH = min(2400, max(1, Int(ceil(Double(contentH) * effectiveScale))))
+        let contentW = max(1, previewW - previewCardPadding * 2)
+        let contentH = max(1, previewH - previewCardPadding * 2)
+        let maxW = Int(min(426.0, max(1.0, ceil(Double(contentW) * effectiveScale))))
+        let maxH = Int(min(2400.0, max(1.0, ceil(Double(contentH) * effectiveScale))))
         return PreviewSpec(
             frame: NSRect(x: previewX, y: vpAppKit.minY, width: previewW, height: previewH),
             thumbnailMaxWidth: maxW,
@@ -282,11 +287,12 @@ public final class LongshotSessionController: ObservableObject {
     ) {
         self.screen = screen
         self.viewportTopDown = viewportTopDown
-        self.backingScale = Double(screen.backingScaleFactor)
+        let scale = Double(screen.backingScaleFactor)
+        self.backingScale = scale
         self.previewSpec = Self.previewSpec(
             screenFrame: screen.frame,
             viewportTopDown: viewportTopDown,
-            backingScale: Double(screen.backingScaleFactor)
+            backingScale: scale
         )
         self.frameSize = CGSize(width: initialCrop.width, height: initialCrop.height)
         self.targetWindow = targetWindow
@@ -472,12 +478,7 @@ public final class LongshotSessionController: ObservableObject {
     private func setupWindows() {
         let sFrame = screen.frame
         // Convert local top-down viewport rect to AppKit global coordinates
-        let vpAppKit = NSRect(
-            x: sFrame.minX + CGFloat(viewportTopDown.minX),
-            y: sFrame.maxY - CGFloat(viewportTopDown.maxY),
-            width: CGFloat(viewportTopDown.width),
-            height: CGFloat(viewportTopDown.height)
-        )
+        let vpAppKit = Self.appKitViewportRect(screenFrame: sFrame, viewportTopDown: viewportTopDown)
 
         let appearance = windowAppearance
         let border = LongshotOverlayPanel(.border, frame: sFrame, appearance: appearance)
@@ -1514,7 +1515,7 @@ private struct LongshotPreviewCard: View {
                     )
             }
         }
-        .padding(7)
+        .padding(LongshotSessionController.previewCardPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)

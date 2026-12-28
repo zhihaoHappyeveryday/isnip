@@ -2030,7 +2030,7 @@ final class AirSnipCoreTests: XCTestCase {
             XCTAssertEqual(stripePixels[i + 3], 255)
         }
 
-        // 3. Premultiply-before-average: 2 opaque red + 2 transparent pixels -> premul (128, 0, 0, 128), never (64, 0, 0, 128).
+        // 3. Premultiply-before-average: opaque red + transparent -> (128, 0, 0, 128), and translucent 0 < a < 255.
         let alphaBytes: [UInt8] = [
             255, 0, 0, 255,   0, 0, 0, 0,
             0, 0, 0, 0,       255, 0, 0, 255,
@@ -2041,6 +2041,17 @@ final class AirSnipCoreTests: XCTestCase {
         let alphaPixels = try premultipliedRGBA(of: alphaThumb)
         XCTAssertEqual(alphaPixels, [128, 0, 0, 128])
         XCTAssertLessThanOrEqual(alphaPixels[0], alphaPixels[3])
+
+        let semiBytes: [UInt8] = [
+            200, 100, 50, 128,  200, 100, 50, 128,
+            200, 100, 50, 128,  200, 100, 50, 128,
+        ]
+        let semiCanvas = LongshotCanvas(width: 2, frameHeight: 2)
+        semiCanvas.seed(PixelBufferRGBA(width: 2, height: 2, rgba: semiBytes))
+        let semiDown = try XCTUnwrap(semiCanvas.makeThumbnail(maxWidth: 1, maxHeight: 1))
+        XCTAssertEqual(try premultipliedRGBA(of: semiDown), [100, 50, 25, 128])
+        let semiExact = try XCTUnwrap(semiCanvas.makeThumbnail(maxWidth: 10, maxHeight: 10))
+        XCTAssertEqual(Array(try premultipliedRGBA(of: semiExact).prefix(4)), [100, 50, 25, 128])
     }
 
     func testLongshotThumbnail1To1CopySkinnyCanvasAndOverflowBoundaries() throws {
@@ -2060,9 +2071,15 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertEqual(exactThumb.height, 4)
         XCTAssertEqual(try premultipliedRGBA(of: exactThumb), exact)
 
-        // Extreme skinny aspect ratio (tw == 1) and seed + visibleTailRows seam.
-        var tailBytes = [UInt8](repeating: 180, count: 10 * 400 * 4)
-        for i in stride(from: 3, to: tailBytes.count, by: 4) { tailBytes[i] = 255 }
+        // Extreme skinny aspect ratio (tw == 1) and distinct colors across seed (180) + visibleTailRows (90) seam.
+        var tailBytes = [UInt8](repeating: 0, count: 10 * 400 * 4)
+        for y in 0..<400 {
+            let v: UInt8 = y < 200 ? 180 : 90
+            for x in 0..<10 {
+                let i = (y * 10 + x) * 4
+                tailBytes[i] = v; tailBytes[i + 1] = v; tailBytes[i + 2] = v; tailBytes[i + 3] = 255
+            }
+        }
         let tailImage = PixelBufferRGBA(width: 10, height: 400, rgba: tailBytes)
         let tailCanvas = LongshotCanvas(width: 10, frameHeight: 200, maxHeight: 600)
         tailCanvas.seed(context: LongshotContext(
@@ -2070,13 +2087,21 @@ final class AirSnipCoreTests: XCTestCase {
             selection: PixelRect(x: 0, y: 0, width: 10, height: 200),
             scrollRegion: PixelRect(x: 0, y: 0, width: 10, height: 400)
         ))
+        let beforeTailVersion = tailCanvas.contentVersion
         tailCanvas.includeVisibleTail(positionAtRegionEnd: true)
         XCTAssertEqual(tailCanvas.totalHeight, 400)
+        let afterTailVersion = tailCanvas.contentVersion
+        XCTAssertNotEqual(afterTailVersion, beforeTailVersion)
+        // Second call adds 0 rows and must not bump contentVersion.
+        tailCanvas.includeVisibleTail(positionAtRegionEnd: true)
+        XCTAssertEqual(tailCanvas.contentVersion, afterTailVersion)
+
         let skinny = try XCTUnwrap(tailCanvas.makeThumbnail(maxWidth: 1, maxHeight: 200))
         XCTAssertEqual(skinny.width, 1)
         XCTAssertEqual(skinny.height, 40)
         let skinnyPixels = try premultipliedRGBA(of: skinny)
         XCTAssertEqual(Array(skinnyPixels.prefix(4)), [180, 180, 180, 255])
+        XCTAssertEqual(Array(skinnyPixels.suffix(4)), [90, 90, 90, 255])
 
         // Invalid / zero bounds safely return nil; huge max bounds clamp cleanly to source size.
         XCTAssertNil(exactCanvas.makeThumbnail(maxWidth: 0, maxHeight: 100))
@@ -2101,11 +2126,25 @@ final class AirSnipCoreTests: XCTestCase {
         XCTAssertEqual(snap1.push(frameAt(0)), .still)
         XCTAssertEqual(snap1.contentVersion, seededVersion)
 
+        // Stationary frame with actually changed pixels on firstFrame MUST bump contentVersion.
+        var mutatedFirst = frameAt(0)
+        mutatedFirst.rgba[mutatedFirst.rgba.count / 2] ^= 0x3F
+        XCTAssertEqual(snap1.push(mutatedFirst), .still)
+        let mutatedStillVersion = snap1.contentVersion
+        XCTAssertNotEqual(mutatedStillVersion, seededVersion)
+
+        // Upward prepend also bumps contentVersion.
+        let upCanvas = LongshotCanvas(width: 64, frameHeight: 60)
+        upCanvas.seed(frameAt(50))
+        let upSeeded = upCanvas.contentVersion
+        XCTAssertEqual(upCanvas.push(frameAt(36)), .appended(offset: -14, rows: 14))
+        XCTAssertNotEqual(upCanvas.contentVersion, upSeeded)
+
         // Real append bumps contentVersion.
         let snap2 = snap1.matchSnapshot()
         XCTAssertEqual(snap2.push(frameAt(12)), .appended(offset: 12, rows: 12))
         let appendedVersion = snap2.contentVersion
-        XCTAssertNotEqual(appendedVersion, seededVersion)
+        XCTAssertNotEqual(appendedVersion, mutatedStillVersion)
 
         // Generating a thumbnail must never trigger StitchedRows COW page duplication on subsequent appends.
         let copiesBefore = snap2.rowStoragePagesCopied

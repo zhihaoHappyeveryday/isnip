@@ -2133,6 +2133,114 @@ public final class LongshotCanvas {
         }
     }
 
+    private static func copyPremultiplied1To1(from image: LongshotRaster, into dst: UnsafeMutablePointer<UInt8>) {
+        let rowBytes = image.width * 4
+        for y in 0..<image.height {
+            let dstRow = dst + y * rowBytes
+            image.row(y).withUnsafeBufferPointer { src in
+                var i = 0
+                while i < rowBytes {
+                    let a = Int(src[i + 3])
+                    if a == 255 {
+                        dstRow[i] = src[i]
+                        dstRow[i + 1] = src[i + 1]
+                        dstRow[i + 2] = src[i + 2]
+                        dstRow[i + 3] = 255
+                    } else if a == 0 {
+                        dstRow[i] = 0
+                        dstRow[i + 1] = 0
+                        dstRow[i + 2] = 0
+                        dstRow[i + 3] = 0
+                    } else {
+                        dstRow[i] = UInt8((Int(src[i]) * a + 127) / 255)
+                        dstRow[i + 1] = UInt8((Int(src[i + 1]) * a + 127) / 255)
+                        dstRow[i + 2] = UInt8((Int(src[i + 2]) * a + 127) / 255)
+                        dstRow[i + 3] = UInt8(a)
+                    }
+                    i &+= 4
+                }
+            }
+        }
+    }
+
+    private static func downsampleSupersampled(
+        from image: LongshotRaster, tw: Int, th: Int, into dst: UnsafeMutablePointer<UInt8>
+    ) {
+        let width = image.width
+        let totalH = image.height
+        var xAxes = [SampleAxis]()
+        xAxes.reserveCapacity(tw)
+        for tx in 0..<tw {
+            let x0 = (tx * width) / tw
+            let x1 = max(x0 + 1, min(width, ((tx + 1) * width) / tw))
+            xAxes.append(.make(start: x0, span: x1 - x0, stride: 4))
+        }
+        var accum = [Int32](repeating: 0, count: tw * 4)
+
+        @inline(__always)
+        func accumulatePixel(_ src: UnsafeBufferPointer<UInt8>, at si: Int,
+                             r: inout Int32, g: inout Int32, b: inout Int32, al: inout Int32) {
+            let a = Int32(src[si + 3])
+            if a == 255 {
+                r &+= Int32(src[si])
+                g &+= Int32(src[si + 1])
+                b &+= Int32(src[si + 2])
+                al &+= 255
+            } else if a > 0 {
+                r &+= (Int32(src[si]) * a + 127) / 255
+                g &+= (Int32(src[si + 1]) * a + 127) / 255
+                b &+= (Int32(src[si + 2]) * a + 127) / 255
+                al &+= a
+            }
+        }
+
+        xAxes.withUnsafeBufferPointer { xs in
+            accum.withUnsafeMutableBufferPointer { acc in
+                let accBase = acc.baseAddress!
+                for ty in 0..<th {
+                    let y0 = (ty * totalH) / th
+                    let y1 = max(y0 + 1, min(totalH, ((ty + 1) * totalH) / th))
+                    let yAxis = SampleAxis.make(start: y0, span: y1 - y0, stride: 1)
+                    acc.initialize(repeating: 0)
+
+                    for j in 0..<yAxis.count {
+                        let sy = j == 0 ? yAxis.s0 : (j == 1 ? yAxis.s1 : yAxis.s2)
+                        image.row(sy).withUnsafeBufferPointer { src in
+                            for tx in 0..<tw {
+                                let xAxis = xs[tx]
+                                var r: Int32 = 0, g: Int32 = 0, b: Int32 = 0, al: Int32 = 0
+                                accumulatePixel(src, at: xAxis.s0, r: &r, g: &g, b: &b, al: &al)
+                                if xAxis.count >= 2 {
+                                    accumulatePixel(src, at: xAxis.s1, r: &r, g: &g, b: &b, al: &al)
+                                }
+                                if xAxis.count == 3 {
+                                    accumulatePixel(src, at: xAxis.s2, r: &r, g: &g, b: &b, al: &al)
+                                }
+                                let ai = tx * 4
+                                accBase[ai] &+= r
+                                accBase[ai + 1] &+= g
+                                accBase[ai + 2] &+= b
+                                accBase[ai + 3] &+= al
+                            }
+                        }
+                    }
+
+                    let dstRow = dst + ty * tw * 4
+                    let ky = yAxis.count
+                    for tx in 0..<tw {
+                        let denom = Int32(ky * xs[tx].count)
+                        let half = denom >> 1
+                        let ai = tx * 4
+                        dstRow[ai] = UInt8((accBase[ai] &+ half) / denom)
+                        dstRow[ai + 1] = UInt8((accBase[ai + 1] &+ half) / denom)
+                        dstRow[ai + 2] = UInt8((accBase[ai + 2] &+ half) / denom)
+                        dstRow[ai + 3] = UInt8((accBase[ai + 3] &+ half) / denom)
+                    }
+                }
+            }
+        }
+    }
+
     public func makeThumbnail(maxWidth: Int, maxHeight: Int) -> CGImage? {
         let image = raster
         let totalH = image.height
@@ -2150,106 +2258,9 @@ public final class LongshotCanvas {
         data.withUnsafeMutableBytes { rawOut in
             let dst = rawOut.bindMemory(to: UInt8.self).baseAddress!
             if tw == width && th == totalH {
-                let rowBytes = width * 4
-                for y in 0..<totalH {
-                    let dstRow = dst + y * rowBytes
-                    image.row(y).withUnsafeBufferPointer { src in
-                        var i = 0
-                        while i < rowBytes {
-                            let a = Int(src[i + 3])
-                            if a == 255 {
-                                dstRow[i] = src[i]
-                                dstRow[i + 1] = src[i + 1]
-                                dstRow[i + 2] = src[i + 2]
-                                dstRow[i + 3] = 255
-                            } else if a == 0 {
-                                dstRow[i] = 0
-                                dstRow[i + 1] = 0
-                                dstRow[i + 2] = 0
-                                dstRow[i + 3] = 0
-                            } else {
-                                dstRow[i] = UInt8((Int(src[i]) * a + 127) / 255)
-                                dstRow[i + 1] = UInt8((Int(src[i + 1]) * a + 127) / 255)
-                                dstRow[i + 2] = UInt8((Int(src[i + 2]) * a + 127) / 255)
-                                dstRow[i + 3] = UInt8(a)
-                            }
-                            i &+= 4
-                        }
-                    }
-                }
-                return
-            }
-
-            var xAxes = [SampleAxis]()
-            xAxes.reserveCapacity(tw)
-            for tx in 0..<tw {
-                let x0 = (tx * width) / tw
-                let x1 = max(x0 + 1, min(width, ((tx + 1) * width) / tw))
-                xAxes.append(.make(start: x0, span: x1 - x0, stride: 4))
-            }
-            var accum = [Int32](repeating: 0, count: tw * 4)
-
-            @inline(__always)
-            func accumulatePixel(_ src: UnsafeBufferPointer<UInt8>, at si: Int,
-                                 r: inout Int32, g: inout Int32, b: inout Int32, al: inout Int32) {
-                let a = Int32(src[si + 3])
-                if a == 255 {
-                    r &+= Int32(src[si])
-                    g &+= Int32(src[si + 1])
-                    b &+= Int32(src[si + 2])
-                    al &+= 255
-                } else if a > 0 {
-                    r &+= (Int32(src[si]) * a + 127) / 255
-                    g &+= (Int32(src[si + 1]) * a + 127) / 255
-                    b &+= (Int32(src[si + 2]) * a + 127) / 255
-                    al &+= a
-                }
-            }
-
-            xAxes.withUnsafeBufferPointer { xs in
-                accum.withUnsafeMutableBufferPointer { acc in
-                    let accBase = acc.baseAddress!
-                    for ty in 0..<th {
-                        let y0 = (ty * totalH) / th
-                        let y1 = max(y0 + 1, min(totalH, ((ty + 1) * totalH) / th))
-                        let yAxis = SampleAxis.make(start: y0, span: y1 - y0, stride: 1)
-                        acc.initialize(repeating: 0)
-
-                        for j in 0..<yAxis.count {
-                            let sy = j == 0 ? yAxis.s0 : (j == 1 ? yAxis.s1 : yAxis.s2)
-                            image.row(sy).withUnsafeBufferPointer { src in
-                                for tx in 0..<tw {
-                                    let xAxis = xs[tx]
-                                    var r: Int32 = 0, g: Int32 = 0, b: Int32 = 0, al: Int32 = 0
-                                    accumulatePixel(src, at: xAxis.s0, r: &r, g: &g, b: &b, al: &al)
-                                    if xAxis.count >= 2 {
-                                        accumulatePixel(src, at: xAxis.s1, r: &r, g: &g, b: &b, al: &al)
-                                    }
-                                    if xAxis.count == 3 {
-                                        accumulatePixel(src, at: xAxis.s2, r: &r, g: &g, b: &b, al: &al)
-                                    }
-                                    let ai = tx * 4
-                                    accBase[ai] &+= r
-                                    accBase[ai + 1] &+= g
-                                    accBase[ai + 2] &+= b
-                                    accBase[ai + 3] &+= al
-                                }
-                            }
-                        }
-
-                        let dstRow = dst + ty * tw * 4
-                        let ky = yAxis.count
-                        for tx in 0..<tw {
-                            let denom = Int32(ky * xs[tx].count)
-                            let half = denom >> 1
-                            let ai = tx * 4
-                            dstRow[ai] = UInt8((accBase[ai] &+ half) / denom)
-                            dstRow[ai + 1] = UInt8((accBase[ai + 1] &+ half) / denom)
-                            dstRow[ai + 2] = UInt8((accBase[ai + 2] &+ half) / denom)
-                            dstRow[ai + 3] = UInt8((accBase[ai + 3] &+ half) / denom)
-                        }
-                    }
-                }
+                Self.copyPremultiplied1To1(from: image, into: dst)
+            } else {
+                Self.downsampleSupersampled(from: image, tw: tw, th: th, into: dst)
             }
         }
 

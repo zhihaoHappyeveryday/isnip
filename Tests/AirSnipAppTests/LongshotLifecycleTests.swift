@@ -1484,6 +1484,14 @@ extension LongshotLifecycleTests {
         XCTAssertEqual(nanScale.thumbnailMaxWidth, 142)
         XCTAssertEqual(nanScale.thumbnailMaxHeight, 286)
 
+        let hugeScale = try XCTUnwrap(LongshotSessionController.previewSpec(
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            viewportTopDown: ASRect(x: 40, y: 20, width: 400, height: 300),
+            backingScale: 1e20
+        ))
+        XCTAssertEqual(hugeScale.thumbnailMaxWidth, 426)
+        XCTAssertEqual(hugeScale.thumbnailMaxHeight, 2400)
+
         // Selection leaving < 176 pt on both sides returns nil (no preview panel).
         XCTAssertNil(LongshotSessionController.previewSpec(
             screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
@@ -1554,8 +1562,18 @@ extension LongshotLifecycleTests {
         XCTAssertNil(session.thumbnailImage)
         XCTAssertNil(weakThumb)
 
-        // Unchanged stationary frame must keep the exact same CGImage instance (no redundant recompute).
-        let stillSource = ScriptedSource([page(0), page(0), page(0)])
+        // Unchanged stationary frame must keep the exact same CGImage instance (no redundant recompute),
+        // while a mutating stationary frame (lazy-loaded pixels) must refresh via invalidateThumbnail(),
+        // and undoLastSegment must refresh thumbnailImage as well.
+        var lazyFrame = page(0)
+        var mutatedPixels = lazyFrame.context.image
+        mutatedPixels.rgba[mutatedPixels.rgba.count / 2] ^= 0x40
+        lazyFrame = LongshotCaptureSource.Frame(
+            context: LongshotContext(image: mutatedPixels, selection: lazyFrame.context.selection,
+                                     scrollRegion: lazyFrame.context.scrollRegion),
+            position: lazyFrame.position, measurement: lazyFrame.measurement
+        )
+        let stillSource = ScriptedSource([page(0), page(0), page(0), lazyFrame, page(16)])
         let dedupSession = try automaticSession(stillSource)
         defer { dedupSession.stopAndCleanup(); stillSource.deliver(.failure(CancellationError())) }
         let accepted = expectation(description: "First live frame refreshed thumbnail")
@@ -1564,10 +1582,49 @@ extension LongshotLifecycleTests {
         await fulfillment(of: [accepted], timeout: 4)
         sub.cancel()
         let confirmedThumb = try XCTUnwrap(dedupSession.thumbnailImage)
+        // Consume the two identical stationary frames; wait until lazyFrame is processed.
         await fulfillment(of: [stillSource.waiting], timeout: 4)
+        XCTAssertEqual(dedupSession.segmentCount, 1)
+        let appendedThumb = try XCTUnwrap(dedupSession.thumbnailImage)
+        XCTAssertFalse(appendedThumb === confirmedThumb)
+
+        // Undo must refresh thumbnailImage to a new instance.
+        dedupSession.undoLastSegment()
+        XCTAssertEqual(dedupSession.segmentCount, 0)
+        let undoneThumb = try XCTUnwrap(dedupSession.thumbnailImage)
+        XCTAssertFalse(undoneThumb === appendedThumb)
+
+        // Pure unchanged stationary session: verify identity === across identical still frames + no-op stopWhenStill.
+        let idleSource = ScriptedSource([page(0), page(0), page(0)])
+        let idleSession = try automaticSession(idleSource)
+        defer { idleSession.stopAndCleanup(); idleSource.deliver(.failure(CancellationError())) }
+        let idleAccepted = expectation(description: "Idle session confirmed live frame")
+        let idleSub = idleSession.$thumbnailImage.dropFirst().prefix(1).sink { _ in idleAccepted.fulfill() }
+        idleSession.start(globalInput: false)
+        await fulfillment(of: [idleAccepted], timeout: 4)
+        idleSub.cancel()
+        let idleConfirmedThumb = try XCTUnwrap(idleSession.thumbnailImage)
+        await fulfillment(of: [idleSource.waiting], timeout: 4)
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertTrue(dedupSession.thumbnailImage === confirmedThumb,
+        XCTAssertTrue(idleSession.thumbnailImage === idleConfirmedThumb,
                       "Unchanged stationary frames must not regenerate thumbnailImage")
+
+        // Mutating stationary frame alone refreshes thumbnailImage via invalidateThumbnail().
+        let lazySource = ScriptedSource([page(0), lazyFrame])
+        let lazySession = try automaticSession(lazySource)
+        defer { lazySession.stopAndCleanup(); lazySource.deliver(.failure(CancellationError())) }
+        let lazyAccepted = expectation(description: "Lazy session confirmed live frame")
+        let lazySub = lazySession.$thumbnailImage.dropFirst().prefix(1).sink { _ in lazyAccepted.fulfill() }
+        lazySession.start(globalInput: false)
+        await fulfillment(of: [lazyAccepted], timeout: 4)
+        lazySub.cancel()
+        let lazyInitialThumb = try XCTUnwrap(lazySession.thumbnailImage)
+        let lazyRefreshed = expectation(description: "Mutating stationary frame refreshed thumbnail")
+        let lazyRefreshSub = lazySession.$thumbnailImage.dropFirst().prefix(1).sink { _ in lazyRefreshed.fulfill() }
+        await fulfillment(of: [lazyRefreshed], timeout: 4)
+        lazyRefreshSub.cancel()
+        XCTAssertFalse(lazySession.thumbnailImage === lazyInitialThumb,
+                       "Mutating stationary frame must refresh thumbnailImage")
 
         // restartFromStart creates a fresh LongshotCanvas and must always refresh thumbnailImage.
         let restartSource = ScriptedSource([page(0)])
