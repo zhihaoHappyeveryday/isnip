@@ -246,6 +246,8 @@ public enum GeometrySnap {
     /// Snaps direction to nearest 45-degree multiple and truncates the ray at `bounds`.
     public static func snapDirection(from: ASPoint, to: ASPoint, in bounds: ASRect) -> ASPoint {
         let origin = from.clamped(to: bounds)
+        let raw = snapDirection(from: origin, to: to)
+        if bounds.contains(raw) { return raw }
         let dx = to.x - origin.x
         let dy = to.y - origin.y
         let len = hypot(dx, dy)
