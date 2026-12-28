@@ -1,6 +1,6 @@
 # 长截图侧边预览窗高清化设计规格（Longshot Preview Sharpness）
 
-**状态**：设计、Shift-Left 预演与执行清单已落盘（待实施）
+**状态**：全部 3 张 Ticket 已完成，双轴复审、三大隔离门禁与同口径 Release 实测均通过（代码最终提交 `16d936b`）
 **目标分支**：`refactor/remove-translation`（基于 `50e596f`）
 **执行清单**：[docs/longshot-preview-sharpness/README.md](longshot-preview-sharpness/README.md)
 
@@ -53,8 +53,8 @@
 | **3** | 半透明像素先平均直通 RGB 再预乘，或 `Data` 转 `CFData` 隐式拷贝 | 半透明边发黑（如 `(255,0,0,255)` 与 `(0,0,0,0)` 算成 `(64,0,0,128)`）或违反 `RGB ≤ A`；内存多一份拷贝 | 累加时 `a == 255` 零乘法快路径，`a < 255` 先预乘再累加（`a == 0` 跳过），恒满足 `RGB ≤ A`；本机已实证 `Data(count:) → as CFData → CGDataProvider → CGImage` 三指针完全一致（真零拷贝） |
 | **4** | `init()` 先于 `setupWindows()` 执行；异常显示器 `backingScale` 可能 `≤ 0` 或非有限值 | 用 `previewWindow != nil` 判断跳过会导致常规会话开窗瞬间白屏一帧并破坏 `$thumbnailImage` 首帧单测；异常 scale 算出 `0` 尺寸 | 抽纯布局函数 `previewSpec(screenFrame:viewportTopDown:backingScale:)` 在 `init()` 一次性算出 `PreviewSpec?`（含 `frame` 与 `thumbnailMaxSize`），`init` / `setupWindows` / `refreshPreview` / `invalidateThumbnail` 共用；`scale` 钳制 `isFinite && > 0 ? scale : 1.0` |
 | **5** | `makeThumbnail` 为 `public` 接口，旧单测断言精确舍入尺寸，且外部可能传超大参数 | 更改舍入公式破坏既有测试（`320×960 → 140×420`）；超大 `maxWidth/maxHeight` 引发 `tw * th * 4` 乘法溢出 trap | 保留原 `scale / tw / th` 舍入公式；参考 `LongshotOutput.init?` 增加 `multipliedReportingOverflow` 检查 |
-| **6** | `accept(.still)` 在像素 0 变化时（手动滚完停顿 `0.85 s` 轮询 ~8 次、到底判定 3–4 次）仍调用 `invalidateThumbnail()` | 高清化后静止期间无意义空烧 CPU 并反复上传 `1.7–2.6 MB` 纹理，连带触发控制条 SwiftUI diff | 在 `LongshotCanvas` 新增只增计数 `contentVersion: UInt64`（仅像素真实变化时递增），控制器对未变化版本直接跳过重算 |
-| **7** | `restartFromStart` 创建全新的 `LongshotCanvas` 实例 | 新旧画布 `contentVersion` 同为 `1` 发生撞车，导致从头重截后预览窗静默停在旧图 | 控制器缓存组合键 `(ObjectIdentifier(canvas), canvas.contentVersion)`，换画布实例必定强制刷新 |
+| **6** | `accept(.still)` 在像素 0 变化时（手动滚完停顿 `0.85 s` 轮询 ~8 次、到底判定 3–4 次）仍调用 `invalidateThumbnail()` | 高清化后静止期间无意义空烧 CPU 并反复上传 `1.7–2.6 MB` 纹理，连带触发控制条 SwiftUI diff | 在 `LongshotCanvas` 新增只增版本令牌 `ContentVersion(lineageID: UUID, revision: UInt64)`（仅像素真实变化时递增，且 `matchSnapshot()` 保留 `lineageID`），控制器对未变化版本直接跳过重算 |
+| **7** | `restartFromStart` 创建全新的 `LongshotCanvas` 实例，且常规 `processFrame` 每帧通过 `matchSnapshot()` 创建新画布对象 | 仅比对递增数字会在重截时撞车；仅用 `ObjectIdentifier` 又会让每帧 `matchSnapshot()` 失效去重 | `ContentVersion` 将 `lineageID` 放在 `CanvasState` 内：`matchSnapshot()` 延续同一 `lineageID` 保住静止去重，`restartFromStart` 新建画布产生新 `lineageID` 必触发刷新 |
 
 ### 已核对无坑项与正常边界
 - **`StitchedRows` COW 零劣化**：同步 `makeThumbnail` 返回前释放 `LongshotRaster`，不会触发 `pagesCopied` 额外页拷贝。
@@ -81,6 +81,29 @@
 
 ---
 
-## 5. Release 实证对照（待 Ticket 03 实施后回填）
+## 5. Release 实证对照（`50e596f` vs `16d936b`，Apple M1）
 
-> 待完成 Ticket `01` 与 `02` 后，在同一 M1 隔离 Release 环境下对比 `50e596f`（改前）与最终提交（改后），回填耗时（`ms`）、单帧分配（`MB`）、细线对比度保留、静止帧跳过次数与 `StitchedRows.pagesCopied == 0` 实测结果。
+测试环境：Apple M1，隔离临时 `git worktree` + 隔离 `HOME`/`TMPDIR`，`swift test -c release`，真实 `LongshotCanvas` 与 `LongshotSessionController`（15 次中位数，测试图含每 18 px 一条 1 px 深色细线、背景 245、线色 25）：
+
+### 5.1 预览分辨率、细线对比度保留与耗时对照
+
+| 场景 | 改前 `50e596f`（单点最近邻 + 3× 缓冲） | 改后 `16d936b`（`3×3` 抗锯齿 + 单份零拷贝） | 实测结论 |
+|---|---|---|---|
+| **6 屏实际生产路径**（`1600×9600`） | 输出 `70×420`（`0.11 MB`），细线仅存 **`20 / 420`** 行（96% 丢线），耗时 `0.12 ms` | 输出 **`269×1612`**（单份 `1.65 MB`），细线存 **`270 / 1612`** 行，耗时 **`5.38 ms`** | 有效像素 **`14.7×`**，细线保留 **`13.5×`**，满足 AC-4（`≤ 6 ms`、`≤ 1.8 MB`） |
+| **1–2 屏 MacBook 2×**（`1600×2000 → 284×355`） | 同分辨率下细线 `19 / 355`（硬锯齿 `minLuma=25`），`0.38 ms` | 细线 **`61 / 355`**（平滑抗锯齿 `minLuma=172`），**`1.23 ms`**，`0.38 MB` | 细线保留 **`3.21×`**，满足 AC-4（`≤ 1.5 ms`） |
+| **6 屏同分辨率对比**（`1600×9600 → 269×1612`） | 细线 `89 / 1612`，`1.89 ms`（3× 缓冲） | 细线 **`270 / 1612`**，**`5.38 ms`**（单份 `1.65 MB`） | 同尺寸细线保留 **`3.03×`**，消除 2 份冗余缓冲拷贝 |
+| **15 屏极限高度**（`1600×24000 → 107×1612`） | 细线 `89 / 1612`，`0.83 ms` | 细线 **`269 / 1612`**，**`3.42 ms`**，`0.66 MB` | 总高翻 `2.5×` 耗时反降（`5.38 → 3.42 ms`），实证 `O(thumb_pixels)` 恒定上限，满足 AC-4（`≤ 5 ms`） |
+| **5K 2× 安全硬顶**（`1600×12800 → 284×2272`） | 细线 `124 / 2272`，`2.87 ms` | 细线 **`385 / 2272`**，**`8.21 ms`**，`2.46 MB` | 细线保留 **`3.10×`**，单帧峰值满足 `≤ 2.6 MB` |
+
+### 5.2 会话跳过、去重与三门禁实证
+- **真实 2× Retina `LongshotSessionController`（`800×1800` 首帧，`scale=2.0`）**：
+  - 常规选区：`160×360` → **`284×639`**（物理像素 1:1 对齐，像素量 `3.15×`）；
+  - 过宽选区（无预览窗）：`160×360` → **`nil`**（全程跳过，0 计算、0 内存）。
+- **静止帧去重、从头重截与零 COW 页拷贝**：
+  - `AirSnipAppTests` 实证无像素变化 `.still` 保持同一 `CGImage` 实例（`===`），有像素变化静止帧、`undoLastSegment` 与 `restartFromStart` 均刷新为新实例，结束会话弱引用即时释放归 `nil`；
+  - `AirSnipCoreTests` 实证 `makeThumbnail` 同步返回后释放光栅视图，后续拼接 `rowStoragePagesCopied` 增量为 **`0`**。
+- **双轴 `code-review`（`50e596f..16d936b`）**：Standards 与 Spec 双轴均通过，0 阻塞问题、0 越界改动，全部非阻塞打磨项已于 `16d936b` 合入。
+- **三道隔离验证门（全部通过）**：
+  1. `python3 scripts/test-release-policy.py` → `release-policy: ok (iSnip v1.0.17, build 43)`；
+  2. 全量隔离 `swift test` → `AirSnipCoreTests` `143` 项（`8` skipped）+ `AirSnipAppTests` `473` 项（`14` skipped）= **616 项执行、0 失败**；
+  3. 隔离 `sh scripts/test-app-smoke.sh` → Release arm64 构建 + 严格深度签名 + `PackagedSmokeTests` → **`smoke-test: ok (iSnip v1.0.17)`**。

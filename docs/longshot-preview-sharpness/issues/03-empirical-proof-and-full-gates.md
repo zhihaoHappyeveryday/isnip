@@ -4,9 +4,9 @@
 
 **Blocked by:** 01: 长图画布高清抗锯齿缩略图与内容版本追踪, 02: 侧边预览窗物理像素对齐、无预览窗全程跳过与静止帧去重
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 完成 Standards + Spec 双轴 `code-review`，确认无阻塞或未修复边界隐患，且未越界触碰 `GLOSSARY.md`、ADR、OCR、Settings、`Info.plist`、`CHANGELOG.md` 与 `/Applications/iSnip.app`。
-- [ ] 在隔离临时环境下跑通三道质量门禁：全量 `swift test`（0 失败）、发布策略校验通过、打包冒烟与严格深度签名校验通过。
-- [ ] 在本机 M1 Release 模式下同口径对比基线 `50e596f` 与最终提交：实测 1–2 屏（`≤ 1.5 ms`）、6 屏峰值（`≤ 6 ms`）、15 屏 `24,000 px`（`≤ 5 ms`）耗时、单帧分配内存（MacBook 2× `≤ 1.8 MB`、5K 2× 硬顶 `≤ 2.6 MB`）、1 px 细线对比度保留改善、无变化静止帧跳过次数与 `pagesCopied == 0`。
-- [ ] 将完整实证结果回填至规格文档第 5 节与票据清单，更新全部票据状态为 `done`，保持分支提交与工作区干净。
+- [x] 完成 Standards + Spec 双轴 `code-review`，确认无阻塞或未修复边界隐患（非阻塞打磨项已于 `16d936b` 合入），且未越界触碰 `GLOSSARY.md`、ADR、OCR、Settings、`Info.plist`、`CHANGELOG.md` 与 `/Applications/iSnip.app`。
+- [x] 在隔离临时环境下跑通三道质量门禁：全量 `swift test`（616 项执行、0 失败）、发布策略校验通过（`release-policy: ok`）、打包冒烟与严格深度签名校验通过（`smoke-test: ok`）。
+- [x] 在本机 M1 Release 模式下同口径对比基线 `50e596f` 与最终提交 `16d936b`：实测 1–2 屏 `1.23 ms`（`≤ 1.5 ms`）、6 屏峰值 `5.38 ms`（`≤ 6 ms`，`1.65 MB`）、15 屏 `24,000 px` `3.42 ms`（`≤ 5 ms`）、5K 2× 硬顶 `2.46 MB`（`≤ 2.6 MB`），6 屏 1 px 细线保留从 `20` 行提升至 `270` 行（`13.5×`），宽选区跳过实证 `160×360 → nil`，无变化静止帧零重算且 `rowStoragePagesCopied` 增量为 `0`。
+- [x] 将完整实证结果回填至规格文档第 5 节与票据清单，更新全部票据状态为 `done`，保持分支提交与工作区干净。

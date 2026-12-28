@@ -1,6 +1,6 @@
 # 长截图侧边预览窗高清化 · 执行清单与依赖
 
-**状态：规划与 Shift-Left 预演已完成，待批准拆票后实施。** 分支：`refactor/remove-translation` · 基线：`50e596f`。[设计规格与预演清单](../longshot-preview-sharpness-spec.md)
+**状态：全部 3 张 Ticket 已完成，双轴复审、三大隔离门禁与同口径 Release 实测均通过。** 分支：`refactor/remove-translation` · 改前基线：`50e596f` · 最终代码提交：`16d936b`。[设计规格与预演清单](../longshot-preview-sharpness-spec.md)
 
 ## 交付规则
 
