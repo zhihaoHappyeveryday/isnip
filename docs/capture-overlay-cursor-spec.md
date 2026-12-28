@@ -116,3 +116,30 @@
 ## 清框与撤回后的光标
 
 恢复按下前的框选／选窗方式，立即按当前指针更新候选与光标。清除旧工具栏和手柄的命中区；若恢复原框，按原框重建命中区，不等下一次移动。
+
+---
+
+## WindowServer 首帧脱同步与缓存同步（macOS 27.2 实证补录）
+
+**执行清单**：[docs/cursor-windowserver-sync/README.md](cursor-windowserver-sync/README.md)
+
+### 根因实证（macOS 27.2，arm64，`LSUIElement = true` 真实 `.app` 探针）
+
+- 冷启动后台菜单栏进程弹出 `.nonactivatingPanel` 时，`makeKeyAndOrderFront(nil)` 会使进程内 `NSApp.isActive` 立即变为 `true`，但 WindowServer 前台应用仍为原 App（`NSRunningApplication.current.isActive == false`）。
+- 在 `t = 0` 同步刷新光标时，新遮罩尚未完成 WindowServer 合成上屏（`NSWindow.windowNumber(at:belowWindowWithWindowNumber: 0) != panel.windowNumber`），WindowServer 静默丢弃 `NSCursor.crosshair.set()`，屏幕保留原箭头；而 AppKit 本地缓存 `NSCursor.current` 已被写成 `.crosshair`。
+- 实测冷启动全屏不透明遮罩第 1 次 `cursorUpdate` 在 `77.1 ms`（`isTop = false`），第 2 次直到 `112.4 ms` 才 `isTop = true`；副屏非 key 遮罩在 120 ms 内收到 `0` 次 `cursorUpdate`；`ToastHUD`（`ignoresMouseEvents = true`）会被 `windowNumber(at:)` 原生跳过；窗口化贴图遮罩（`isOpaque = false` + `CALayer`）行为与全屏一致。
+- 由于 `OverlayCanvasView.cursorUpdate`、移动与拖框均继续请求 `.crosshair`，AppKit 命中 `cursor === NSCursor.current` 短路而不向 WindowServer 重发 IPC，导致光标一直锁死在箭头，直到松手命中其他光标（如缩放箭头）才破除缓存。同样地，跨会话按 `Esc` 退出后再按 `F1` 重进时，进程内残存的 `.crosshair` 缓存也会导致同源死锁。
+
+### 同步规则（不抢焦点、零私有 API）
+
+1. **公开提交权判定**：通过 `NSRunningApplication.current.isActive || NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == panel.windowNumber` 判定当前是否拥有 WindowServer 光标提交权（复用单次采样得到的 `screenPoint`，不重复采样 `NSEvent.mouseLocation`）。
+2. **三处统一置位脱同步**：新会话初始化、`applyCursor` 写入时无提交权、以及 `appDidResignActive` / 菜单跟踪结束 / 保存取消重显遮罩时，置位 `cursorNeedsWindowServerSync = true`。
+3. **一次性破缓存**：一旦满足 `ownsPointer && NSApp.isActive` 且拿到 WindowServer 提交权，清零 `cursorNeedsWindowServerSync` 并取消兜底；若此前脱同步且 `cursor === NSCursor.current`，一次性先设一个不同光标（`cursor === .arrow ? .crosshair : .arrow`）再设回 `cursor` 破除 AppKit 短路，否则直接正常 `cursor.set()`（零多余写入、零闪烁）。
+4. **有界短兜底**：脱同步状态下挂接 `30 → 80 → 160 → 300 ms`（最多 4 拍）一次性退避检查，且兜底回调走 `updateHover: false`（零窗口扫描与放大镜重绘）；拿到提交权同步完成或会话关闭/退出时立即取消，300 ms 后自动停止绝不常驻轮询。
+
+### 验收标准（AC）与完成定义（DoD）
+
+- **AC-1 冷启动静止即变 `+`**：冷启动后台态按截图且不移动鼠标，窗口合成上屏后自动把屏幕真实光标（`NSCursor.currentSystem`）同步为 `crosshair`，不再锁死箭头，且不抢占原前台 App 焦点。
+- **AC-2 跨会话与副屏同治**：`Esc` 退出后再重进截图（进程内残存 `.crosshair` 缓存）、切 App/菜单返回、以及副屏非 key 面板（`cursorUpdate = 0`）均在有界窗口内自动同步为正确光标。
+- **AC-3 零副作用与零回归**：仅在脱同步且 `cursor === NSCursor.current` 时破一次缓存，正常移动零多余写入与零闪烁；兜底回调不增加 `pointerLocation` 采样或窗口扫描；会话退出立即取消兜底（退场后 0 写入）；不抢原生输入框/菜单/弹窗/其他 App 光标。
+- **DoD**：`CaptureCursorTests` 新增确定性单测全绿、真实 `LSUIElement` `.app` 屏幕光标实证通过、双轴 `code-review` 无阻塞、三道隔离门禁（`test-release-policy.py`、全量 `swift test`、`test-app-smoke.sh`）全绿并产出深度签名包 `v1.0.18-beta-5`。
