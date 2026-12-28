@@ -141,5 +141,5 @@
 
 - **AC-1 冷启动静止即变 `+`**：冷启动后台态按截图且不移动鼠标，窗口合成上屏后自动把屏幕真实光标（`NSCursor.currentSystem`）同步为 `crosshair`，不再锁死箭头，且不抢占原前台 App 焦点。
 - **AC-2 跨会话与副屏同治**：`Esc` 退出后再重进截图（进程内残存 `.crosshair` 缓存）、切 App/菜单返回、以及副屏非 key 面板（`cursorUpdate = 0`）均在有界窗口内自动同步为正确光标。
-- **AC-3 零副作用与零回归**：仅在脱同步且 `cursor === NSCursor.current` 时破一次缓存，正常移动零多余写入与零闪烁；兜底回调不增加 `pointerLocation` 采样或窗口扫描；会话退出立即取消兜底（退场后 0 写入）；不抢原生输入框/菜单/弹窗/其他 App 光标。
+- **AC-3 零副作用与零回归**：仅在脱同步且 `cursor === NSCursor.current` 时破一次缓存，正常移动零多余写入、零闪烁且不再重复查询 WindowServer；提交权判定复用单次 `pointerLocation` 采样，兜底回调不触发窗口扫描与放大镜重绘；会话退出立即取消兜底（退场后 0 写入）；不抢原生输入框/菜单/弹窗/其他 App 光标。
 - **DoD**：`CaptureCursorTests` 新增确定性单测全绿、真实 `LSUIElement` `.app` 屏幕光标实证通过、双轴 `code-review` 无阻塞、三道隔离门禁（`test-release-policy.py`、全量 `swift test`、`test-app-smoke.sh`）全绿并产出深度签名包 `v1.0.18-beta-5`。

@@ -285,7 +285,10 @@ public final class CaptureSessionCoordinator: NSObject {
             if phase == .editing { controller.show() }
             if controller === draft { refocusDraft = true }
         }
-        if phase == .editing, refocusDraft { draft?.focusWindow() }
+        if phase == .editing, refocusDraft {
+            markCursorNeedsSync()
+            draft?.focusWindow()
+        }
         refreshCursor()
     }
 
@@ -541,14 +544,18 @@ public final class CaptureSessionCoordinator: NSObject {
     var writeColorToClipboard: (String) -> Bool = { OutputService.copyStringToClipboard($0) }
     var scheduleColorCopyConfirmation: FeedbackScheduler = scheduleFeedback
     private static let cursorSyncFallbackIntervals: [TimeInterval] = [0.03, 0.05, 0.08, 0.14] // 30, 80, 160, 300 ms
+    private struct CursorSyncState {
+        var needsSync = true
+        var attempt = 0
+        var token: UInt64 = 0
+        var cancel: (@MainActor () -> Void)?
+    }
     var hasWindowServerCursorAuthority: (NSPoint, Int) -> Bool = { point, windowNumber in
         NSRunningApplication.current.isActive
             || NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == windowNumber
     }
     var scheduleCursorSync: FeedbackScheduler = scheduleFeedback
-    private var cursorNeedsWindowServerSync = true
-    private var cursorSyncCancel: (@MainActor () -> Void)?
-    private var cursorSyncAttempt = 0
+    private var cursorSync = CursorSyncState()
 
     fileprivate var showsCompletionToast: Bool {
         getShowCompletionToast?() ?? config.showCompletionToast
@@ -649,9 +656,13 @@ public final class CaptureSessionCoordinator: NSObject {
             trackingMenus.insert(id)
             spacePressed = false
             cancelCursorSync()
-        } else {
-            trackingMenus.remove(id)
-            if trackingMenus.isEmpty { markCursorNeedsSync() }
+        } else if trackingMenus.remove(id) != nil, trackingMenus.isEmpty {
+            markCursorNeedsSync()
+            guard phase == .editing, NSApp.isActive else { return }
+            refreshCursor()
+            if phase == .editing, cursorSync.needsSync, NSApp.isActive {
+                scheduleNextCursorSync()
+            }
         }
     }
 
@@ -699,44 +710,52 @@ public final class CaptureSessionCoordinator: NSObject {
     }
 
     private func cancelCursorSync() {
-        cursorSyncCancel?()
-        cursorSyncCancel = nil
-        cursorSyncAttempt = 0
+        cursorSync.token &+= 1
+        cursorSync.cancel?()
+        cursorSync.cancel = nil
+        cursorSync.attempt = 0
     }
 
     private func markCursorNeedsSync() {
         cancelCursorSync()
-        cursorNeedsWindowServerSync = true
+        cursorSync.needsSync = true
     }
 
     private func scheduleNextCursorSync() {
-        guard cursorSyncCancel == nil, cursorSyncAttempt < Self.cursorSyncFallbackIntervals.count else { return }
-        let delay = Self.cursorSyncFallbackIntervals[cursorSyncAttempt]
-        cursorSyncAttempt += 1
-        let attempt = cursorSyncAttempt
-        cursorSyncCancel = scheduleCursorSync(delay) { [weak self] in
-            self?.runCursorSyncFallback(attempt: attempt)
+        guard cursorSync.cancel == nil, cursorSync.attempt < Self.cursorSyncFallbackIntervals.count else { return }
+        let delay = Self.cursorSyncFallbackIntervals[cursorSync.attempt]
+        cursorSync.attempt += 1
+        cursorSync.token &+= 1
+        let token = cursorSync.token
+        cursorSync.cancel = scheduleCursorSync(delay) { [weak self] in
+            self?.runCursorSyncFallback(token: token)
         }
     }
 
-    private func runCursorSyncFallback(attempt: Int) {
-        guard cursorSyncCancel != nil, cursorSyncAttempt == attempt else { return }
-        cursorSyncCancel = nil
-        guard phase == .editing, cursorNeedsWindowServerSync, NSApp.isActive else { return }
+    private func runCursorSyncFallback(token: UInt64) {
+        guard cursorSync.cancel != nil, cursorSync.token == token else { return }
+        cursorSync.cancel = nil
+        guard phase == .editing, cursorSync.needsSync, NSApp.isActive else { return }
         applyCursor(to: samplePointer(), flags: NSEvent.modifierFlags, updateHover: false)
+        if phase == .editing, cursorSync.needsSync, NSApp.isActive {
+            scheduleNextCursorSync()
+        }
     }
 
     private func commitCursor(_ cursor: NSCursor, at screenPoint: NSPoint, windowNumber: Int) {
+        if !cursorSync.needsSync {
+            cursor.set()
+            return
+        }
         if hasWindowServerCursorAuthority(screenPoint, windowNumber) {
             cancelCursorSync()
-            if cursorNeedsWindowServerSync && cursor === NSCursor.current {
+            if cursor === NSCursor.current {
                 (cursor === NSCursor.arrow ? NSCursor.crosshair : NSCursor.arrow).set()
             }
             cursor.set()
-            cursorNeedsWindowServerSync = false
+            cursorSync.needsSync = false
         } else {
             cursor.set()
-            cursorNeedsWindowServerSync = true
             scheduleNextCursorSync()
         }
     }
@@ -744,9 +763,12 @@ public final class CaptureSessionCoordinator: NSObject {
     /// The event has already been routed. Never sample the pointer or traverse screens here.
     private func applyCursor(to sample: PointerSample, at eventPoint: ASPoint? = nil,
                              flags: NSEvent.ModifierFlags, updateHover: Bool = true) {
-        guard let target = sample.target, ownsPointer(target) else { setHoverTarget(nil); return }
+        guard let target = sample.target, ownsPointer(target) else {
+            if updateHover { setHoverTarget(nil) }
+            return
+        }
         let canvas = target.controller.canvasView
-        setHoverTarget(canvas, sampledAt: sample.timestamp)
+        if updateHover { setHoverTarget(canvas, sampledAt: sample.timestamp) }
         let point = eventPoint ?? target.point
         let drag = draggingCanvas?.dragCursor
         if updateHover, drag == nil { canvas.trackPointer(at: point) }
