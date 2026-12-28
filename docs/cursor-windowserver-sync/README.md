@@ -1,6 +1,6 @@
 # 截图首帧光标 WindowServer 同步 · 执行清单与依赖
 
-**状态：精简版设计与拆票已落盘，待确认后开工。** 分支：`refactor/remove-translation` · 基线：`c49a856`。[光标规格与实证补录](../capture-overlay-cursor-spec.md)
+**状态：2 张票全部实施、双轴复审、真实 `LSUIElement` 窗口实测、三道隔离门禁与 `v1.0.18-beta-5` 深度签名包均已完成。** 分支：`refactor/remove-translation` · 基线：`c49a856`。[光标规格与实证补录](../capture-overlay-cursor-spec.md)
 
 ## 交付规则
 

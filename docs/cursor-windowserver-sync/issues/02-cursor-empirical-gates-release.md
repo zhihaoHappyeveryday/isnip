@@ -4,9 +4,9 @@
 
 **Blocked by:** 01: 遮罩光标 WindowServer 脱同步检测与有界同步
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 对本次光标修复提交执行 Standards 与 Spec 双轴 `code-review`，修复全部有效问题并合入分支。
-- [ ] 在隔离临时环境运行真实 `LSUIElement = true` 行为验证，实测冷启动静止入场与跨会话重进后 `NSCursor.currentSystem` 自动同步为 `crosshair`，且前台 App 未被抢走焦点，并将实测结果回填至光标规格文档。
-- [ ] 在隔离临时 `HOME` / `CFFIXED_USER_HOME` / `TMPDIR` 下跑通三道门禁：`scripts/test-release-policy.py`、全量 `swift test`、`scripts/test-app-smoke.sh`，0 失败。
-- [ ] 构建并严格深度校验 `v1.0.18-beta-5` 签名包（`arm64` + `amd64` `.dmg`/`.zip`/`.sha256` 及 `codesign --verify --deep --strict`），不触碰 `/Applications/iSnip.app`、`main` 或远端。
+- [x] 对本次光标修复提交执行 Standards 与 Spec 双轴 `code-review`，修复全部有效问题并合入分支。
+- [x] 在隔离临时环境运行真实 `LSUIElement = true` 行为验证，实测冷启动静止入场与跨会话重进后 `NSCursor.currentSystem` 自动同步为 `crosshair`，且前台 App 未被抢走焦点，并将实测结果回填至光标规格文档。
+- [x] 在隔离临时 `HOME` / `CFFIXED_USER_HOME` / `TMPDIR` 下跑通三道门禁：`scripts/test-release-policy.py`、全量 `swift test`、`scripts/test-app-smoke.sh`，0 失败。
+- [x] 构建并严格深度校验 `v1.0.18-beta-5` 签名包（`arm64` + `amd64` `.dmg`/`.zip`/`.sha256` 及 `codesign --verify --deep --strict`），不触碰 `/Applications/iSnip.app`、`main` 或远端。

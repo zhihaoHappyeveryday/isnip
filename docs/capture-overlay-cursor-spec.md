@@ -143,3 +143,11 @@
 - **AC-2 跨会话与副屏同治**：`Esc` 退出后再重进截图（进程内残存 `.crosshair` 缓存）、切 App/菜单返回、以及副屏非 key 面板（`cursorUpdate = 0`）均在有界窗口内自动同步为正确光标。
 - **AC-3 零副作用与零回归**：仅在脱同步且 `cursor === NSCursor.current` 时破一次缓存，正常移动零多余写入、零闪烁且不再重复查询 WindowServer；提交权判定复用单次 `pointerLocation` 采样，兜底回调不触发窗口扫描与放大镜重绘；会话退出立即取消兜底（退场后 0 写入）；不抢原生输入框/菜单/弹窗/其他 App 光标。
 - **DoD**：`CaptureCursorTests` 新增确定性单测全绿、真实 `LSUIElement` `.app` 屏幕光标实证通过、双轴 `code-review` 无阻塞、三道隔离门禁（`test-release-policy.py`、全量 `swift test`、`test-app-smoke.sh`）全绿并产出深度签名包 `v1.0.18-beta-5`。
+
+### 修复后实测回填（macOS 27.2，arm64，提交 `662b3ba`）
+
+- **真实 `LSUIElement = true` `.app` 窗口实测**（直接链接生产 `AirSnipApp` `CaptureSessionCoordinator`，后台 `open -g -n` 启动，全程不移动鼠标、不激活前台）：
+  - **冷启动首帧（S1）**：`t = +38 ms` `isTop = false`、`NSCursor.currentSystem = arrow [28×40]`、`local = crosshair`；窗口上屏（`isTop = true`）后在 **`t = +132 ms`** 自动将屏幕真实光标 `NSCursor.currentSystem` 同步为 **`crosshair [24×24]`**，`runActive` 全程 `false`、`frontmostApplication` 全程保持 `com.google.antigravity`（未抢焦点）。
+  - **跨会话重进（S2）**：关闭 S1 后进程内 `NSCursor.current` 仍残存 `crosshair [24×24]` 而系统已恢复 `arrow [28×40]`；直接起 S2 后在 **`t = +99 ms`** 自动破除缓存，将 `NSCursor.currentSystem` 同步为 **`crosshair [24×24]`**，且未抢焦点。
+- **双轴 `code-review` 修正**：同步完成后稳态 `mouseMoved`/`mouseDragged` 走快路径跳过 `NSWindow.windowNumber(at:)` WindowServer IPC；拆分单调递增 `token` 与 4 拍退避计数；跟踪菜单关闭时主动同步并忽略未追踪菜单；兜底 `updateHover: false` 不再清除悬停态且能跨过单拍短暂 `!ownsPointer`。
+- **三道隔离门禁与签名包**：`test-release-policy.py` (`release-policy: ok`)、全量隔离 `swift test`（`AirSnipCoreTests` `146` + `AirSnipAppTests` `481` = **627 项，0 失败**）、隔离 `test-app-smoke.sh`（`smoke-test: ok`）；深度签名包 `v1.0.18-beta-5`（`arm64` + `amd64`）通过 `codesign --verify --deep --strict`。
