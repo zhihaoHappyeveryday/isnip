@@ -14,6 +14,7 @@ Cross-session historical record for the first-principles code-slimming and perfo
 - [stage2-deep-perf-results-2026-12-10.md](stage2-deep-perf-results-2026-12-10.md) — Integrated Stage 2 (2A + 2B) breakthroughs: 46.6×–55.8× real 20×4K hidden-pin memory drop (same `NSWindow` instances), 51.6× zero-diff 5K loupe, and 4.65× faster streaming PNG (202 ms, 51× lower peak than ImageIO) at `isnip-integrated@2eba7fb`.
 - [stage25-results-2026-12-10.md](stage25-results-2026-12-10.md) — Integrated Stage 2.5 (3A + 3B + 3C) results & zero-UX-degradation gate verdicts: 75× zero-diff 5K loupe, 4.6×–11.8× zero-diff vImage blur, 1.25×–3.63× randomized-rect SIMD longshot, 2.4×–2.6× parallel OCR, and empirical preservation of ADR 0004 at `isnip-integrated@35cf038`.
 - [stage3-final-summary-2026-12-10.md](stage3-final-summary-2026-12-10.md) — Stage 0 → Stage 3 final closure ledger after surgical cleanup (`Sources/` 28,390 → 25,100 SLOC, −11.6%), 512/512 gate pass, and ADR 0005 at `isnip-integrated@3863ace`.
+- [zero-break-slimming-audit-2026-12-29.md](zero-break-slimming-audit-2026-12-29.md) — Empirical 3-tier code-reduction ceiling audit (30,417 raw lines / 26,996 SLOC), 9 Shift-Left pre-mortem findings, and ADR 0009 baseline anchored at `refactor/remove-translation@9d9c720`.
 
 ## Execution Plan
 
