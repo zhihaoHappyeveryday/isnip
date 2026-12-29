@@ -92,24 +92,14 @@ public enum AnnotationRenderer {
     /// `selectionOrigin` is the top-left of the selection in the same point coordinate space as `objects`,
     /// and `pixelScale` converts points to physical pixels (e.g., 2.0 on Retina).
     public static func bakeOutput(
-        rawSelection: CGImage,
-        objects: [AnnotationObject],
-        selectionOrigin: ASPoint,
-        pixelScale: Double
+        rawSelection: CGImage, objects: [AnnotationObject], selectionOrigin: ASPoint, pixelScale: Double
     ) -> CGImage? {
-        bakeOutput(
-            rawSelection: rawSelection,
-            objects: objects,
-            selectionOrigin: selectionOrigin,
-            pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale)
-        )
+        bakeOutput(rawSelection: rawSelection, objects: objects, selectionOrigin: selectionOrigin,
+                   pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale))
     }
 
     public static func bakeOutput(
-        rawSelection: CGImage,
-        objects: [AnnotationObject],
-        selectionOrigin: ASPoint,
-        pixelsPerPoint: CGSize
+        rawSelection: CGImage, objects: [AnnotationObject], selectionOrigin: ASPoint, pixelsPerPoint: CGSize
     ) -> CGImage? {
         bakeOutput(rawSelection: rawSelection, objects: objects, selectionOrigin: selectionOrigin,
                    pixelsPerPoint: pixelsPerPoint, blurTile: makeBlurTile)
@@ -140,16 +130,7 @@ public enum AnnotationRenderer {
         guard outW > 0, outH > 0 else { return nil }
         let source = ImagePixelSource(rawSelection)
 
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: outW,
-            height: outH,
-            bitsPerComponent: 8,
-            bytesPerRow: outW * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
+        guard let ctx = CGContext.makeSRGBPremultiplied(width: outW, height: outH) else {
             return nil
         }
 
@@ -198,16 +179,7 @@ public enum AnnotationRenderer {
         let outW = w + padX * 2
         let outH = h + padTop + padBottom
 
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: outW,
-            height: outH,
-            bitsPerComponent: 8,
-            bytesPerRow: outW * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
+        guard let ctx = CGContext.makeSRGBPremultiplied(width: outW, height: outH) else {
             return nil
         }
 
@@ -226,30 +198,16 @@ public enum AnnotationRenderer {
 
     /// Draws all annotation objects in top-down point space into `ctx`.
     public static func drawAnnotations(
-        in ctx: CGContext,
-        objects: [AnnotationObject],
-        source: ImagePixelSource?,
-        rawOrigin: ASPoint,
-        pixelScale: Double,
-        clipBounds: ASRect, preview: BlurPreview? = nil
+        in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?,
+        rawOrigin: ASPoint, pixelScale: Double, clipBounds: ASRect, preview: BlurPreview? = nil
     ) {
-        drawAnnotations(
-            in: ctx,
-            objects: objects,
-            source: source,
-            rawOrigin: rawOrigin,
-            pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale),
-            clipBounds: clipBounds, preview: preview
-        )
+        drawAnnotations(in: ctx, objects: objects, source: source, rawOrigin: rawOrigin,
+                        pixelsPerPoint: CGSize(width: pixelScale, height: pixelScale), clipBounds: clipBounds, preview: preview)
     }
 
     public static func drawAnnotations(
-        in ctx: CGContext,
-        objects: [AnnotationObject],
-        source: ImagePixelSource?,
-        rawOrigin: ASPoint,
-        pixelsPerPoint: CGSize,
-        clipBounds: ASRect, preview: BlurPreview? = nil
+        in ctx: CGContext, objects: [AnnotationObject], source: ImagePixelSource?,
+        rawOrigin: ASPoint, pixelsPerPoint: CGSize, clipBounds: ASRect, preview: BlurPreview? = nil
     ) {
         _ = renderAnnotations(in: ctx, objects: objects, source: source, rawOrigin: rawOrigin,
                               pixelsPerPoint: pixelsPerPoint, clipBounds: clipBounds, blurTile: makeBlurTile, preview: preview)
@@ -704,10 +662,6 @@ public enum AnnotationRenderer {
     }
 
     /// Screen-only frame and editing handles for the selected annotation.
-    public static func drawSelectionGizmos(in ctx: CGContext, for object: AnnotationObject) {
-        drawSelectionGizmos(in: ctx, for: object, projection: .identity)
-    }
-
     package static func drawSelectionGizmos(in ctx: CGContext, for object: AnnotationObject, projection: AnnotationProjection,
                                             shadowOffset: CGFloat = 1) {
         let accent = CGColor(srgbRed: 0.09, green: 0.56, blue: 1.0, alpha: 1.0)

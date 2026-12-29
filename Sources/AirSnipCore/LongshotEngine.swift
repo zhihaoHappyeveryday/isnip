@@ -1172,10 +1172,7 @@ package final class LongshotOutput: @unchecked Sendable {
             owner.release()
             return nil
         }
-        return CGImage(width: raster.width, height: raster.height, bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: raster.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider,
-                       decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        return CGImage.makeSRGBPremultiplied(width: raster.width, height: raster.height, provider: provider)
     }
 }
 
@@ -2218,19 +2215,6 @@ public final class LongshotCanvas {
         }
 
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        return CGImage(
-            width: tw,
-            height: th,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: tw * 4,
-            space: colorSpace,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: true,
-            intent: .defaultIntent
-        )
+        return CGImage.makeSRGBPremultiplied(width: tw, height: th, provider: provider)
     }
 }

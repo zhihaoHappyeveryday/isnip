@@ -139,18 +139,25 @@ final class IrregularLongshotTests: XCTestCase {
     @MainActor
     func testCaptureRasterKeepsOpaqueAndTransparentPixelsEqualToTheCodec() throws {
         let rgb: [UInt8] = [12, 80, 33, 97, 24, 30, 96, 52, 41, 61, 29, 114]
+        let opaqueExpected = PixelBufferRGBA(width: 2, height: 2, rgba: (0..<4).flatMap {
+            rgb[($0 * 3)..<($0 * 3 + 3)] + [UInt8(255)]
+        })
         let first = (0..<4).flatMap { [UInt8(73)] + rgb[($0 * 3)..<($0 * 3 + 3)] }
         let last = (0..<4).flatMap { rgb[($0 * 3)..<($0 * 3 + 3)] + [UInt8(73)] }
         let alpha: [UInt8] = [17, 81, 31, 128, 0, 0, 0, 0, 95, 52, 41, 255, 17, 28, 31, 63]
+        let alphaExpected = PixelBufferRGBA(width: 2, height: 2, rgba: [
+            34, 161, 62, 128, 0, 0, 0, 0, 95, 52, 41, 255, 69, 113, 125, 63,
+        ])
         let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
-        for (info, bytes, stride): (CGImageAlphaInfo, [UInt8], Int) in [
-            (.none, rgb, 6), (.noneSkipFirst, first, 8), (.noneSkipLast, last, 8), (.premultipliedLast, alpha, 8)
+        for (info, bytes, stride, expected): (CGImageAlphaInfo, [UInt8], Int, PixelBufferRGBA) in [
+            (.none, rgb, 6, opaqueExpected), (.noneSkipFirst, first, 8, opaqueExpected),
+            (.noneSkipLast, last, 8, opaqueExpected), (.premultipliedLast, alpha, 8, alphaExpected),
         ] {
             let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
             let image = try XCTUnwrap(CGImage(width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: stride * 4,
                                               bytesPerRow: stride, space: space, bitmapInfo: CGBitmapInfo(rawValue: info.rawValue),
                                               provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent))
-            XCTAssertEqual(LongshotCaptureSource.raster(image), try XCTUnwrap(PixelBufferRGBA(cgImage: image)), "\(info)")
+            XCTAssertEqual(try XCTUnwrap(PixelBufferRGBA(cgImage: image)), expected, "\(info)")
         }
     }
 
@@ -267,7 +274,7 @@ extension IrregularLongshotTests {
                                               bytesPerRow: bytesPerRow, space: colorSpace,
                                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent), label)
-            let raster = try XCTUnwrap(LongshotCaptureSource.raster(image), label)
+            let raster = try XCTUnwrap(PixelBufferRGBA(cgImage: image), label)
             return try XCTUnwrap(crop.frame(raster, position: nil, measurement: nil), label)
         }
 

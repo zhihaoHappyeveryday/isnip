@@ -117,7 +117,7 @@ public enum OCRLinesJoiner {
 
             if current.isEmpty {
                 current = trimmed
-            } else if isListItemStart(trimmed) || endsWithHardSentenceStopAndShort(current) {
+            } else if isListItemStart(trimmed) {
                 paragraphs.append(current)
                 current = trimmed
             } else {
@@ -164,10 +164,6 @@ public enum OCRLinesJoiner {
             return true
         }
         return false
-    }
-
-    private static func endsWithHardSentenceStopAndShort(_ s: String) -> Bool {
-        false
     }
 
     public static func stripCJKSpaces(_ src: String) -> String {
@@ -569,15 +565,6 @@ public enum LocalVisionOCR {
         ctx.textPosition = CGPoint(x: 24, y: 42)
         CTLineDraw(line, ctx)
         return ctx.makeImage()
-    }
-
-    public static func recognize(cgImage: CGImage, languagePreference: String = "auto") throws -> String {
-        let detailed = try recognizeDetailed(
-            cgImage: cgImage,
-            languagePreference: languagePreference,
-            detectBarcodes: false
-        )
-        return detailed.rawText
     }
 
     public static func recognizeDetailed(

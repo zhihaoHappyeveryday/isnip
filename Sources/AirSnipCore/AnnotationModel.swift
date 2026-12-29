@@ -170,15 +170,9 @@ public enum WindowSnapResolver {
     }
 
     public static func resolve(
-        at point: ASPoint,
-        candidatesFrontToBack: [WindowSnapCandidate],
-        allowMaximizedSnap: Bool
+        at point: ASPoint, candidatesFrontToBack: [WindowSnapCandidate], allowMaximizedSnap: Bool
     ) -> ASRect? {
-        resolveCandidate(
-            at: point,
-            candidatesFrontToBack: candidatesFrontToBack,
-            allowMaximizedSnap: allowMaximizedSnap
-        )?.rect
+        resolveCandidate(at: point, candidatesFrontToBack: candidatesFrontToBack, allowMaximizedSnap: allowMaximizedSnap)?.rect
     }
 }
 
@@ -296,22 +290,12 @@ public enum CubicCurve {
     }
 
     public static func endTangent(p0: ASPoint, p1: ASPoint, p2: ASPoint, p3: ASPoint) -> ASPoint {
-        let dx1 = p3.x - p2.x
-        let dy1 = p3.y - p2.y
-        if hypot(dx1, dy1) > 0.5 {
-            let l = hypot(dx1, dy1)
-            return ASPoint(dx1 / l, dy1 / l)
+        for anchor in [p2, p1] {
+            let dx = p3.x - anchor.x, dy = p3.y - anchor.y, len = hypot(dx, dy)
+            if len > 0.5 { return ASPoint(dx / len, dy / len) }
         }
-        let dx2 = p3.x - p1.x
-        let dy2 = p3.y - p1.y
-        if hypot(dx2, dy2) > 0.5 {
-            let l = hypot(dx2, dy2)
-            return ASPoint(dx2 / l, dy2 / l)
-        }
-        let dx3 = p3.x - p0.x
-        let dy3 = p3.y - p0.y
-        let l = max(1e-5, hypot(dx3, dy3))
-        return ASPoint(dx3 / l, dy3 / l)
+        let dx = p3.x - p0.x, dy = p3.y - p0.y, len = max(1e-5, hypot(dx, dy))
+        return ASPoint(dx / len, dy / len)
     }
 
     /// Splits cubic curve `[0, t]` via de Casteljau so arrow shaft terminates cleanly at arrowhead base.
@@ -638,75 +622,61 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         return true
     }
 
-    public mutating func translate(dx: Double, dy: Double) {
+    private mutating func mapEndpointKinds(_ map: (ASPoint) -> ASPoint) -> Bool {
         switch kind {
         case .rect(let a, let b, let r, let filled):
-            kind = .rect(a: a.offset(dx: dx, dy: dy), b: b.offset(dx: dx, dy: dy), cornerRadius: r, filled: filled)
+            kind = .rect(a: map(a), b: map(b), cornerRadius: r, filled: filled)
         case .arrow(let from, let c1, let c2, let to):
-            kind = .arrow(
-                from: from.offset(dx: dx, dy: dy),
-                c1: c1.offset(dx: dx, dy: dy),
-                c2: c2.offset(dx: dx, dy: dy),
-                to: to.offset(dx: dx, dy: dy)
-            )
+            kind = .arrow(from: map(from), c1: map(c1), c2: map(c2), to: map(to))
+        case .highlight(let a, let b, let r):
+            kind = .highlight(a: map(a), b: map(b), cornerRadius: r)
+        case .blur(let a, let b, let br, let cr):
+            kind = .blur(a: map(a), b: map(b), blurRadius: br, cornerRadius: cr)
+        case .glow(let a, let b, let r):
+            kind = .glow(a: map(a), b: map(b), cornerRadius: r)
+        case .number(let center, let tip, let n, let fs):
+            kind = .number(center: map(center), tip: map(tip), number: n, fontSize: fs)
+        case .line(let from, let to):
+            kind = .line(from: map(from), to: map(to))
+        case .ellipse(let a, let b, let filled):
+            kind = .ellipse(a: map(a), b: map(b), filled: filled)
+        case .text, .freehand:
+            return false
+        }
+        return true
+    }
+
+    public mutating func translate(dx: Double, dy: Double) {
+        if mapEndpointKinds({ $0.offset(dx: dx, dy: dy) }) { return }
+        switch kind {
         case .text(let pos, let text, let fs, let ff, let bold, let italic, let mw, let mh, let wrap):
             kind = .text(pos: pos.offset(dx: dx, dy: dy), text: text, fontSize: fs, fontFamily: ff, bold: bold, italic: italic,
                          measuredWidth: mw, measuredHeight: mh, wrappingWidth: wrap)
-        case .highlight(let a, let b, let r):
-            kind = .highlight(a: a.offset(dx: dx, dy: dy), b: b.offset(dx: dx, dy: dy), cornerRadius: r)
-        case .blur(let a, let b, let br, let cr):
-            kind = .blur(a: a.offset(dx: dx, dy: dy), b: b.offset(dx: dx, dy: dy), blurRadius: br, cornerRadius: cr)
-        case .glow(let a, let b, let r):
-            kind = .glow(a: a.offset(dx: dx, dy: dy), b: b.offset(dx: dx, dy: dy), cornerRadius: r)
-        case .number(let center, let tip, let n, let fs):
-            kind = .number(center: center.offset(dx: dx, dy: dy), tip: tip.offset(dx: dx, dy: dy), number: n, fontSize: fs)
-        case .line(let from, let to):
-            kind = .line(from: from.offset(dx: dx, dy: dy), to: to.offset(dx: dx, dy: dy))
-        case .ellipse(let a, let b, let filled):
-            kind = .ellipse(a: a.offset(dx: dx, dy: dy), b: b.offset(dx: dx, dy: dy), filled: filled)
         case .freehand(var stroke):
             stroke.move(dx: dx, dy: dy)
             kind = .freehand(points: stroke)
+        default:
+            break
         }
     }
 
     public mutating func applyResize(from oldBox: ASRect, to newBox: ASRect) {
-        let ow = max(1.0, oldBox.width)
-        let oh = max(1.0, oldBox.height)
+        let ow = max(1.0, oldBox.width), oh = max(1.0, oldBox.height)
         func mapPt(_ p: ASPoint) -> ASPoint {
-            let nx = newBox.minX + ((p.x - oldBox.minX) / ow) * newBox.width
-            let ny = newBox.minY + ((p.y - oldBox.minY) / oh) * newBox.height
-            return ASPoint(nx, ny)
+            ASPoint(newBox.minX + ((p.x - oldBox.minX) / ow) * newBox.width,
+                    newBox.minY + ((p.y - oldBox.minY) / oh) * newBox.height)
         }
+        if mapEndpointKinds(mapPt) { return }
         switch kind {
-        case .rect(let a, let b, let r, let filled):
-            kind = .rect(a: mapPt(a), b: mapPt(b), cornerRadius: r, filled: filled)
-        case .arrow(let from, let c1, let c2, let to):
-            kind = .arrow(from: mapPt(from), c1: mapPt(c1), c2: mapPt(c2), to: mapPt(to))
         case .text(_, let text, let fs, let ff, let bold, let italic, _, _, let wrap):
-            let ratio = max(0.3, newBox.height / oh)
-            let newFS = max(10.0, min(96.0, fs * ratio))
+            let newFS = max(10.0, min(96.0, fs * max(0.3, newBox.height / oh)))
             kind = .text(pos: ASPoint(newBox.minX, newBox.minY), text: text, fontSize: newFS, fontFamily: ff, bold: bold, italic: italic,
                          wrappingWidth: wrap.map { $0 * (newFS / fs) })
-        case .highlight(let a, let b, let r):
-            kind = .highlight(a: mapPt(a), b: mapPt(b), cornerRadius: r)
-        case .blur(let a, let b, let br, let cr):
-            kind = .blur(a: mapPt(a), b: mapPt(b), blurRadius: br, cornerRadius: cr)
-        case .glow(let a, let b, let r):
-            kind = .glow(a: mapPt(a), b: mapPt(b), cornerRadius: r)
-        case .number(let center, let tip, let n, let fs):
-            kind = .number(center: mapPt(center), tip: mapPt(tip), number: n, fontSize: fs)
-        case .line(let from, let to):
-            kind = .line(from: mapPt(from), to: mapPt(to))
-        case .ellipse(let a, let b, let filled):
-            kind = .ellipse(a: mapPt(a), b: mapPt(b), filled: filled)
         case .freehand(let pts):
             kind = .freehand(points: pts.points.map { mapPt($0.offset(dx: pts.offset.x, dy: pts.offset.y)) })
+        default:
+            break
         }
-    }
-
-    public func hitTestBody(_ point: ASPoint, tolerance: Double = 6.0) -> Bool {
-        hitTestBody(point, tolerance: tolerance, displayScale: 1)
     }
 
     package func hitTestBody(_ point: ASPoint, tolerance: Double, displayScale: Double) -> Bool {
@@ -970,10 +940,6 @@ public final class AnnotationDocument {
     }
 
     /// Topmost object hitting `point` (back-to-front in z-order).
-    public func hitTopmostObject(at point: ASPoint, excluding excludedID: UUID? = nil) -> AnnotationObject? {
-        hitTopmostObject(at: point, excluding: excludedID, displayScale: 1)
-    }
-
     package func hitTopmostObject(at point: ASPoint, excluding excludedID: UUID? = nil, displayScale: Double) -> AnnotationObject? {
         for obj in objects.reversed() {
             if obj.id != excludedID, obj.hitTestBody(point, tolerance: 6, displayScale: displayScale) {

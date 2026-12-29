@@ -53,6 +53,10 @@ struct PNGGeometry {
     }
 }
 
+private extension UnsafeRawBufferPointer {
+    func be32(_ offset: Int = 0) -> UInt32 { UInt32(bigEndian: loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
+}
+
 private struct PNGHeader {
     let width: Int, height: Int
     let depth: Int, color: Int
@@ -67,8 +71,8 @@ private struct PNGHeader {
         color = Int(bytes[9])
         guard bytes[10] == 0, bytes[11] == 0, bytes[12] <= 1,
               Self.depths[color]?.contains(depth) == true, let channels = Self.channels[color] else { return nil }
-        width = Int(UInt32(bigEndian: bytes.loadUnaligned(as: UInt32.self)))
-        height = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
+        width = Int(bytes.be32(0))
+        height = Int(bytes.be32(4))
         bitsPerPixel = channels * depth
         interlaced = bytes[12] == 1
     }
@@ -195,7 +199,7 @@ enum PNGFileValidation {
             guard valid(), let data = try? file.read(upToCount: n), data.count == n else { return nil }
             return data
         }
-        func word(_ data: Data) -> UInt32 { data.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) } }
+        func word(_ data: Data) -> UInt32 { data.withUnsafeBytes { $0.be32() } }
         guard read(8) == Data(PNGMemoryValidation.signature) else { return false }
         var remaining = identity.size - 8, paletteCount = 0, depth = 0, color = 0, sawIDAT = false, previous = ""
         var sawTransparency = false, sawDensity = false
@@ -212,7 +216,7 @@ enum PNGFileValidation {
             switch type {
             case "IHDR": guard previous.isEmpty, length == 13 else { return false }
             case "PLTE":
-                guard paletteCount == 0, !sawTransparency, !sawIDAT, ![0,4].contains(color), length > 0, length <= 768, length.isMultiple(of: 3) else { return false }
+                guard paletteCount == 0, !sawTransparency, !sawIDAT, ![0, 4].contains(color), length > 0, length <= 768, length.isMultiple(of: 3) else { return false }
                 paletteCount = length / 3
                 guard color != 3 || paletteCount <= 1 << depth else { return false }
             case "tRNS":
@@ -302,12 +306,11 @@ enum PNGMemoryValidation {
             var paletteCount = 0
             var startedImageData = false
             while bytes.count - offset >= 12 {
-                let length = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+                let length = Int(bytes.be32(offset))
                 guard length <= Int(Int32.max), length <= bytes.count - offset - 12 else { return false }
                 let type = String(decoding: bytes[offset + 4..<offset + 8], as: UTF8.self)
                 let payload = bytes.bindMemory(to: UInt8.self).baseAddress!.advanced(by: offset + 4)
-                let storedCRC = bytes.loadUnaligned(fromByteOffset: offset + 8 + length, as: UInt32.self)
-                guard crc32(0, payload, UInt32(length + 4)) == UInt32(bigEndian: storedCRC) else { return false }
+                guard crc32(0, payload, UInt32(length + 4)) == bytes.be32(offset + 8 + length) else { return false }
                 if previous.isEmpty && type != "IHDR" { return false }
                 offset += length + 12
                 switch type {

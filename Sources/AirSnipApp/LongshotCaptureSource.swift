@@ -189,7 +189,7 @@ final class LongshotCaptureSource: LongshotFrameSource {
         try Task.checkCancellation()
         guard targetIsInPlace else { throw Failure.targetChanged }
         guard before.position == after.position, screenshot.width == configuration.width, screenshot.height == configuration.height,
-              let pixels = Self.raster(screenshot) else {
+              let pixels = PixelBufferRGBA(cgImage: screenshot) else {
             throw Failure.frameUnavailable
         }
         let movement = before.movement == after.movement ? after.movement : nil
@@ -200,28 +200,6 @@ final class LongshotCaptureSource: LongshotFrameSource {
             usesNestedViewport = true
         }
         return frame
-    }
-
-    static func raster(_ image: CGImage) -> PixelBufferRGBA? {
-        switch image.alphaInfo {
-        case .none, .noneSkipFirst, .noneSkipLast:
-            break
-        default:
-            return PixelBufferRGBA(cgImage: image)
-        }
-        // An opaque source fills every alpha byte with 255. There is nothing to unpremultiply.
-        let width = image.width, height = image.height
-        var bytes = [UInt8](repeating: 0, count: width * height * 4)
-        let drawn = bytes.withUnsafeMutableBytes { pixels in
-            guard let context = CGContext(
-                data: pixels.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else { return false }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        return drawn ? PixelBufferRGBA(width: width, height: height, rgba: bytes) : nil
     }
 
     private var captureScale: CGFloat {

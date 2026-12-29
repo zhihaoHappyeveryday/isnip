@@ -77,18 +77,18 @@ public enum AnnotationTool: Int, Codable, CaseIterable, Sendable {
 
     public static let allOrdered = allCases
 
-    private typealias Metadata = (zh: String, en: String, slot: String, symbol: String, keyCode: Int)
+    private typealias Metadata = (zh: String, en: String, slot: String, keyCode: Int)
     private static let tools: [AnnotationTool: Metadata] = [
-        .rect: ("矩形", "Rectangle", "rect", "rectangle", kVK_ANSI_1),
-        .arrow: ("箭头", "Arrow", "arrow", "arrow.up.right", kVK_ANSI_2),
-        .text: ("文本", "Text", "text", "textformat", kVK_ANSI_3),
-        .highlight: ("荧光笔", "Highlighter", "highlight", "highlighter", kVK_ANSI_4),
-        .blur: ("模糊", "Blur", "blur", "aqi.medium", kVK_ANSI_5),
-        .glow: ("聚光灯", "Spotlight", "glow", "flashlight.on.fill", kVK_ANSI_6),
-        .number: ("序号", "Counter", "number", "1.circle", kVK_ANSI_7),
-        .line: ("直线", "Line", "line", "line.diagonal", kVK_ANSI_8),
-        .ellipse: ("椭圆", "Ellipse", "ellipse", "circle", kVK_ANSI_9),
-        .freehand: ("手绘", "Freehand", "freehand", "scribble", kVK_ANSI_0),
+        .rect: ("矩形", "Rectangle", "rect", kVK_ANSI_1),
+        .arrow: ("箭头", "Arrow", "arrow", kVK_ANSI_2),
+        .text: ("文本", "Text", "text", kVK_ANSI_3),
+        .highlight: ("荧光笔", "Highlighter", "highlight", kVK_ANSI_4),
+        .blur: ("模糊", "Blur", "blur", kVK_ANSI_5),
+        .glow: ("聚光灯", "Spotlight", "glow", kVK_ANSI_6),
+        .number: ("序号", "Counter", "number", kVK_ANSI_7),
+        .line: ("直线", "Line", "line", kVK_ANSI_8),
+        .ellipse: ("椭圆", "Ellipse", "ellipse", kVK_ANSI_9),
+        .freehand: ("手绘", "Freehand", "freehand", kVK_ANSI_0),
     ]
     private var metadata: Metadata { Self.tools[self]! }
 
@@ -100,7 +100,6 @@ public enum AnnotationTool: Int, Codable, CaseIterable, Sendable {
     public var shortLabel: String { shortLabel(in: .zhHans) }
     public func shortLabel(in lang: AppLanguage) -> String { displayName(in: lang) }
 
-    public var sfSymbolName: String { metadata.symbol }
     public var defaultShortcutDigit: String { KeyCodeLabels.name(for: defaultKeyCode) }
     fileprivate var defaultKeyCode: Int { metadata.keyCode }
     fileprivate var toolbarKey: String { "tool.\(metadata.slot)" }
@@ -233,9 +232,6 @@ public enum ToolbarSlot: Equatable, Hashable, Sendable {
     public static var hideableSlots: [ToolbarSlot] {
         ToolbarGroup.allCases.flatMap { $0.slots }
     }
-
-    @available(*, deprecated, renamed: "hideableSlots")
-    public static var allOrdered: [ToolbarSlot] { hideableSlots }
 
     public static let defaultMainOrder: [ToolbarSlot] = [
         .tool(.rect), .tool(.ellipse), .tool(.line), .tool(.arrow), .tool(.freehand),
@@ -409,9 +405,6 @@ public struct ToolbarConfig: Codable, Equatable, Sendable {
     }
 }
 
-@available(*, deprecated, renamed: "ToolbarConfig")
-public typealias ToolbarVisibilityConfig = ToolbarConfig
-
 public enum MouseExtraButton: Int, Codable, Equatable, Hashable, Sendable {
     case middle = 2
     case side1 = 3
@@ -475,12 +468,6 @@ public struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
 
     public var isUnbound: Bool {
         keyCode == nil && mouseButton == nil
-    }
-
-    public var hasNoModifierWarning: Bool {
-        guard let kc = keyCode, mouseButton == nil else { return false }
-        let _ = kc
-        return modifiers.isEmptyModifiers
     }
 
     public var displayString: String {
@@ -623,7 +610,7 @@ package struct HotkeyDescriptor: @unchecked Sendable {
         .init("ov.ocr", .overlay, \.ocr, ("选区 OCR 识字", "Selection OCR"), conflictTitle: ("OCR", "OCR")),
     ]
 
-    fileprivate static let globals = all.filter { $0.scope == .global }
+    package static let globals = all.filter { $0.scope == .global }
     fileprivate static let overlay = all.filter { $0.scope == .overlay }
 }
 
@@ -684,41 +671,36 @@ public struct ToolKeysConfig: Codable, Equatable, Sendable {
 }
 
 public enum ThemeSetting: String, Codable, LocalizedOption, Sendable {
-    case follow
-    case light
-    case dark
+    case follow, light, dark
 
     public func title(in lang: AppLanguage) -> String {
         switch self {
-        case .follow: return lang.isEnglish ? "System" : "跟随系统"
-        case .light: return lang.isEnglish ? "Light" : "浅色"
-        case .dark: return lang.isEnglish ? "Dark" : "深色"
+        case .follow: lang.isEnglish ? "System" : "跟随系统"
+        case .light: lang.isEnglish ? "Light" : "浅色"
+        case .dark: lang.isEnglish ? "Dark" : "深色"
         }
     }
 }
 
 public enum PinPosition: String, Codable, LocalizedOption, Sendable {
-    case original
-    case center
+    case original, center
 
     public func title(in lang: AppLanguage) -> String {
         switch self {
-        case .original: return lang.isEnglish ? "Original" : "原位置"
-        case .center: return lang.isEnglish ? "Center" : "屏幕居中"
+        case .original: lang.isEnglish ? "Original" : "原位置"
+        case .center: lang.isEnglish ? "Center" : "屏幕居中"
         }
     }
 }
 
 public enum NameStyle: String, Codable, LocalizedOption, Sendable {
-    case datetime
-    case timestamp
-    case date
+    case datetime, timestamp, date
 
     public func title(in lang: AppLanguage) -> String {
         switch self {
-        case .datetime: return lang.isEnglish ? "Date & Time" : "日期时间"
-        case .timestamp: return lang.isEnglish ? "Timestamp" : "时间戳"
-        case .date: return lang.isEnglish ? "Date Only" : "仅日期"
+        case .datetime: lang.isEnglish ? "Date & Time" : "日期时间"
+        case .timestamp: lang.isEnglish ? "Timestamp" : "时间戳"
+        case .date: lang.isEnglish ? "Date Only" : "仅日期"
         }
     }
 
@@ -749,14 +731,10 @@ public enum PngCompressionQualityPreset: String, Codable, LocalizedOption, Senda
 
     public func title(in lang: AppLanguage) -> String {
         switch self {
-        case .visuallyLossless: return lang.isEnglish ? "Lossless" : "视觉无损"
-        case .balanced: return lang.isEnglish ? "Balanced" : "均衡"
-        case .compact: return lang.isEnglish ? "Compact" : "高压缩"
+        case .visuallyLossless: lang.isEnglish ? "Lossless" : "视觉无损"
+        case .balanced: lang.isEnglish ? "Balanced" : "均衡"
+        case .compact: lang.isEnglish ? "Compact" : "高压缩"
         }
-    }
-
-    public var shortTitle: String {
-        title
     }
 
     public var qualityArgument: String? {

@@ -5,6 +5,33 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
+package extension CGColorSpace {
+    static var sRGBOrDevice: CGColorSpace { CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB() }
+}
+
+package extension CGContext {
+    static func makeSRGBPremultiplied(
+        data: UnsafeMutableRawPointer? = nil, width: Int, height: Int, bytesPerRow: Int? = nil
+    ) -> CGContext? {
+        CGContext(
+            data: data, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow ?? width * 4, space: .sRGBOrDevice,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )
+    }
+}
+
+package extension CGImage {
+    static func makeSRGBPremultiplied(width: Int, height: Int, provider: CGDataProvider) -> CGImage? {
+        CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: width * 4, space: .sRGBOrDevice,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
+    }
+}
+
 public enum ExportImageFormat: String, Codable, CaseIterable, Sendable {
     case png
     case jpeg
@@ -108,28 +135,25 @@ public struct PixelBufferRGBA: Equatable, Sendable {
         let h = cgImage.height
         guard w > 0, h > 0 else { return nil }
         var buf = [UInt8](repeating: 0, count: w * h * 4)
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &buf,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
+        guard let ctx = CGContext.makeSRGBPremultiplied(data: &buf, width: w, height: h) else {
             return nil
         }
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
-        // Unpremultiply partially transparent pixels so lossless codecs preserve exact straight RGBA
-        let total = w * h
-        for i in 0..<total {
-            let a = buf[i * 4 + 3]
-            if a > 0 && a < 255 {
-                let af = Int(a)
-                buf[i * 4] = UInt8(min(255, (Int(buf[i * 4]) * 255 + af / 2) / af))
-                buf[i * 4 + 1] = UInt8(min(255, (Int(buf[i * 4 + 1]) * 255 + af / 2) / af))
-                buf[i * 4 + 2] = UInt8(min(255, (Int(buf[i * 4 + 2]) * 255 + af / 2) / af))
+        switch cgImage.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            // An opaque source fills every alpha byte with 255. Nothing to unpremultiply.
+            break
+        default:
+            // Unpremultiply partially transparent pixels so lossless codecs preserve exact straight RGBA
+            let total = w * h
+            for i in 0..<total {
+                let a = buf[i * 4 + 3]
+                if a > 0 && a < 255 {
+                    let af = Int(a)
+                    buf[i * 4] = UInt8(min(255, (Int(buf[i * 4]) * 255 + af / 2) / af))
+                    buf[i * 4 + 1] = UInt8(min(255, (Int(buf[i * 4 + 1]) * 255 + af / 2) / af))
+                    buf[i * 4 + 2] = UInt8(min(255, (Int(buf[i * 4 + 2]) * 255 + af / 2) / af))
+                }
             }
         }
         self.width = w
@@ -176,20 +200,7 @@ public struct PixelBufferRGBA: Equatable, Sendable {
         }
         let data = Data(premul) as CFData
         guard let provider = CGDataProvider(data: data) else { return nil }
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        return CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: width * 4,
-            space: colorSpace,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: true,
-            intent: .defaultIntent
-        )
+        return CGImage.makeSRGBPremultiplied(width: width, height: height, provider: provider)
     }
 }
 
@@ -280,77 +291,46 @@ public enum BoxBlurEngine {
         var dst = [UInt8](repeating: 0, count: src.count)
         let w = source.width
         let h = source.height
+        let rowStride = w * 4
 
         for _ in 0..<3 {
-            horizontalPass(src: src, dst: &dst, width: w, height: h, radius: r)
-            verticalPass(src: dst, dst: &src, width: w, height: h, radius: r)
+            boxPass(src: src, dst: &dst, outer: h, inner: w, outerStride: rowStride, innerStride: 4, radius: r)
+            boxPass(src: dst, dst: &src, outer: w, inner: h, outerStride: 4, innerStride: rowStride, radius: r)
         }
         return PixelBufferRGBA(width: w, height: h, rgba: src)
     }
 
-    private static func horizontalPass(src: [UInt8], dst: inout [UInt8], width: Int, height: Int, radius: Int) {
+    @inline(__always)
+    private static func boxPass(
+        src: [UInt8], dst: inout [UInt8], outer: Int, inner: Int, outerStride: Int, innerStride: Int, radius: Int
+    ) {
         let kernel = radius * 2 + 1
         src.withUnsafeBufferPointer { sPtr in
             dst.withUnsafeMutableBufferPointer { dPtr in
                 guard let sb = sPtr.baseAddress, let db = dPtr.baseAddress else { return }
-                for y in 0..<height {
-                    let rowOffset = y * width * 4
+                for o in 0..<outer {
+                    let base = o * outerStride
                     var sumR = 0, sumG = 0, sumB = 0, sumA = 0
                     for k in -radius...radius {
-                        let cx = max(0, min(width - 1, k)) * 4 + rowOffset
-                        sumR += Int(sb[cx])
-                        sumG += Int(sb[cx + 1])
-                        sumB += Int(sb[cx + 2])
-                        sumA += Int(sb[cx + 3])
+                        let idx = base + max(0, min(inner - 1, k)) * innerStride
+                        sumR += Int(sb[idx])
+                        sumG += Int(sb[idx + 1])
+                        sumB += Int(sb[idx + 2])
+                        sumA += Int(sb[idx + 3])
                     }
-                    for x in 0..<width {
-                        let outIdx = rowOffset + x * 4
+                    for i in 0..<inner {
+                        let outIdx = base + i * innerStride
                         db[outIdx] = UInt8((sumR + radius) / kernel)
                         db[outIdx + 1] = UInt8((sumG + radius) / kernel)
                         db[outIdx + 2] = UInt8((sumB + radius) / kernel)
                         db[outIdx + 3] = UInt8((sumA + radius) / kernel)
 
-                        let removeX = max(0, x - radius) * 4 + rowOffset
-                        let addX = min(width - 1, x + radius + 1) * 4 + rowOffset
-                        sumR += Int(sb[addX]) - Int(sb[removeX])
-                        sumG += Int(sb[addX + 1]) - Int(sb[removeX + 1])
-                        sumB += Int(sb[addX + 2]) - Int(sb[removeX + 2])
-                        sumA += Int(sb[addX + 3]) - Int(sb[removeX + 3])
-                    }
-                }
-            }
-        }
-    }
-
-    private static func verticalPass(src: [UInt8], dst: inout [UInt8], width: Int, height: Int, radius: Int) {
-        let kernel = radius * 2 + 1
-        let stride = width * 4
-        src.withUnsafeBufferPointer { sPtr in
-            dst.withUnsafeMutableBufferPointer { dPtr in
-                guard let sb = sPtr.baseAddress, let db = dPtr.baseAddress else { return }
-                for x in 0..<width {
-                    let colOffset = x * 4
-                    var sumR = 0, sumG = 0, sumB = 0, sumA = 0
-                    for k in -radius...radius {
-                        let cy = max(0, min(height - 1, k)) * stride + colOffset
-                        sumR += Int(sb[cy])
-                        sumG += Int(sb[cy + 1])
-                        sumB += Int(sb[cy + 2])
-                        sumA += Int(sb[cy + 3])
-                    }
-                    for y in 0..<height {
-                        let outIdx = y * stride + colOffset
-                        db[outIdx] = UInt8((sumR + radius) / kernel)
-                        db[outIdx + 1] = UInt8((sumG + radius) / kernel)
-                        db[outIdx + 2] = UInt8((sumB + radius) / kernel)
-                        db[outIdx + 3] = UInt8((sumA + radius) / kernel)
-
-                        let removeY = max(0, y - radius) * stride + colOffset
-                        let addY = min(height - 1, y + radius + 1) * stride + colOffset
-                        sumR += Int(sb[addY]) - Int(sb[removeY])
-                        sumG += Int(sb[addY + 1]) - Int(sb[removeY + 1])
-                        sumB += Int(sb[addY + 2]) - Int(sb[removeY + 2])
-                        sumA += Int(sb[addY + 3]) - Int(sb[removeY + 3])
+                        let removeIdx = base + max(0, i - radius) * innerStride
+                        let addIdx = base + min(inner - 1, i + radius + 1) * innerStride
+                        sumR += Int(sb[addIdx]) - Int(sb[removeIdx])
+                        sumG += Int(sb[addIdx + 1]) - Int(sb[removeIdx + 1])
+                        sumB += Int(sb[addIdx + 2]) - Int(sb[removeIdx + 2])
+                        sumA += Int(sb[addIdx + 3]) - Int(sb[removeIdx + 3])
                     }
                 }
             }
@@ -735,10 +715,8 @@ public enum VP8LLosslessEncoder {
     }
 
     /// Packed prefix table: each entry is `(UInt64(bitLength) << 32) | UInt64(code)`.
-    /// Single-symbol trees store `0` so emission skips writing bits branchlessly.
-    private static func packPrefixTable(lengths: [Int], codes: [Int], singleSymbol: Bool = false) -> [UInt64] {
-        if singleSymbol { return Array(repeating: 0, count: lengths.count) }
-        return (0..<lengths.count).map { (UInt64(lengths[$0]) << 32) | UInt64(codes[$0]) }
+    private static func packPrefixTable(lengths: [Int], codes: [Int]) -> [UInt64] {
+        (0..<lengths.count).map { (UInt64(lengths[$0]) << 32) | UInt64(codes[$0]) }
     }
 
     private static func reverseBits(_ code: Int, length: Int) -> Int {
@@ -1063,6 +1041,14 @@ public enum VP8LLosslessEncoder {
                     rawBase.loadUnaligned(fromByteOffset: idx &<< 2, as: UInt32.self)
                 }
 
+                @inline(__always)
+                func matchLength(at pos: Int, from other: Int) -> Int {
+                    var l = 1
+                    let limit = min(4096, count - pos)
+                    while l < limit && rawPixel(pos + l) == rawPixel(other + l) { l += 1 }
+                    return l
+                }
+
                 var pos = 0
                 while pos < count {
                     let p = rawPixel(pos)
@@ -1070,15 +1056,11 @@ public enum VP8LLosslessEncoder {
                     var bestDistCode = 0
 
                     if pos >= 1 && rawPixel(pos - 1) == p {
-                        var l = 1
-                        let limit = min(4096, count - pos)
-                        while l < limit && rawPixel(pos + l) == rawPixel(pos - 1 + l) { l += 1 }
+                        let l = matchLength(at: pos, from: pos - 1)
                         if l > bestLen { bestLen = l; bestDistCode = 2 }
                     }
                     if pos >= width && rawPixel(pos - width) == p {
-                        var l = 1
-                        let limit = min(4096, count - pos)
-                        while l < limit && rawPixel(pos + l) == rawPixel(pos - width + l) { l += 1 }
+                        let l = matchLength(at: pos, from: pos - width)
                         if l > bestLen { bestLen = l; bestDistCode = 1 }
                     }
 
@@ -1086,9 +1068,7 @@ public enum VP8LLosslessEncoder {
                     let prev = Int(ht[h])
                     ht[h] = Int32(pos)
                     if prev >= 0 && pos - prev <= 65536 && pos - prev != 1 && pos - prev != width && rawPixel(prev) == p {
-                        var l = 1
-                        let limit = min(4096, count - pos)
-                        while l < limit && rawPixel(pos + l) == rawPixel(prev + l) { l += 1 }
+                        let l = matchLength(at: pos, from: prev)
                         if l > bestLen && l >= 3 {
                             bestLen = l
                             bestDistCode = (pos - prev) + 120
@@ -1217,48 +1197,36 @@ public enum VP8LLosslessEncoder {
         let paddedVp8lLen = vp8lLen + (vp8lLen & 1)
         if (vp8lLen & 1) == 1 { bw.appendByte(0) }
 
+        var riffLen: UInt32 = 4 + 8 + paddedVp8lLen
         if hasExif {
             let exif = makeMinimalDPIExifPayload(dpi: dpi)
             let exifLen = UInt32(exif.count)
-            let paddedExifLen = exifLen + (exifLen & 1)
-            let vp8xFlags: UInt32 = 0x08 | (stream.hasAlpha ? 0x10 : 0x00)
-            let wMinus1 = UInt32(max(0, width - 1))
-            let hMinus1 = UInt32(max(0, height - 1))
-            let riffLen: UInt32 = 4 + 18 + (8 + paddedVp8lLen) + (8 + paddedExifLen)
-
+            riffLen += 18 + 8 + exifLen + (exifLen & 1)
             bw.appendBytes([0x45, 0x58, 0x49, 0x46]) // EXIF
             bw.appendU32LE(exifLen)
             bw.appendBytes(exif)
             if (exifLen & 1) == 1 { bw.appendByte(0) }
-
-            bw.writeHeader { h in
-                let raw = UnsafeMutableRawPointer(h)
-                h[0] = 0x52; h[1] = 0x49; h[2] = 0x46; h[3] = 0x46 // RIFF
-                raw.storeBytes(of: riffLen.littleEndian, toByteOffset: 4, as: UInt32.self)
-                h[8] = 0x57; h[9] = 0x45; h[10] = 0x42; h[11] = 0x50 // WEBP
-                h[12] = 0x56; h[13] = 0x50; h[14] = 0x38; h[15] = 0x58 // VP8X
-                raw.storeBytes(of: UInt32(10).littleEndian, toByteOffset: 16, as: UInt32.self)
-                raw.storeBytes(of: vp8xFlags.littleEndian, toByteOffset: 20, as: UInt32.self)
-                h[24] = UInt8(truncatingIfNeeded: wMinus1)
-                h[25] = UInt8(truncatingIfNeeded: wMinus1 >> 8)
-                h[26] = UInt8(truncatingIfNeeded: wMinus1 >> 16)
-                h[27] = UInt8(truncatingIfNeeded: hMinus1)
-                h[28] = UInt8(truncatingIfNeeded: hMinus1 >> 8)
-                h[29] = UInt8(truncatingIfNeeded: hMinus1 >> 16)
-                h[30] = 0x56; h[31] = 0x50; h[32] = 0x38; h[33] = 0x4C // VP8L
-                raw.storeBytes(of: vp8lLen.littleEndian, toByteOffset: 34, as: UInt32.self)
-            }
-            return try bw.takeData()
         }
-
-        let riffLen = 4 + 8 + paddedVp8lLen
         bw.writeHeader { h in
             let raw = UnsafeMutableRawPointer(h)
-            h[0] = 0x52; h[1] = 0x49; h[2] = 0x46; h[3] = 0x46 // RIFF
+            func writeTag(_ offset: Int, _ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) {
+                h[offset] = a; h[offset + 1] = b; h[offset + 2] = c; h[offset + 3] = d
+            }
+            writeTag(0, 0x52, 0x49, 0x46, 0x46) // RIFF
             raw.storeBytes(of: riffLen.littleEndian, toByteOffset: 4, as: UInt32.self)
-            h[8] = 0x57; h[9] = 0x45; h[10] = 0x42; h[11] = 0x50 // WEBP
-            h[12] = 0x56; h[13] = 0x50; h[14] = 0x38; h[15] = 0x4C // VP8L
-            raw.storeBytes(of: vp8lLen.littleEndian, toByteOffset: 16, as: UInt32.self)
+            writeTag(8, 0x57, 0x45, 0x42, 0x50) // WEBP
+            if hasExif {
+                let vp8xFlags: UInt32 = 0x08 | (stream.hasAlpha ? 0x10 : 0x00)
+                let wMinus1 = UInt32(max(0, width - 1)), hMinus1 = UInt32(max(0, height - 1))
+                writeTag(12, 0x56, 0x50, 0x38, 0x58) // VP8X
+                raw.storeBytes(of: UInt32(10).littleEndian, toByteOffset: 16, as: UInt32.self)
+                raw.storeBytes(of: vp8xFlags.littleEndian, toByteOffset: 20, as: UInt32.self)
+                h[24] = UInt8(truncatingIfNeeded: wMinus1); h[25] = UInt8(truncatingIfNeeded: wMinus1 >> 8); h[26] = UInt8(truncatingIfNeeded: wMinus1 >> 16)
+                h[27] = UInt8(truncatingIfNeeded: hMinus1); h[28] = UInt8(truncatingIfNeeded: hMinus1 >> 8); h[29] = UInt8(truncatingIfNeeded: hMinus1 >> 16)
+            }
+            let vp8lOffset = hasExif ? 30 : 12
+            writeTag(vp8lOffset, 0x56, 0x50, 0x38, 0x4C) // VP8L
+            raw.storeBytes(of: vp8lLen.littleEndian, toByteOffset: vp8lOffset + 4, as: UInt32.self)
         }
         return try bw.takeData()
     }
