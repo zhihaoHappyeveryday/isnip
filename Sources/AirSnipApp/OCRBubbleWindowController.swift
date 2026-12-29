@@ -660,8 +660,6 @@ private struct OCRBubbleCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var manager: OCRBubbleManager
     @FocusState private var editorFocused: Bool
-    @State private var hoverPin = false
-    @State private var hoverClose = false
 
     private func webURL(from payload: String) -> URL? {
         guard let url = URL(string: payload),
@@ -703,39 +701,21 @@ private struct OCRBubbleCardView: View {
                 let pinLabel = manager.isPinnedOnTop
                     ? L10n.tr("取消置顶", "Unpin", in: lang)
                     : L10n.tr("置顶", "Pin on Top", in: lang)
-                Button {
-                    manager.isPinnedOnTop.toggle()
-                } label: {
+                MagpieHoverPillButton(active: manager.isPinnedOnTop, radius: 6.5, action: { manager.isPinnedOnTop.toggle() }) { ink in
                     Image(systemName: manager.isPinnedOnTop ? "pin.fill" : "pin.slash")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(manager.isPinnedOnTop || hoverPin ? p.inkPrimary : p.inkSecondary)
+                        .foregroundStyle(ink)
                         .frame(width: 26, height: 26)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                .fill(manager.isPinnedOnTop ? p.navActivePill : (hoverPin ? p.navHoverPill : Color.clear))
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .onHover { hoverPin = $0 }
                 .help(pinLabel)
                 .accessibilityLabel(pinLabel)
 
-                Button {
-                    manager.dismiss()
-                } label: {
+                MagpieHoverPillButton(active: false, radius: 6.5, action: { manager.dismiss() }) { ink in
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(hoverClose ? p.inkPrimary : p.inkSecondary)
+                        .foregroundStyle(ink)
                         .frame(width: 26, height: 26)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                .fill(hoverClose ? p.navHoverPill : Color.clear)
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .onHover { hoverClose = $0 }
                 .help(L10n.tr("关闭 (Esc)", "Close (Esc)", in: lang))
                 .accessibilityLabel(L10n.tr("关闭", "Close", in: lang))
             }

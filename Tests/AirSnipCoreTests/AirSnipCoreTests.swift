@@ -1186,16 +1186,36 @@ final class AirSnipCoreTests: XCTestCase {
 
         let rawPng = try ImageEncoder.encode(cg, format: .png, scale: 2.0)
 
-        // Live clipboard path: fast pngquant quantization preserves geometry and shrinks payload
+        // Live clipboard path: fast pngquant quantization preserves geometry, 144 DPI, and shrinks payload
         let clipboard = PngSmartCompressor.clipboardPNG(rawPng, quality: .balanced)
         XCTAssertNotEqual(clipboard.source, .original)
         XCTAssertLessThan(clipboard.data.count, rawPng.count)
         let clipSrc = try XCTUnwrap(CGImageSourceCreateWithData(clipboard.data as CFData, nil))
+        let clipProps = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(clipSrc, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(try XCTUnwrap(clipProps[kCGImagePropertyDPIWidth] as? Double), 144.0, accuracy: 0.5)
         let clipDecoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(clipSrc, 0, nil))
         XCTAssertEqual(clipDecoded.width, w)
         XCTAssertEqual(clipDecoded.height, h)
 
-        // Live disk delivery path: PNGFileDelivery invokes both pngquant and oxipng and replaces atomically
+        // Live disk delivery path: PNGFileDelivery invokes both pngquant and oxipng, emits indexed PNG, and replaces atomically
+        let delivered = try deliverOptimizedPNG(cg, scale: 2.0, quality: .visuallyLossless)
+        XCTAssertEqual(delivered.helpers, ["pngquant", "oxipng"])
+        XCTAssertEqual(delivered.outcome, .replaced(bytes: delivered.data.count))
+        XCTAssertGreaterThan(delivered.data.count, 25)
+        XCTAssertEqual(delivered.data[25], 3, "IHDR color type 3 proves pngquant quantized output fed into oxipng")
+        XCTAssertLessThan(delivered.data.count, (rawPng.count * 65) / 100)
+
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(delivered.data as CFData, nil))
+        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(try XCTUnwrap(props[kCGImagePropertyDPIWidth] as? Double), 144.0, accuracy: 0.5)
+        let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        XCTAssertEqual(decoded.width, w)
+        XCTAssertEqual(decoded.height, h)
+    }
+
+    private func deliverOptimizedPNG(
+        _ image: CGImage, scale: Double, quality: PngCompressionQualityPreset
+    ) throws -> (data: Data, outcome: PNGOptimizationOutcome?, helpers: [String]) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-png-live-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1203,29 +1223,19 @@ final class AirSnipCoreTests: XCTestCase {
         let delivery = PNGFileDelivery(registry: dir.appendingPathComponent("owners"), supervisor: HelperSupervisor())
         let lock = NSLock()
         var invokedHelpers: [String] = []
+        var outcome: PNGOptimizationOutcome?
         delivery.helper = { name in
             let resolved = PngSmartCompressor.resolveHelperBinary(named: name)
             if resolved != nil { lock.withLock { invokedHelpers.append(name) } }
             return resolved
         }
         let finished = expectation(description: "PNGFileDelivery optimization completed")
-        var outcome: PNGOptimizationOutcome?
-        delivery.save(.image(cg, scale: 2.0), target: try XCTUnwrap(SaveTarget.inspect(target)),
-                      optimize: true, quality: .visuallyLossless,
+        delivery.save(.image(image, scale: scale), target: try XCTUnwrap(SaveTarget.inspect(target)),
+                      optimize: true, quality: quality,
                       original: { if case .failure(let error) = $0 { XCTFail("original write failed: \(error)"); finished.fulfill() } },
-                      finished: { outcome = $0; finished.fulfill() })
+                      finished: { result in lock.withLock { outcome = result }; finished.fulfill() })
         wait(for: [finished], timeout: 20)
-        XCTAssertEqual(lock.withLock { invokedHelpers }, ["pngquant", "oxipng"])
-        let diskData = try Data(contentsOf: target)
-        XCTAssertEqual(outcome, .replaced(bytes: diskData.count))
-        XCTAssertLessThan(diskData.count, (rawPng.count * 65) / 100)
-
-        let src = try XCTUnwrap(CGImageSourceCreateWithData(diskData as CFData, nil))
-        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
-        XCTAssertEqual(try XCTUnwrap(props[kCGImagePropertyDPIWidth] as? Double), 144.0, accuracy: 0.5)
-        let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
-        XCTAssertEqual(decoded.width, w)
-        XCTAssertEqual(decoded.height, h)
+        return (try Data(contentsOf: target), lock.withLock { outcome }, lock.withLock { invokedHelpers })
     }
 
     func testDefaultSilentSaveConfigAndBackwardCompatibility() throws {
@@ -1861,20 +1871,9 @@ final class AirSnipCoreTests: XCTestCase {
 
         // 2x Retina (`144 DPI`, `pHYs = 5669` ppm): opening in Preview / NSImage MUST yield `210 x 90 pt` (1:1 Retina, never 2x enlarged!)
         let rawPng2x = try ImageEncoder.encode(cg, format: .png, scale: 2.0)
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-dpi-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let target = dir.appendingPathComponent("retina2x.png")
-        let delivery = PNGFileDelivery(registry: dir.appendingPathComponent("owners"), supervisor: HelperSupervisor())
-        let done = expectation(description: "PNGFileDelivery 2x Retina optimization")
-        var outcome: PNGOptimizationOutcome?
-        delivery.save(.image(cg, scale: 2.0), target: try XCTUnwrap(SaveTarget.inspect(target)),
-                      optimize: true, quality: .visuallyLossless,
-                      original: { if case .failure(let error) = $0 { XCTFail("original: \(error)"); done.fulfill() } },
-                      finished: { outcome = $0; done.fulfill() })
-        wait(for: [done], timeout: 20)
-        let smartPng2x = try Data(contentsOf: target)
-        XCTAssertEqual(outcome, .replaced(bytes: smartPng2x.count))
+        let delivered2x = try deliverOptimizedPNG(cg, scale: 2.0, quality: .visuallyLossless)
+        let smartPng2x = delivered2x.data
+        XCTAssertEqual(delivered2x.outcome, .replaced(bytes: smartPng2x.count))
         XCTAssertLessThan(smartPng2x.count, rawPng2x.count)
         let jpeg2x = try ImageEncoder.encode(cg, format: .jpeg, scale: 2.0)
         let webp2x = try ImageEncoder.encode(cg, format: .webp, scale: 2.0)

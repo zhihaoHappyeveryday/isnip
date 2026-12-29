@@ -549,6 +549,25 @@ extension View {
     }
 }
 
+struct MagpieHoverPillButton<Label: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+    let active: Bool
+    let radius: CGFloat
+    let action: () -> Void
+    @ViewBuilder let label: (Color) -> Label
+
+    var body: some View {
+        let p = MagpiePalette(colorScheme: colorScheme)
+        Button(action: action) {
+            label(active || isHovered ? p.inkPrimary : p.inkSecondary)
+                .magpieButtonSurface(active ? p.navActivePill : (isHovered ? p.navHoverPill : .clear), radius: radius)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
 public struct MagpieTextAction: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
@@ -590,7 +609,11 @@ public struct MagpieCopyButton: View {
     @State private var copied = false
     @State private var isHovered = false
 
-    public init(value: String, write: @escaping @MainActor (String) -> Bool = { OutputService.copyStringToClipboard($0) }) {
+    public init(value: String) {
+        self.init(value: value) { OutputService.copyStringToClipboard($0) }
+    }
+
+    init(value: String, write: @escaping @MainActor (String) -> Bool) {
         self.valueToCopy = value
         self.write = write
     }

@@ -170,9 +170,15 @@ public enum WindowSnapResolver {
     }
 
     public static func resolve(
-        at point: ASPoint, candidatesFrontToBack: [WindowSnapCandidate], allowMaximizedSnap: Bool
+        at point: ASPoint,
+        candidatesFrontToBack: [WindowSnapCandidate],
+        allowMaximizedSnap: Bool
     ) -> ASRect? {
-        resolveCandidate(at: point, candidatesFrontToBack: candidatesFrontToBack, allowMaximizedSnap: allowMaximizedSnap)?.rect
+        resolveCandidate(
+            at: point,
+            candidatesFrontToBack: candidatesFrontToBack,
+            allowMaximizedSnap: allowMaximizedSnap
+        )?.rect
     }
 }
 
@@ -290,11 +296,19 @@ public enum CubicCurve {
     }
 
     public static func endTangent(p0: ASPoint, p1: ASPoint, p2: ASPoint, p3: ASPoint) -> ASPoint {
-        for anchor in [p2, p1] {
-            let dx = p3.x - anchor.x, dy = p3.y - anchor.y, len = hypot(dx, dy)
-            if len > 0.5 { return ASPoint(dx / len, dy / len) }
+        func direction(from anchor: ASPoint, minLength: Double) -> ASPoint? {
+            let dx = p3.x - anchor.x
+            let dy = p3.y - anchor.y
+            let len = hypot(dx, dy)
+            guard len > minLength else { return nil }
+            return ASPoint(dx / len, dy / len)
         }
-        let dx = p3.x - p0.x, dy = p3.y - p0.y, len = max(1e-5, hypot(dx, dy))
+        if let dir = direction(from: p2, minLength: 0.5) ?? direction(from: p1, minLength: 0.5) {
+            return dir
+        }
+        let dx = p3.x - p0.x
+        let dy = p3.y - p0.y
+        let len = max(1e-5, hypot(dx, dy))
         return ASPoint(dx / len, dy / len)
     }
 
@@ -622,7 +636,11 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
         return true
     }
 
-    private mutating func mapEndpointKinds(_ map: (ASPoint) -> ASPoint) -> Bool {
+    private mutating func mapGeometry(
+        point map: (ASPoint) -> ASPoint,
+        text mapText: (ASPoint, String, Double, String, Bool, Bool, Double, Double, Double?) -> AnnotationKind,
+        freehand mapFreehand: (FreehandStroke) -> FreehandStroke
+    ) {
         switch kind {
         case .rect(let a, let b, let r, let filled):
             kind = .rect(a: map(a), b: map(b), cornerRadius: r, filled: filled)
@@ -640,43 +658,46 @@ public struct AnnotationObject: Equatable, Identifiable, Codable, Sendable {
             kind = .line(from: map(from), to: map(to))
         case .ellipse(let a, let b, let filled):
             kind = .ellipse(a: map(a), b: map(b), filled: filled)
-        case .text, .freehand:
-            return false
+        case .text(let pos, let text, let fs, let ff, let bold, let italic, let mw, let mh, let wrap):
+            kind = mapText(pos, text, fs, ff, bold, italic, mw, mh, wrap)
+        case .freehand(let stroke):
+            kind = .freehand(points: mapFreehand(stroke))
         }
-        return true
     }
 
     public mutating func translate(dx: Double, dy: Double) {
-        if mapEndpointKinds({ $0.offset(dx: dx, dy: dy) }) { return }
-        switch kind {
-        case .text(let pos, let text, let fs, let ff, let bold, let italic, let mw, let mh, let wrap):
-            kind = .text(pos: pos.offset(dx: dx, dy: dy), text: text, fontSize: fs, fontFamily: ff, bold: bold, italic: italic,
-                         measuredWidth: mw, measuredHeight: mh, wrappingWidth: wrap)
-        case .freehand(var stroke):
-            stroke.move(dx: dx, dy: dy)
-            kind = .freehand(points: stroke)
-        default:
-            break
-        }
+        mapGeometry(
+            point: { $0.offset(dx: dx, dy: dy) },
+            text: { pos, text, fs, ff, bold, italic, mw, mh, wrap in
+                .text(pos: pos.offset(dx: dx, dy: dy), text: text, fontSize: fs, fontFamily: ff, bold: bold, italic: italic,
+                      measuredWidth: mw, measuredHeight: mh, wrappingWidth: wrap)
+            },
+            freehand: { stroke in
+                var moved = stroke
+                moved.move(dx: dx, dy: dy)
+                return moved
+            }
+        )
     }
 
     public mutating func applyResize(from oldBox: ASRect, to newBox: ASRect) {
-        let ow = max(1.0, oldBox.width), oh = max(1.0, oldBox.height)
+        let ow = max(1.0, oldBox.width)
+        let oh = max(1.0, oldBox.height)
         func mapPt(_ p: ASPoint) -> ASPoint {
             ASPoint(newBox.minX + ((p.x - oldBox.minX) / ow) * newBox.width,
                     newBox.minY + ((p.y - oldBox.minY) / oh) * newBox.height)
         }
-        if mapEndpointKinds(mapPt) { return }
-        switch kind {
-        case .text(_, let text, let fs, let ff, let bold, let italic, _, _, let wrap):
-            let newFS = max(10.0, min(96.0, fs * max(0.3, newBox.height / oh)))
-            kind = .text(pos: ASPoint(newBox.minX, newBox.minY), text: text, fontSize: newFS, fontFamily: ff, bold: bold, italic: italic,
-                         wrappingWidth: wrap.map { $0 * (newFS / fs) })
-        case .freehand(let pts):
-            kind = .freehand(points: pts.points.map { mapPt($0.offset(dx: pts.offset.x, dy: pts.offset.y)) })
-        default:
-            break
-        }
+        mapGeometry(
+            point: mapPt,
+            text: { _, text, fs, ff, bold, italic, _, _, wrap in
+                let newFS = max(10.0, min(96.0, fs * max(0.3, newBox.height / oh)))
+                return .text(pos: ASPoint(newBox.minX, newBox.minY), text: text, fontSize: newFS, fontFamily: ff,
+                             bold: bold, italic: italic, wrappingWidth: wrap.map { $0 * (newFS / fs) })
+            },
+            freehand: { pts in
+                FreehandStroke(pts.points.map { mapPt($0.offset(dx: pts.offset.x, dy: pts.offset.y)) })
+            }
+        )
     }
 
     package func hitTestBody(_ point: ASPoint, tolerance: Double, displayScale: Double) -> Bool {

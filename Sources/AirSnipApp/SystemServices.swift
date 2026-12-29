@@ -1206,14 +1206,24 @@ public final class GlobalHotkeyManager {
         return true
     }
 
-    private static let globalActions: [Action] = [
-        .screenshot, .windowCapture, .longshotCapture, .ocrCapture, .pin, .togglePinsVisibility, .pinBorderToggle,
-    ]
+    private static func action(for keyPath: WritableKeyPath<HotkeyConfig, HotkeyBinding>) -> Action {
+        switch keyPath {
+        case \.screenshot: return .screenshot
+        case \.windowCapture: return .windowCapture
+        case \.longshotCapture: return .longshotCapture
+        case \.ocrCapture: return .ocrCapture
+        case \.pin: return .pin
+        case \.togglePinsVisibility: return .togglePinsVisibility
+        case \.pinBorderToggle: return .pinBorderToggle
+        default: preconditionFailure("Unmapped global hotkey keyPath: \(keyPath)")
+        }
+    }
 
     static func registerBindings(_ hotkeys: HotkeyConfig, lang: AppLanguage,
                                  keyboard: (Action, HotkeyBinding) -> Bool, mouse: (Action, MouseExtraButton) -> Void) -> [String] {
         var failures: [String] = []
-        for (action, descriptor) in zip(globalActions, HotkeyDescriptor.globals) {
+        for descriptor in HotkeyDescriptor.globals {
+            let action = action(for: descriptor.keyPath)
             let binding = hotkeys[keyPath: descriptor.keyPath]
             if binding.isUnbound { continue }
             if let button = binding.mouseButton {

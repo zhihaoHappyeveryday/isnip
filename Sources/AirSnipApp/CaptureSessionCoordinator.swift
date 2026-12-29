@@ -47,7 +47,10 @@ enum DirectionalResizeCursor {
             ctx.rotate(by: CGFloat(angleSteps) * .pi / 180.0)
 
             // Build double-headed arrow silhouette centered at (0, 0) along X axis
-            let tip: CGFloat = 7.6, headBase: CGFloat = 3.4, wing: CGFloat = 3.5, shaftHalf: CGFloat = 1.05
+            let tip: CGFloat = 7.6
+            let headBase: CGFloat = 3.4
+            let wing: CGFloat = 3.5
+            let shaftHalf: CGFloat = 1.05
             let p = CGMutablePath()
             p.addLines(between: [
                 CGPoint(x: -tip, y: 0), CGPoint(x: -headBase, y: -wing), CGPoint(x: -headBase, y: -shaftHalf),
@@ -186,10 +189,24 @@ public final class CaptureSessionCoordinator: NSObject {
         case standaloneImageEdit(CGImage, Double, NSScreen)
     }
 
-    public var isDirectWindowCapture: Bool { if case .directWindowCapture = mode { true } else { false } }
-    public var isDirectOCRCapture: Bool { if case .directOCRCapture = mode { true } else { false } }
-    public var isDirectLongshotCapture: Bool { if case .directLongshotCapture = mode { true } else { false } }
-    public var isPinAnnotation: Bool { pinBeingAnnotated != nil }
+    public var isDirectWindowCapture: Bool {
+        if case .directWindowCapture = mode { return true }
+        return false
+    }
+
+    public var isDirectOCRCapture: Bool {
+        if case .directOCRCapture = mode { return true }
+        return false
+    }
+
+    public var isDirectLongshotCapture: Bool {
+        if case .directLongshotCapture = mode { return true }
+        return false
+    }
+
+    public var isPinAnnotation: Bool {
+        pinBeingAnnotated != nil
+    }
 
     var pinBeingAnnotated: PinWindowController? {
         if case .pinAnnotation(let pin) = mode { pin } else { nil }
@@ -286,7 +303,7 @@ public final class CaptureSessionCoordinator: NSObject {
 
     private weak var refocusTarget: OverlayCanvasView?
 
-    func permitsFocus(_ canvas: OverlayCanvasView) -> Bool {
+    fileprivate func permitsFocus(_ canvas: OverlayCanvasView) -> Bool {
         phase == .editing && !protectsOtherSource(from: canvas)
             && (refocusTarget === canvas || !hasOtherSelection(than: canvas))
     }
@@ -1200,7 +1217,7 @@ final class OverlayScreenController {
         )
     }
 
-    init(
+    fileprivate init(
         screen: NSScreen,
         frameInGlobalAppKit: CGRect,
         source: OverlayCanvasSource,

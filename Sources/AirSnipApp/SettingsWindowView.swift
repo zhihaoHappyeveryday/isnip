@@ -390,25 +390,6 @@ public struct SettingsRootView: View {
 
 // MARK: - Header & Sub-Navigation Controls
 
-private struct SettingsPillButton<Label: View>: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
-    let active: Bool
-    let radius: CGFloat
-    let action: () -> Void
-    @ViewBuilder let label: (Color) -> Label
-
-    var body: some View {
-        let p = MagpiePalette(colorScheme: colorScheme)
-        Button(action: action) {
-            label(active || isHovered ? p.inkPrimary : p.inkSecondary)
-                .magpieButtonSurface(active ? p.navActivePill : (isHovered ? p.navHoverPill : .clear), radius: radius)
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-    }
-}
-
 private struct HeaderIconButton: View {
     let symbol: String
     let isActive: Bool
@@ -417,7 +398,7 @@ private struct HeaderIconButton: View {
     let action: () -> Void
 
     var body: some View {
-        SettingsPillButton(active: isActive, radius: 7, action: action) { ink in
+        MagpieHoverPillButton(active: isActive, radius: 7, action: action) { ink in
             Image(systemName: symbol)
                 .font(.system(size: 13.5, weight: isActive ? .semibold : .regular))
                 .foregroundStyle(ink)
@@ -436,7 +417,7 @@ private struct SubTabPillButton: View {
     let action: () -> Void
 
     var body: some View {
-        SettingsPillButton(active: isSelected, radius: 6.5, action: action) { ink in
+        MagpieHoverPillButton(active: isSelected, radius: 6.5, action: action) { ink in
             Text(title)
                 .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                 .foregroundStyle(ink)

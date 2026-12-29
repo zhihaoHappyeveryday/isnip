@@ -671,7 +671,9 @@ public struct ToolKeysConfig: Codable, Equatable, Sendable {
 }
 
 public enum ThemeSetting: String, Codable, LocalizedOption, Sendable {
-    case follow, light, dark
+    case follow
+    case light
+    case dark
 
     public func title(in lang: AppLanguage) -> String {
         switch self {
@@ -683,7 +685,8 @@ public enum ThemeSetting: String, Codable, LocalizedOption, Sendable {
 }
 
 public enum PinPosition: String, Codable, LocalizedOption, Sendable {
-    case original, center
+    case original
+    case center
 
     public func title(in lang: AppLanguage) -> String {
         switch self {
@@ -694,7 +697,9 @@ public enum PinPosition: String, Codable, LocalizedOption, Sendable {
 }
 
 public enum NameStyle: String, Codable, LocalizedOption, Sendable {
-    case datetime, timestamp, date
+    case datetime
+    case timestamp
+    case date
 
     public func title(in lang: AppLanguage) -> String {
         switch self {

@@ -1570,126 +1570,126 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
 
     private func layoutLayers() {
         CATransaction.withoutActions {
-        guard let owner, let image = owner.residentImage else {
-            clearVisibleLayers(hideImage: true)
-            lastImageKey = nil
-            return
-        }
-
-        let scale = currentBackingScale
-        contentClipLayer.frame = bounds
-
-        let imageKey = ImageRenderKey(imageRect: owner.viewport.imageRect, bounds: bounds, backingScale: scale)
-        if imageInvalidated || lastImageKey != imageKey {
-            if let projection = PinImageProjection.resolve(
-                image: image,
-                projectedTo: owner.viewport.imageRect,
-                viewport: bounds,
-                backingScale: scale
-            ) {
-                imageLayer.isHidden = false
-                imageLayer.frame = projection.frame
-                imageLayer.contentsRect = projection.contentsRect
-                if (imageLayer.contents as AnyObject?) !== projection.image {
-                    imageLayer.contents = projection.image
-                }
-            } else {
-                imageLayer.isHidden = true
-                imageLayer.contents = nil
+            guard let owner, let image = owner.residentImage else {
+                clearVisibleLayers(hideImage: true)
+                lastImageKey = nil
+                return
             }
-            lastImageKey = imageKey
-            imageInvalidated = false
-        }
 
-        if owner.canDragImageHorizontally {
-            let grip = moveGrip.insetBy(dx: min(4, moveGrip.width / 4), dy: min(4, moveGrip.height / 4))
-            gripBackgroundLayer.frame = grip
-            gripBackgroundLayer.isHidden = false
-            let mark = NSRect(x: grip.midX - grip.width / 4, y: grip.midY - 1, width: grip.width / 2, height: 2)
-            gripMarkLayer.frame = mark
-            gripMarkLayer.isHidden = false
-        } else {
-            gripBackgroundLayer.isHidden = true
-            gripMarkLayer.isHidden = true
-        }
+            let scale = currentBackingScale
+            contentClipLayer.frame = bounds
 
-        let r = Self.cornerRadius
-        outerBorderLayer.isHidden = false
-        if owner.showBorder {
-            outerBorderLayer.frame = bounds
-            outerBorderLayer.cornerRadius = r
-            outerBorderLayer.borderColor = CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.72)
-            outerBorderLayer.borderWidth = 1.3
+            let imageKey = ImageRenderKey(imageRect: owner.viewport.imageRect, bounds: bounds, backingScale: scale)
+            if imageInvalidated || lastImageKey != imageKey {
+                if let projection = PinImageProjection.resolve(
+                    image: image,
+                    projectedTo: owner.viewport.imageRect,
+                    viewport: bounds,
+                    backingScale: scale
+                ) {
+                    imageLayer.isHidden = false
+                    imageLayer.frame = projection.frame
+                    imageLayer.contentsRect = projection.contentsRect
+                    if (imageLayer.contents as AnyObject?) !== projection.image {
+                        imageLayer.contents = projection.image
+                    }
+                } else {
+                    imageLayer.isHidden = true
+                    imageLayer.contents = nil
+                }
+                lastImageKey = imageKey
+                imageInvalidated = false
+            }
 
-            innerBorderLayer.frame = bounds.insetBy(dx: 1.15, dy: 1.15)
-            innerBorderLayer.cornerRadius = max(1, r - 1.15)
-            innerBorderLayer.borderColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.85)
-            innerBorderLayer.borderWidth = 0.8
-            innerBorderLayer.isHidden = false
-        } else {
-            // Subtle crisp hairline rim even when border is toggled off so light-on-light pins stay defined
-            outerBorderLayer.frame = bounds.insetBy(dx: 0.1, dy: 0.1)
-            outerBorderLayer.cornerRadius = max(1, r - 0.1)
-            outerBorderLayer.borderColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14)
-            outerBorderLayer.borderWidth = 0.8
-            innerBorderLayer.isHidden = true
-        }
+            if owner.canDragImageHorizontally {
+                let grip = moveGrip.insetBy(dx: min(4, moveGrip.width / 4), dy: min(4, moveGrip.height / 4))
+                gripBackgroundLayer.frame = grip
+                gripBackgroundLayer.isHidden = false
+                let mark = NSRect(x: grip.midX - grip.width / 4, y: grip.midY - 1, width: grip.width / 2, height: 2)
+                gripMarkLayer.frame = mark
+                gripMarkLayer.isHidden = false
+            } else {
+                gripBackgroundLayer.isHidden = true
+                gripMarkLayer.isHidden = true
+            }
 
-        if badgeText != nil {
-            updateBadgeLayer()
-        }
+            let r = Self.cornerRadius
+            outerBorderLayer.isHidden = false
+            if owner.showBorder {
+                outerBorderLayer.frame = bounds
+                outerBorderLayer.cornerRadius = r
+                outerBorderLayer.borderColor = CGColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 0.72)
+                outerBorderLayer.borderWidth = 1.3
+
+                innerBorderLayer.frame = bounds.insetBy(dx: 1.15, dy: 1.15)
+                innerBorderLayer.cornerRadius = max(1, r - 1.15)
+                innerBorderLayer.borderColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.85)
+                innerBorderLayer.borderWidth = 0.8
+                innerBorderLayer.isHidden = false
+            } else {
+                // Subtle crisp hairline rim even when border is toggled off so light-on-light pins stay defined
+                outerBorderLayer.frame = bounds.insetBy(dx: 0.1, dy: 0.1)
+                outerBorderLayer.cornerRadius = max(1, r - 0.1)
+                outerBorderLayer.borderColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14)
+                outerBorderLayer.borderWidth = 0.8
+                innerBorderLayer.isHidden = true
+            }
+
+            if badgeText != nil {
+                updateBadgeLayer()
+            }
         }
     }
 
     private func updateBadgeLayer() {
         CATransaction.withoutActions {
-        guard let badge = badgeText else {
-            badgeLayer.contents = nil
-            badgeLayer.isHidden = true
-            return
-        }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        let fg = isDark
-            ? NSColor(srgbRed: 0.957, green: 0.957, blue: 0.965, alpha: 1)
-            : NSColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
-        let sz = (badge as NSString).size(withAttributes: attrs)
-        let pill = NSRect(x: 9, y: bounds.height - sz.height - 15, width: sz.width + 16, height: sz.height + 7)
-        guard bounds.contains(pill) else {
-            badgeLayer.contents = nil
-            badgeLayer.isHidden = true
-            return
-        }
-        let pad: CGFloat = 1
-        let layerRect = pill.insetBy(dx: -pad, dy: -pad)
-        let scale = max(1, currentBackingScale)
-        let pixelW = max(1, Int(ceil(layerRect.width * scale)))
-        let pixelH = max(1, Int(ceil(layerRect.height * scale)))
-        guard let ctx = CGContext.makeSRGBPremultiplied(width: pixelW, height: pixelH, bytesPerRow: 0) else {
-            badgeLayer.contents = nil
-            badgeLayer.isHidden = true
-            return
-        }
-        ctx.scaleBy(x: scale, y: scale)
-        let localPill = NSRect(origin: NSPoint(x: pad, y: pad), size: pill.size)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let path = NSBezierPath(roundedRect: localPill, xRadius: 6.0, yRadius: 6.0)
-            (isDark ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.125, alpha: 0.96) : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)).setFill()
-            path.fill()
-            (isDark ? NSColor(srgbRed: 0.22, green: 0.22, blue: 0.26, alpha: 1) : NSColor(srgbRed: 0.86, green: 0.86, blue: 0.89, alpha: 1)).setStroke()
-            path.lineWidth = 1.0
-            path.stroke()
-            (badge as NSString).draw(at: NSPoint(x: localPill.minX + 8, y: localPill.minY + 3.5), withAttributes: attrs)
-        }
-        NSGraphicsContext.restoreGraphicsState()
+            guard let badge = badgeText else {
+                badgeLayer.contents = nil
+                badgeLayer.isHidden = true
+                return
+            }
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            let fg = isDark
+                ? NSColor(srgbRed: 0.957, green: 0.957, blue: 0.965, alpha: 1)
+                : NSColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg]
+            let sz = (badge as NSString).size(withAttributes: attrs)
+            let pill = NSRect(x: 9, y: bounds.height - sz.height - 15, width: sz.width + 16, height: sz.height + 7)
+            guard bounds.contains(pill) else {
+                badgeLayer.contents = nil
+                badgeLayer.isHidden = true
+                return
+            }
+            let pad: CGFloat = 1
+            let layerRect = pill.insetBy(dx: -pad, dy: -pad)
+            let scale = max(1, currentBackingScale)
+            let pixelW = max(1, Int(ceil(layerRect.width * scale)))
+            let pixelH = max(1, Int(ceil(layerRect.height * scale)))
+            guard let ctx = CGContext.makeSRGBPremultiplied(width: pixelW, height: pixelH, bytesPerRow: 0) else {
+                badgeLayer.contents = nil
+                badgeLayer.isHidden = true
+                return
+            }
+            ctx.scaleBy(x: scale, y: scale)
+            let localPill = NSRect(origin: NSPoint(x: pad, y: pad), size: pill.size)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let path = NSBezierPath(roundedRect: localPill, xRadius: 6.0, yRadius: 6.0)
+                (isDark ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.125, alpha: 0.96) : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)).setFill()
+                path.fill()
+                (isDark ? NSColor(srgbRed: 0.22, green: 0.22, blue: 0.26, alpha: 1) : NSColor(srgbRed: 0.86, green: 0.86, blue: 0.89, alpha: 1)).setStroke()
+                path.lineWidth = 1.0
+                path.stroke()
+                (badge as NSString).draw(at: NSPoint(x: localPill.minX + 8, y: localPill.minY + 3.5), withAttributes: attrs)
+            }
+            NSGraphicsContext.restoreGraphicsState()
 
-        badgeLayer.frame = layerRect
-        badgeLayer.contentsScale = scale
-        badgeLayer.contents = ctx.makeImage()
-        badgeLayer.isHidden = false
+            badgeLayer.frame = layerRect
+            badgeLayer.contentsScale = scale
+            badgeLayer.contents = ctx.makeImage()
+            badgeLayer.isHidden = false
         }
     }
 

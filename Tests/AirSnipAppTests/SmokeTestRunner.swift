@@ -76,9 +76,11 @@ enum SmokeTestRunner {
         for mode: CaptureSessionCoordinator.SessionMode in [.normalCapture, .directWindowCapture] {
             let result = capture(mode: mode, windowID: windowID)
             guard result.completed, let image = result.image, hasTransparentCorners(image),
-                  let rawPng = try? ImageEncoder.encode(image, format: .png),
-                  let png = Optional(PngSmartCompressor.clipboardPNG(rawPng, quality: .visuallyLossless).data),
-                  let source = CGImageSourceCreateWithData(png as CFData, nil),
+                  let rawPng = try? ImageEncoder.encode(image, format: .png) else {
+                return fail("Window click or PNG encode lost native transparent corners")
+            }
+            let png = PngSmartCompressor.clipboardPNG(rawPng, quality: .visuallyLossless).data
+            guard let source = CGImageSourceCreateWithData(png as CFData, nil),
                   let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil), hasTransparentCorners(decoded) else {
                 return fail("Window click or compressed PNG lost native transparent corners")
             }
@@ -2202,18 +2204,20 @@ enum SmokeTestRunner {
         var outcome: PNGOptimizationOutcome?
         var writeError: Error?
         delivery.save(.image(baked, scale: 2.0), target: saveTarget, optimize: true, quality: .visuallyLossless,
-                      original: { if case .failure(let error) = $0 { writeError = error; done.signal() } },
-                      finished: { outcome = $0; done.signal() })
-        guard done.wait(timeout: .now() + .seconds(20)) == .success, writeError == nil,
-              lock.withLock({ helpers }) == ["pngquant", "oxipng"],
-              case .replaced(let finalBytes) = outcome,
+                      original: { if case .failure(let error) = $0 { lock.withLock { writeError = error }; done.signal() } },
+                      finished: { result in lock.withLock { outcome = result }; done.signal() })
+        let completed = done.wait(timeout: .now() + .seconds(20)) == .success
+        let (finalOutcome, finalError, invoked) = lock.withLock { (outcome, writeError, helpers) }
+        guard completed, finalError == nil, invoked == ["pngquant", "oxipng"],
+              case .replaced(let finalBytes) = finalOutcome,
               let diskData = try? Data(contentsOf: target), diskData.count == finalBytes, finalBytes < raw.count,
+              diskData.count > 25, diskData[25] == 3,
               let compSrc = CGImageSourceCreateWithData(diskData as CFData, nil),
               let compProps = CGImageSourceCopyPropertiesAtIndex(compSrc, 0, nil) as? [CFString: Any],
               let compDpiW = compProps[kCGImagePropertyDPIWidth] as? Double, abs(compDpiW - 144.0) < 0.5,
               let compDecoded = CGImageSourceCreateImageAtIndex(compSrc, 0, nil),
               compDecoded.width == baked.width, compDecoded.height == baked.height else {
-            return fail("Live PNGFileDelivery pipeline failed (helpers=\(lock.withLock { helpers }), outcome=\(String(describing: outcome)), \(raw.count) -> \(String(describing: (try? Data(contentsOf: target))?.count)))")
+            return fail("Live PNGFileDelivery pipeline failed (helpers=\(invoked), outcome=\(String(describing: finalOutcome)), \(raw.count) -> \(String(describing: (try? Data(contentsOf: target))?.count)))")
         }
         let savedPct = max(0, min(99, Int((Double(raw.count - finalBytes) / Double(raw.count) * 100.0).rounded())))
         print("[smoke]   ↳ PNG 现役双链路实测：clipboard \(raw.count) B → \(clipboard.data.count) B；disk \(raw.count) B → \(finalBytes) B (-\(savedPct)%)")

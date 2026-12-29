@@ -6,7 +6,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 package extension CGColorSpace {
-    static var sRGBOrDevice: CGColorSpace { CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB() }
+    static let sRGBOrDevice = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 }
 
 package extension CGContext {
@@ -135,10 +135,14 @@ public struct PixelBufferRGBA: Equatable, Sendable {
         let h = cgImage.height
         guard w > 0, h > 0 else { return nil }
         var buf = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext.makeSRGBPremultiplied(data: &buf, width: w, height: h) else {
-            return nil
+        let drawn = buf.withUnsafeMutableBytes { pixels -> Bool in
+            guard let ctx = CGContext.makeSRGBPremultiplied(data: pixels.baseAddress, width: w, height: h) else {
+                return false
+            }
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
         }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard drawn else { return nil }
         switch cgImage.alphaInfo {
         case .none, .noneSkipFirst, .noneSkipLast:
             // An opaque source fills every alpha byte with 255. Nothing to unpremultiply.
@@ -1217,12 +1221,17 @@ public enum VP8LLosslessEncoder {
             writeTag(8, 0x57, 0x45, 0x42, 0x50) // WEBP
             if hasExif {
                 let vp8xFlags: UInt32 = 0x08 | (stream.hasAlpha ? 0x10 : 0x00)
-                let wMinus1 = UInt32(max(0, width - 1)), hMinus1 = UInt32(max(0, height - 1))
+                let wMinus1 = UInt32(max(0, width - 1))
+                let hMinus1 = UInt32(max(0, height - 1))
                 writeTag(12, 0x56, 0x50, 0x38, 0x58) // VP8X
                 raw.storeBytes(of: UInt32(10).littleEndian, toByteOffset: 16, as: UInt32.self)
                 raw.storeBytes(of: vp8xFlags.littleEndian, toByteOffset: 20, as: UInt32.self)
-                h[24] = UInt8(truncatingIfNeeded: wMinus1); h[25] = UInt8(truncatingIfNeeded: wMinus1 >> 8); h[26] = UInt8(truncatingIfNeeded: wMinus1 >> 16)
-                h[27] = UInt8(truncatingIfNeeded: hMinus1); h[28] = UInt8(truncatingIfNeeded: hMinus1 >> 8); h[29] = UInt8(truncatingIfNeeded: hMinus1 >> 16)
+                h[24] = UInt8(truncatingIfNeeded: wMinus1)
+                h[25] = UInt8(truncatingIfNeeded: wMinus1 >> 8)
+                h[26] = UInt8(truncatingIfNeeded: wMinus1 >> 16)
+                h[27] = UInt8(truncatingIfNeeded: hMinus1)
+                h[28] = UInt8(truncatingIfNeeded: hMinus1 >> 8)
+                h[29] = UInt8(truncatingIfNeeded: hMinus1 >> 16)
             }
             let vp8lOffset = hasExif ? 30 : 12
             writeTag(vp8lOffset, 0x56, 0x50, 0x38, 0x4C) // VP8L
