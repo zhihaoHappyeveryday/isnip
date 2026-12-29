@@ -231,7 +231,6 @@ public final class LongshotSessionController: ObservableObject {
     var makeExportImage: (LongshotOutput) -> CGImage? = { $0.makeCGImage() }
 
     private var frameSource: LongshotFrameSource?
-    private var scrollChanges: LongshotScrollChanges?
     let matches = LongshotMatchLane()
     private(set) var matchApplications = 0
     private var generation = UUID()
@@ -332,13 +331,7 @@ public final class LongshotSessionController: ObservableObject {
         finalizeSession(.cleanup)
     }
 
-    private func stopObservingScroll() {
-        scrollChanges?.stop()
-        scrollChanges = nil
-    }
-
     private func invalidateCapture() {
-        stopObservingScroll()
         generation = UUID()
         captureLoopTask?.cancel()
         captureLoopTask = nil
@@ -390,7 +383,6 @@ public final class LongshotSessionController: ObservableObject {
                 pauseAutoScrolling()
             } else {
                 // Let the wheel event already sent settle before taking the next command.
-                stopObservingScroll()
                 isAutoScrolling = false
                 statusHint = ""
             }
@@ -536,7 +528,6 @@ public final class LongshotSessionController: ObservableObject {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if name == NSApplication.didChangeScreenParametersNotification { self.stopObservingScroll() }
                     if !self.statusHint.isEmpty { self.updateStatusHint() }
                 }
             }
@@ -710,7 +701,6 @@ public final class LongshotSessionController: ObservableObject {
 
     private func startSessionLoop(initialDelayMs: UInt64 = 0) {
         guard lifecycle == .running, !exportOnly else { return }
-        stopObservingScroll()
         captureLoopTask?.cancel()
         generation = UUID()
         let run = CaptureRun(session: self, generation: generation)
@@ -828,11 +818,10 @@ public final class LongshotSessionController: ObservableObject {
 
         private func retryFrames(
             from source: Source?, delays: [UInt64], measuringOffset: Bool = false,
-            firstDeadline: ContinuousClock.Instant? = nil, accepting inspect: (Frame, Bool) async throws -> Bool = { _, _ in true }
+            accepting inspect: (Frame, Bool) async throws -> Bool = { _, _ in true }
         ) async throws -> Frame? {
             for (attempt, delay) in delays.enumerated() {
-                if attempt == 0, let firstDeadline { try await ContinuousClock().sleep(until: firstDeadline) }
-                else { try await Task.sleep(nanoseconds: delay * 1_000_000) }
+                try await Task.sleep(nanoseconds: delay * 1_000_000)
                 if let frame = try await capture(from: source, measuringOffset: measuringOffset),
                    try await inspect(frame, attempt == delays.count - 1) { return frame }
             }
@@ -845,14 +834,13 @@ public final class LongshotSessionController: ObservableObject {
             return frame
         }
 
-        private func capture(from source: Source?, measuringOffset: Bool = false, probing: Bool = false) async throws -> Frame? {
+        private func capture(from source: Source?, measuringOffset: Bool = false) async throws -> Frame? {
             let lane = try current.matches
             return try await lane.withSlot {
                 let reader = try current.frameReader
                 do {
                     let frame: Frame?
                     if let reader { frame = try await reader(measuringOffset) }
-                    else if probing { frame = try await source?.probeScroll() }
                     else { frame = try await source?.capture(measuringOffset: measuringOffset) }
                     let size = try current.frameSize
                     guard let frame, frame.context.selection.width == Int(size.width),
@@ -872,13 +860,9 @@ public final class LongshotSessionController: ObservableObject {
         }
 
         private func runAutomaticScroll(_ source: Source) async throws {
-            defer { if session?.generation == generation { session?.stopObservingScroll() } }
-            var attemptedObservation = false
             var stationary: (since: TimeInterval, count: Int)?
             while try current.isAutoScrolling {
                 if try withSession({ $0.controlWindow?.frame.contains($0.pointerLocation()) == true }) {
-                    try current.stopObservingScroll()
-                    attemptedObservation = false
                     try await Task.sleep(nanoseconds: 90_000_000)
                     continue
                 }
@@ -888,23 +872,11 @@ public final class LongshotSessionController: ObservableObject {
                     try await source.rememberScrollAnchor(includeViewport: current.segmentCount == 0)
                     let session = try current
                     guard session.isAutoScrolling else { return }
-                    if !attemptedObservation {
-                        session.scrollChanges = source.observeScrollChanges()
-                        attemptedObservation = true
-                    }
-                    session.scrollChanges?.arm()
                     guard source.postScroll(points) else { throw LongshotCaptureSource.Failure.targetChanged }
                     session.pendingScroll = points
                 }
                 let delays = [try current.scrollSpeed.settleMilliseconds, 75, 150, 260]
-                let deadline = ContinuousClock.now.advanced(by: .milliseconds(delays[0]))
-                if let changes = try current.scrollChanges, await changes.wait(until: deadline),
-                   try await !probeScrollMovement(source, points: points, before: deadline) {
-                    try current.stopObservingScroll()
-                }
-                // Even after AX moves, newly exposed rows can still be placeholders.
-                // A wake can validate the stream, but only a settled frame supplies pixels.
-                let scanned = try await observeScroll(source, delays: delays, firstDeadline: deadline)
+                let scanned = try await observeScroll(source, delays: delays)
                 guard let observation = try await settleTail(after: scanned, source: source) else { return }
 
                 // Pausing lets an already-posted step confirm, but must not send another wheel event.
@@ -984,10 +956,10 @@ public final class LongshotSessionController: ObservableObject {
         }
 
         private func observeScroll(
-            _ source: Source, delays: [UInt64], reconnectEarlier: Bool = false, firstDeadline: ContinuousClock.Instant? = nil
+            _ source: Source, delays: [UInt64], reconnectEarlier: Bool = false
         ) async throws -> ScrollObservation {
             var last: ScrollObservation = (.failed, nil, nil)
-            _ = try await retryFrames(from: source, delays: delays, measuringOffset: true, firstDeadline: firstDeadline) { frame, final in
+            _ = try await retryFrames(from: source, delays: delays, measuringOffset: true) { frame, final in
                 if try current.segmentCount == 0, source.hasInnerViewportAnchor, frame.measurement?.viewportRows == nil, !final {
                     return false
                 }
@@ -1018,26 +990,9 @@ public final class LongshotSessionController: ObservableObject {
             return last
         }
 
-        private func probeScrollMovement(
-            _ source: Source, points: Int, before deadline: ContinuousClock.Instant
-        ) async throws -> Bool {
-            let (expected, position) = try withSession {
-                (Int((Double(points) * $0.backingScale * $0.scrollGain).rounded()), $0.confirmedPosition)
-            }
-            // A redraw or a partially animated wheel step isn't confirmed movement.
-            guard ContinuousClock.now < deadline,
-                  let frame = try await capture(from: source, measuringOffset: true, probing: true),
-                  ContinuousClock.now < deadline, try current.scrollChanges?.isObserving == true,
-                  let moved = frame.measurement, abs(moved.offset - expected) <= 1, moved.offset > 0,
-                  let newPosition = frame.position, newPosition != position, !source.isAtEnd(newPosition)
-            else { return false }
-            return !source.hasInnerViewportAnchor || moved.viewportRows != nil
-        }
-
         private func recoverScroll(_ source: Source, after observation: ScrollObservation, points: Int) async throws -> Bool {
             let rollback = try withSession { session -> (wheel: Int, preferWheel: Bool)? in
                 session.pendingScroll = nil
-                session.stopObservingScroll()
                 guard session.recoveredAtHeight != session.pixelHeight else { return nil }
                 session.recoveredAtHeight = session.pixelHeight
                 let reverse = observation.offset.flatMap { $0 == 0 ? nil : session.wheelPoints(for: -$0) } ?? -points

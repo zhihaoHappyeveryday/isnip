@@ -76,7 +76,8 @@ enum SmokeTestRunner {
         for mode: CaptureSessionCoordinator.SessionMode in [.normalCapture, .directWindowCapture] {
             let result = capture(mode: mode, windowID: windowID)
             guard result.completed, let image = result.image, hasTransparentCorners(image),
-                  let png = try? ImageEncoder.encode(image, format: .png, smartPngCompression: true),
+                  let rawPng = try? ImageEncoder.encode(image, format: .png),
+                  let png = Optional(PngSmartCompressor.clipboardPNG(rawPng, quality: .visuallyLossless).data),
                   let source = CGImageSourceCreateWithData(png as CFData, nil),
                   let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil), hasTransparentCorners(decoded) else {
                 return fail("Window click or compressed PNG lost native transparent corners")
@@ -2171,25 +2172,51 @@ enum SmokeTestRunner {
     }
 
     private static func checkPNGTools(_ baked: CGImage) throws -> Bool {
-        let compRes = try ImageEncoder.encodePNGWithReport(
-            baked,
-            scale: 2.0,
-            smartCompression: true,
-            quality: .visuallyLossless,
-            mode: .fullPipeline(oxipngMax: true)
-        )
-        guard compRes.usedPngquant,
-              compRes.usedOxipng,
-              compRes.compressedBytes < compRes.originalBytes,
-              let compSrc = CGImageSourceCreateWithData(compRes.data as CFData, nil),
+        let raw = try ImageEncoder.encode(baked, format: .png, scale: 2.0)
+        let clipboard = PngSmartCompressor.clipboardPNG(raw, quality: .visuallyLossless)
+        guard clipboard.source != .original, clipboard.data.count < raw.count,
+              let clipSrc = CGImageSourceCreateWithData(clipboard.data as CFData, nil),
+              let clipProps = CGImageSourceCopyPropertiesAtIndex(clipSrc, 0, nil) as? [CFString: Any],
+              let clipDpiW = clipProps[kCGImagePropertyDPIWidth] as? Double, abs(clipDpiW - 144.0) < 0.5,
+              let clipDecoded = CGImageSourceCreateImageAtIndex(clipSrc, 0, nil),
+              clipDecoded.width == baked.width, clipDecoded.height == baked.height else {
+            return fail("Live clipboardPNG pipeline failed (source=\(clipboard.source), \(raw.count) -> \(clipboard.data.count))")
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("isnip-smoke-png-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = dir.appendingPathComponent("baked.png")
+        guard let saveTarget = SaveTarget.inspect(target) else {
+            return fail("Could not inspect temporary smoke PNG target")
+        }
+        let delivery = PNGFileDelivery(registry: dir.appendingPathComponent("owners"))
+        let lock = NSLock()
+        var helpers: [String] = []
+        delivery.helper = { name in
+            let url = PngSmartCompressor.resolveHelperBinary(named: name)
+            if url != nil { lock.withLock { helpers.append(name) } }
+            return url
+        }
+        let done = DispatchSemaphore(value: 0)
+        var outcome: PNGOptimizationOutcome?
+        var writeError: Error?
+        delivery.save(.image(baked, scale: 2.0), target: saveTarget, optimize: true, quality: .visuallyLossless,
+                      original: { if case .failure(let error) = $0 { writeError = error; done.signal() } },
+                      finished: { outcome = $0; done.signal() })
+        guard done.wait(timeout: .now() + .seconds(20)) == .success, writeError == nil,
+              lock.withLock({ helpers }) == ["pngquant", "oxipng"],
+              case .replaced(let finalBytes) = outcome,
+              let diskData = try? Data(contentsOf: target), diskData.count == finalBytes, finalBytes < raw.count,
+              let compSrc = CGImageSourceCreateWithData(diskData as CFData, nil),
               let compProps = CGImageSourceCopyPropertiesAtIndex(compSrc, 0, nil) as? [CFString: Any],
-              let compDpiW = compProps[kCGImagePropertyDPIWidth] as? Double,
-              abs(compDpiW - 144.0) < 0.5,
+              let compDpiW = compProps[kCGImagePropertyDPIWidth] as? Double, abs(compDpiW - 144.0) < 0.5,
               let compDecoded = CGImageSourceCreateImageAtIndex(compSrc, 0, nil),
               compDecoded.width == baked.width, compDecoded.height == baked.height else {
-            return fail("PngSmartCompressor pipeline failed (usedPngquant=\(compRes.usedPngquant), usedOxipng=\(compRes.usedOxipng), \(compRes.originalBytes) -> \(compRes.compressedBytes))")
+            return fail("Live PNGFileDelivery pipeline failed (helpers=\(lock.withLock { helpers }), outcome=\(String(describing: outcome)), \(raw.count) -> \(String(describing: (try? Data(contentsOf: target))?.count)))")
         }
-        print("[smoke]   ↳ PNG 智能压缩实测：\(compRes.originalBytes) B → \(compRes.compressedBytes) B (-\(compRes.savedRatioPercent)%)")
+        let savedPct = max(0, min(99, Int((Double(raw.count - finalBytes) / Double(raw.count) * 100.0).rounded())))
+        print("[smoke]   ↳ PNG 现役双链路实测：clipboard \(raw.count) B → \(clipboard.data.count) B；disk \(raw.count) B → \(finalBytes) B (-\(savedPct)%)")
         return true
     }
 

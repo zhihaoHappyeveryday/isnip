@@ -155,7 +155,7 @@ package final class PNGFileDelivery: @unchecked Sendable {
     private let admissions = DispatchQueue(label: "io.zzusec.isnip.png-paths", qos: .userInitiated)
     private let supervisor: HelperSupervisor
     var cloneOriginal = cloneRegularFile
-    var helper: (String) -> URL? = PngSmartCompressor.resolveHelperBinary(named:)
+    package var helper: (String) -> URL? = PngSmartCompressor.resolveHelperBinary(named:)
     var renameEntry: (Int32, String, Int32, String, UInt32) -> Int32 = { renameatx_np($0, $1, $2, $3, $4) }
     var beforeFinalCommit: (() -> Void)?
     var deadline: () -> DispatchTime = { .now() + .seconds(15) }

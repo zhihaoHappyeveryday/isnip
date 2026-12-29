@@ -451,55 +451,8 @@ private extension SIMD4 where Scalar: FixedWidthInteger {
 }
 
 public enum LongshotStitcher {
-    public static func rowHash(_ bytes: UnsafePointer<UInt8>, count: Int) -> UInt64 {
-        let offsetBasis: UInt64 = 0xcbf2_9ce4_8422_2325
-        let prime: UInt64 = 0x0000_0100_0000_01b3
-        var h = offsetBasis
-        let chunks = count / 8
-        for c in 0..<chunks {
-            var v: UInt64 = 0
-            let base = c * 8
-            for b in 0..<8 {
-                v |= UInt64(bytes[base + b] & 0xFC) << (b * 8)
-            }
-            h = (h ^ v) &* prime
-        }
-        for i in (chunks * 8)..<count {
-            h = (h ^ UInt64(bytes[i] & 0xFC)) &* prime
-        }
-        return h
-    }
-
     public static func defaultHorizontalMargin(forWidth width: Int) -> Int {
         width >= 96 ? min(64, width / 12) : 0
-    }
-
-    public static func rowHashes(
-        rgba: [UInt8],
-        width: Int,
-        height: Int,
-        startX: Int? = nil,
-        endX: Int? = nil
-    ) -> [UInt64] {
-        guard width > 0, height > 0 else { return [] }
-        let (stride, strideOverflow) = width.multipliedReportingOverflow(by: 4)
-        guard !strideOverflow else { return [] }
-        let (required, sizeOverflow) = height.multipliedReportingOverflow(by: stride)
-        guard !sizeOverflow, rgba.count >= required else { return [] }
-        let margin = defaultHorizontalMargin(forWidth: width)
-        let x0 = max(0, min(width - 1, startX ?? margin))
-        let x1 = max(x0 + 1, min(width, endX ?? (width - margin)))
-        let byteOffset = x0 * 4
-        let byteCount = (x1 - x0) * 4
-
-        var result = [UInt64](repeating: 0, count: height)
-        rgba.withUnsafeBufferPointer { ptr in
-            guard let base = ptr.baseAddress else { return }
-            for y in 0..<height {
-                result[y] = rowHash(base.advanced(by: y * stride + byteOffset), count: byteCount)
-            }
-        }
-        return result
     }
 
     private static func hasVisualStructure(

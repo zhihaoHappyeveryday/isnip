@@ -5,7 +5,7 @@ import ImageIO
 package enum PinBaseImagePNG {
     package static func encode(_ image: CGImage) -> Data? {
         guard !image.bitmapInfo.contains(.floatComponents) else { return nil }
-        return try? ImageEncoder.encode(image, format: .png, smartPngCompression: false)
+        return try? ImageEncoder.encode(image, format: .png)
     }
 
     package static func matches(_ data: Data, image: CGImage, valid: () -> Bool = { true }) -> Bool {

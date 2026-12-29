@@ -3,6 +3,16 @@ import XCTest
 import AirSnipCore
 @testable import AirSnipApp
 
+extension ClosedPinHistory {
+    func remember(_ snapshots: [PinSnapshot], historyRoot: URL, closedAt: Date = Date()) {
+        for snapshot in snapshots { remember(snapshot, historyRoot: historyRoot, closedAt: closedAt) }
+    }
+
+    func remember(_ snapshot: PinSnapshot, historyRoot: URL, closedAt: Date) {
+        remember(Transfer(snapshot, ledger: ledger), root: { historyRoot }, closedAt: closedAt)
+    }
+}
+
 final class ClosedPinHistoryTests: XCTestCase {
     @MainActor
     func testRemountedVolumeKeepsUntrackedDirectoriesOnCloseLimitZeroAndQuit() async throws {

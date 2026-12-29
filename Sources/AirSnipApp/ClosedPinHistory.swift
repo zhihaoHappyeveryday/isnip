@@ -328,14 +328,6 @@ final class ClosedPinHistory: @unchecked Sendable {
         writeNext()
     }
 
-    func remember(_ snapshots: [PinSnapshot], historyRoot: URL, closedAt: Date = Date()) {
-        for snapshot in snapshots { remember(snapshot, historyRoot: historyRoot, closedAt: closedAt) }
-    }
-
-    func remember(_ snapshot: PinSnapshot, historyRoot: URL, closedAt: Date) {
-        remember(Transfer(snapshot, ledger: ledger), root: { historyRoot }, closedAt: closedAt)
-    }
-
     func remember(_ transfer: Transfer, root: @escaping () -> URL, closedAt: Date) {
         queue.async {
             let entry = Entry.pending(PendingClose(transfer, root: root, date: closedAt))
