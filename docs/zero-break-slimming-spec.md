@@ -1,6 +1,6 @@
 # 零破坏代码瘦身与巨石拆模设计规格（Zero-Break Slimming & Overlay Split）
 
-**状态**：设计基线与逐票清单已落盘（待实施 `01 → 05`）
+**状态**：已完成全部 `01 → 05` 工单实施、双轴复审、三道隔离门禁与 `v1.0.18-beta-6` 打包实证（代码提交 `03ea2c5`）
 **目标分支**：`refactor/remove-translation`（基于 `9d9c720`）
 **关联文档**：[ADR 0009](adr/0009-zero-break-slimming-ceiling.md) · [执行清单](zero-break-slimming/README.md) · [2026-12-29 全仓实测账本](wiki/zero-break-slimming-audit-2026-12-29.md)
 
@@ -63,6 +63,15 @@
 
 ---
 
-## 4. 实证验收记录（Ticket 05 回填）
+## 4. 实证验收记录（Ticket 05 回填，代码提交 `03ea2c5`）
 
-*(待 `01 → 05` 全部完成后回填。)*
+- **提交链（`refactor/remove-translation`）**：`599dcf2`（Ticket 00 设计基线）→ `2bde3bc`（Ticket 01 清除生产死代码与空转 ROI、重建现役测试）→ `24c447e`（Ticket 02 `AirSnipCore` 去重与护栏）→ `abae452`（Ticket 03 `AirSnipApp` 零测改去重）→ `3316d00`（Ticket 04 拆 4 文件 + `LayeredOverlaySurface` 深接口）→ `03ea2c5`（Ticket 05 双轴复审修复：指针安全、零压行撤回、可见性收回、悬停胶囊复用、IHDR color type=3 实证）。
+- **官方标尺与主二进制（`9d9c720 → 03ea2c5`）**：
+  - `Sources/`：`47` → `50` 文件，`30,417` → `29,639` 物理行（**−778 行 / −2.56%**），`26,996` → `26,297` SLOC（**−699 SLOC / −2.59%**）；`AirSnipCore` `−285L / −258 SLOC`，`AirSnipApp` `−493L / −441 SLOC`。*(经复审主动撤回 ~61 行纯格式折叠并增加 +35 行深封装接口，零压行高尔夫。)*
+  - `CaptureOverlayController.swift`（6,325L）已删除，拆为 `CaptureSessionCoordinator.swift`（1,320L）、`OverlayChromeEngine.swift`（1,841L）、`LayeredOverlaySurface.swift`（244L）、`OverlayCanvasView.swift`（2,894L，189 处 `private` 零外泄，6 个局部类型全 `private`）。
+  - arm64 Release 主二进制：`8,609,208 B → 8,408,856 B`（**−200,352 B / −2.33%**）；签名 `.app` 内 `iSnip`：`8,559,312 B`（`v1.0.18-beta-5`）→ `8,360,144 B`（`v1.0.18-beta-6`，**−199,168 B / −2.33%**）。
+- **三道隔离门禁（独立临时 `HOME` / `CFFIXED_USER_HOME` / `TMPDIR` / `ISNIP_OUT_APP`）**：
+  - `python3 scripts/test-release-policy.py`：`release-policy: ok (iSnip v1.0.17, build 43)`
+  - 全量 `swift test`：`AirSnipCoreTests` `145`（8 skip）+ `AirSnipAppTests` `475`（12 skip）= **`620` 项，0 失败，0 新增 skip**
+  - `sh scripts/test-app-smoke.sh`：`codesign --verify --deep --strict` 有效，`smoke-test: ok (iSnip v1.0.17)`；现役双压缩链路实测 `clipboard 34,839 B → 14,475 B`，`disk 34,839 B → 11,561 B (-67%)`（`["pngquant", "oxipng"]` + IHDR color type 3 + 144 DPI）
+- **边界核验**：`GLOSSARY.md`、`Info.plist`、`CHANGELOG.md`、`Package.swift` 零改动；`/Applications/iSnip.app` 未受干扰；未推送远端；已生成双架构深度签名测试包 `dist/isnip-macos-{arm64,amd64}-v1.0.18-beta-6.{dmg,zip}` 与 `.sha256`。

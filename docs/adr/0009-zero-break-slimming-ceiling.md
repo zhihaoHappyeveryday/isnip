@@ -1,6 +1,6 @@
 # 0009：放弃无损删半目标，确立零破坏瘦身实证上限与巨石拆模边界
 
-**状态：设计基线已落盘，待逐票实施并回填实测数据。** 2026-12-29 · 基线 `refactor/remove-translation@9d9c720`（`Sources/` 47 文件 / `30,417` 物理行 / `26,996` SLOC，`Tests/` 46 文件 / `30,195` 物理行 / `27,918` SLOC）。完整保留 [ADR 0001](0001-store-closed-pins-on-disk.md)–[ADR 0008](0008-async-single-clipboard-publication.md) 确立的全部产品、性能、内存与恢复不变量。
+**状态：已实施并完成双轴复审、三道隔离门禁与 `v1.0.18-beta-6` 打包实证。** 2026-12-29 · 基线 `refactor/remove-translation@9d9c720` → 最终代码提交 `03ea2c5`（`Sources/` 47 → 50 文件 / `30,417 → 29,639` 物理行 / `26,996 → 26,297` SLOC，`Tests/` 46 文件 / `30,195 → 29,884` 物理行 / `27,918 → 27,622` SLOC）。完整保留 [ADR 0001](0001-store-closed-pins-on-disk.md)–[ADR 0008](0008-async-single-clipboard-publication.md) 确立的全部产品、性能、内存与恢复不变量。
 
 ## Context · 实测证明「删掉一半」与「什么都别弄坏」数学不可兼得
 
@@ -32,17 +32,21 @@
 - **正向结果**：确立清晰的工程底线，防止未来再次在零破坏前提下投入无效的“减半重构”尝试；消除 `2bd77c5` 回退后长截图每步多余的 `SCStream` 与丢弃帧抓屏开销；将冒烟与单测从测试已退役同步压缩接口升级为验证现役 `clipboardPNG` + `PNGFileDelivery` 双链路；拆开全仓唯一 6,325 行巨石文件同时零破坏 `OverlayCanvasView` 内部封装。
 - **已知取舍**：本轮净减码幅度诚实收敛在约 `3.2%–3.9%`（`~970–1,195` 物理行），无法靠纯重构把 iSnip 压到 15,000 行；若未来确实需要 >10% 级代码瘦身，必须先做显式产品/防线取舍。
 
-### 实施后实测回填（Ticket 05 完成时填写）
+### 实施后实测回填（Ticket 05 完成，最终代码提交 `03ea2c5`，`v1.0.18-beta-6`）
 
-| 归因维度 | 改前基线（`9d9c720`） | 改后最终提交（待填） | 实测变化（Delta） |
+| 归因维度 | 改前基线（`9d9c720`） | 改后最终提交（`03ea2c5`） | 实测变化（Delta） |
 |---|---:|---:|---|
-| `Sources/` 文件数 / 物理行 / SLOC（`measure-baseline.py`） | `47` / `30,417` / `26,996` | 待填 | 待填 |
-| `Sources/AirSnipCore/` 物理行 / SLOC | `9,313` / `8,206` | 待填 | 待填 |
-| `Sources/AirSnipApp/` 物理行 / SLOC | `21,104` / `18,790` | 待填 | 待填 |
-| `Tests/` 文件数 / 物理行 / SLOC | `46` / `30,195` / `27,918` | 待填 | 待填 |
-| Release 主二进制字节数（`iSnip`, arm64） | 待填 | 待填 | 待填 |
-| 隔离全量 `swift test` | 基线无退化 | 待填 | 待填 |
-| 发布策略门禁（`scripts/test-release-policy.py`） | `ok (iSnip v1.0.17, build 43)` | 待填 | 待填 |
-| 打包冒烟门禁（`scripts/test-app-smoke.sh`） | 待填 | 待填 | 待填 |
+| `Sources/` 文件数 / 物理行 / SLOC（`measure-baseline.py`） | `47` / `30,417` / `26,996` | `50` / `29,639` / `26,297` | `+3` 文件 / **`−778` 行（−2.56%）** / **`−699` SLOC（−2.59%）**（零压行高尔夫） |
+| `Sources/AirSnipCore/` 物理行 / SLOC | `9,313` / `8,206` | `9,028` / `7,948` | `−285` 行 / `−258` SLOC |
+| `Sources/AirSnipApp/` 物理行 / SLOC | `21,104` / `18,790` | `20,611` / `18,349` | `−493` 行 / `−441` SLOC（含拆 4 文件 + `LayeredOverlaySurface` 深封装） |
+| 巨石单文件 `CaptureOverlayController.swift` | `6,325` 行 / `5,603` SLOC | 已移除，拆为 4 文件（`1,320` / `1,841` / `244` / `2,894`） | 消灭全仓唯一 >6,000 行巨石；`OverlayCanvasView` 189 处 `private` 零外泄 |
+| `Tests/` 文件数 / 物理行 / SLOC | `46` / `30,195` / `27,918` | `46` / `29,884` / `27,622` | `−311` 行 / `−296` SLOC（`620` 测试，20 skip，0 新增 skip） |
+| Release 主二进制字节数（`iSnip`, arm64，未签名同工具链） | `8,609,208 B` | `8,408,856 B` | **`−200,352 B`（−195.7 KiB / −2.33%）** |
+| Release 主二进制字节数（`dist/iSnip.app`, arm64，已签名） | `8,559,312 B`（`v1.0.18-beta-5`） | `8,360,144 B`（`v1.0.18-beta-6`） | **`−199,168 B`（−194.5 KiB / −2.33%）** |
+| 隔离全量 `swift test` | 基线无退化 | `AirSnipCoreTests` `145`（8 skip）+ `AirSnipAppTests` `475`（12 skip）= **`620` 项，0 失败** | 全绿，0 新增 skip |
+| 发布策略门禁（`scripts/test-release-policy.py`） | `ok (iSnip v1.0.17, build 43)` | `release-policy: ok (iSnip v1.0.17, build 43)` | 全绿（`Info.plist`/`CHANGELOG.md` 零改动） |
+| 打包冒烟门禁（`scripts/test-app-smoke.sh`） | 待填 | `codesign --verify --deep --strict` + `smoke-test: ok (iSnip v1.0.17)` | 现役双 PNG 实测：clipboard `34,839 → 14,475 B`；disk `34,839 → 11,561 B (-67%)`（IHDR color type=3 + `pngquant`/`oxipng` + 144 DPI） |
+
+> 注：经 Ticket 05 双轴复审主动撤回 ~61 行纯格式折叠（严守零压行高尔夫）并为 `LayeredOverlaySurface` 补齐 10 个 `CALayer` 私有封装接口（+35 行）后，最终 `Sources/` 诚实净减 **−778 物理行 / −699 SLOC**，进一步印证了本 ADR 关于“严格零破坏上限在 3%–4% 以内”的实证结论。
 
 [设计规格](../zero-break-slimming-spec.md) · [执行清单](../zero-break-slimming/README.md) · [全仓三层实测账本](../wiki/zero-break-slimming-audit-2026-12-29.md)

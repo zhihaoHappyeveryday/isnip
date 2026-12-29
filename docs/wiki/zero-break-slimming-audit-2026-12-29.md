@@ -60,9 +60,21 @@
 
 ---
 
-## 4. 实施后实测对照（Ticket 05 回填）
+## 4. 实施后实测对照（Ticket 05 回填，`9d9c720 → 03ea2c5`）
 
-*(待 01 → 05 全部绿灯实施完毕后，以同口径 `python3 scripts/measure-baseline.py --baseline-ref 9d9c720` 与三道隔离门禁输出回填。)*
+以官方标尺 `python3 scripts/measure-baseline.py --baseline-ref 9d9c720` 与三道隔离门禁实测：
+
+| 指标 | 基线（`9d9c720`） | 最终提交（`03ea2c5`） | 净变化 |
+|---|---:|---:|---|
+| `Sources/` 文件 / 物理行 / SLOC | `47` / `30,417` / `26,996` | `50` / `29,639` / `26,297` | `+3` 文件 / **`−778` 行（−2.56%）** / **`−699` SLOC（−2.59%）** |
+| `Sources/AirSnipCore/` | `18` / `9,313` / `8,206` | `18` / `9,028` / `7,948` | `−285` 行 / `−258` SLOC |
+| `Sources/AirSnipApp/` | `29` / `21,104` / `18,790` | `32` / `20,611` / `18,349` | `−493` 行 / `−441` SLOC |
+| `Tests/` | `46` / `30,195` / `27,918` | `46` / `29,884` / `27,622` | `−311` 行 / `−296` SLOC（`620` 测试，20 skip） |
+| Release `iSnip`（arm64 未签名 / 签名） | `8,609,208 B` / `8,559,312 B` | `8,408,856 B` / `8,360,144 B` | **`−200,352 B`（−2.33%）** / **`−199,168 B`（−2.33%）** |
+
+- **巨石拆模结果**：`CaptureOverlayController.swift`（6,325 行）已删除，拆为 `CaptureSessionCoordinator.swift`（1,320 行）、`OverlayChromeEngine.swift`（1,841 行）、`LayeredOverlaySurface.swift`（244 行，10 层属性与 3 个 `CALayer` 子类全 `private`）、`OverlayCanvasView.swift`（2,894 行，189 处 `private` 零外泄）。
+- **双轴 `code-review` 闭环（`03ea2c5`）**：修复 `PixelBufferRGBA(cgImage:)` 临时 `&buf` 指针逃逸 UB、撤回 4 处纯格式压行折叠（保证 0 压行高尔夫）、修复 `PinWindowController` 缩进、收回 2 处多余 `fileprivate → internal`、改用显式 `KeyPath` 映射替代跨 target 位置 `zip`、提取跨文件 `MagpieHoverPillButton`、并用 `NSLock` + PNG IHDR `colorType == 3` 强化现役双压缩测试。
+- **三道隔离门禁与签名包**：`test-release-policy.py` ok；全量隔离 `swift test` **620 项 0 失败**（`AirSnipCoreTests` 145 + `AirSnipAppTests` 475，0 新增 skip）；深签名 `test-app-smoke.sh` `smoke-test: ok`（clipboard `34,839 → 14,475 B`，disk `34,839 → 11,561 B (-67%)`）；已产出双架构深度签名测试包 `v1.0.18-beta-6`（`arm64` + `amd64` `.dmg`/`.zip`/`.sha256`）。
 
 ## Related Pages
 

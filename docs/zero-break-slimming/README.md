@@ -1,6 +1,6 @@
 # 零破坏代码瘦身与巨石拆模 · 执行清单与依赖
 
-**状态**：设计基线与 5 张工单已落盘（`ready-for-agent`），待确认后开始实施。分支：`refactor/remove-translation` · 基线：`9d9c720`（`Sources/` 47 文件 / `30,417` 物理行 / `26,996` SLOC）。[设计规格](../zero-break-slimming-spec.md) · [ADR 0009](../adr/0009-zero-break-slimming-ceiling.md) · [2026-12-29 全仓实测账本](../wiki/zero-break-slimming-audit-2026-12-29.md)
+**状态**：全部 5 张工单实施、双轴复审、三道隔离门禁、文档实证回填与 `v1.0.18-beta-6` 深度签名包均已完成（最终代码提交 `03ea2c5`）。分支：`refactor/remove-translation` · 基线：`9d9c720`（`Sources/` 47 → 50 文件 / `30,417 → 29,639` 物理行 / `26,996 → 26,297` SLOC，实测净减 `−778` 行 / `−699` SLOC）。[设计规格](../zero-break-slimming-spec.md) · [ADR 0009](../adr/0009-zero-break-slimming-ceiling.md) · [2026-12-29 全仓实测账本](../wiki/zero-break-slimming-audit-2026-12-29.md)
 
 ## 交付规则
 
@@ -22,7 +22,7 @@
 | [02 `AirSnipCore` 零退化去重与精度护栏](issues/02-core-zero-regression-dedup-and-guardrails.md) | `01` | `done` | ~−240 ~ −320 行 | `PixelBufferRGBA` 吸收不透明快路径并删除 `LongshotCaptureSource.raster`；完成 `BoxBlurEngine`、`PNGFileValidation`、`VP8LLosslessEncoder`、标注几何与配置/OCR 死符号零退化清理，核心单测与像素/计时护栏全绿。 |
 | [03 `AirSnipApp` 零测试改动去重清理](issues/03-app-zero-test-change-dedup.md) | 无 | `done` | ~−290 ~ −440 行 | 清理 App 层确认 0 调用死符号（含 `MagpieDesignSystem`、`ToastHUD`、`SystemServices`、`AppMain`、`PinWindowController`、`CaptureOverlayController` 等跨文件重复），不修改任何测试文件且全部既有单测原样全绿。 |
 | [04 拆分 `CaptureOverlayController` 为 4 个职责文件](issues/04-split-capture-overlay-into-four-files.md) | `03` | `done` | ~+15 ~ +20 行 | 将 6 千行巨石按顶层职责拆为 4 个清晰文件并删除原文件；守住 `OverlayCanvasView` 187 处 `private` 与 6 个局部类型零外泄，原样全部单测全绿。 |
-| [05 双轴代码复审、三道隔离门禁与实测回填](issues/05-review-isolated-gates-and-empirical-backfill.md) | `02`, `04` | `ready-for-agent` | 0 行 | 完成 Standards + Spec 双轴复审与隔离环境三门禁全绿，用 `scripts/measure-baseline.py` 实测数据与 Release 主二进制字节数回填 `ADR 0009`、`docs/wiki/` 与规格文档。 |
+| [05 双轴代码复审、三道隔离门禁与实测回填](issues/05-review-isolated-gates-and-empirical-backfill.md) | `02`, `04` | `done` | 0 行（含复审修复与文档回填） | 完成 Standards + Spec 双轴复审与复审修复（`03ea2c5`）、三道隔离门禁全绿（620/620 单测 + 深签名冒烟）与 `v1.0.18-beta-6` 双架构包，实测数据已回填 `ADR 0009`、`docs/wiki/` 与设计规格。 |
 
 ## 验收标准（AC）与完成定义（DoD）
 
