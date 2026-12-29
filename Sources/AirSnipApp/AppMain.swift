@@ -352,12 +352,15 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         populateStatusMenu(menu)
     }
 
-    private func menuIcon(_ symbolName: String) -> NSImage? {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 13.0, weight: .medium)
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        img?.isTemplate = true
-        return img
-    }
+    private static let specialMenuKeyEquivalents: [Int: String] = [
+        kVK_F1: String(UnicodeScalar(NSF1FunctionKey)!), kVK_F2: String(UnicodeScalar(NSF2FunctionKey)!),
+        kVK_F3: String(UnicodeScalar(NSF3FunctionKey)!), kVK_F4: String(UnicodeScalar(NSF4FunctionKey)!),
+        kVK_F5: String(UnicodeScalar(NSF5FunctionKey)!), kVK_F6: String(UnicodeScalar(NSF6FunctionKey)!),
+        kVK_F7: String(UnicodeScalar(NSF7FunctionKey)!), kVK_F8: String(UnicodeScalar(NSF8FunctionKey)!),
+        kVK_F9: String(UnicodeScalar(NSF9FunctionKey)!), kVK_F10: String(UnicodeScalar(NSF10FunctionKey)!),
+        kVK_F11: String(UnicodeScalar(NSF11FunctionKey)!), kVK_F12: String(UnicodeScalar(NSF12FunctionKey)!),
+        kVK_Space: " ", kVK_Return: "\r", kVK_Escape: "\u{1b}", kVK_Tab: "\t",
+    ]
 
     private func applyMenuShortcut(_ binding: HotkeyBinding, to item: NSMenuItem, baseTitle: String) {
         if binding.isUnbound {
@@ -389,30 +392,9 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     private static func menuKeyEquivalent(for keyCode: Int) -> String? {
-        switch keyCode {
-        case kVK_F1:  return String(UnicodeScalar(NSF1FunctionKey)!)
-        case kVK_F2:  return String(UnicodeScalar(NSF2FunctionKey)!)
-        case kVK_F3:  return String(UnicodeScalar(NSF3FunctionKey)!)
-        case kVK_F4:  return String(UnicodeScalar(NSF4FunctionKey)!)
-        case kVK_F5:  return String(UnicodeScalar(NSF5FunctionKey)!)
-        case kVK_F6:  return String(UnicodeScalar(NSF6FunctionKey)!)
-        case kVK_F7:  return String(UnicodeScalar(NSF7FunctionKey)!)
-        case kVK_F8:  return String(UnicodeScalar(NSF8FunctionKey)!)
-        case kVK_F9:  return String(UnicodeScalar(NSF9FunctionKey)!)
-        case kVK_F10: return String(UnicodeScalar(NSF10FunctionKey)!)
-        case kVK_F11: return String(UnicodeScalar(NSF11FunctionKey)!)
-        case kVK_F12: return String(UnicodeScalar(NSF12FunctionKey)!)
-        case kVK_Space:  return " "
-        case kVK_Return: return "\r"
-        case kVK_Escape: return "\u{1b}"
-        case kVK_Tab:    return "\t"
-        default:
-            let label = KeyCodeLabels.name(for: keyCode)
-            if label.count == 1 {
-                return label.lowercased()
-            }
-            return nil
-        }
+        if let special = specialMenuKeyEquivalents[keyCode] { return special }
+        let label = KeyCodeLabels.name(for: keyCode)
+        return label.count == 1 ? label.lowercased() : nil
     }
 
     private func populateStatusMenu(_ menu: NSMenu) {
@@ -422,7 +404,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
                  key: String = "", shortcut: HotkeyBinding? = nil) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
             item.target = self
-            item.image = symbol.flatMap(menuIcon)
+            item.image = symbol.flatMap { NSImage.menuSymbol($0) }
             if let shortcut { applyMenuShortcut(shortcut, to: item, baseTitle: title) }
             menu.addItem(item)
             return item
@@ -585,18 +567,16 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let radius: CGFloat = 2.0
 
         // Four optical viewfinder brackets matching the app icon.
-        context.move(to: CGPoint(x: minX, y: maxY - arm))
-        context.addArc(tangent1End: CGPoint(x: minX, y: maxY), tangent2End: CGPoint(x: minX + arm, y: maxY), radius: radius)
-        context.addLine(to: CGPoint(x: minX + arm, y: maxY))
-        context.move(to: CGPoint(x: maxX - arm, y: maxY))
-        context.addArc(tangent1End: CGPoint(x: maxX, y: maxY), tangent2End: CGPoint(x: maxX, y: maxY - arm), radius: radius)
-        context.addLine(to: CGPoint(x: maxX, y: maxY - arm))
-        context.move(to: CGPoint(x: minX, y: minY + arm))
-        context.addArc(tangent1End: CGPoint(x: minX, y: minY), tangent2End: CGPoint(x: minX + arm, y: minY), radius: radius)
-        context.addLine(to: CGPoint(x: minX + arm, y: minY))
-        context.move(to: CGPoint(x: maxX - arm, y: minY))
-        context.addArc(tangent1End: CGPoint(x: maxX, y: minY), tangent2End: CGPoint(x: maxX, y: minY + arm), radius: radius)
-        context.addLine(to: CGPoint(x: maxX, y: minY + arm))
+        for (x, y, dx, dy) in [
+            (minX, maxY, arm, -arm), (maxX, maxY, -arm, -arm),
+            (minX, minY, arm, arm), (maxX, minY, -arm, arm),
+        ] {
+            let vertical = CGPoint(x: x, y: y + dy), horizontal = CGPoint(x: x + dx, y: y)
+            let (start, end) = dx > 0 ? (vertical, horizontal) : (horizontal, vertical)
+            context.move(to: start)
+            context.addArc(tangent1End: CGPoint(x: x, y: y), tangent2End: end, radius: radius)
+            context.addLine(to: end)
+        }
         context.strokePath()
 
         // Aperture ring and focus dot.
@@ -652,9 +632,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         if let pending = pendingClipboardPublication, pending.token != newToken {
             pendingClipboardPublication = nil
             HelperSupervisor.shared.cancelClipboard()
-            RunLoop.main.perform(inModes: [.common]) { [weak self] in
-                MainActor.assumeIsolated { self?.drainClipboardWaitersIfIdle() }
-            }
+            RunLoop.onMainCommon { [weak self] in self?.drainClipboardWaitersIfIdle() }
         }
         publicationToken = pinManager.isQuitting ? nil : newToken
     }
@@ -1074,11 +1052,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
         let prepare = prepareClipboardImage
         Self.clipboardPrepareQueue.async { [weak self] in
             let prepared = autoreleasepool { prepare(image, scale, frozenConfig, clipboardGeneration) }
-            RunLoop.main.perform(inModes: [.common]) { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.finishClipboardPublication(prepared, token: token)
-                }
-            }
+            RunLoop.onMainCommon { [weak self] in self?.finishClipboardPublication(prepared, token: token) }
         }
     }
 
@@ -1218,8 +1192,7 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
     var restartArguments: [String]?
     var startWaiter: ([String]) throws -> RestartWaiter = RestartWaiter.start
     var quitClock: FeedbackScheduler = { delay, action in
-        let timer = Timer(timeInterval: delay, repeats: false) { _ in MainActor.assumeIsolated(action) }
-        RunLoop.main.add(timer, forMode: .common)
+        let timer = AirSnipAppDelegate.scheduleCommonTimer(after: delay, action)
         return { timer.invalidate() }
     }
 
@@ -1273,7 +1246,7 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
         let helperDeadline = DispatchTime.now() + .milliseconds(500)
         supervisor.beginQuit()
         var presentation: ToastHUD.Presentation?
-        let progress = scheduleQuitTimer(after: 1) {
+        let progress = Self.scheduleCommonTimer(after: 1) {
             presentation = ToastHUD.show(L10n.tr("正在保存", "Saving", in: controller.config.language), kind: .information, duration: .infinity)
         }
         func finish(_ saved: Bool) {
@@ -1325,7 +1298,7 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @discardableResult
-    private func scheduleQuitTimer(after delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> Timer {
+    private static func scheduleCommonTimer(after delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> Timer {
         let timer = Timer(timeInterval: delay, repeats: false) { _ in MainActor.assumeIsolated(action) }
         RunLoop.main.add(timer, forMode: .common)
         return timer

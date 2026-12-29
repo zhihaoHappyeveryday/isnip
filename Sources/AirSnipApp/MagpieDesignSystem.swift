@@ -93,11 +93,7 @@ public struct MagpiePalette {
 
 public extension MagpiePalette {
     init(colorScheme: ColorScheme) {
-        self.init(isDark: colorScheme == .dark)
-    }
-
-    init(isDark: Bool) {
-        self = isDark ? Self.dark : Self.light
+        self = colorScheme == .dark ? Self.dark : Self.light
     }
 }
 
@@ -252,21 +248,17 @@ public struct MagpieSettingRow<Control: View>: View {
     var infoTip: String? = nil
     @ViewBuilder var control: () -> Control
 
-    public init(
+    init(
         title: String,
         subtitle: String? = nil,
         infoTip: String? = nil,
+        style: MagpieSettingRowStyle = .standard,
         @ViewBuilder control: @escaping () -> Control
     ) {
+        self.style = style
         self.title = title
         self.subtitle = subtitle
         self.infoTip = infoTip
-        self.control = control
-    }
-
-    init(title: String, style: MagpieSettingRowStyle, @ViewBuilder control: @escaping () -> Control) {
-        self.style = style
-        self.title = title
         self.control = control
     }
 
@@ -593,25 +585,19 @@ public struct MagpieCopyButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appLanguage) private var appLanguage
     let valueToCopy: String
-    var customHelpText: String?
-    private let write: (String) -> Bool
+    private let write: @MainActor (String) -> Bool
     @State private var reset: Task<Void, Never>?
     @State private var copied = false
     @State private var isHovered = false
 
-    public init(value: String, helpText: String? = nil) {
-        self.init(value: value, helpText: helpText) { OutputService.copyStringToClipboard($0) }
-    }
-
-    init(value: String, helpText: String? = nil, write: @escaping (String) -> Bool) {
-        self.write = write
+    public init(value: String, write: @escaping @MainActor (String) -> Bool = { OutputService.copyStringToClipboard($0) }) {
         self.valueToCopy = value
-        self.customHelpText = helpText
+        self.write = write
     }
 
     public var body: some View {
         let p = MagpiePalette(colorScheme: colorScheme)
-        let tip = customHelpText ?? (appLanguage.isEnglish ? "Copy" : "复制")
+        let tip = appLanguage.isEnglish ? "Copy" : "复制"
         let copiedTip = appLanguage.isEnglish ? "Copied" : "已复制"
         Button {
             reset?.cancel()
@@ -640,15 +626,13 @@ public struct MagpiePillButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     public enum Role {
         case primary
-        case secondary
         case bordered
-        case warning
     }
 
     var role: Role
     var compact: Bool
 
-    public init(role: Role = .secondary, compact: Bool = false) {
+    public init(role: Role, compact: Bool = false) {
         self.role = role
         self.compact = compact
     }
@@ -672,12 +656,8 @@ public struct MagpiePillButtonStyle: ButtonStyle {
             let (background, foreground): (Color, Color) = switch role {
             case .primary:
                 (p.solidBtnBg.opacity(pressed ? 0.82 : (isHovered ? 0.90 : 1)), p.solidBtnFg)
-            case .secondary:
-                (p.segmentedTrack.opacity(pressed ? 0.78 : (isHovered ? 0.92 : 1)), p.inkPrimary)
             case .bordered:
                 (isHovered ? p.segmentedTrack : p.cardBg, p.inkPrimary)
-            case .warning:
-                (p.statusWarn.opacity(pressed ? 0.24 : 0.14), p.statusWarn)
             }
 
             configuration.label

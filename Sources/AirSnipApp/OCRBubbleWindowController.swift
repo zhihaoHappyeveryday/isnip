@@ -177,9 +177,7 @@ public final class OCRBubbleManager: ObservableObject {
         request: UUID? = nil
     ) {
         guard adoptResult(request) else { return }
-        recognitionDisplayID = sourceDisplayID ?? anchorScreenPoint.flatMap { point in
-            NSScreen.screens.first { $0.frame.contains(point) }?.captureID
-        }
+        recognitionDisplayID = sourceDisplayID ?? NSScreen.containing(anchorScreenPoint)?.captureID
         applyConfig(config)
 
         self.sourceImage = rawSelectionImage
@@ -598,8 +596,7 @@ public final class OCRBubbleManager: ObservableObject {
     }
 
     private func ensurePanel(near anchor: NSPoint?, theme: ThemeSetting) {
-        let screen = anchor.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }
-            ?? NSScreen.main ?? NSScreen.screens.first
+        let screen = NSScreen.screen(for: anchor)
         let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let frame = Self.panelFrame(
             size: NSSize(width: 480, height: 350),
@@ -609,7 +606,7 @@ public final class OCRBubbleManager: ObservableObject {
         let minimum = NSSize(width: 380, height: 250)
         if let existing = panel {
             existing.minSize = minimum
-            applyTheme(theme, to: existing)
+            existing.applyMagpieTheme(theme)
             existing.setFrame(frame, display: true)
             revealPanel(existing)
             return
@@ -643,7 +640,7 @@ public final class OCRBubbleManager: ObservableObject {
             )
         }
         newPanel.observeSelectionCopies()
-        applyTheme(theme, to: newPanel)
+        newPanel.applyMagpieTheme(theme)
 
         newPanel.contentView = NSHostingView(rootView: OCRBubbleCardView(manager: self))
         newPanel.setFrame(frame, display: false)
@@ -656,20 +653,6 @@ public final class OCRBubbleManager: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
-    }
-
-    private func applyTheme(_ theme: ThemeSetting, to win: NSWindow) {
-        switch theme {
-        case .follow:
-            win.appearance = nil
-            win.backgroundColor = .windowBackgroundColor
-        case .light:
-            win.appearance = NSAppearance(named: .aqua)
-            win.backgroundColor = NSColor(srgbRed: 0.969, green: 0.969, blue: 0.973, alpha: 1.0)
-        case .dark:
-            win.appearance = NSAppearance(named: .darkAqua)
-            win.backgroundColor = NSColor(srgbRed: 0.075, green: 0.075, blue: 0.086, alpha: 1.0)
-        }
     }
 }
 

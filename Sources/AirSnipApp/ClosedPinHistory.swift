@@ -605,9 +605,7 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     private static func onMain(_ action: @escaping @MainActor () -> Void) {
         // AppKit can wait for a reply in a modal run loop during termination.
-        RunLoop.main.perform(inModes: [.common]) {
-            MainActor.assumeIsolated(action)
-        }
+        RunLoop.onMainCommon(action)
     }
 
     static func ensureHistoryRootExists(_ historyRoot: URL, attributes: [FileAttributeKey: Any]? = nil) throws {

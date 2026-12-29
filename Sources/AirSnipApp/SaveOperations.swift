@@ -216,12 +216,12 @@ final class SaveOperations {
                 let resolve = self.resolveDefaultFolder
                 DispatchQueue.global(qos: .userInitiated).async {
                     let directory = resolve(config)
-                    RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { begin(in: directory) } }
+                    RunLoop.onMainCommon { begin(in: directory) }
                 }
             }
         }
         if deferred {
-            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated(start) }
+            RunLoop.onMainCommon(start)
         } else {
             start()
         }

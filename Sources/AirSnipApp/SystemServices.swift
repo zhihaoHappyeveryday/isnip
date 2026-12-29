@@ -20,6 +20,54 @@ extension NSScreen {
     var captureID: CGDirectDisplayID? {
         deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
     }
+
+    static func containing(_ point: NSPoint?) -> NSScreen? {
+        point.flatMap { p in screens.first { $0.frame.contains(p) } }
+    }
+
+    static func screen(for point: NSPoint?) -> NSScreen? {
+        containing(point) ?? main ?? screens.first
+    }
+}
+
+extension RunLoop {
+    static func onMainCommon(_ work: @escaping @MainActor () -> Void) {
+        main.perform(inModes: [.common]) { MainActor.assumeIsolated(work) }
+    }
+}
+
+extension NSWindow {
+    @MainActor func applyMagpieTheme(_ theme: ThemeSetting) {
+        switch theme {
+        case .follow:
+            appearance = nil
+            backgroundColor = .windowBackgroundColor
+        case .light:
+            appearance = NSAppearance(named: .aqua)
+            backgroundColor = NSColor(srgbRed: 0.969, green: 0.969, blue: 0.973, alpha: 1.0)
+        case .dark:
+            appearance = NSAppearance(named: .darkAqua)
+            backgroundColor = NSColor(srgbRed: 0.075, green: 0.075, blue: 0.086, alpha: 1.0)
+        }
+    }
+}
+
+extension NSImage {
+    static func menuSymbol(_ name: String, pointSize: CGFloat = 13.0) -> NSImage? {
+        let cfg = SymbolConfiguration(pointSize: pointSize, weight: .medium)
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        img?.isTemplate = true
+        return img
+    }
+}
+
+extension CATransaction {
+    static func withoutActions<T>(_ body: () throws -> T) rethrows -> T {
+        begin()
+        setDisableActions(true)
+        defer { commit() }
+        return try body()
+    }
 }
 
 struct CaptureDisplay: Equatable {
@@ -855,17 +903,6 @@ public enum OutputService {
         }
     }
 
-    public static func uniqueSaveDestinationURL(directory: URL, baseName: String, ext: String) -> URL {
-        let fm = FileManager.default
-        var candidate = directory.appendingPathComponent("\(baseName).\(ext)")
-        var suffix = 2
-        while fm.fileExists(atPath: candidate.path) {
-            candidate = directory.appendingPathComponent("\(baseName)-\(suffix).\(ext)")
-            suffix += 1
-        }
-        return candidate
-    }
-
     static func writeEncodedImage(using delivery: PNGFileDelivery) -> ImageWriter {
         { request, optimized, original in
             let source: PNGSource = request.format == .png
@@ -898,10 +935,10 @@ public enum OutputService {
         var deliveredURL: URL?
         delivery.save(source, target: target, optimize: optimizePNG, quality: quality, isCurrent: permit.isCurrent) { result in
             deliveredURL = try? result.get()
-            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { original(result) } }
+            RunLoop.onMainCommon { original(result) }
         } finished: { outcome in
             guard let url = deliveredURL, let onFinalCompressed else { return }
-            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { onFinalCompressed(url, outcome) } }
+            RunLoop.onMainCommon { onFinalCompressed(url, outcome) }
         }
     }
 
@@ -983,67 +1020,30 @@ public enum OutputService {
 
         @MainActor
         final class SaveAccessoryTarget: NSObject {
-            let panel: any SavePanelSurface
-            let onFormatChange: (ExportImageFormat) -> Void
-            let onCompressToggle: (Bool) -> Void
-            let onQualityChange: (PngCompressionQualityPreset) -> Void
-
-            init(
-                panel: any SavePanelSurface,
-                onFormatChange: @escaping (ExportImageFormat) -> Void,
-                onCompressToggle: @escaping (Bool) -> Void,
-                onQualityChange: @escaping (PngCompressionQualityPreset) -> Void
-            ) {
-                self.panel = panel
-                self.onFormatChange = onFormatChange
-                self.onCompressToggle = onCompressToggle
-                self.onQualityChange = onQualityChange
-            }
-
-            @objc func formatChanged(_ sender: NSPopUpButton) {
-                let idx = max(0, min(ExportImageFormat.allCases.count - 1, sender.indexOfSelectedItem))
-                let fmt = ExportImageFormat.allCases[idx]
-                onFormatChange(fmt)
-                panel.allowedContentTypes = [fmt.contentType]
-            }
-
-            @objc func compressToggled(_ sender: NSSwitch) {
-                onCompressToggle(sender.state == .on)
-            }
-
-            @objc func qualityChanged(_ sender: NSPopUpButton) {
-                let idx = max(0, min(PngCompressionQualityPreset.allCases.count - 1, sender.indexOfSelectedItem))
-                onQualityChange(PngCompressionQualityPreset.allCases[idx])
-            }
+            let handle: (AnyObject) -> Void
+            init(_ handle: @escaping (AnyObject) -> Void) { self.handle = handle }
+            @objc func changed(_ sender: AnyObject) { handle(sender) }
         }
 
-        let helper = SaveAccessoryTarget(
-            panel: panel,
-            onFormatChange: { newFmt in
-                chosenFormat = newFmt
+        let helper = SaveAccessoryTarget { sender in
+            if sender === fmtPopup {
+                let fmt = ExportImageFormat.allCases[max(0, min(ExportImageFormat.allCases.count - 1, fmtPopup.indexOfSelectedItem))]
+                chosenFormat = fmt
+                panel.allowedContentTypes = [fmt.contentType]
                 observeCandidate()
                 syncAccessoryStates()
-            },
-            onCompressToggle: { enabled in
-                chosenSmartCompress = enabled
+            } else if sender === compSwitch {
+                chosenSmartCompress = compSwitch.state == .on
                 syncAccessoryStates()
-            },
-            onQualityChange: { newQ in
-                chosenQuality = newQ
+            } else if sender === qualityPopup {
+                chosenQuality = PngCompressionQualityPreset.allCases[max(0, min(PngCompressionQualityPreset.allCases.count - 1, qualityPopup.indexOfSelectedItem))]
             }
-        )
-        fmtPopup.target = helper
-        fmtPopup.action = #selector(SaveAccessoryTarget.formatChanged(_:))
-        compSwitch.target = helper
-        compSwitch.action = #selector(SaveAccessoryTarget.compressToggled(_:))
-        qualityPopup.target = helper
-        qualityPopup.action = #selector(SaveAccessoryTarget.qualityChanged(_:))
-
-        accessory.addSubview(fmtLabel)
-        accessory.addSubview(fmtPopup)
-        accessory.addSubview(compLabel)
-        accessory.addSubview(compSwitch)
-        accessory.addSubview(qualityPopup)
+        }
+        for control in [fmtPopup, compSwitch, qualityPopup] as [NSControl] {
+            control.target = helper
+            control.action = #selector(SaveAccessoryTarget.changed(_:))
+        }
+        [fmtLabel, fmtPopup, compLabel, compSwitch, qualityPopup].forEach(accessory.addSubview)
         panel.accessoryView = accessory
 
         // Native panels can edit the name in a separate view service. Sample its public
@@ -1206,34 +1206,24 @@ public final class GlobalHotkeyManager {
         return true
     }
 
+    private static let globalActions: [Action] = [
+        .screenshot, .windowCapture, .longshotCapture, .ocrCapture, .pin, .togglePinsVisibility, .pinBorderToggle,
+    ]
+
     static func registerBindings(_ hotkeys: HotkeyConfig, lang: AppLanguage,
                                  keyboard: (Action, HotkeyBinding) -> Bool, mouse: (Action, MouseExtraButton) -> Void) -> [String] {
         var failures: [String] = []
-
-        let items: [(Action, String, HotkeyBinding)] = [
-            (.screenshot, L10n.tr("截图", "Capture Area", in: lang), hotkeys.screenshot),
-            (.windowCapture, L10n.tr("窗体截图", "Capture Window", in: lang), hotkeys.windowCapture),
-            (.longshotCapture, L10n.tr("页面长截图", "Scrolling Capture", in: lang), hotkeys.longshotCapture),
-            (.ocrCapture, L10n.tr("截图识字", "Capture & OCR", in: lang), hotkeys.ocrCapture),
-            (.pin, L10n.tr("贴图或恢复", "Pin or Restore", in: lang), hotkeys.pin),
-            (.togglePinsVisibility, HotkeyConfig.pinVisibilityTitle(in: lang), hotkeys.togglePinsVisibility),
-            (.pinBorderToggle, L10n.tr("贴图边框", "Pin Border", in: lang), hotkeys.pinBorderToggle),
-        ]
-
-        for (action, title, binding) in items {
+        for (action, descriptor) in zip(globalActions, HotkeyDescriptor.globals) {
+            let binding = hotkeys[keyPath: descriptor.keyPath]
             if binding.isUnbound { continue }
             if let button = binding.mouseButton {
                 mouse(action, button)
             } else if binding.keyCode != nil, !keyboard(action, binding) {
+                let title = L10n.tr(descriptor.conflictTitle.zh, descriptor.conflictTitle.en, in: lang)
                 let keyStr = binding.displayString(in: lang)
-                if lang.isEnglish {
-                    failures.append("\(title) (\(keyStr)) is already in use")
-                } else {
-                    failures.append("\(title)（\(keyStr)）已被占用")
-                }
+                failures.append(lang.isEnglish ? "\(title) (\(keyStr)) is already in use" : "\(title)（\(keyStr)）已被占用")
             }
         }
-
         return failures
     }
 
@@ -1324,15 +1314,6 @@ final class LoginItemSettings: ObservableObject {
         }
         failedChange = FailedChange(change: change, error: error)
         return false
-    }
-}
-
-public enum LaunchAtLoginManager {
-    public static var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
-
-    @discardableResult
-    public static func setEnabled(_ shouldLaunchAtLogin: Bool) -> Bool {
-        LoginItemSettings().setEnabled(shouldLaunchAtLogin)
     }
 }
 

@@ -87,7 +87,7 @@ public final class SettingsWindowController {
     public func show() {
         NSApp.activate(ignoringOtherApps: true)
         if let win = window {
-            applyTheme(appController.config.theme, to: win)
+            win.applyMagpieTheme(appController.config.theme)
             win.orderFrontRegardless()
             win.makeKeyAndOrderFront(nil)
             return
@@ -112,7 +112,7 @@ public final class SettingsWindowController {
 
         win.center()
         win.isReleasedWhenClosed = false
-        applyTheme(appController.config.theme, to: win)
+        win.applyMagpieTheme(appController.config.theme)
         let root = SettingsRootView(app: appController, recorder: win.recorder)
         win.contentView = NSHostingView(rootView: root)
         self.window = win
@@ -125,23 +125,7 @@ public final class SettingsWindowController {
     }
 
     public func refreshTheme() {
-        if let win = window {
-            applyTheme(appController.config.theme, to: win)
-        }
-    }
-
-    private func applyTheme(_ theme: ThemeSetting, to win: NSWindow) {
-        switch theme {
-        case .follow:
-            win.appearance = nil
-            win.backgroundColor = .windowBackgroundColor
-        case .light:
-            win.appearance = NSAppearance(named: .aqua)
-            win.backgroundColor = NSColor(srgbRed: 0.969, green: 0.969, blue: 0.973, alpha: 1.0)
-        case .dark:
-            win.appearance = NSAppearance(named: .darkAqua)
-            win.backgroundColor = NSColor(srgbRed: 0.075, green: 0.075, blue: 0.086, alpha: 1.0)
-        }
+        window?.applyMagpieTheme(appController.config.theme)
     }
 }
 

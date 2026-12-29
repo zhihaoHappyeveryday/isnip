@@ -55,7 +55,7 @@ final class PanelEvidence: NSObject, NSOpenSavePanelDelegate {
     init(read: @escaping Read = { url, receive in
         DispatchQueue.global(qos: .userInitiated).async {
             let result = SaveTarget.inspect(url)
-            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { receive(result) } }
+            RunLoop.onMainCommon { receive(result) }
         }
     }) {
         self.read = read

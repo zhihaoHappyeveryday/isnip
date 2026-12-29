@@ -49,31 +49,20 @@ private enum DirectionalResizeCursor {
             ctx.rotate(by: CGFloat(angleSteps) * .pi / 180.0)
 
             // Build double-headed arrow silhouette centered at (0, 0) along X axis
+            let tip: CGFloat = 7.6, headBase: CGFloat = 3.4, wing: CGFloat = 3.5, shaftHalf: CGFloat = 1.05
             let p = CGMutablePath()
-            let tip: CGFloat = 7.6
-            let headBase: CGFloat = 3.4
-            let wing: CGFloat = 3.5
-            let shaftHalf: CGFloat = 1.05
-
-            p.move(to: CGPoint(x: -tip, y: 0))
-            p.addLine(to: CGPoint(x: -headBase, y: -wing))
-            p.addLine(to: CGPoint(x: -headBase, y: -shaftHalf))
-            p.addLine(to: CGPoint(x: headBase, y: -shaftHalf))
-            p.addLine(to: CGPoint(x: headBase, y: -wing))
-            p.addLine(to: CGPoint(x: tip, y: 0))
-            p.addLine(to: CGPoint(x: headBase, y: wing))
-            p.addLine(to: CGPoint(x: headBase, y: shaftHalf))
-            p.addLine(to: CGPoint(x: -headBase, y: shaftHalf))
-            p.addLine(to: CGPoint(x: -headBase, y: wing))
+            p.addLines(between: [
+                CGPoint(x: -tip, y: 0), CGPoint(x: -headBase, y: -wing), CGPoint(x: -headBase, y: -shaftHalf),
+                CGPoint(x: headBase, y: -shaftHalf), CGPoint(x: headBase, y: -wing), CGPoint(x: tip, y: 0),
+                CGPoint(x: headBase, y: wing), CGPoint(x: headBase, y: shaftHalf),
+                CGPoint(x: -headBase, y: shaftHalf), CGPoint(x: -headBase, y: wing),
+            ])
             p.closeSubpath()
 
             ctx.saveGState()
             ctx.setShadow(offset: CGSize(width: 0, height: 0.8), blur: 1.6, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.35))
-            ctx.addPath(p)
-            ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
-            ctx.setLineWidth(2.2)
             ctx.setLineJoin(.round)
-            ctx.strokePath()
+            ctx.stroke(p, color: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), width: 2.2)
             ctx.restoreGState()
 
             ctx.fill(p, color: CGColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1))
@@ -199,43 +188,25 @@ public final class CaptureSessionCoordinator: NSObject {
         case standaloneImageEdit(CGImage, Double, NSScreen)
     }
 
-    public var isDirectWindowCapture: Bool {
-        if case .directWindowCapture = mode { return true }
-        return false
-    }
-
-    public var isDirectOCRCapture: Bool {
-        if case .directOCRCapture = mode { return true }
-        return false
-    }
-
-    public var isDirectLongshotCapture: Bool {
-        if case .directLongshotCapture = mode { return true }
-        return false
-    }
-
-    public var isPinAnnotation: Bool {
-        pinBeingAnnotated != nil
-    }
+    public var isDirectWindowCapture: Bool { if case .directWindowCapture = mode { true } else { false } }
+    public var isDirectOCRCapture: Bool { if case .directOCRCapture = mode { true } else { false } }
+    public var isDirectLongshotCapture: Bool { if case .directLongshotCapture = mode { true } else { false } }
+    public var isPinAnnotation: Bool { pinBeingAnnotated != nil }
 
     fileprivate var pinBeingAnnotated: PinWindowController? {
-        guard case .pinAnnotation(let pin) = mode else { return nil }
-        return pin
+        if case .pinAnnotation(let pin) = mode { pin } else { nil }
     }
 
     fileprivate var isScreenCapture: Bool {
-        switch mode {
-        case .pinAnnotation, .standaloneImageEdit: return false
-        default: return true
-        }
+        if case .pinAnnotation = mode { return false }
+        if case .standaloneImageEdit = mode { return false }
+        return true
     }
 
     public var canToggleWindowPickerWithSpace: Bool {
         switch mode {
-        case .normalCapture, .directWindowCapture:
-            return true
-        default:
-            return false
+        case .normalCapture, .directWindowCapture: true
+        default: false
         }
     }
 
@@ -1763,13 +1734,8 @@ final class LoupeMaterialCache {
         }
 
         func draw(in ctx: CGContext, offset: CGPoint = .zero, copying: Bool = false) {
-            ctx.saveGState()
-            ctx.interpolationQuality = .none
-            if copying { ctx.setBlendMode(.copy) }
-            ctx.translateBy(x: rect.minX + offset.x, y: rect.maxY + offset.y)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(image, in: CGRect(origin: .zero, size: rect.size))
-            ctx.restoreGState()
+            ctx.drawFlipped(image, in: rect.offsetBy(dx: offset.x, dy: offset.y),
+                            interpolation: CGInterpolationQuality.none, copying: copying)
         }
     }
 
@@ -1917,11 +1883,7 @@ private final class LoupeGridRaster {
         let filled = CGRect(origin: rect.origin, size: CGSize(width: span, height: span))
         ctx.saveGState()
         ctx.clip(to: [filled.insetBy(dx: corner, dy: 0), filled.insetBy(dx: 0, dy: corner)])
-        ctx.interpolationQuality = .none
-        ctx.setBlendMode(.copy)
-        ctx.translateBy(x: filled.minX, y: filled.maxY)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(image, in: CGRect(origin: .zero, size: filled.size))
+        ctx.drawFlipped(image, in: filled, interpolation: CGInterpolationQuality.none, copying: true)
         ctx.restoreGState()
 
         let corners = [filled.minY, filled.maxY - corner].flatMap { y in
@@ -2343,17 +2305,8 @@ struct OverlayChromeEngine {
             let r = item.rect
             func capsule(_ fill: CGColor, border: CGColor? = nil) {
                 let p = CGPath(roundedRect: r, cornerWidth: 5 * uis, cornerHeight: 5 * uis, transform: nil)
-                ctx.addPath(p)
-                ctx.setFillColor(fill)
-                if let border {
-                    ctx.setStrokeColor(border)
-                    ctx.setLineWidth(0.75)
-                    ctx.fillPath()
-                    ctx.addPath(p)
-                    ctx.strokePath()
-                } else {
-                    ctx.fillPath()
-                }
+                ctx.fill(p, color: fill)
+                if let border { ctx.stroke(p, color: border, width: 0.75) }
             }
             switch item.paint {
             case .none:
@@ -2448,11 +2401,8 @@ struct OverlayChromeEngine {
             }
             ctx.fill(path, color: background)
             if selected {
-                ctx.addPath(path)
-                ctx.setStrokeColor(dark ? CGColor(srgbRed: 0.295, green: 0.295, blue: 0.335, alpha: 1)
-                                        : CGColor(srgbRed: 0.835, green: 0.835, blue: 0.865, alpha: 1))
-                ctx.setLineWidth(0.75)
-                ctx.strokePath()
+                ctx.stroke(path, color: dark ? CGColor(srgbRed: 0.295, green: 0.295, blue: 0.335, alpha: 1)
+                                             : CGColor(srgbRed: 0.835, green: 0.835, blue: 0.865, alpha: 1), width: 0.75)
             }
         }
 
@@ -2502,29 +2452,20 @@ struct OverlayChromeEngine {
         let cx = max(minAX, min(maxAX, rawAX))
 
         let p = CGMutablePath()
-        p.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
-        if arrowOnTop {
-            p.addLine(to: CGPoint(x: cx - halfW, y: rect.minY))
-            p.addLine(to: CGPoint(x: cx - 0.8, y: rect.minY - arrowHeight + 0.8))
-            p.addQuadCurve(
-                to: CGPoint(x: cx + 0.8, y: rect.minY - arrowHeight + 0.8),
-                control: CGPoint(x: cx, y: rect.minY - arrowHeight)
-            )
-            p.addLine(to: CGPoint(x: cx + halfW, y: rect.minY))
+        func appendArrow(y: CGFloat, dir s: CGFloat) {
+            p.addLine(to: CGPoint(x: cx - s * halfW, y: y))
+            p.addLine(to: CGPoint(x: cx - s * 0.8, y: y - s * (arrowHeight - 0.8)))
+            p.addQuadCurve(to: CGPoint(x: cx + s * 0.8, y: y - s * (arrowHeight - 0.8)),
+                           control: CGPoint(x: cx, y: y - s * arrowHeight))
+            p.addLine(to: CGPoint(x: cx + s * halfW, y: y))
         }
+        p.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+        if arrowOnTop { appendArrow(y: rect.minY, dir: 1) }
         p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
         p.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.minY + r), radius: r)
         p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
         p.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY), tangent2End: CGPoint(x: rect.maxX - r, y: rect.maxY), radius: r)
-        if !arrowOnTop {
-            p.addLine(to: CGPoint(x: cx + halfW, y: rect.maxY))
-            p.addLine(to: CGPoint(x: cx + 0.8, y: rect.maxY + arrowHeight - 0.8))
-            p.addQuadCurve(
-                to: CGPoint(x: cx - 0.8, y: rect.maxY + arrowHeight - 0.8),
-                control: CGPoint(x: cx, y: rect.maxY + arrowHeight)
-            )
-            p.addLine(to: CGPoint(x: cx - halfW, y: rect.maxY))
-        }
+        if !arrowOnTop { appendArrow(y: rect.maxY, dir: -1) }
         p.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
         p.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.maxY), tangent2End: CGPoint(x: rect.minX, y: rect.maxY - r), radius: r)
         p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
@@ -2586,12 +2527,7 @@ struct OverlayChromeEngine {
             ctx.clip()
             if let rows { ctx.clip(to: rows) }
             if let image {
-                ctx.saveGState()
-                ctx.interpolationQuality = .high
-                ctx.translateBy(x: 0, y: bounds.height)
-                ctx.scaleBy(x: 1, y: -1)
-                ctx.draw(image, in: CGRect(origin: .zero, size: bounds.size))
-                ctx.restoreGState()
+                ctx.drawFlipped(image, in: CGRect(origin: .zero, size: bounds.size), interpolation: .high)
             }
             ctx.fill(shape.boundingBoxOfPath, color: glassFill)
             ctx.restoreGState()
@@ -2606,10 +2542,7 @@ struct OverlayChromeEngine {
             ? CGColor(srgbRed: 0.185, green: 0.185, blue: 0.212, alpha: 1.0)
             : CGColor(srgbRed: 0.886, green: 0.886, blue: 0.906, alpha: 1.0)
         ctx.saveGState()
-        ctx.addPath(path)
-        ctx.setStrokeColor(outerRim)
-        ctx.setLineWidth(1.0)
-        ctx.strokePath()
+        ctx.stroke(path, color: outerRim, width: 1.0)
         ctx.restoreGState()
     }
 
@@ -3037,10 +2970,7 @@ struct OverlayChromeEngine {
         ctx.stroke(centerRect, color: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.98), width: 1.2)
         ctx.restoreGState()
 
-        ctx.addPath(gridClip)
-        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18))
-        ctx.setLineWidth(0.8)
-        ctx.strokePath()
+        ctx.stroke(gridClip, color: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18), width: 0.8)
 
         // Color dot + HEX + mini [C] keycap + live size or pixel coordinate
         let infoY = gy0 + gridSide + 7
@@ -3056,17 +2986,8 @@ struct OverlayChromeEngine {
         // Mini [C] keycap pill on the right of HEX
         let capRect = ChromeMagnifier.keycap(in: cardRect)
         let capPath = CGPath(roundedRect: capRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
-        ctx.addPath(capPath)
-        let fill = magnifier.copied
-            ? RGBAColor(hex: 0x244938).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12)
-        ctx.setFillColor(fill)
-        ctx.fillPath()
-        ctx.addPath(capPath)
-        let stroke = magnifier.copied
-            ? RGBAColor(hex: 0x579875).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22)
-        ctx.setStrokeColor(stroke)
-        ctx.setLineWidth(0.6)
-        ctx.strokePath()
+        ctx.fill(capPath, color: magnifier.copied ? RGBAColor(hex: 0x244938).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.12))
+        ctx.stroke(capPath, color: magnifier.copied ? RGBAColor(hex: 0x579875).cgColor : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22), width: 0.6)
         if magnifier.copied, let mark = Self.colorCopyCheckmark {
             let markRect = CGRect(x: capRect.midX - mark.size.width / 2, y: capRect.midY - mark.size.height / 2,
                                   width: mark.size.width, height: mark.size.height)
@@ -3265,10 +3186,7 @@ private struct OverlayMask: Equatable {
         ctx.saveGState()
         ctx.fill(rim, color: shape.highlight)
         for (color, width) in [(Self.outerColor, outerWidth), (Self.innerColor, innerWidth)] {
-            ctx.addPath(rim)
-            ctx.setStrokeColor(color)
-            ctx.setLineWidth(width)
-            ctx.strokePath()
+            ctx.stroke(rim, color: color, width: width)
         }
         ctx.restoreGState()
     }
@@ -4172,11 +4090,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
             guard let bitmap = editor.bitmapImageRepForCachingDisplay(in: local) else { continue }
             editor.cacheDisplay(in: local, to: bitmap)
             guard let image = bitmap.cgImage else { continue }
-            ctx.saveGState()
-            ctx.translateBy(x: visible.minX, y: visible.maxY)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(image, in: CGRect(origin: .zero, size: visible.size))
-            ctx.restoreGState()
+            ctx.drawFlipped(image, in: visible)
         }
     }
 
@@ -4212,11 +4126,7 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 
     private func drawDesktop(in ctx: CGContext) {
         guard let snapshot = screenSnapshot else { return }
-        ctx.saveGState()
-        ctx.translateBy(x: 0, y: bounds.height)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(snapshot.cgImage, in: CGRect(origin: .zero, size: bounds.size))
-        ctx.restoreGState()
+        ctx.drawFlipped(snapshot.cgImage, in: CGRect(origin: .zero, size: bounds.size))
     }
 
     private func drawForeground(in ctx: CGContext, shadows: OverlayShadowSpace = .window) {
@@ -5624,24 +5534,26 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         colorPicker = ChromeColorPicker(swatchIndex: index, hue: hsv.h, sat: hsv.s, val: hsv.v)
     }
 
-    private func applyColorPickerSV(at pt: CGPoint, swatchIndex: Int) {
-        guard var picker = colorPicker, let rect = chromeLayout.colorPickerGeometry?.svRect else { return }
-        let s = max(0.0, min(1.0, Double((pt.x - rect.minX) / max(1, rect.width))))
-        let v = max(0.0, min(1.0, 1.0 - Double((pt.y - rect.minY) / max(1, rect.height))))
-        picker.sat = s
-        picker.val = v
+    private func updateColorPicker(swatchIndex: Int, mutate: (inout ChromeColorPicker) -> Void) {
+        guard var picker = colorPicker else { return }
+        mutate(&picker)
         colorPicker = picker
-        let rgb = ColorPalette.hsvToRGB(h: picker.hue, s: s, v: v)
-        applySwatchColor(rgb, at: swatchIndex)
+        applySwatchColor(ColorPalette.hsvToRGB(h: picker.hue, s: picker.sat, v: picker.val), at: swatchIndex)
+    }
+
+    private func applyColorPickerSV(at pt: CGPoint, swatchIndex: Int) {
+        guard let rect = chromeLayout.colorPickerGeometry?.svRect else { return }
+        updateColorPicker(swatchIndex: swatchIndex) { picker in
+            picker.sat = max(0.0, min(1.0, Double((pt.x - rect.minX) / max(1, rect.width))))
+            picker.val = max(0.0, min(1.0, 1.0 - Double((pt.y - rect.minY) / max(1, rect.height))))
+        }
     }
 
     private func applyColorPickerHue(at pt: CGPoint, swatchIndex: Int) {
-        guard var picker = colorPicker, let rect = chromeLayout.colorPickerGeometry?.hueRect else { return }
-        let h = max(0.0, min(359.9, Double((pt.x - rect.minX) / max(1, rect.width)) * 360.0))
-        picker.hue = h
-        colorPicker = picker
-        let rgb = ColorPalette.hsvToRGB(h: h, s: picker.sat, v: picker.val)
-        applySwatchColor(rgb, at: swatchIndex)
+        guard let rect = chromeLayout.colorPickerGeometry?.hueRect else { return }
+        updateColorPicker(swatchIndex: swatchIndex) { picker in
+            picker.hue = max(0.0, min(359.9, Double((pt.x - rect.minX) / max(1, rect.width)) * 360.0))
+        }
     }
 
     private func applySwatchColor(_ color: RGBAColor, at index: Int) {
@@ -5683,21 +5595,16 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         coordinator?.mutateConfig { $0.defaultFillEnabled = newFill }
     }
 
-    private func performUndo() {
+    private func performHistory(redo: Bool) {
         commitInlineEditorsIfNeeded()
-        guard document.canUndo else { return }
+        guard redo ? document.canRedo : document.canUndo else { return }
         coordinator?.invalidateSelection()
-        document.undo()
+        if redo { document.redo() } else { document.undo() }
         endDrag()
     }
 
-    private func performRedo() {
-        commitInlineEditorsIfNeeded()
-        guard document.canRedo else { return }
-        coordinator?.invalidateSelection()
-        document.redo()
-        endDrag()
-    }
+    private func performUndo() { performHistory(redo: false) }
+    private func performRedo() { performHistory(redo: true) }
 
     // Text styling helpers
     private typealias TextTypography = (family: String, bold: Bool, italic: Bool, size: Double)
@@ -5737,19 +5644,19 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
         repaint()
     }
 
-    private func toggleBold() {
-        let nextBold = !currentEffectiveTextAttributes.bold
-        textBold = nextBold
-        coordinator?.mutateConfig { $0.defaultFontBold = nextBold }
-        updateSelectedTextTypography { $0.bold = nextBold }
+    private func toggleTextTrait(
+        _ field: ReferenceWritableKeyPath<OverlayCanvasView, Bool>,
+        configKey: WritableKeyPath<AirSnipConfig, Bool>,
+        typographyKey: WritableKeyPath<TextTypography, Bool>
+    ) {
+        let next = !currentEffectiveTextAttributes[keyPath: typographyKey]
+        self[keyPath: field] = next
+        coordinator?.mutateConfig { $0[keyPath: configKey] = next }
+        updateSelectedTextTypography { $0[keyPath: typographyKey] = next }
     }
 
-    private func toggleItalic() {
-        let nextItalic = !currentEffectiveTextAttributes.italic
-        textItalic = nextItalic
-        coordinator?.mutateConfig { $0.defaultFontItalic = nextItalic }
-        updateSelectedTextTypography { $0.italic = nextItalic }
-    }
+    private func toggleBold() { toggleTextTrait(\.textBold, configKey: \.defaultFontBold, typographyKey: \.bold) }
+    private func toggleItalic() { toggleTextTrait(\.textItalic, configKey: \.defaultFontItalic, typographyKey: \.italic) }
 
     private func stepFontSize(_ delta: Double) {
         let cur = currentEffectiveTextAttributes.size
@@ -6267,6 +6174,16 @@ final class OverlayCanvasView: NSView, NSTextFieldDelegate {
 }
 
 private extension CGContext {
+    func drawFlipped(_ image: CGImage, in rect: CGRect, interpolation: CGInterpolationQuality? = nil, copying: Bool = false) {
+        saveGState()
+        if let interpolation { interpolationQuality = interpolation }
+        if copying { setBlendMode(.copy) }
+        translateBy(x: rect.minX, y: rect.maxY)
+        scaleBy(x: 1, y: -1)
+        draw(image, in: CGRect(origin: .zero, size: rect.size))
+        restoreGState()
+    }
+
     func stroke(_ path: CGPath, color: CGColor, width: CGFloat) {
         addPath(path)
         setStrokeColor(color)

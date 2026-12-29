@@ -38,20 +38,18 @@ final class PreferenceWrites {
         writing = started
         queue.async {
             let success = (try? write(config, url)) != nil
-            RunLoop.main.perform(inModes: [.common]) {
-                MainActor.assumeIsolated {
-                    self.writing = nil
-                    if success {
-                        self.durable = started
-                    }
-                    let due = self.waiters.filter { $0.version <= started }
-                    self.waiters.removeAll { $0.version <= started }
-                    for waiter in due {
-                        waiter.onAttemptFinished()
-                    }
-                    if self.version > started && self.cancelTimer == nil {
-                        self.flush()
-                    }
+            RunLoop.onMainCommon {
+                self.writing = nil
+                if success {
+                    self.durable = started
+                }
+                let due = self.waiters.filter { $0.version <= started }
+                self.waiters.removeAll { $0.version <= started }
+                for waiter in due {
+                    waiter.onAttemptFinished()
+                }
+                if self.version > started && self.cancelTimer == nil {
+                    self.flush()
                 }
             }
         }

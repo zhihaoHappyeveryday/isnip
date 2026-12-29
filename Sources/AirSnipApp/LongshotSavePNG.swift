@@ -92,7 +92,7 @@ final class LongshotSavePNG: @unchecked Sendable {
                         original: original
                     )
                 } catch {
-                    RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { original(.failure(error)) } }
+                    RunLoop.onMainCommon { original(.failure(error)) }
                 }
             }
         } else {

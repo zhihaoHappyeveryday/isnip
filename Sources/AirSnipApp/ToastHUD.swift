@@ -266,9 +266,9 @@ enum ToastHUD {
             let dark = style.dark
             let guided = content.detail != nil
             let title = label(content.title, font: .systemFont(ofSize: guided ? 15 : 14, weight: .semibold),
-                              ink: color(dark ? 0xF3F7FB : 0x18242E))
+                              ink: RGBAColor(hex: dark ? 0xF3F7FB : 0x18242E).nsColor)
             let detail = content.detail.map {
-                label($0, font: .systemFont(ofSize: 12.5), ink: color(dark ? 0xE6EDF5 : 0x273541))
+                label($0, font: .systemFont(ofSize: 12.5), ink: RGBAColor(hex: dark ? 0xE6EDF5 : 0x273541).nsColor)
             }
             let badgeColors = accentColors(for: .warning, dark: dark)
             let count = content.countText.map {
@@ -324,12 +324,12 @@ enum ToastHUD {
             }
             let tint = NSView(frame: bounds)
             tint.wantsLayer = true
-            tint.layer?.backgroundColor = color(dark ? 0x1E2937 : 0xFFFCF6)
+            tint.layer?.backgroundColor = RGBAColor(hex: dark ? 0x1E2937 : 0xFFFCF6).nsColor
                 .withAlphaComponent(style.reduceTransparency ? 1 : (dark ? 0.94 : 0.92)).cgColor
             surface.addSubview(tint)
 
             surface.layer?.borderColor = (dark ? NSColor.black.withAlphaComponent(0.40)
-                : color(0x515E6C).withAlphaComponent(0.28)).cgColor
+                : RGBAColor(hex: 0x515E6C).nsColor.withAlphaComponent(0.28)).cgColor
             if let innerEdge {
                 innerEdge.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
                 surface.addSubview(innerEdge)
@@ -415,23 +415,12 @@ enum ToastHUD {
     }
 
     private static func accentColors(for kind: Kind, dark: Bool) -> (ink: NSColor, wash: NSColor) {
-        switch kind {
-        case .success:
-            (color(dark ? 0xA5E9C0 : 0x215B43), color(dark ? 0x284535 : 0xE1F1E6))
-        case .information:
-            (color(dark ? 0xBED2E3 : 0x3B566D), color(dark ? 0x2B4052 : 0xE7EEF4))
-        case .warning:
-            (color(dark ? 0xFFE8D0 : 0x4D2813), color(dark ? 0x412F25 : 0xF8EAD5))
+        let (inkHex, washHex): (UInt32, UInt32) = switch kind {
+        case .success:     (dark ? 0xA5E9C0 : 0x215B43, dark ? 0x284535 : 0xE1F1E6)
+        case .information: (dark ? 0xBED2E3 : 0x3B566D, dark ? 0x2B4052 : 0xE7EEF4)
+        case .warning:     (dark ? 0xFFE8D0 : 0x4D2813, dark ? 0x412F25 : 0xF8EAD5)
         }
-    }
-
-    private static func color(_ rgb: Int) -> NSColor {
-        NSColor(
-            srgbRed: CGFloat(rgb >> 16 & 255) / 255,
-            green: CGFloat(rgb >> 8 & 255) / 255,
-            blue: CGFloat(rgb & 255) / 255,
-            alpha: 1
-        )
+        return (RGBAColor(hex: inkHex).nsColor, RGBAColor(hex: washHex).nsColor)
     }
 }
 

@@ -290,8 +290,7 @@ public final class PinManager: ObservableObject {
         let size = cgImage.pinSize(at: scale)
 
         let preferredOrigin = config.pinPosition == .original ? preferredScreenOriginAppKit : nil
-        let screen = preferredOrigin.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }
-            ?? NSScreen.main ?? NSScreen.screens.first
+        let screen = NSScreen.screen(for: preferredOrigin)
         let vis = screen?.visibleFrame ?? PinWindowController.defaultVisibleFrame
 
         let origin: NSPoint
@@ -977,8 +976,7 @@ public final class PinWindowController: NSObject, NSWindowDelegate {
 
     fileprivate func refreshDisplayBounds(dropPoint: NSPoint? = nil) {
         guard manager?.isUserHidden(self) != true else { return }
-        let dropScreen = dropPoint.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }
-        let screen = dropScreen ?? Self.screen(containing: window.frame)
+        let screen = NSScreen.containing(dropPoint) ?? Self.screen(containing: window.frame)
         guard let visible = screen?.visibleFrame, visible != visibleFrame else { return }
         visibleFrame = visible
         let scale = isFitToWindow ? Self.fitScale(for: baseSize, in: visible) : zoomScale
@@ -1434,47 +1432,34 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         return root
     }
 
+    private var managedLayers: [CALayer] {
+        [contentClipLayer, imageLayer, gripBackgroundLayer, gripMarkLayer, outerBorderLayer, innerBorderLayer, badgeLayer]
+    }
+
     private func configureStaticLayerProperties() {
-        contentClipLayer.actions = Self.disabledActions
+        for layer in managedLayers { layer.actions = Self.disabledActions }
         contentClipLayer.cornerRadius = Self.cornerRadius
         contentClipLayer.masksToBounds = true
 
-        imageLayer.actions = Self.disabledActions
         imageLayer.contentsGravity = .resize
         // Use .linear rather than .trilinear: on Apple Silicon macOS CoreAnimation, .trilinear
         // forces CPU mipmap generation + GPU mipmap pyramids (+~490 MB in WindowServer for 6x4K pins).
         imageLayer.minificationFilter = .linear
         imageLayer.magnificationFilter = .linear
 
-        gripBackgroundLayer.actions = Self.disabledActions
         gripBackgroundLayer.backgroundColor = CGColor(gray: 0.1, alpha: 0.7)
         gripBackgroundLayer.cornerRadius = 5
-        gripBackgroundLayer.isHidden = true
-
-        gripMarkLayer.actions = Self.disabledActions
         gripMarkLayer.backgroundColor = CGColor(gray: 1, alpha: 0.9)
-        gripMarkLayer.isHidden = true
-
-        contentClipLayer.addSublayer(imageLayer)
-        contentClipLayer.addSublayer(gripBackgroundLayer)
-        contentClipLayer.addSublayer(gripMarkLayer)
-
-        outerBorderLayer.actions = Self.disabledActions
-
-        innerBorderLayer.actions = Self.disabledActions
-        innerBorderLayer.isHidden = true
-
-        badgeLayer.actions = Self.disabledActions
         badgeLayer.contentsGravity = .resize
-        badgeLayer.isHidden = true
+        for layer in [gripBackgroundLayer, gripMarkLayer, innerBorderLayer, badgeLayer] { layer.isHidden = true }
+        for layer in [imageLayer, gripBackgroundLayer, gripMarkLayer] { contentClipLayer.addSublayer(layer) }
     }
 
     private func attachSublayers(to root: CALayer) {
         root.actions = Self.disabledActions
-        if contentClipLayer.superlayer !== root { root.addSublayer(contentClipLayer) }
-        if outerBorderLayer.superlayer !== root { root.addSublayer(outerBorderLayer) }
-        if innerBorderLayer.superlayer !== root { root.addSublayer(innerBorderLayer) }
-        if badgeLayer.superlayer !== root { root.addSublayer(badgeLayer) }
+        for layer in [contentClipLayer, outerBorderLayer, innerBorderLayer, badgeLayer] where layer.superlayer !== root {
+            root.addSublayer(layer)
+        }
         syncBackingScale(on: root)
     }
 
@@ -1485,17 +1470,10 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
     private func syncBackingScale(on root: CALayer? = nil) {
         let targetRoot = root ?? layer
         let scale = currentBackingScale
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        targetRoot?.contentsScale = scale
-        contentClipLayer.contentsScale = scale
-        imageLayer.contentsScale = scale
-        gripBackgroundLayer.contentsScale = scale
-        gripMarkLayer.contentsScale = scale
-        outerBorderLayer.contentsScale = scale
-        innerBorderLayer.contentsScale = scale
-        badgeLayer.contentsScale = scale
+        CATransaction.withoutActions {
+            targetRoot?.contentsScale = scale
+            for layer in managedLayers { layer.contentsScale = scale }
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -1534,17 +1512,19 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         lastImageKey = nil
         imageInvalidated = true
         endInteractions()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        layer?.contents = nil
+        CATransaction.withoutActions {
+            layer?.contents = nil
+            clearVisibleLayers(hideImage: false)
+        }
+    }
+
+    private func clearVisibleLayers(hideImage: Bool) {
         imageLayer.contents = nil
+        if hideImage { imageLayer.isHidden = true }
         badgeLayer.contents = nil
-        badgeLayer.isHidden = true
-        gripBackgroundLayer.isHidden = true
-        gripMarkLayer.isHidden = true
-        outerBorderLayer.isHidden = true
-        innerBorderLayer.isHidden = true
+        for layer in [badgeLayer, gripBackgroundLayer, gripMarkLayer, outerBorderLayer, innerBorderLayer] {
+            layer.isHidden = true
+        }
     }
 
     func endInteractions() {
@@ -1589,19 +1569,9 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
     }
 
     private func layoutLayers() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-
+        CATransaction.withoutActions {
         guard let owner, let image = owner.residentImage else {
-            imageLayer.contents = nil
-            imageLayer.isHidden = true
-            gripBackgroundLayer.isHidden = true
-            gripMarkLayer.isHidden = true
-            outerBorderLayer.isHidden = true
-            innerBorderLayer.isHidden = true
-            badgeLayer.contents = nil
-            badgeLayer.isHidden = true
+            clearVisibleLayers(hideImage: true)
             lastImageKey = nil
             return
         }
@@ -1668,13 +1638,11 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         if badgeText != nil {
             updateBadgeLayer()
         }
+        }
     }
 
     private func updateBadgeLayer() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-
+        CATransaction.withoutActions {
         guard let badge = badgeText else {
             badgeLayer.contents = nil
             badgeLayer.isHidden = true
@@ -1698,12 +1666,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         let scale = max(1, currentBackingScale)
         let pixelW = max(1, Int(ceil(layerRect.width * scale)))
         let pixelH = max(1, Int(ceil(layerRect.height * scale)))
-        guard let ctx = CGContext(
-            data: nil, width: pixelW, height: pixelH,
-            bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
+        guard let ctx = CGContext.makeSRGBPremultiplied(width: pixelW, height: pixelH, bytesPerRow: 0) else {
             badgeLayer.contents = nil
             badgeLayer.isHidden = true
             return
@@ -1727,6 +1690,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         badgeLayer.contentsScale = scale
         badgeLayer.contents = ctx.makeImage()
         badgeLayer.isHidden = false
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1824,13 +1788,6 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
         }
     }
 
-    private func pinMenuIcon(_ symbolName: String) -> NSImage? {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        img?.isTemplate = true
-        return img
-    }
-
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let owner, let manager = owner.manager else { return nil }
         let menu = NSMenu(title: L10n.tr("贴图", "Pin"))
@@ -1838,7 +1795,7 @@ private final class PinCanvasView: NSView, NSMenuItemValidation {
                  modifiers: NSEvent.ModifierFlags = .command, enabled: Bool = true) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
             item.keyEquivalentModifierMask = modifiers
-            item.image = pinMenuIcon(symbol)
+            item.image = NSImage.menuSymbol(symbol, pointSize: 12.5)
             item.target = self
             item.isEnabled = enabled
             menu.addItem(item)
