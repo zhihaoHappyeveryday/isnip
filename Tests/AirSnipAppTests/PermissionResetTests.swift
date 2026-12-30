@@ -41,6 +41,34 @@ final class PermissionResetTests: XCTestCase {
         ])
     }
 
+    @MainActor
+    func testConcurrentResetIsIgnoredUntilFirstCompletes() async {
+        var calls = 0
+        var finishFirst: ((Bool) -> Void)?
+        var relaunches = 0
+        PermissionReset.accessibility.resetAndRelaunch(reset: { _, complete in
+            calls += 1
+            finishFirst = complete
+        }, relaunch: { _ in
+            relaunches += 1
+        }, reportFailure: {})
+        // Overlapping call while first reset is still in flight must be ignored.
+        PermissionReset.accessibility.resetAndRelaunch(reset: { _, complete in
+            calls += 1
+            complete(true)
+        }, relaunch: { _ in
+            relaunches += 1
+        }, reportFailure: {})
+        XCTAssertEqual(calls, 1)
+        finishFirst?(true)
+        XCTAssertEqual(relaunches, 1)
+        // Once completed, a subsequent reset is accepted again.
+        XCTAssertEqual(recordActions(.accessibility), [
+            ["reset", "Accessibility"],
+            ["relaunch", "--request-accessibility"],
+        ])
+    }
+
     func testResetProcessReportsEarlyExitAndNonzeroStatus() throws {
         for code in [0, 7] {
             let process = Process()

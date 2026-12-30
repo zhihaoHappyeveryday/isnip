@@ -146,7 +146,12 @@ public enum ScreenCaptureService {
         delegate.requestRestart(arguments: extraArguments)
     }
 
+    private static var isShowingPermissionGuidance = false
+
     public static func showPermissionGuidanceAlert(error _: Error? = nil) {
+        guard !isShowingPermissionGuidance else { return }
+        isShowingPermissionGuidance = true
+        defer { isShowingPermissionGuidance = false }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -363,6 +368,8 @@ enum PermissionReset {
     static let requestScreenCaptureArgument = "--request-screen-capture"
     static let requestAccessibilityArgument = "--request-accessibility"
 
+    private static var isResetting = false
+
     func resetAndRelaunch(
         reset: @escaping @MainActor (String, @escaping @MainActor (Bool) -> Void) -> Void = { permission, reply in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -375,11 +382,17 @@ enum PermissionReset {
             ToastHUD.show(L10n.tr("权限重置失败，可重试", "Could not reset permissions. Try again."), kind: .warning)
         }
     ) {
+        guard !Self.isResetting else { return }
+        Self.isResetting = true
+        func finish(_ action: () -> Void) {
+            Self.isResetting = false
+            action()
+        }
         func accessibility(afterScreenReset screen: Bool) {
             reset("Accessibility") { success in
-                if screen { relaunch([Self.requestScreenCaptureArgument]) }
-                else if success { relaunch([Self.requestAccessibilityArgument]) }
-                else { reportFailure() }
+                if screen { finish { relaunch([Self.requestScreenCaptureArgument]) } }
+                else if success { finish { relaunch([Self.requestAccessibilityArgument]) } }
+                else { finish { reportFailure() } }
             }
         }
         if self == .screenRecordingAndAccessibility { reset("ScreenCapture", accessibility) }
@@ -943,6 +956,7 @@ public enum OutputService {
     }
 
     static func showSaveFailure(_ config: AirSnipConfig, error: Error) {
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L10n.tr("保存失败", "Failed to Save", in: config.language)

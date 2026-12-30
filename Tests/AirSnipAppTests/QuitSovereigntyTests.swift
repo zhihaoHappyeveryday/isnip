@@ -72,6 +72,7 @@ final class QuitSovereigntyTests: XCTestCase {
         defer { try? fm.removeItem(at: manifestURL) }
 
         let app = AirSnipAppController(configURL: fixture.app.configURL, pinPasteboard: fixture.board)
+        defer { app.pinManager.finishQuit(true) }
         await withCheckedContinuation { done in
             app.updateConfig({
                 $0.language = .en
@@ -368,6 +369,40 @@ final class QuitSovereigntyTests: XCTestCase {
         }
         XCTAssertNil(weakDelegate, "AirSnipAppDelegate must not leak via willPowerOffNotification observer")
         NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willPowerOffNotification, object: NSWorkspace.shared)
+    }
+
+    @MainActor
+    func testRequestRestartClearsRestartArgumentsWhenTerminateDeclines() async throws {
+        let fixture = try PinAnnotationFixture {
+            $0.language = .zhHans
+            $0.pinHistoryLimit = 5
+        }
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        defer { app.pinManager.finishQuit(true) }
+        XCTAssertTrue(app.pinManager.createPin(cgImage: try makeImage(width: 32, height: 24), backingScale: 1, preferredScreenOriginAppKit: nil, config: fixture.config))
+        app.pinManager.history.canWrite = { _ in false }
+
+        let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+        var triggerCalls = 0
+        delegate.triggerTerminate = { triggerCalls += 1 }
+        delegate.requestRestart(arguments: [PermissionReset.requestScreenCaptureArgument])
+        XCTAssertEqual(triggerCalls, 1)
+        XCTAssertNil(delegate.restartArguments, "restartArguments must be cleared if terminate declines re-entry")
+
+        // Subsequent normal quit must not inherit stale restart arguments.
+        var capturedPrompt: QuitBlockerPrompt?
+        let prompted = expectation(description: "Subsequent normal quit prompt shown")
+        delegate.quitReply = { _, _ in }
+        delegate.confirmForceQuit = { prompt in
+            capturedPrompt = prompt
+            prompted.fulfill()
+            return false
+        }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        await fulfillment(of: [prompted], timeout: 3)
+        XCTAssertEqual(capturedPrompt?.isRestart, false)
+        XCTAssertEqual(capturedPrompt?.forceButtonTitle, "仍要退出")
     }
 
     @MainActor

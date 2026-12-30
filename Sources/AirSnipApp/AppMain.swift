@@ -1244,7 +1244,8 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
         guard currentQuit == nil, !isConfirmingForceQuit else { return }
         isSystemPoweringOff = false
         restartArguments = arguments
-        NSApp.terminate(nil)
+        defer { restartArguments = nil }
+        triggerTerminate()
     }
 
     public override init() {

@@ -95,6 +95,7 @@ public final class OCRBubbleManager: ObservableObject {
                                         "Unsaved screenshots may be lost. Save them before restarting.", in: language)
         alert.addButton(withTitle: L10n.tr("取消", "Cancel", in: language))
         alert.addButton(withTitle: L10n.tr("重新启动 iSnip", "Restart iSnip", in: language))
+        NSApp.activate(ignoringOtherApps: true)
         return alert.runModal() == .alertSecondButtonReturn
     }
     @Published public var sourceImage: CGImage?
