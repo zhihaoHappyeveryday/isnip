@@ -296,12 +296,15 @@ final class PinHistoryPerformanceTests: XCTestCase {
             let actual = await withCheckedContinuation { done in bounded.pinManager.history.readEffectiveLimit { done.resume(returning: $0) } }
             XCTAssertEqual(actual, AirSnipConfig.pinHistoryLimitRange.upperBound)
             await withCheckedContinuation { done in bounded.flushPreferences { done.resume() } }
-            let corrupt = Data([0x7b, 0, 1])
-            try corrupt.write(to: manifest)
+            let fm = FileManager.default
+            try? fm.removeItem(at: manifest)
+            try fm.createDirectory(at: manifest, withIntermediateDirectories: false)
             let cold = AirSnipAppController(configURL: configURL, pinPasteboard: board)
             await withCheckedContinuation { done in cold.updateConfig({ $0.pinHistoryLimit = 7 }) { done.resume() } }
-            XCTAssertEqual(try Data(contentsOf: manifest), corrupt)
+            var isDir: ObjCBool = false
+            XCTAssertTrue(fm.fileExists(atPath: manifest.path, isDirectory: &isDir) && isDir.boolValue)
             XCTAssertNotEqual(cold.config.pinHistoryLimit, 7)
+            try? fm.removeItem(at: manifest)
         }
     }
 
@@ -376,13 +379,16 @@ final class PinHistoryPerformanceTests: XCTestCase {
             config.pinHistoryLimit = 0
             try config.save(to: app.configURL)
             let manifest = ClosedPinHistory.manifestURL(for: app.configURL)
-            let broken = Data("incomplete".utf8)
-            try broken.write(to: manifest)
+            let fm = FileManager.default
+            try? fm.removeItem(at: manifest)
+            try fm.createDirectory(at: manifest, withIntermediateDirectories: false)
             let reopened = AirSnipAppController(configURL: app.configURL, pinPasteboard: board)
             try self.openPin(width: 39, in: reopened)
             reopened.pinManager.closeAll()
             await withCheckedContinuation { done in reopened.pinManager.finishHistoryWrites { done.resume() } }
-            XCTAssertEqual(try Data(contentsOf: manifest), broken)
+            var isDir: ObjCBool = false
+            XCTAssertTrue(fm.fileExists(atPath: manifest.path, isDirectory: &isDir) && isDir.boolValue)
+            try fm.removeItem(at: manifest)
             let repaired = try JSONSerialization.data(withJSONObject: ["effectiveLimit": 20, "records": [], "filesToRemove": []])
             try repaired.write(to: manifest, options: .atomic)
             await withCheckedContinuation { done in reopened.triggerPinOrRestore { done.resume() } }

@@ -48,8 +48,8 @@ struct PinSnapshot {
 }
 
 final class ClosedPinHistory: @unchecked Sendable {
-    enum Failure {
-        case savePin, trim, saveLimit
+    enum Failure: Equatable {
+        case savePin, trim, saveLimit, manifestUnreadable
     }
 
     private struct HistoryRootIdentity: Codable, Hashable {
@@ -127,6 +127,24 @@ final class ClosedPinHistory: @unchecked Sendable {
         // Register files before writing. Publishing a saved record takes its files off this list.
         // Retired records and unfinished writes stay listed until their files are removed.
         let cleanupCandidates: Set<PinFiles>
+
+        private enum CodingKeys: String, CodingKey {
+            case records, effectiveLimit
+            case cleanupCandidates = "filesToRemove"
+        }
+    }
+
+    private struct Lossy<Value: Decodable>: Decodable {
+        let value: Value?
+        init(from decoder: Decoder) throws {
+            value = try? Value(from: decoder)
+        }
+    }
+
+    private struct TolerantManifest: Decodable {
+        let records: Lossy<[Lossy<Record>]>?
+        let effectiveLimit: Lossy<Int>?
+        let cleanupCandidates: Lossy<[Lossy<PinFiles>]>?
 
         private enum CodingKeys: String, CodingKey {
             case records, effectiveLimit
@@ -287,6 +305,10 @@ final class ClosedPinHistory: @unchecked Sendable {
         configURL.deletingPathExtension().appendingPathExtension("pin-history.json")
     }
 
+    static func corruptBackupURL(for manifestURL: URL) -> URL {
+        manifestURL.deletingPathExtension().appendingPathExtension("corrupt.json")
+    }
+
     init(configURL: URL?, limit: Int = AirSnipConfig.defaultPinHistoryLimit,
          beforeLoad: @escaping () -> Void = {}, readImage: @escaping (URL) -> CGImage? = ClosedPinHistory.readImageFile) {
         privateRoot = (configURL?.deletingPathExtension() ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
@@ -306,11 +328,28 @@ final class ClosedPinHistory: @unchecked Sendable {
 
     private func loadManifest() {
         guard let manifestURL else { return }
+        let data: Data
+        do {
+            data = try Data(contentsOf: manifestURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return
+        } catch {
+            if !unreadableManifest { report(.manifestUnreadable) }
+            unreadableManifest = true
+            return
+        }
         let manifest: Manifest
-        do { manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL)) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
-        catch {
-            if !unreadableManifest { report(.saveLimit) }
+        do {
+            manifest = try JSONDecoder().decode(Manifest.self, from: data)
+        } catch is DecodingError {
+            guard let recovered = recoverManifest(from: data, at: manifestURL) else {
+                if !unreadableManifest { report(.manifestUnreadable) }
+                unreadableManifest = true
+                return
+            }
+            manifest = recovered
+        } catch {
+            if !unreadableManifest { report(.manifestUnreadable) }
             unreadableManifest = true
             return
         }
@@ -326,6 +365,31 @@ final class ClosedPinHistory: @unchecked Sendable {
         cleanUnusedFiles()
         _ = enforceLimit()
         writeNext()
+    }
+
+    private func recoverManifest(from rawData: Data, at manifestURL: URL) -> Manifest? {
+        guard canCommitManifest() else { return nil }
+        let recovered: Manifest
+        if let tolerant = try? JSONDecoder().decode(TolerantManifest.self, from: rawData),
+           tolerant.records?.value != nil || tolerant.cleanupCandidates?.value != nil {
+            let effectiveLimit = tolerant.effectiveLimit?.value.map(AirSnipConfig.clampedPinHistoryLimit) ?? limit
+            let validRecords = (tolerant.records?.value ?? []).compactMap(\.value).filter { $0.files.dayDirectory.isFileURL }
+            let validCleanup = Set((tolerant.cleanupCandidates?.value ?? []).compactMap(\.value).filter { $0.dayDirectory.isFileURL })
+            recovered = Manifest(records: validRecords, effectiveLimit: effectiveLimit, cleanupCandidates: validCleanup)
+        } else {
+            recovered = Manifest(records: [], effectiveLimit: limit, cleanupCandidates: [])
+        }
+        let backupURL = Self.corruptBackupURL(for: manifestURL)
+        do {
+            let cleanData = try JSONEncoder().encode(recovered)
+            try FileManager.default.createDirectory(at: manifestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try rawData.write(to: backupURL, options: .atomic)
+            try cleanData.write(to: manifestURL, options: .atomic)
+            NSLog("iSnip: auto-repaired closed pin manifest (backup: %@, kept %d records)", backupURL.lastPathComponent, recovered.records.count)
+            return recovered
+        } catch {
+            return nil
+        }
     }
 
     func remember(_ transfer: Transfer, root: @escaping () -> URL, closedAt: Date) {

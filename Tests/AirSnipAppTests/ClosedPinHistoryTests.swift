@@ -275,6 +275,197 @@ final class ClosedPinHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyAndMixedManifestSilentlyAutoRepairsPreservingDiskFilesAndValidEntries() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let day = root.appendingPathComponent("2026-11-21", isDirectory: true)
+        try fm.createDirectory(at: day, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("config.json")
+        let manifestURL = ClosedPinHistory.manifestURL(for: configURL)
+        let backupURL = ClosedPinHistory.corruptBackupURL(for: manifestURL)
+
+        // Seed one valid latest-schema pin via normal save so we have a real valid record + file fingerprint.
+        let validSnapshot = try makeSnapshot(width: 44, text: "keep-valid")
+        await savePin(validSnapshot, under: root, configURL: configURL)
+        let validManifestObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        let validRecords = try XCTUnwrap(validManifestObj["records"] as? [[String: Any]])
+        XCTAssertEqual(validRecords.count, 1)
+
+        // Create legacy v1.0.5 files on disk and append a legacy record missing `baseName`.
+        let legacyID = UUID()
+        let legacyImage = day.appendingPathComponent("\(legacyID.uuidString).png")
+        let legacyText = day.appendingPathComponent("\(legacyID.uuidString).txt")
+        let legacyImageBytes = Data("legacy-png-bytes".utf8)
+        let legacyTextBytes = Data("legacy-txt-bytes".utf8)
+        try legacyImageBytes.write(to: legacyImage)
+        try legacyTextBytes.write(to: legacyText)
+        let legacyRecord: [String: Any] = [
+            "files": [
+                "dayDirectory": day.absoluteString,
+                "id": legacyID.uuidString,
+                "hasOriginalText": true
+            ],
+            "displayState": try XCTUnwrap(validRecords[0]["displayState"])
+        ]
+        let mixedPayload: [String: Any] = [
+            "effectiveLimit": 15,
+            "records": [legacyRecord, validRecords[0]],
+            "filesToRemove": []
+        ]
+        let originalMixedBytes = try JSONSerialization.data(withJSONObject: mixedPayload)
+        try originalMixedBytes.write(to: manifestURL)
+
+        var failures: [ClosedPinHistory.Failure] = []
+        let gate = DispatchSemaphore(value: 0)
+        let history = ClosedPinHistory(configURL: configURL, limit: 20, beforeLoad: {
+            _ = gate.wait(timeout: .now() + 3)
+        })
+        history.onFailure = { failures.append($0) }
+        gate.signal()
+
+        let effectiveLimit = await withCheckedContinuation { done in
+            history.readEffectiveLimit { done.resume(returning: $0) }
+        }
+        XCTAssertEqual(effectiveLimit, 15)
+        XCTAssertTrue(failures.isEmpty, "Auto-repair must finish silently without startup warning failure")
+        XCTAssertEqual(try Data(contentsOf: backupURL), originalMixedBytes)
+        // Legacy files on disk must remain untouched.
+        XCTAssertEqual(try Data(contentsOf: legacyImage), legacyImageBytes)
+        XCTAssertEqual(try Data(contentsOf: legacyText), legacyTextBytes)
+        // Rewritten manifest must contain only the valid latest-schema record and decode cleanly.
+        let rewrittenObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        XCTAssertEqual(rewrittenObj["effectiveLimit"] as? Int, 15)
+        XCTAssertEqual((rewrittenObj["records"] as? [Any])?.count, 1)
+
+        let restored = await restoreLast(from: history)
+        XCTAssertEqual(restored?.image.width, 44)
+        XCTAssertEqual(restored?.originalText, "keep-valid")
+    }
+
+    @MainActor
+    func testCorruptManifestVariantsAndWrongTypeEffectiveLimitAutoRepairWithSingleBackup() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("config.json")
+        let manifestURL = ClosedPinHistory.manifestURL(for: configURL)
+        let backupURL = ClosedPinHistory.corruptBackupURL(for: manifestURL)
+
+        // Prepare one valid record to reuse in the wrong-type effectiveLimit case.
+        await savePin(try makeSnapshot(width: 52, text: "survives-bad-limit"), under: root, configURL: configURL)
+        let validObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        let validRecords = try XCTUnwrap(validObj["records"] as? [[String: Any]])
+
+        // 1. Wrong-type effectiveLimit ("20") with valid records -> preserves valid records & uses fallback limit.
+        let wrongLimitBytes = try JSONSerialization.data(withJSONObject: [
+            "effectiveLimit": "20",
+            "records": validRecords,
+            "filesToRemove": []
+        ])
+        try wrongLimitBytes.write(to: manifestURL)
+        var failures: [ClosedPinHistory.Failure] = []
+        let gate1 = DispatchSemaphore(value: 0)
+        let h1 = ClosedPinHistory(configURL: configURL, limit: 12, beforeLoad: { _ = gate1.wait(timeout: .now() + 3) })
+        h1.onFailure = { failures.append($0) }
+        gate1.signal()
+        let lim1 = await withCheckedContinuation { done in h1.readEffectiveLimit { done.resume(returning: $0) } }
+        XCTAssertEqual(lim1, 12)
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: backupURL), wrongLimitBytes)
+        let restored1 = await restoreLast(from: h1)
+        XCTAssertEqual(restored1?.image.width, 52)
+        XCTAssertEqual(restored1?.originalText, "survives-bad-limit")
+
+        // 2. Empty object `{}` (missing records/filesToRemove) -> clean empty reset, overwrites single backup.
+        let emptyObjBytes = Data("{}".utf8)
+        try emptyObjBytes.write(to: manifestURL)
+        let gate2 = DispatchSemaphore(value: 0)
+        let h2 = ClosedPinHistory(configURL: configURL, limit: 9, beforeLoad: { _ = gate2.wait(timeout: .now() + 3) })
+        h2.onFailure = { failures.append($0) }
+        gate2.signal()
+        let lim2 = await withCheckedContinuation { done in h2.readEffectiveLimit { done.resume(returning: $0) } }
+        XCTAssertEqual(lim2, 9)
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: backupURL), emptyObjBytes)
+
+        // 3. Truncated JSON -> clean empty reset, overwrites single backup (no backup file proliferation).
+        let truncatedBytes = Data("{\"records\":[".utf8)
+        try truncatedBytes.write(to: manifestURL)
+        let gate3 = DispatchSemaphore(value: 0)
+        let h3 = ClosedPinHistory(configURL: configURL, limit: 11, beforeLoad: { _ = gate3.wait(timeout: .now() + 3) })
+        h3.onFailure = { failures.append($0) }
+        gate3.signal()
+        let lim3 = await withCheckedContinuation { done in h3.readEffectiveLimit { done.resume(returning: $0) } }
+        XCTAssertEqual(lim3, 11)
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: backupURL), truncatedBytes)
+        let backupMatches = try fm.contentsOfDirectory(atPath: root.path).filter { $0.contains("corrupt") }
+        XCTAssertEqual(backupMatches, [backupURL.lastPathComponent])
+    }
+
+    @MainActor
+    func testAutoRepairFailureFallsBackToManifestUnreadableAndTransientIODoesNotReportSaveLimit() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("config.json")
+        let manifestURL = ClosedPinHistory.manifestURL(for: configURL)
+        let backupURL = ClosedPinHistory.corruptBackupURL(for: manifestURL)
+
+        // Case 1: Corrupt manifest, but backup destination is occupied by a directory (permission-independent write failure).
+        let corruptBytes = Data("{bad json".utf8)
+        try corruptBytes.write(to: manifestURL)
+        try fm.createDirectory(at: backupURL, withIntermediateDirectories: false)
+
+        let reportedRepairFail = expectation(description: "Reported manifestUnreadable when backup write fails")
+        var repairFailures: [ClosedPinHistory.Failure] = []
+        let gate1 = DispatchSemaphore(value: 0)
+        let h1 = ClosedPinHistory(configURL: configURL, limit: 10, beforeLoad: { _ = gate1.wait(timeout: .now() + 3) })
+        h1.onFailure = { failure in
+            repairFailures.append(failure)
+            if failure == .manifestUnreadable { reportedRepairFail.fulfill() }
+        }
+        gate1.signal()
+        await fulfillment(of: [reportedRepairFail], timeout: 3)
+        XCTAssertEqual(repairFailures, [.manifestUnreadable])
+        XCTAssertEqual(try Data(contentsOf: manifestURL), corruptBytes)
+        // Updating limit while manifest is unreadable still fails and reports .saveLimit specifically.
+        let applied = await withCheckedContinuation { done in h1.updateLimit(to: 5) { done.resume(returning: $0) } }
+        XCTAssertEqual(applied, 10)
+        XCTAssertEqual(repairFailures, [.manifestUnreadable, .saveLimit])
+
+        // Case 2: Transient I/O unreadable (directory placeholder at manifestURL) reports .manifestUnreadable, not .saveLimit.
+        try fm.removeItem(at: backupURL)
+        try fm.removeItem(at: manifestURL)
+        try fm.createDirectory(at: manifestURL, withIntermediateDirectories: false)
+
+        let reportedIO = expectation(description: "Reported manifestUnreadable on EISDIR")
+        var ioFailures: [ClosedPinHistory.Failure] = []
+        let gate2 = DispatchSemaphore(value: 0)
+        let h2 = ClosedPinHistory(configURL: configURL, limit: 10, beforeLoad: { _ = gate2.wait(timeout: .now() + 3) })
+        h2.onFailure = { failure in
+            ioFailures.append(failure)
+            if failure == .manifestUnreadable { reportedIO.fulfill() }
+        }
+        gate2.signal()
+        await fulfillment(of: [reportedIO], timeout: 3)
+        XCTAssertEqual(ioFailures, [.manifestUnreadable])
+        var isDir: ObjCBool = false
+        XCTAssertTrue(fm.fileExists(atPath: manifestURL.path, isDirectory: &isDir) && isDir.boolValue)
+
+        // Verify distinct localized copy for .manifestUnreadable vs .saveLimit.
+        let unreadableCopy = PinManager.historyFailureMessage(for: .manifestUnreadable, language: .zhHans)
+        let saveLimitCopy = PinManager.historyFailureMessage(for: .saveLimit, language: .zhHans)
+        XCTAssertEqual(unreadableCopy.title, "贴图历史暂不可读")
+        XCTAssertEqual(unreadableCopy.detail, "请检查目录权限或磁盘状态")
+        XCTAssertEqual(saveLimitCopy.title, "无法保存可恢复贴图数")
+        XCTAssertNotEqual(unreadableCopy.title, saveLimitCopy.title)
+    }
+
+    @MainActor
     private func savePin(_ snapshot: PinSnapshot, under root: URL, configURL: URL) async {
         let history = ClosedPinHistory(configURL: configURL)
         history.remember([snapshot], historyRoot: root)

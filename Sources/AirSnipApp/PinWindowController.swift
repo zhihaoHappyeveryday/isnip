@@ -444,24 +444,34 @@ public final class PinManager: ObservableObject {
         })
     }
 
-    private func showHistoryFailure(_ failure: ClosedPinHistory.Failure) {
-        let language = getConfig?().language
+    static func historyFailureMessage(for failure: ClosedPinHistory.Failure, language: AppLanguage?) -> (title: String, detail: String?) {
         switch failure {
         case .savePin:
-            showHistoryWarning("暂未写入历史目录，已保留可恢复副本", "Could not write the history directory. A recoverable copy was kept.")
+            return (
+                L10n.tr("暂未写入历史目录，已保留可恢复副本", "Could not write the history directory. A recoverable copy was kept.", in: language),
+                nil
+            )
         case .trim:
-            ToastHUD.show(
+            return (
                 L10n.tr("无法更新可恢复贴图数", "Could not update the recoverable pin limit", in: language),
-                kind: .warning,
-                detail: L10n.tr("请再试一次", "Please try again", in: language)
+                L10n.tr("请再试一次", "Please try again", in: language)
             )
         case .saveLimit:
-            ToastHUD.show(
+            return (
                 L10n.tr("无法保存可恢复贴图数", "Could not save the recoverable pin limit", in: language),
-                kind: .warning,
-                detail: L10n.tr("请再试一次", "Please try again", in: language)
+                L10n.tr("请再试一次", "Please try again", in: language)
+            )
+        case .manifestUnreadable:
+            return (
+                L10n.tr("贴图历史暂不可读", "Pin history is temporarily unreadable", in: language),
+                L10n.tr("请检查目录权限或磁盘状态", "Check directory permissions or disk status", in: language)
             )
         }
+    }
+
+    private func showHistoryFailure(_ failure: ClosedPinHistory.Failure) {
+        let message = Self.historyFailureMessage(for: failure, language: getConfig?().language)
+        ToastHUD.show(message.title, kind: .warning, detail: message.detail)
     }
 
     private func showHistoryWarning(_ zh: String, _ en: String) {
