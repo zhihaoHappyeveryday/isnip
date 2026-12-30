@@ -82,8 +82,14 @@ public final class OCRBubbleManager: ObservableObject {
     @Published public var isRecognizing: Bool = false
     @Published public var errorMessage: String?
     @Published private(set) var recognitionPhase: OCRRecovery.Phase = .healthy
+    @Published private(set) var isSlowWarmup: Bool = false
     @Published private(set) var storageAdvice: OCRStorageAdvice?
     @Published private(set) var feedbackID: UUID?
+    var scheduleSlowWarmup: FeedbackScheduler = scheduleFeedback
+    private var warmedLanguages: Set<String> = []
+    private var cancelSlowWarmup: (@MainActor () -> Void)?
+    private static let slowWarmupDelay: TimeInterval = 2.5
+    private static let slowWarmupMaxImageHeight = 4000
     private var diagnosticSummary: String?
     private var confirmingRestart = false
     var restart: () -> Void = { ScreenCaptureService.relaunchApplication(extraArguments: []) }
@@ -286,13 +292,37 @@ public final class OCRBubbleManager: ObservableObject {
         if showFallbackPanel != nil {
             recognitionProgressTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, current(), let self else { return }
+                guard !Task.isCancelled, current(), let self, !self.isSlowWarmup else { return }
                 self.recognitionProgressToast = ToastHUD.show(
                     L10n.tr("正在识别", "Recognizing Text", in: self.appLanguage),
                     kind: .information, detail: L10n.tr("点击取消", "Click to cancel", in: self.appLanguage),
                     duration: .infinity, sourceDisplayID: self.recognitionDisplayID,
                     onClick: { [weak self] in if current() { self?.dismiss() } }
                 )
+            }
+        }
+
+        if !warmedLanguages.contains(profile.language), image.height <= Self.slowWarmupMaxImageHeight {
+            cancelSlowWarmup = scheduleSlowWarmup(Self.slowWarmupDelay) { [weak self] in
+                guard current(), let self, self.isRecognizing, self.recognitionPhase == .healthy else { return }
+                self.cancelSlowWarmup = nil
+                self.isSlowWarmup = true
+                if showFallbackPanel != nil {
+                    self.recognitionProgressTask?.cancel()
+                    self.recognitionProgressTask = nil
+                    self.recognitionProgressToast = ToastHUD.show(
+                        L10n.tr("正在识别", "Recognizing Text", in: self.appLanguage),
+                        kind: .information,
+                        detail: L10n.tr(
+                            "首次初始化离线识字引擎（约 20–30 秒）· 点击取消",
+                            "First-time model setup (~20–30s) · Click to cancel",
+                            in: self.appLanguage
+                        ),
+                        duration: .infinity,
+                        sourceDisplayID: self.recognitionDisplayID,
+                        onClick: { [weak self] in if current() { self?.dismiss() } }
+                    )
+                }
             }
         }
 
@@ -307,9 +337,9 @@ public final class OCRBubbleManager: ObservableObject {
                     guard current(), let self else { return }
                     self.recognitionPhase = phase
                     guard current() else { return }
-                    if phase == .rescuing(slow: false) {
+                    if case .rescuing = phase {
                         self.stopRecognitionProgress()
-                        showFallbackPanel?()
+                        if phase == .rescuing(slow: false) { showFallbackPanel?() }
                     }
                 }
                 recognition = .success(result)
@@ -331,6 +361,9 @@ public final class OCRBubbleManager: ObservableObject {
             guard current() else { return }
             switch recognition {
             case .success(let result):
+                if result.hasText {
+                    self.warmedLanguages.insert(profile.language)
+                }
                 if attempt.diagnostics.volume?.isLow == true {
                     self.storageAdvice = .low
                     guard current() else { return }
@@ -417,6 +450,9 @@ public final class OCRBubbleManager: ObservableObject {
     private func stopRecognitionProgress() {
         recognitionProgressTask?.cancel()
         recognitionProgressTask = nil
+        cancelSlowWarmup?()
+        cancelSlowWarmup = nil
+        isSlowWarmup = false
         if let recognitionProgressToast {
             ToastHUD.dismiss(recognitionProgressToast)
             self.recognitionProgressToast = nil
@@ -834,6 +870,9 @@ private struct OCRBubbleCardView: View {
                         ProgressView().controlSize(.small)
                         if case .rescuing = manager.recognitionPhase {
                             Text(L10n.tr("正在恢复文字识别服务…", "Restoring text recognition…", in: lang))
+                        } else if manager.isSlowWarmup {
+                            Text(L10n.tr("首次初始化离线识字引擎…", "Initializing offline OCR…", in: lang))
+                                .foregroundStyle(p.inkPrimary)
                         } else {
                             Text(L10n.tr("识别中…", "Recognizing…", in: lang))
                                 .foregroundStyle(p.inkSecondary)
@@ -846,6 +885,20 @@ private struct OCRBubbleCardView: View {
                                 if manager.feedbackID == action { manager.dismiss() }
                             }
                             if manager.canRestartOCR { restartButton(action, lang: lang) }
+                        }
+                    } else if manager.isSlowWarmup, let action = manager.feedbackID {
+                        Text(L10n.tr(
+                            "首次安装或系统更新后需初始化系统模型（约 20–30 秒），之后将秒速识别",
+                            "First-time model setup after install or macOS updates takes ~20–30s. Future runs are instant.",
+                            in: lang
+                        ))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.inkSecondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 24)
+                        MagpieTextAction(L10n.tr("取消", "Cancel", in: lang)) {
+                            if manager.feedbackID == action { manager.dismiss() }
                         }
                     }
                 }
