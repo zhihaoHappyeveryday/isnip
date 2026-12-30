@@ -4,9 +4,9 @@
 
 **Blocked by:** 03: 退出实阻全量盘点、双按钮逃生门与强退/强重启闭环
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 以改动前基线为固定锚点完成并行双轴代码复审（Standards + Spec），逐条确认并修复全部有效缺陷或边界缺口。
-- [ ] 隔离执行全部三道质量门禁且零失败：发布策略检查通过、全量隔离 `swift test` 零失败（零新增跳过）、隔离打包与深度签名冒烟测试通过。
-- [ ] 核对热路径零侵入、零新增外部依赖、零修改 `GLOSSARY.md`、`Info.plist`、`CHANGELOG.md` 与 `/Applications/iSnip.app`，并确认无遗留临时文件或孤儿进程。
-- [ ] 将最终提交哈希、单测统计与门禁实证结果回填至 ADR 0010、设计规格与本执行清单，全部工单标记完成。
+- [x] 以改动前基线为固定锚点完成并行双轴代码复审（Standards + Spec），逐条确认并修复全部有效缺陷或边界缺口（`e150999`、`e7077ea`）。
+- [x] 隔离执行全部三道质量门禁且零失败：发布策略检查通过（`release-policy: ok (iSnip v1.0.18, build 44)`）、全量隔离 `swift test` 零失败（`AirSnipCoreTests` 145/0 + `AirSnipAppTests` 489/0，零新增跳过）、隔离打包与深度签名冒烟测试通过（`smoke-test: ok (iSnip v1.0.18)`）。
+- [x] 核对热路径零侵入、零新增外部依赖、零修改 `GLOSSARY.md`、`Info.plist`、`CHANGELOG.md` 与 `/Applications/iSnip.app`，并确认无遗留临时文件或孤儿进程。
+- [x] 将最终提交哈希、单测统计与门禁实证结果回填至 ADR 0010、设计规格与本执行清单，全部工单标记完成。

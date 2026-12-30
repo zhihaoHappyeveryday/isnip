@@ -78,3 +78,14 @@
 - **AC-4（实阻全量盘点与强退/强重启闭环）**：有真实未保全项（文件保存失败含已关贴图、贴图写盘失败/超时、剪贴板超时）时，先干净回复 `quitReply(false)` 并清理剪贴板 quit waiter，非系统关机时通过可注入确认 seam 列出全部实时受影响项；选「取消」保留现场，选「仍要退出 / 仍要重启」完整释放窗口/子进程并在重启路径拉起 `RestartWaiter`；系统关机时不弹阻塞框。
 - **AC-5（零退化与三道隔离门禁）**：`python3 scripts/test-release-policy.py`、全量隔离 `swift test`、隔离 `sh scripts/test-app-smoke.sh` 全部 0 失败；既有测试除 2 条瞬时不可读夹具按 ADR 0010 迁移外零削弱；不修改 `/Applications/iSnip.app`、`Info.plist`、`CHANGELOG.md`、`GLOSSARY.md` 与 `Package.swift`。
 - **DoD**：4 张垂直切片工单逐票 TDD 绿灯与原子提交、完成并行双轴代码复审（Standards + Spec）、通过三道隔离门禁并回填实测结果至 [ADR 0010](adr/0010-manifest-recovery-and-quit-sovereignty.md) 与工单状态。
+
+---
+
+## 5. 实测验证结果（2026-12-30）
+
+- **提交链**：`af2b3a0` → `6d49a5d` → `eb11f8c` → `e150999` → `e7077ea`
+- **双轴代码复审（Standards + Spec）**：已逐项修复 `isSystemPoweringOff` 取消复位、Prompt 代际防重复弹窗、`pendingForceQuit` 拒绝回调自动解武装、英文分号/提示本地化及 `ClosedPinHistory` 瞬时双计窗口，并补全 5 处生命周期模态激活与重入守卫。
+- **三道隔离门禁**：
+  1. `python3 scripts/test-release-policy.py`：`release-policy: ok (iSnip v1.0.18, build 44)`
+  2. 全量隔离 `swift test`：`AirSnipCoreTests` 145 executed（8 skipped, 0 failures）+ `AirSnipAppTests` 489 executed（12 skipped, 0 failures）= **634 executed, 0 failures**
+  3. 隔离 `sh scripts/test-app-smoke.sh`：`PackagedSmokeTests.testPackagedApp` 通过，`smoke-test: ok (iSnip v1.0.18)`

@@ -1,6 +1,6 @@
 # 0010：贴图历史清单按错分流自愈、最新格式为准与退出主权边界
 
-**状态：设计已对齐（含 Pre-mortem 盲点修正与瘦身），待实施。** 2026-12-30 · 基线 `refactor/remove-translation@f1e8736`（`v1.0.18`）。修订 [ADR 0002](0002-keep-closed-pins-by-date.md) 中“旧格式持久记录仍可恢复”条款及 Batch 4 #18 对不可读清单的处理边界。
+**状态：已实施并通过三道隔离质量门禁。** 2026-12-30 · 基线 `refactor/remove-translation@f1e8736`（`v1.0.18`）· 实施提交 `af2b3a0..e7077ea`。修订 [ADR 0002](0002-keep-closed-pins-by-date.md) 中“旧格式持久记录仍可恢复”条款及 Batch 4 #18 对不可读清单的处理边界。
 
 ## Context · 生产退出死锁暴露了三处底层契约冲突
 
@@ -36,3 +36,10 @@
 
 - 从旧版（如 `v1.0.5`）升级到最新版本时，不合新版结构的旧历史记录不再由 `F3` 恢复，但其 PNG/TXT 原文件完好保留在日期目录中；`effectiveLimit` 与新版合法记录完整保留，首次启动静默洗净清单，永不阻塞退出或权限重启。
 - Batch 4 #18 的两条单测（`testFirstCloseWaitsForManifestAndUnreadableManifestIsNotReplaced`、`testFirstPinClosedWhileManifestIsUnreadableSurvivesUntilAuthorityReturns`）改用权限无关夹具（避免 root 环境 `chmod 000` 失效），并新增覆盖旧版/损坏清单自愈、备份失败降级、空载放行（含 0 贴图重启 `RestartWaiter`）、全量实阻确认与强退/强重启闭环的回归测试。
+
+## Verification Evidence（2026-12-30 实测回填）
+
+- **提交链**：`af2b3a0`（Ticket 01）→ `6d49a5d`（Ticket 02）→ `eb11f8c`（Ticket 03）→ `e150999`（Standards + Spec 并行双轴复审修复：`isSystemPoweringOff` 取消复位、Prompt 代际防重入、`pendingForceQuit` 自动解武装与中英文文案收口）→ `e7077ea`（发版前 5 处边界加固：模态前景激活、权限弹窗/重置防重入、`requestRestart` 参数 `defer` 清理）。
+- **门禁 1（发布策略）**：`python3 scripts/test-release-policy.py` → `release-policy: ok (iSnip v1.0.18, build 44)`。
+- **门禁 2（全量隔离单测）**：独立临时 `HOME` / `CFFIXED_USER_HOME` / `TMPDIR` 下全量 `swift test` → `AirSnipCoreTests` 145 executed / 8 skipped / **0 failures**；`AirSnipAppTests` 489 executed / 12 skipped / **0 failures**（合计 634 executed / 0 failures，新增 14 条回归用例全绿）。
+- **门禁 3（隔离打包与深度签名冒烟）**：独立 `ISNIP_OUT_APP` 下 `sh scripts/test-app-smoke.sh` → `PackagedSmokeTests.testPackagedApp` 通过（44.17s），`smoke-test: ok (iSnip v1.0.18)`。
