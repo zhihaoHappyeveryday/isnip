@@ -593,6 +593,18 @@ final class ClosedPinHistory: @unchecked Sendable {
                      completion: @escaping @MainActor (Bool) -> Void) {
         queue.async {
             self.retryUnreadableManifest()
+            if count == 0 && self.unadjudicatedCloses.isEmpty && !self.entries.contains(where: \.needsWrite) {
+                Self.onMain {
+                    guard attempt.active, preparedForCommit() else { completion(false); return }
+                    self.beforeQuitCommit {
+                        self.queue.async {
+                            guard attempt.admit() else { Self.onMain { completion(false) }; return }
+                            Self.onMain { completion(true) }
+                        }
+                    }
+                }
+                return
+            }
             guard !self.unreadableManifest else { Self.onMain { completion(false) }; return }
             self.failedIDs.removeAll()
             self.writeCompletions.append {

@@ -466,6 +466,90 @@ final class ClosedPinHistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testIdleQuitSkipsManifestRewriteAndPassesUnderUnreadableManifestWhilePreservingAdmissionAndDurability() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("config.json")
+        let manifestURL = ClosedPinHistory.manifestURL(for: configURL)
+
+        // Case A: Normal valid manifest, 0 open pins, 0 pending writes -> skips manifest rewrite yet runs ready() + admit().
+        await savePin(try makeSnapshot(width: 32), under: root, configURL: configURL)
+        let normalHistory = ClosedPinHistory(configURL: configURL)
+        await withCheckedContinuation { done in normalHistory.finishPendingWrites { done.resume() } }
+        var commitAttempts = 0
+        normalHistory.canCommitManifest = {
+            commitAttempts += 1
+            return false
+        }
+        var readyCalls = 0
+        let attemptA = QuitAttempt()
+        let savedA = await withCheckedContinuation { done in
+            normalHistory.prepareQuit(count: 0, attempt: attemptA, preparedForCommit: {
+                readyCalls += 1
+                return true
+            }, root: { root }, date: Date(), snapshot: { _ in nil }) { done.resume(returning: $0) }
+        }
+        XCTAssertTrue(savedA)
+        XCTAssertEqual(commitAttempts, 0, "Idle quit must skip unnecessary manifest rewrite")
+        XCTAssertEqual(readyCalls, 1, "Idle quit must still invoke preparedForCommit()")
+        XCTAssertFalse(attemptA.admit(), "Idle quit must have already admitted the QuitAttempt")
+
+        // Case B: Transient unreadable manifest (EISDIR) with 0 open pins & 0 unadjudicated closes -> passes quit.
+        try fm.removeItem(at: manifestURL)
+        try fm.createDirectory(at: manifestURL, withIntermediateDirectories: false)
+        let unreadableHistory = ClosedPinHistory(configURL: configURL)
+        var readyCallsB = 0
+        let attemptB = QuitAttempt()
+        let savedB = await withCheckedContinuation { done in
+            unreadableHistory.prepareQuit(count: 0, attempt: attemptB, preparedForCommit: {
+                readyCallsB += 1
+                return true
+            }, root: { root }, date: Date(), snapshot: { _ in nil }) { done.resume(returning: $0) }
+        }
+        XCTAssertTrue(savedB)
+        XCTAssertEqual(readyCallsB, 1)
+
+        // Case C: Cancelled attempt before commit is rejected on idle path too.
+        let paused = expectation(description: "Idle quit reached beforeQuitCommit")
+        var resumeCommit: (() -> Void)?
+        unreadableHistory.beforeQuitCommit = {
+            resumeCommit = $0
+            paused.fulfill()
+        }
+        let attemptC = QuitAttempt()
+        let finishedC = expectation(description: "Cancelled idle quit finished")
+        var savedC = true
+        unreadableHistory.prepareQuit(count: 0, attempt: attemptC, preparedForCommit: { true }, root: { root }, date: Date(), snapshot: { _ in nil }) {
+            savedC = $0
+            finishedC.fulfill()
+        }
+        await fulfillment(of: [paused], timeout: 3)
+        attemptC.cancel()
+        resumeCommit?()
+        await fulfillment(of: [finishedC], timeout: 3)
+        XCTAssertFalse(savedC)
+        unreadableHistory.beforeQuitCommit = { $0() }
+
+        // Case D: Unreadable manifest WITH an open pin or unadjudicated close still vetoes quit.
+        let savedOpen = await withCheckedContinuation { done in
+            unreadableHistory.prepareQuit(count: 1, attempt: QuitAttempt(), preparedForCommit: { true }, root: { root }, date: Date(), snapshot: { _ in
+                try? self.makeSnapshot(width: 24)
+            }) { done.resume(returning: $0) }
+        }
+        XCTAssertFalse(savedOpen, "Open pin under unreadable manifest must still veto quit")
+
+        unreadableHistory.remember([try makeSnapshot(width: 28)], historyRoot: root)
+        let savedUnadjudicated = await withCheckedContinuation { done in
+            unreadableHistory.prepareQuit(count: 0, attempt: QuitAttempt(), preparedForCommit: { true }, root: { root }, date: Date(), snapshot: { _ in nil }) {
+                done.resume(returning: $0)
+            }
+        }
+        XCTAssertFalse(savedUnadjudicated, "Unadjudicated close under unreadable manifest must still veto quit")
+    }
+
+    @MainActor
     private func savePin(_ snapshot: PinSnapshot, under root: URL, configURL: URL) async {
         let history = ClosedPinHistory(configURL: configURL)
         history.remember([snapshot], historyRoot: root)

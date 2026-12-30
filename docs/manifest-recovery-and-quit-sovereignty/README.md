@@ -20,7 +20,7 @@
 | 编号 / Ticket | 前置阻塞 | 状态 | 可验证结果 |
 |---|---|---|---|
 | [01 贴图历史清单两段分流静默自愈与独立不可读报错](issues/01-manifest-two-stage-recovery-and-error-copy.md) | 无 | `done` | 正常清单零开销快路径；旧版/混合/损坏 JSON 静默单文件备份（`corrupt.json`）并重写纯净新版清单且不删磁盘原图；瞬时 I/O 错误保留原文件并报独立「贴图历史暂不可读」；两条旧单测迁移为权限无关夹具。 |
-| [02 空载退出/重启免写盘必放行与剪贴板退出等待清理](issues/02-idle-quit-passthrough-and-clipboard-waiter-cleanup.md) | `01` | `ready-for-agent` | 0 打开贴图且无待写/未裁定关闭记录时跳过清单重写直接放行退出与权限重启，并照常触发 `ready()` + `admit()` 拉起 `RestartWaiter`；剪贴板退出超时后及时清理该次 quit waiter。 |
+| [02 空载退出/重启免写盘必放行与剪贴板退出等待清理](issues/02-idle-quit-passthrough-and-clipboard-waiter-cleanup.md) | `01` | `done` | 0 打开贴图且无待写/未裁定关闭记录时跳过清单重写直接放行退出与权限重启，并照常触发 `ready()` + `admit()` 拉起 `RestartWaiter`；剪贴板退出超时后及时清理该次 quit waiter。 |
 | [03 退出实阻全量盘点、双按钮逃生门与强退/强重启闭环](issues/03-quit-blocker-inventory-and-force-quit-escape-hatch.md) | `02` | `ready-for-agent` | 真有未保全项时先干净回复 `quitReply(false)`，非系统关机时弹统一 2 按钮全量盘点确认框（可注入 seam 隔离单测）；确认「仍要退出 / 仍要重启」走一次性 `forceQuit` 释放窗口/子进程并按需拉起 `RestartWaiter`。 |
 | [04 双轴代码复审、三道隔离质量门禁与实证回填](issues/04-dual-review-and-isolated-three-gates.md) | `03` | `ready-for-agent` | 完成 Standards + Spec 并行双轴复审与修复；三道隔离门禁（发布策略、全量 `swift test`、深签名打包冒烟）全绿；实测结果回填 ADR 0010 与工单状态。 |
 

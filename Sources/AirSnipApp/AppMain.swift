@@ -42,6 +42,7 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
 
     private var pendingClipboardPublication: PendingClipboardPublication?
     private var pendingClipboardWaiters: [@MainActor () -> Void] = []
+    private var quitClipboardWaiter: (@MainActor () -> Void)?
     private var isDrainingClipboardForQuit = false
     var readClipboardOffer = OutputService.clipboardOffer(from:version:excluding:)
     var prepareClipboardImage: @Sendable (CGImage, Double, AirSnipConfig, UInt64?) -> OutputService.PreparedClipboardImage = {
@@ -610,20 +611,27 @@ public final class AirSnipAppController: NSObject, ObservableObject, NSMenuDeleg
     }
 
     private func drainClipboardWaitersIfIdle() {
-        guard pendingClipboardPublication == nil, !pendingClipboardWaiters.isEmpty else { return }
-        let waiters = pendingClipboardWaiters
-        pendingClipboardWaiters.removeAll()
-        waiters.forEach { $0() }
+        guard pendingClipboardPublication == nil else { return }
+        if !pendingClipboardWaiters.isEmpty {
+            let waiters = pendingClipboardWaiters
+            pendingClipboardWaiters.removeAll()
+            waiters.forEach { $0() }
+        }
+        if let quitWaiter = quitClipboardWaiter {
+            quitClipboardWaiter = nil
+            quitWaiter()
+        }
     }
 
     func drainPendingClipboardPublicationForQuit(_ completion: @escaping @MainActor () -> Void) {
         isDrainingClipboardForQuit = true
         guard pendingClipboardPublication != nil else { completion(); return }
-        waitForPendingClipboardPublication(completion)
+        quitClipboardWaiter = completion
     }
 
     func cancelQuitClipboardDrain() {
         isDrainingClipboardForQuit = false
+        quitClipboardWaiter = nil
     }
 
     @objc private func clipboardPublicationBegan(_ notification: Notification) {

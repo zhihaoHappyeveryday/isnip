@@ -1055,6 +1055,59 @@ extension ClipboardPublicationTests {
     }
 
     @MainActor
+    func testCancelQuitClipboardDrainReleasesStaleQuitWaiterWithoutAffectingNormalWaiters() async throws {
+        let fixture = try PinAnnotationFixture {
+            $0.smartPngCompression = true
+            $0.compressClipboardPng = true
+            $0.pinHistoryLimit = 0
+        }
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+
+        let entered = expectation(description: "Entered clipboard preparation")
+        let release = DispatchSemaphore(value: 0)
+        let image = try whiteImage(width: 24, height: 24)
+        let rawPNG = try ImageEncoder.encode(image, format: .png, scale: 1)
+        app.prepareClipboardImage = { _, _, _, _ in
+            entered.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            return OutputService.PreparedClipboardImage(payload: .png(rawPNG), allowsAnnotationHandoff: false)
+        }
+
+        let session = app.makeSessionCoordinator(mode: .normalCapture)
+        session.copyOutput?(PinAnnotationOutput(image: image, state: nil), 1)
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertTrue(app.hasPendingClipboardPublication)
+
+        var normalWaiterCalled = false
+        var quitWaiterCalled = false
+        let normalDone = expectation(description: "Normal clipboard waiter fired")
+        app.waitForPendingClipboardPublication {
+            normalWaiterCalled = true
+            normalDone.fulfill()
+        }
+
+        weak var weakProbe: NSObject?
+        do {
+            let probe = NSObject()
+            weakProbe = probe
+            app.drainPendingClipboardPublicationForQuit {
+                _ = probe
+                quitWaiterCalled = true
+            }
+        }
+        XCTAssertNotNil(weakProbe, "Quit waiter should be held while draining")
+
+        app.cancelQuitClipboardDrain()
+        XCTAssertNil(weakProbe, "Cancelling quit clipboard drain must immediately release the quit waiter")
+
+        release.signal()
+        await fulfillment(of: [normalDone], timeout: 3)
+        XCTAssertTrue(normalWaiterCalled)
+        XCTAssertFalse(quitWaiterCalled, "Cancelled quit waiter must never run after publication finishes")
+    }
+
+    @MainActor
     func testSupersededEncodeCannotStealClipboardSlotFromImageBOrTextCopy() async throws {
         let fixture = try PinAnnotationFixture {
             $0.smartPngCompression = true

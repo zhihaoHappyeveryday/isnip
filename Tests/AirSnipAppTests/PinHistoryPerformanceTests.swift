@@ -338,6 +338,39 @@ final class PinHistoryPerformanceTests: XCTestCase {
     }
 
     @MainActor
+    func testIdleRestartStartsAndGrantsWaiterEvenWhenManifestIsUnreadable() async throws {
+        try await withHistory([]) { app, board in
+            let fm = FileManager.default
+            let manifest = ClosedPinHistory.manifestURL(for: app.configURL)
+            try? fm.removeItem(at: manifest)
+            try fm.createDirectory(at: manifest, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: manifest) }
+
+            let reopened = AirSnipAppController(configURL: app.configURL, pinPasteboard: board)
+            let delegate = AirSnipAppDelegate(controller: reopened, supervisor: HelperSupervisor())
+            delegate.restartArguments = [PermissionReset.requestScreenCaptureArgument]
+            var starts = 0, grants = 0, stops = 0
+            delegate.startWaiter = { args in
+                XCTAssertEqual(args, [PermissionReset.requestScreenCaptureArgument])
+                starts += 1
+                return RestartWaiter(grant: { grants += 1; return true }, stop: { stops += 1 })
+            }
+            let replied = expectation(description: "Idle restart approved")
+            var approved = false
+            delegate.quitReply = { _, ok in
+                approved = ok
+                replied.fulfill()
+            }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await fulfillment(of: [replied], timeout: 3)
+            XCTAssertTrue(approved)
+            XCTAssertEqual(starts, 1)
+            XCTAssertEqual(grants, 1)
+            XCTAssertEqual(stops, 0)
+        }
+    }
+
+    @MainActor
     func testMountNotificationCleansReleasedWorkspaceAtNewMountButNotImpostor() async throws {
         try await withHistory([]) { app, _ in
             let parent = app.configURL.deletingLastPathComponent(), files = FileManager.default
