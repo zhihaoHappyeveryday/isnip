@@ -639,33 +639,36 @@ final class OCRCopyCloseTests: XCTestCase {
         let restoreAX = LocalAccessibility.enable()
         defer { restoreAX() }
 
-        for (language, expectedPrimary, expectedSecondary, expectedCancel) in [
+        for (language, expectedNormal, expectedPrimary, expectedSecondary, expectedCancel) in [
             (
                 AppLanguage.en,
+                "Recognizing…",
                 "Initializing offline OCR…",
                 "First-time model setup after install or macOS updates takes ~20–30s. Future runs are instant.",
                 "Cancel"
             ),
             (
                 AppLanguage.zhHans,
+                "识别中…",
                 "首次初始化离线识字引擎…",
                 "首次安装或系统更新后需初始化系统模型（约 20–30 秒），之后将秒速识别",
                 "取消"
             ),
         ] {
             let clock = FeedbackTestClock()
-            var recognition: CheckedContinuation<OCRRecognitionResult, Error>?
+            let recognition = AsyncStream<Void>.makeStream()
+            var started = false
             var cancelled = false
             let manager = OCRBubbleManager(recognizeImage: { _, _, _ in
-                try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { recognition = $0 }
-                } onCancel: {
-                    cancelled = true
-                }
+                started = true
+                var waiting = recognition.stream.makeAsyncIterator()
+                _ = await waiting.next()
+                cancelled = Task.isCancelled
+                return OCRRecognitionResult(rawText: "Late", paragraphText: "Late")
             }, writeText: { _ in XCTFail("Panel mode must not auto-copy"); return false })
             manager.scheduleSlowWarmup = clock.schedule
             defer {
-                recognition?.resume(throwing: CancellationError())
+                recognition.continuation.finish()
                 manager.dismiss()
             }
 
@@ -674,16 +677,8 @@ final class OCRCopyCloseTests: XCTestCase {
             config.ocr.autoCopy = false
             config.showCompletionToast = false
             manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
-            try await waitUntil { recognition != nil }
+            try await waitUntil { started }
             let panel = try XCTUnwrap(newPanel(since: existing))
-
-            XCTAssertFalse(manager.isSlowWarmup)
-            clock.advance(to: 2.49)
-            XCTAssertFalse(manager.isSlowWarmup)
-
-            clock.advance(to: 2.5)
-            XCTAssertTrue(manager.isSlowWarmup)
-            XCTAssertTrue(panel.isVisible)
 
             func panelStrings() -> [String] {
                 LocalAccessibility.matches(in: panel) { _ in true }.compactMap { element in
@@ -699,6 +694,20 @@ final class OCRCopyCloseTests: XCTestCase {
                     return nil
                 }
             }
+
+            XCTAssertFalse(manager.isSlowWarmup)
+            clock.advance(to: 2.49)
+            XCTAssertFalse(manager.isSlowWarmup)
+            try await waitUntil { panelStrings().contains(expectedNormal) }
+            XCTAssertTrue(panelStrings().contains(expectedNormal))
+            XCTAssertFalse(panelStrings().contains(expectedPrimary))
+
+            // Shrink to minimum panel size (380x250) to verify wrapped slow-warmup copy and Cancel button fit cleanly.
+            panel.setContentSize(NSSize(width: 380, height: 250))
+            clock.advance(to: 2.5)
+            XCTAssertTrue(manager.isSlowWarmup)
+            XCTAssertTrue(panel.isVisible)
+
             try await waitUntil {
                 let strings = panelStrings()
                 return strings.contains(expectedPrimary)
@@ -721,8 +730,6 @@ final class OCRCopyCloseTests: XCTestCase {
             XCTAssertTrue(clock.pendingDeadlines.isEmpty)
             try await waitUntil { cancelled }
             XCTAssertTrue(cancelled)
-            recognition?.resume(throwing: CancellationError())
-            recognition = nil
         }
     }
 
@@ -776,7 +783,7 @@ final class OCRCopyCloseTests: XCTestCase {
         try await waitUntil { cancelled }
         XCTAssertTrue(cancelled)
 
-        // Verify Chinese copy when slow-warmup fires before the 1s task, without later downgrade.
+        // Verify Chinese silent-mode slow-warmup copy and clean teardown on dismiss.
         var zhContinuation: CheckedContinuation<OCRRecognitionResult, Error>?
         let zhClock = FeedbackTestClock()
         let zhManager = OCRBubbleManager(recognizeImage: { _, _, _ in
@@ -973,6 +980,46 @@ final class OCRCopyCloseTests: XCTestCase {
         try await waitForRecognition(manager)
         XCTAssertEqual(manager.text, "Rescued")
         XCTAssertFalse(manager.isSlowWarmup)
+
+        // Case 3: silent auto-copy mode entering .rescuing dismisses upgraded slow-warmup Toast and opens fallback panel.
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        config.ocr.language = "es-ES"
+        config.ocr.autoCopy = true
+        config.ocr.closeAfterCopy = true
+        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        try await waitUntil { mainContinuation != nil }
+        clock.advance(to: clock.now + 2.5)
+        XCTAssertTrue(manager.isSlowWarmup)
+        XCTAssertNotNil(toast(titled: "Recognizing Text"))
+
+        mainContinuation?.resume(throwing: NSError(domain: "TextRecognition.CRImageReaderError", code: 1))
+        mainContinuation = nil
+        try await waitUntil { manager.recognitionPhase == .rescuing(slow: false) && workerContinuation != nil }
+        XCTAssertFalse(manager.isSlowWarmup)
+        XCTAssertNil(toast(titled: "Recognizing Text"))
+        XCTAssertNotNil(newPanel(since: existing))
+
+        // Case 4: replacing an active recognition with a new image resets isSlowWarmup and cancels prior timer.
+        workerContinuation?.resume(throwing: CancellationError())
+        workerContinuation = nil
+        config.ocr.autoCopy = false
+        config.ocr.language = "it-IT"
+        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        try await waitUntil { mainContinuation != nil }
+        clock.advance(to: clock.now + 2.5)
+        XCTAssertTrue(manager.isSlowWarmup)
+
+        let firstContinuation = mainContinuation
+        mainContinuation = nil
+        manager.recognizeAndPresent(rawSelectionImage: try image(), anchorScreenPoint: nil, config: config)
+        XCTAssertFalse(manager.isSlowWarmup, "Replacing with a new image must reset isSlowWarmup immediately")
+        XCTAssertEqual(clock.pendingDeadlines.count, 1, "Only the replacement recognition timer should remain active")
+        firstContinuation?.resume(throwing: CancellationError())
+        try await waitUntil { mainContinuation != nil }
+        mainContinuation?.resume(throwing: CancellationError())
+        mainContinuation = nil
+        manager.dismiss()
+        XCTAssertTrue(clock.pendingDeadlines.isEmpty)
     }
 
     private func image(width: Int = 4, height: Int = 4) throws -> CGImage {

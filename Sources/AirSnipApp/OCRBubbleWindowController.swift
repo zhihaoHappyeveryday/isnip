@@ -289,16 +289,22 @@ public final class OCRBubbleManager: ObservableObject {
             !Task.isCancelled && self?.resultID == attempt.resultID && self?.attemptID == attempt.id
         }
 
+        func showProgressToast(detail: String) {
+            self.recognitionProgressToast = ToastHUD.show(
+                L10n.tr("正在识别", "Recognizing Text", in: self.appLanguage),
+                kind: .information,
+                detail: detail,
+                duration: .infinity,
+                sourceDisplayID: self.recognitionDisplayID,
+                onClick: { [weak self] in if current() { self?.dismiss() } }
+            )
+        }
+
         if showFallbackPanel != nil {
             recognitionProgressTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, current(), let self, !self.isSlowWarmup else { return }
-                self.recognitionProgressToast = ToastHUD.show(
-                    L10n.tr("正在识别", "Recognizing Text", in: self.appLanguage),
-                    kind: .information, detail: L10n.tr("点击取消", "Click to cancel", in: self.appLanguage),
-                    duration: .infinity, sourceDisplayID: self.recognitionDisplayID,
-                    onClick: { [weak self] in if current() { self?.dismiss() } }
-                )
+                showProgressToast(detail: L10n.tr("点击取消", "Click to cancel", in: self.appLanguage))
             }
         }
 
@@ -307,21 +313,18 @@ public final class OCRBubbleManager: ObservableObject {
                 guard current(), let self, self.isRecognizing, self.recognitionPhase == .healthy else { return }
                 self.cancelSlowWarmup = nil
                 self.isSlowWarmup = true
+                guard current() else {
+                    self.isSlowWarmup = false
+                    return
+                }
                 if showFallbackPanel != nil {
                     self.recognitionProgressTask?.cancel()
                     self.recognitionProgressTask = nil
-                    self.recognitionProgressToast = ToastHUD.show(
-                        L10n.tr("正在识别", "Recognizing Text", in: self.appLanguage),
-                        kind: .information,
-                        detail: L10n.tr(
-                            "首次初始化离线识字引擎（约 20–30 秒）· 点击取消",
-                            "First-time model setup (~20–30s) · Click to cancel",
-                            in: self.appLanguage
-                        ),
-                        duration: .infinity,
-                        sourceDisplayID: self.recognitionDisplayID,
-                        onClick: { [weak self] in if current() { self?.dismiss() } }
-                    )
+                    showProgressToast(detail: L10n.tr(
+                        "首次初始化离线识字引擎（约 20–30 秒）· 点击取消",
+                        "First-time model setup (~20–30s) · Click to cancel",
+                        in: self.appLanguage
+                    ))
                 }
             }
         }
@@ -337,6 +340,12 @@ public final class OCRBubbleManager: ObservableObject {
                     guard current(), let self else { return }
                     self.recognitionPhase = phase
                     guard current() else { return }
+                    if phase != .healthy {
+                        self.cancelSlowWarmup?()
+                        self.cancelSlowWarmup = nil
+                        self.isSlowWarmup = false
+                        guard current() else { return }
+                    }
                     if case .rescuing = phase {
                         self.stopRecognitionProgress()
                         if phase == .rescuing(slow: false) { showFallbackPanel?() }
