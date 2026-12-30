@@ -292,9 +292,12 @@ final class ClosedPinHistory: @unchecked Sendable {
     private var entries: [Entry] = [] {
         didSet {
             let ids = Set(entries.map { $0.id })
-            offerLock.withLock { eligibleIDs = ids }
+            let snapshot = makeUnsavedSnapshot()
+            offerLock.withLock {
+                eligibleIDs = ids
+                _unsavedSnapshot = snapshot
+            }
             failedIDs.formIntersection(ids)
-            syncUnsavedSnapshot()
         }
     }
 
@@ -302,12 +305,16 @@ final class ClosedPinHistory: @unchecked Sendable {
         offerLock.withLock { _unsavedSnapshot }
     }
 
-    private func syncUnsavedSnapshot() {
-        let snapshot = UnsavedSnapshot(
+    private func makeUnsavedSnapshot() -> UnsavedSnapshot {
+        UnsavedSnapshot(
             pendingWriteCount: entries.reduce(0) { $0 + ($1.needsWrite ? 1 : 0) },
             unadjudicatedCount: unadjudicatedCloses.count,
             manifestUnreadable: unreadableManifest
         )
+    }
+
+    private func syncUnsavedSnapshot() {
+        let snapshot = makeUnsavedSnapshot()
         offerLock.withLock { _unsavedSnapshot = snapshot }
     }
     private var cleanupCandidates: Set<PinFiles> = []
@@ -382,9 +389,9 @@ final class ClosedPinHistory: @unchecked Sendable {
         }
         unreadableManifest = false
         if let authoritative = manifest.effectiveLimit { limit = AirSnipConfig.clampedPinHistoryLimit(authoritative) }
-        entries = manifest.records.filter { $0.files.dayDirectory.isFileURL }.map(Entry.stored)
-        entries += unadjudicatedCloses
+        let staged = unadjudicatedCloses
         unadjudicatedCloses.removeAll()
+        entries = manifest.records.filter { $0.files.dayDirectory.isFileURL }.map(Entry.stored) + staged
         let reads = pendingLimitReads, effective = limit
         pendingLimitReads.removeAll()
         Self.onMain { reads.forEach { $0(effective) } }

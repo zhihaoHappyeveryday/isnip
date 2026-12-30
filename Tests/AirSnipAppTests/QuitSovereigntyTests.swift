@@ -17,19 +17,7 @@ final class QuitSovereigntyTests: XCTestCase {
         let image = try makeImage(width: 48, height: 32)
         XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: fixture.config))
         app.pinManager.history.canWrite = { _ in false }
-
-        // Create an orphan failed save (simulating a pin whose save failed even after the pin closed).
-        let failed = expectation(description: "Save job entered failed state")
-        let targetURL = fixture.directory.appendingPathComponent("orphan-failed.png")
-        let choice = OutputService.SavePanelSelection(url: targetURL, format: .png, smartPngCompression: false, quality: .balanced)
-        app.saves.reportFailure = { _, _ in }
-        app.saves.writeOriginal = { _, _, completion in
-            completion(.failure(CocoaError(.fileWriteNoPermission)))
-        }
-        app.saves.save(image: image, scale: 1, config: fixture.config, forceDialog: true, choose: { _ in choice }) { result in
-            if case .failed = result { failed.fulfill() }
-        }
-        await fulfillment(of: [failed], timeout: 3)
+        await enqueueFailedSave(in: app, image: image, config: fixture.config, filename: "orphan-failed.png", directory: fixture.directory)
         XCTAssertEqual(app.saves.failedCount, 1)
         XCTAssertEqual(app.pinManager.count, 1)
 
@@ -68,6 +56,95 @@ final class QuitSovereigntyTests: XCTestCase {
     }
 
     @MainActor
+    func testFullInventoryCoversInFlightSaveUnwrittenClosedPinUnreadableManifestAndClipboardTimeout() async throws {
+        let fixture = try PinAnnotationFixture {
+            $0.language = .en
+            $0.pinHistoryLimit = 5
+            $0.askBeforeSave = false
+            $0.smartPngCompression = true
+            $0.compressClipboardPng = true
+        }
+        defer { fixture.cleanUp() }
+        let fm = FileManager.default
+        let manifestURL = ClosedPinHistory.manifestURL(for: fixture.app.configURL)
+        try? fm.removeItem(at: manifestURL)
+        try fm.createDirectory(at: manifestURL, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: manifestURL) }
+
+        let app = AirSnipAppController(configURL: fixture.app.configURL, pinPasteboard: fixture.board)
+        await withCheckedContinuation { done in
+            app.updateConfig({
+                $0.language = .en
+                $0.pinHistoryLimit = 5
+                $0.smartPngCompression = true
+                $0.compressClipboardPng = true
+            }) { done.resume() }
+        }
+        let image = try makeImage(width: 40, height: 24)
+        let rawPNG = try ImageEncoder.encode(image, format: .png, scale: 1)
+
+        // 1. Unadjudicated closed pin under unreadable manifest + 1 open pin.
+        XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config))
+        app.pinManager.closeAll()
+        XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: app.config))
+        await withCheckedContinuation { done in app.pinManager.finishHistoryWrites { done.resume() } }
+
+        // 2. In-flight save stuck on disk write.
+        let saveStarted = expectation(description: "In-flight save started")
+        app.saves.reportFailure = { _, _ in }
+        app.saves.writeOriginal = { _, _, _ in
+            saveStarted.fulfill()
+        }
+        let choice = OutputService.SavePanelSelection(
+            url: fixture.directory.appendingPathComponent("inflight.png"),
+            format: .png, smartPngCompression: false, quality: .balanced
+        )
+        app.saves.save(image: image, scale: 1, config: app.config, forceDialog: true, choose: { _ in choice }) { _ in }
+        await fulfillment(of: [saveStarted], timeout: 3)
+        defer { app.saves.abandonAllForForceQuit() }
+
+        // 3. Pending clipboard publication stuck until timeout.
+        let clipEntered = expectation(description: "Clipboard preparation entered")
+        let releaseClip = DispatchSemaphore(value: 0)
+        defer { releaseClip.signal() }
+        app.prepareClipboardImage = { _, _, _, _ in
+            clipEntered.fulfill()
+            _ = releaseClip.wait(timeout: .now() + 5)
+            return OutputService.PreparedClipboardImage(payload: .png(rawPNG), allowsAnnotationHandoff: false)
+        }
+        app.makeSessionCoordinator(mode: .normalCapture).copyOutput?(PinAnnotationOutput(image: image, state: nil), 1)
+        await fulfillment(of: [clipEntered], timeout: 3)
+
+        let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+        let clock = FeedbackTestClock()
+        delegate.quitClock = clock.schedule
+        var capturedPrompt: QuitBlockerPrompt?
+        let prompted = expectation(description: "Full inventory prompt shown after clipboard timeout")
+        delegate.quitReply = { _, ok in XCTAssertFalse(ok) }
+        delegate.confirmForceQuit = { prompt in
+            capturedPrompt = prompt
+            prompted.fulfill()
+            return false
+        }
+
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        clock.advance(to: 11)
+        await fulfillment(of: [prompted], timeout: 3)
+
+        let prompt = try XCTUnwrap(capturedPrompt)
+        XCTAssertEqual(prompt.inventory.inFlightSaveCount, 1)
+        XCTAssertEqual(prompt.inventory.openPinCount, 1)
+        XCTAssertEqual(prompt.inventory.unsavedClosedPinCount, 1)
+        XCTAssertTrue(prompt.inventory.manifestUnreadable)
+        XCTAssertTrue(prompt.inventory.hasPendingClipboardPublication)
+        XCTAssertTrue(prompt.message.contains("1 file save(s) still in progress"))
+        XCTAssertTrue(prompt.message.contains("1 open pin(s)"))
+        XCTAssertTrue(prompt.message.contains("1 closed pin(s)"))
+        XCTAssertTrue(prompt.message.contains("check directory permissions or disk status"))
+        XCTAssertTrue(prompt.message.contains("Clipboard image publication"))
+    }
+
+    @MainActor
     func testConfirmForceQuitAbandonsSavesRetiresPinsSettlesHelpersAndTerminates() async throws {
         let fixture = try PinAnnotationFixture {
             $0.language = .zhHans
@@ -79,21 +156,8 @@ final class QuitSovereigntyTests: XCTestCase {
         let image = try makeImage(width: 40, height: 28)
         XCTAssertTrue(app.pinManager.createPin(cgImage: image, backingScale: 1, preferredScreenOriginAppKit: nil, config: fixture.config))
         app.pinManager.history.canWrite = { _ in false }
+        await enqueueFailedSave(in: app, image: image, config: fixture.config, filename: "force-quit-failed.png", directory: fixture.directory)
 
-        let failed = expectation(description: "Save job failed")
-        let targetURL = fixture.directory.appendingPathComponent("force-quit-failed.png")
-        let choice = OutputService.SavePanelSelection(url: targetURL, format: .png, smartPngCompression: false, quality: .balanced)
-        app.saves.reportFailure = { _, _ in }
-        app.saves.writeOriginal = { _, _, completion in
-            completion(.failure(CocoaError(.fileWriteNoPermission)))
-        }
-        app.saves.save(image: image, scale: 1, config: fixture.config, forceDialog: true, choose: { _ in choice }) { result in
-            if case .failed = result { failed.fulfill() }
-        }
-        await fulfillment(of: [failed], timeout: 3)
-
-        // Start a real helper subprocess right when the user confirms force-quit
-        // to prove executeForceQuit itself cancels and reaps live helper subprocesses.
         let supervisor = HelperSupervisor()
         let pidFile = fixture.directory.appendingPathComponent("helper.pid")
         let script = fixture.directory.appendingPathComponent("slow-helper.sh")
@@ -139,7 +203,7 @@ final class QuitSovereigntyTests: XCTestCase {
     }
 
     @MainActor
-    func testConfirmForceRestartPreservesArgumentsWithoutLeakingAcrossCancelledPrompts() async throws {
+    func testConfirmForceRestartPreservesArgumentsWithoutLeakingAndDisarmsIfTerminateDeclines() async throws {
         let fixture = try PinAnnotationFixture {
             $0.language = .zhHans
             $0.pinHistoryLimit = 5
@@ -174,7 +238,22 @@ final class QuitSovereigntyTests: XCTestCase {
         XCTAssertTrue(startedArgs.isEmpty)
         XCTAssertEqual(grants, 0)
 
-        // 2. Subsequent normal quit must show "仍要退出", not leaked restart mode.
+        // 2. If triggerTerminate does not re-enter applicationShouldTerminate, pendingForceQuit must auto-disarm.
+        delegate.restartArguments = [PermissionReset.requestScreenCaptureArgument]
+        let defaultTrigger = delegate.triggerTerminate
+        var declinedTriggerCalls = 0
+        delegate.triggerTerminate = { declinedTriggerCalls += 1 }
+        let promptDeclined = expectation(description: "Confirmed prompt with declined terminate")
+        delegate.confirmForceQuit = { _ in
+            promptDeclined.fulfill()
+            return true
+        }
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        await fulfillment(of: [promptDeclined], timeout: 3)
+        XCTAssertEqual(declinedTriggerCalls, 1)
+        delegate.triggerTerminate = defaultTrigger
+
+        // 3. Subsequent normal quit must NOT silently force-quit or carry stale restart arguments.
         var secondPrompt: QuitBlockerPrompt?
         let prompt2 = expectation(description: "Normal quit confirmation shown")
         delegate.confirmForceQuit = { prompt in
@@ -186,8 +265,9 @@ final class QuitSovereigntyTests: XCTestCase {
         await fulfillment(of: [prompt2], timeout: 3)
         XCTAssertEqual(secondPrompt?.isRestart, false)
         XCTAssertEqual(secondPrompt?.forceButtonTitle, "仍要退出")
+        XCTAssertEqual(app.pinManager.count, 1)
 
-        // 3. Trigger restart again and confirm -> starts & grants RestartWaiter with captured arguments.
+        // 4. Trigger restart again and confirm -> starts & grants RestartWaiter with captured arguments.
         delegate.restartArguments = [PermissionReset.requestScreenCaptureArgument]
         var replies: [Bool] = []
         let finished = expectation(description: "Force-restart finished")
@@ -209,7 +289,42 @@ final class QuitSovereigntyTests: XCTestCase {
     }
 
     @MainActor
-    func testSystemPowerOffSkipsBlockingAlertAndUnregistersObserverOnDeinit() async throws {
+    func testReentrancyGuardPreventsDuplicatePromptsOnRapidOrNestedQuit() async throws {
+        let fixture = try PinAnnotationFixture {
+            $0.language = .zhHans
+            $0.pinHistoryLimit = 5
+            $0.askBeforeSave = false
+        }
+        defer { fixture.cleanUp() }
+        let app = fixture.app
+        let image = try makeImage(width: 32, height: 24)
+        await enqueueFailedSave(in: app, image: image, config: fixture.config, filename: "reentrant.png", directory: fixture.directory)
+
+        let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
+        var confirmCalls = 0
+        var nestedReply: NSApplication.TerminateReply?
+        let prompted = expectation(description: "Single confirmation shown")
+        delegate.quitReply = { _, _ in }
+        delegate.confirmForceQuit = { _ in
+            confirmCalls += 1
+            nestedReply = delegate.applicationShouldTerminate(NSApp)
+            prompted.fulfill()
+            return false
+        }
+
+        // Two rapid synchronous failed quits before the run-loop turn must coalesce into
+        // a single confirmation prompt (superseding the stale queued prompt), and a nested
+        // quit while the alert is showing must be rejected immediately.
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+        await fulfillment(of: [prompted], timeout: 3)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(confirmCalls, 1)
+        XCTAssertEqual(nestedReply, .terminateCancel)
+    }
+
+    @MainActor
+    func testSystemPowerOffSkipsBlockingAlertResetsAfterCancelAndUnregistersObserverOnDeinit() async throws {
         let fixture = try PinAnnotationFixture {
             $0.language = .zhHans
             $0.pinHistoryLimit = 5
@@ -224,23 +339,56 @@ final class QuitSovereigntyTests: XCTestCase {
             let delegate = AirSnipAppDelegate(controller: app, supervisor: HelperSupervisor())
             weakDelegate = delegate
             var confirmCalls = 0
-            let replied = expectation(description: "Power-off quit replied false without blocking alert")
+            let powerOffReplied = expectation(description: "Power-off quit replied false without blocking alert")
             delegate.quitReply = { _, ok in
                 XCTAssertFalse(ok)
-                replied.fulfill()
+                powerOffReplied.fulfill()
             }
             delegate.confirmForceQuit = { _ in
                 confirmCalls += 1
-                return true
+                return false
             }
             NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willPowerOffNotification, object: NSWorkspace.shared)
             XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
-            await fulfillment(of: [replied], timeout: 3)
+            await fulfillment(of: [powerOffReplied], timeout: 3)
             try await Task.sleep(for: .milliseconds(100))
             XCTAssertEqual(confirmCalls, 0, "System power-off must never present blocking force-quit alert")
+
+            // After a cancelled shutdown, a subsequent user-initiated quit MUST still offer the escape hatch!
+            let manualPrompted = expectation(description: "Subsequent manual quit still shows force-quit confirmation")
+            delegate.quitReply = { _, _ in }
+            delegate.confirmForceQuit = { _ in
+                confirmCalls += 1
+                manualPrompted.fulfill()
+                return false
+            }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            await fulfillment(of: [manualPrompted], timeout: 3)
+            XCTAssertEqual(confirmCalls, 1)
         }
         XCTAssertNil(weakDelegate, "AirSnipAppDelegate must not leak via willPowerOffNotification observer")
         NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willPowerOffNotification, object: NSWorkspace.shared)
+    }
+
+    @MainActor
+    private func enqueueFailedSave(
+        in app: AirSnipAppController,
+        image: CGImage,
+        config: AirSnipConfig,
+        filename: String,
+        directory: URL
+    ) async {
+        let failed = expectation(description: "Save job entered failed state (\(filename))")
+        let targetURL = directory.appendingPathComponent(filename)
+        let choice = OutputService.SavePanelSelection(url: targetURL, format: .png, smartPngCompression: false, quality: .balanced)
+        app.saves.reportFailure = { _, _ in }
+        app.saves.writeOriginal = { _, _, completion in
+            completion(.failure(CocoaError(.fileWriteNoPermission)))
+        }
+        app.saves.save(image: image, scale: 1, config: config, forceDialog: true, choose: { _ in choice }) { result in
+            if case .failed = result { failed.fulfill() }
+        }
+        await fulfillment(of: [failed], timeout: 3)
     }
 
     private func makeImage(width: Int, height: Int) throws -> CGImage {
