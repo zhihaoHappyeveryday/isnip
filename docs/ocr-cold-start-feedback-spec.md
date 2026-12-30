@@ -85,3 +85,16 @@
   - 超大长图（`image.height > 4000`）超 `2.5s` 时不误报“首次初始化”。
 - **AC-3（竞态与零退化）**：进入 `.rescuing` 或取消/完成/切图后，`isSlowWarmup` 立即复位且计时器取消；既有 `OCRCopyCloseTests`、`OCRRecoveryTests` 与全量隔离测试、发布策略、打包冒烟全部 0 失败。
 - **DoD**：2 张工单逐票 TDD 绿灯与原子提交、完成并行双轴代码复审（Standards + Spec）、通过隔离门禁并回填实测结果至本规格与工单状态。
+
+---
+
+## 5. 实证交付记录（2026-12-30）
+
+- **提交链路**（锚点 `aceb9eb`）：
+  - `bce5d62` — Ticket `01`：结果窗与静默自动复制双模式 2.5s 慢响应透明提示、纯内存按语言预热跟踪及可注入时钟 TDD 回归单测（OCR 套件 `37/37` 通过）。
+  - `e8e4bb5` — Ticket `02` 双轴复审修复：补齐 `self.isSlowWarmup = true` 后同步重入 `guard current()` 守卫、非 `.healthy` 阶段（含 `.suspected`）立即复位 `isSlowWarmup`、提取局部 `showProgressToast(detail:)` 消除重复 Toast 构造，并补齐最小窗 `380×250`、`< 2.5s` 原始文案、静默模式 `.rescuing` 抢占与切图替换回归单测。
+- **三道隔离门禁实证**：
+  1. `python3 scripts/test-release-policy.py` → `release-policy: ok (iSnip v1.0.18, build 44)`
+  2. 全量隔离 `swift test` → `AirSnipCoreTests` **145/0**（8 skipped）+ `AirSnipAppTests` **493/0**（12 skipped）= **638 executed / 0 failures**（零新增跳过）
+  3. 隔离 `sh scripts/test-app-smoke.sh` → `PackagedSmokeTests` + 7/7 冒烟与贴图历史全绿 → `smoke-test: ok (iSnip v1.0.18)`
+- **红线核验**：仅改动 `Sources/AirSnipApp/OCRBubbleWindowController.swift` 与 `Tests/AirSnipAppTests/OCRCopyCloseTests.swift`；零后台进程、零 `UserDefaults`/`config.json` 写入、零私有路径耦合；`GLOSSARY.md`、`Info.plist`、`Package.swift` 与 `/Applications/iSnip.app` 未改动。
