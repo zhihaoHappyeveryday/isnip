@@ -1192,6 +1192,24 @@ private final class EditMainMenu: NSMenu {
     }
 }
 
+struct QuitBlockerInventory: Equatable {
+    let failedSaveCount: Int
+    let inFlightSaveCount: Int
+    let openPinCount: Int
+    let unsavedClosedPinCount: Int
+    let manifestUnreadable: Bool
+    let hasPendingClipboardPublication: Bool
+}
+
+struct QuitBlockerPrompt: Equatable {
+    let isRestart: Bool
+    let inventory: QuitBlockerInventory
+    let title: String
+    let message: String
+    let cancelButtonTitle: String
+    let forceButtonTitle: String
+}
+
 public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
     private var supervisor = HelperSupervisor.shared
     var quitReply: (NSApplication, Bool) -> Void = { $0.reply(toApplicationShouldTerminate: $1) }
@@ -1199,25 +1217,59 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
     private var currentQuit: QuitAttempt?
     var restartArguments: [String]?
     var startWaiter: ([String]) throws -> RestartWaiter = RestartWaiter.start
+    var confirmForceQuit: @MainActor (QuitBlockerPrompt) -> Bool
+    var triggerTerminate: @MainActor () -> Void
+    private var isConfirmingForceQuit = false
+    private var pendingForceQuit: (active: Bool, restartArguments: [String]?) = (false, nil)
+    private var powerOffObserver: NSObjectProtocol?
+    private(set) var isSystemPoweringOff = false
     var quitClock: FeedbackScheduler = { delay, action in
         let timer = AirSnipAppDelegate.scheduleCommonTimer(after: delay, action)
         return { timer.invalidate() }
     }
 
     @MainActor func requestRestart(arguments: [String]) {
-        guard currentQuit == nil else { return }
+        guard currentQuit == nil, !isConfirmingForceQuit else { return }
         restartArguments = arguments
         NSApp.terminate(nil)
     }
 
     public override init() {
+        confirmForceQuit = Self.presentForceQuitAlert
+        triggerTerminate = { NSApp.terminate(nil) }
         super.init()
+        installPowerOffObserver()
     }
 
     init(controller: AirSnipAppController, supervisor: HelperSupervisor = .shared) {
         self.supervisor = supervisor
         self.controller = controller
+        confirmForceQuit = { _ in false }
+        triggerTerminate = {}
         super.init()
+        triggerTerminate = { [weak self] in
+            guard let self else { return }
+            _ = self.applicationShouldTerminate(NSApp)
+        }
+        installPowerOffObserver()
+    }
+
+    deinit {
+        if let powerOffObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(powerOffObserver)
+        }
+    }
+
+    private func installPowerOffObserver() {
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isSystemPoweringOff = true
+            }
+        }
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1244,7 +1296,13 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let controller else { return .terminateNow }
+        if pendingForceQuit.active {
+            let forceRestartArguments = pendingForceQuit.restartArguments
+            pendingForceQuit = (false, nil)
+            return executeForceQuit(sender, controller: controller, restartArguments: forceRestartArguments)
+        }
         guard currentQuit == nil else { return .terminateLater }
+        guard !isConfirmingForceQuit else { return .terminateCancel }
         let attempt = QuitAttempt()
         currentQuit = attempt
         let arguments = restartArguments
@@ -1271,14 +1329,40 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
                 controller.pinManager.finishQuit(true)
                 supervisor.settleQuit(by: helperDeadline) { [quitReply] in quitReply(sender, true) }
             } else {
+                let inventory = Self.collectQuitBlockerInventory(for: controller)
+                let prompt = Self.makeQuitBlockerPrompt(
+                    inventory: inventory,
+                    isRestart: arguments != nil,
+                    language: controller.config.language
+                )
                 waiter?.stop()
                 controller.cancelQuitClipboardDrain()
                 controller.saves.cancelQuit()
                 controller.pinManager.finishQuit(false)
                 supervisor.cancelQuit()
-                ToastHUD.show(L10n.tr("文件或贴图历史尚未保全，已取消退出",
-                                     "Quit cancelled: a file or pin history is not yet safe."), kind: .warning)
+                if isSystemPoweringOff {
+                    ToastHUD.show(
+                        L10n.tr("文件或贴图历史尚未保全，已取消退出",
+                                "Quit cancelled: a file or pin history is not yet safe.",
+                                in: controller.config.language),
+                        kind: .warning,
+                        detail: Self.powerOffBlockerSummary(for: inventory, language: controller.config.language)
+                    )
+                } else {
+                    ToastHUD.show(L10n.tr("文件或贴图历史尚未保全，已取消退出",
+                                         "Quit cancelled: a file or pin history is not yet safe."), kind: .warning)
+                }
                 quitReply(sender, false)
+                guard !isSystemPoweringOff else { return }
+                RunLoop.onMainCommon { [weak self] in
+                    guard let self, self.currentQuit == nil, !self.isConfirmingForceQuit, !self.isSystemPoweringOff else { return }
+                    self.isConfirmingForceQuit = true
+                    let confirmed = self.confirmForceQuit(prompt)
+                    self.isConfirmingForceQuit = false
+                    guard confirmed else { return }
+                    self.pendingForceQuit = (true, arguments)
+                    self.triggerTerminate()
+                }
             }
         }
         cancelDeadline = quitClock(10) { finish(false) }
@@ -1303,6 +1387,150 @@ public final class AirSnipAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return .terminateLater
+    }
+
+    @MainActor
+    private func executeForceQuit(
+        _ sender: NSApplication,
+        controller: AirSnipAppController,
+        restartArguments: [String]?
+    ) -> NSApplication.TerminateReply {
+        let attempt = QuitAttempt()
+        currentQuit = attempt
+        let helperDeadline = DispatchTime.now() + .milliseconds(500)
+        supervisor.beginQuit()
+        controller.cancelQuitClipboardDrain()
+        controller.saves.abandonAllForForceQuit()
+        controller.beginQuit()
+        controller.pinManager.finishQuit(true)
+        if let restartArguments {
+            do {
+                let waiter = try startWaiter(restartArguments)
+                if !waiter.grant() {
+                    ToastHUD.show(L10n.tr("请手动重新打开应用", "Please reopen the app manually.", in: controller.config.language), kind: .warning)
+                }
+            } catch {
+                ToastHUD.show(L10n.tr("请手动重新打开应用", "Please reopen the app manually.", in: controller.config.language), kind: .warning)
+            }
+        }
+        attempt.cancel()
+        supervisor.settleQuit(by: helperDeadline) { [quitReply] in
+            quitReply(sender, true)
+        }
+        return .terminateLater
+    }
+
+    @MainActor
+    private static func collectQuitBlockerInventory(for controller: AirSnipAppController) -> QuitBlockerInventory {
+        let historySnapshot = controller.pinManager.history.unsavedSnapshot
+        return QuitBlockerInventory(
+            failedSaveCount: controller.saves.failedCount,
+            inFlightSaveCount: controller.saves.inFlightCount,
+            openPinCount: controller.pinManager.count,
+            unsavedClosedPinCount: historySnapshot.unsavedClosedCount,
+            manifestUnreadable: historySnapshot.manifestUnreadable,
+            hasPendingClipboardPublication: controller.hasPendingClipboardPublication
+        )
+    }
+
+    private static func blockerLines(for inventory: QuitBlockerInventory, language: AppLanguage?) -> [String] {
+        var lines: [String] = []
+        if inventory.failedSaveCount > 0 {
+            lines.append(L10n.tr(
+                "• \(inventory.failedSaveCount) 项文件保存失败（可在菜单栏重选保存位置）",
+                "• \(inventory.failedSaveCount) failed file save(s) (retry from the menu bar)",
+                in: language
+            ))
+        }
+        if inventory.inFlightSaveCount > 0 {
+            lines.append(L10n.tr(
+                "• \(inventory.inFlightSaveCount) 项文件正在保存中",
+                "• \(inventory.inFlightSaveCount) file save(s) still in progress",
+                in: language
+            ))
+        }
+        if inventory.openPinCount > 0 {
+            lines.append(L10n.tr(
+                "• \(inventory.openPinCount) 张打开的贴图尚未写入历史",
+                "• \(inventory.openPinCount) open pin(s) not yet saved to history",
+                in: language
+            ))
+        }
+        if inventory.unsavedClosedPinCount > 0 {
+            lines.append(L10n.tr(
+                "• \(inventory.unsavedClosedPinCount) 张已关闭贴图尚未落盘",
+                "• \(inventory.unsavedClosedPinCount) closed pin(s) pending disk write",
+                in: language
+            ))
+        }
+        if inventory.manifestUnreadable {
+            lines.append(L10n.tr(
+                "• 贴图历史清单暂不可读（请检查目录权限或磁盘状态）",
+                "• Pin history manifest is temporarily unreadable",
+                in: language
+            ))
+        }
+        if inventory.hasPendingClipboardPublication {
+            lines.append(L10n.tr(
+                "• 剪贴板图片仍在写入中",
+                "• Clipboard image publication is still in progress",
+                in: language
+            ))
+        }
+        if lines.isEmpty {
+            lines.append(L10n.tr(
+                "• 上次退出准备未能在时限内完成",
+                "• The previous quit preparation did not finish in time",
+                in: language
+            ))
+        }
+        return lines
+    }
+
+    private static func powerOffBlockerSummary(for inventory: QuitBlockerInventory, language: AppLanguage?) -> String {
+        blockerLines(for: inventory, language: language)
+            .map { $0.replacingOccurrences(of: "• ", with: "") }
+            .joined(separator: "；")
+    }
+
+    private static func makeQuitBlockerPrompt(
+        inventory: QuitBlockerInventory,
+        isRestart: Bool,
+        language: AppLanguage?
+    ) -> QuitBlockerPrompt {
+        let title = isRestart
+            ? L10n.tr("尚有未保存内容，仍要重启 iSnip 吗？", "Unsaved items remain. Restart iSnip anyway?", in: language)
+            : L10n.tr("尚有未保存内容，仍要退出 iSnip 吗？", "Unsaved items remain. Quit iSnip anyway?", in: language)
+        let footer = isRestart
+            ? L10n.tr("强制重启将丢弃以上未保存内容。", "Forcing a restart will discard the unsaved items above.", in: language)
+            : L10n.tr("强制退出将丢弃以上未保存内容。", "Forcing quit will discard the unsaved items above.", in: language)
+        let lines = blockerLines(for: inventory, language: language)
+        let message = (lines + ["", footer]).joined(separator: "\n")
+        return QuitBlockerPrompt(
+            isRestart: isRestart,
+            inventory: inventory,
+            title: title,
+            message: message,
+            cancelButtonTitle: L10n.tr("取消", "Cancel", in: language),
+            forceButtonTitle: isRestart
+                ? L10n.tr("仍要重启", "Restart Anyway", in: language)
+                : L10n.tr("仍要退出", "Quit Anyway", in: language)
+        )
+    }
+
+    @MainActor
+    private static func presentForceQuitAlert(_ prompt: QuitBlockerPrompt) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = prompt.title
+        alert.informativeText = prompt.message
+        alert.addButton(withTitle: prompt.cancelButtonTitle)
+        let forceButton = alert.addButton(withTitle: prompt.forceButtonTitle)
+        if #available(macOS 11.0, *) {
+            forceButton.hasDestructiveAction = true
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     @discardableResult

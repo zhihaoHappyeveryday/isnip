@@ -33,6 +33,8 @@ final class SaveOperations {
     private var observer: ((Bool) -> Void)?
     private(set) var quitting = false
     var activeCount: Int { jobs.values.filter { $0.state != .failed }.count }
+    var inFlightCount: Int { jobs.values.filter { $0.state == .inFlight }.count }
+    var failedCount: Int { jobs.values.filter { $0.state == .failed }.count }
     var busy: Bool { jobs.values.contains { $0.state != .failed } }
     var blocksNewEditor: Bool { jobs.values.contains { $0.state != .failed && $0.permit.isCurrent() } }
     func state(of permit: SaveCommitPermit?) -> State? { jobs.values.first { $0.permit === permit }?.state }
@@ -51,6 +53,19 @@ final class SaveOperations {
     func cancelQuit() {
         observer = nil
         quitting = false
+    }
+
+    func abandonAllForForceQuit() {
+        observer = nil
+        quitting = true
+        let existing = Array(jobs.values)
+        jobs.removeAll()
+        for job in existing {
+            job.start = nil
+            job.permit.onInvalidate = nil
+            job.permit.invalidate()
+        }
+        OutputService.cancelUnconfirmedPanels()
     }
 
     private func notifyQuit() {

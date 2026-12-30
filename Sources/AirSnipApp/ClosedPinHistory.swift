@@ -52,6 +52,14 @@ final class ClosedPinHistory: @unchecked Sendable {
         case savePin, trim, saveLimit, manifestUnreadable
     }
 
+    struct UnsavedSnapshot: Equatable {
+        let pendingWriteCount: Int
+        let unadjudicatedCount: Int
+        let manifestUnreadable: Bool
+
+        var unsavedClosedCount: Int { pendingWriteCount + unadjudicatedCount }
+    }
+
     private struct HistoryRootIdentity: Codable, Hashable {
         let fileNumber: UInt64
         let volumeUUID: String?
@@ -267,8 +275,12 @@ final class ClosedPinHistory: @unchecked Sendable {
     private let writeQueue = DispatchQueue(label: "io.zzusec.airsnip.closed-pin-write", qos: .utility)
     private let readImage: (URL) -> CGImage?
     private let manifestURL: URL?
-    private var unreadableManifest = false
-    private var unadjudicatedCloses: [Entry] = []
+    private var unreadableManifest = false {
+        didSet { syncUnsavedSnapshot() }
+    }
+    private var unadjudicatedCloses: [Entry] = [] {
+        didSet { syncUnsavedSnapshot() }
+    }
     private var pendingLimitReads: [@MainActor (Int) -> Void] = []
     private var limit: Int
     // Only the history queue compares/invalidates this proposal. A committed
@@ -276,12 +288,27 @@ final class ClosedPinHistory: @unchecked Sendable {
     private weak var pendingQuitProposal: QuitAttempt?
     private let offerLock = NSLock()
     private var eligibleIDs: Set<UUID> = []
+    private var _unsavedSnapshot = UnsavedSnapshot(pendingWriteCount: 0, unadjudicatedCount: 0, manifestUnreadable: false)
     private var entries: [Entry] = [] {
         didSet {
             let ids = Set(entries.map { $0.id })
             offerLock.withLock { eligibleIDs = ids }
             failedIDs.formIntersection(ids)
+            syncUnsavedSnapshot()
         }
+    }
+
+    var unsavedSnapshot: UnsavedSnapshot {
+        offerLock.withLock { _unsavedSnapshot }
+    }
+
+    private func syncUnsavedSnapshot() {
+        let snapshot = UnsavedSnapshot(
+            pendingWriteCount: entries.reduce(0) { $0 + ($1.needsWrite ? 1 : 0) },
+            unadjudicatedCount: unadjudicatedCloses.count,
+            manifestUnreadable: unreadableManifest
+        )
+        offerLock.withLock { _unsavedSnapshot = snapshot }
     }
     private var cleanupCandidates: Set<PinFiles> = []
     private var inFlightWrite: UUID?
